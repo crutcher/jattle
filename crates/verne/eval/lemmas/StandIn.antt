@@ -1,55 +1,263 @@
--- One body in place of another (RFC 02): at a call, anything that shows the same as the callee will do, however many silent steps it takes.
+-- One body in place of another (RFC 02): at a call, anything will do that shows what the callee shows, as far as its caller can see.
 --
--- - `Shows_in t u`: every look at `t` is a look at `u`. It counts no silent steps, so it relates engines that take different ones.
--- - `then-shows`, `next-shows`: what follows a tree may be put after any other that shows the same, and the other way round.
--- - **`stand-in`:** a callee whose tree shows in another body's leaves its callers' program as it was, as far as anyone can see. `other-engine`: the
---   same for any tree at all, such as what a compiled function does.
-from Prim.Native.Nat use ℕ
-from std.List use List
-from std.Logic use inl, inr
-from std.Option use Option
+-- - `Shows_like R t u`: every look at `t` has one at `u` that shows the same events, and the same end up to `R`. It counts no silent steps, so it
+--   relates engines that take different ones.
+-- - `bind-like`: trees that show alike, each followed by what shows alike, show alike.
+-- - `Alike`: two ends of a callee that no caller can tell apart: how it ended, and the process that it left. Its own frame isn't among them, since two
+--   bodies never end with the same one.
+-- - **`stand-in`:** a callee that shows what another shows may run in its place: the whole program shows the same. `other-engine`: the same for any tree at
+--   all, such as what a compiled function does.
+-- - **`swap`:** what this needs can be proved over plain data. Two bodies that some moves lead to ends alike, from one process, may stand in for each other
+--   in any program. `short-for-long`: two such bodies.
+from Prim.Native.Nat use ℕ, suc, zero
+from std.Bool use false
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, some, none
 from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
-from RattleTrees.Tree use Tree, ◌>>=◌
-from Rattle.ir.specs use CodeInfo
-from Rattle.eval.specs.EvalIr use Suspended, State
-from Rattle.eval.specs.Meaning use Writes, watch, meaning, bare, refuel_caller
-from Rattle.eval.specs.Lemmas.Looks use split, through, inside, then_see
-from Rattle.eval.specs.Lemmas.Bodies use Ended, alone, close, rest, call-is
-from std.List use map
+from RattleTrees.Node use Node, map_children, choose, fault, fin, op, ret, ω
+from RattleTrees.Tree use Tree, node, pure, root, ◌>>=◌
+from RattleTrees.Proofs.Tree use root-node
+from text.TextBytes use bytes
+from Rattle.base.specs use Value, ok, thrown
+from Rattle.ir.specs use CodeInfo, ret, slot, ssa, assign, atom, to_slot, rhs_atom
+from Rattle.eval.specs.Process use Process, Event
+from Rattle.eval.specs.EvalIr use Machine, Result, finished, out_of_fuel, Suspended, State, Moved, going, stopped, quiet, code_at, entry_frame
+from Rattle.eval.specs.Meaning use Writes, Sight, look, watch, meaning, bare, refuel_caller, trace_of, hushed, hushed_process, free_move
+from Rattle.eval.specs.Lemmas.Looks use Ends, So_far, any-look, split, through, inside, then_see
+from Rattle.eval.specs.Lemmas.Hosts use free_walk
+from Rattle.eval.specs.Lemmas.Limits use hosted, honest, Honest, Stands, over
+from Rattle.eval.specs.Lemmas.Fair use Limit
+from Rattle.eval.specs.Lemmas.Bodies use Ended, alone, back, close, close-bind, close_node, opened, open-ended, rest, root-close, whole-event, call-is
 
-abbrev pub Shows_in : {A : Type 0} → Tree Writes A → Tree Writes A → Type 0
-Shows_in t u = (k : ℕ) → (j : ℕ) × (watch j u ≡ watch k t)
+-- ---- What shows alike
 
-pub shows-refl : {A : Type 0} (t : Tree Writes A) → Shows_in t t
-shows-refl t k = (k, refl)
+-- Two sights: the same events, and two ends that match, or none.
+abbrev pub Matches : {A B : Type 0} → (A → B → Type 0) → Sight A → Sight B → Type 0
+Matches R (es, some a) (fs, some b) = (es ≡ fs) × R a b
+Matches R (es, none) (fs, none) = es ≡ fs
+Matches R (es, some a) (fs, none) = ⊥
+Matches R (es, none) (fs, some b) = ⊥
 
-pub shows-trans : {A : Type 0} (t u v : Tree Writes A) → Shows_in t u → Shows_in u v → Shows_in t v
-shows-trans t u v h h2 k = let a = h k in let b = h2 a.0 in (b.0, b.1 ∙ a.1)
+abbrev pub Shows_like : {A B : Type 0} → (A → B → Type 0) → Tree Writes A → Tree Writes B → Type 0
+Shows_like R t u = (k : ℕ) → (j : ℕ) × Matches R (watch k t) (watch j u)
 
-pub then-shows : {A B : Type 0} (t u : Tree Writes A) (next : A → Tree Writes B) → Shows_in t u → Shows_in (t >>= next) (u >>= next)
-then-shows t u next h k = elim (split next k t) [
-  | inl w ↦ let a = h k in (a.0, inside next a.0 u (watch k t).0 (a.1 ∙ ap (λ o. ((watch k t).0, o)) w.0) ∙ sym w.1)
-  | inr w ↦ let a = h w.0 in let b = through next a.0 w.1 u w.2 w.3 (a.1 ∙ w.4) in (b.0, b.1 ∙ sym w.5)
-]
+pub shows-refl : {A : Type 0} (R : A → A → Type 0) → ((a : A) → R a a) → (t : Tree Writes A) → Shows_like R t t
+shows-refl {A} R r t k = (k, same (watch k t))
+  where
+    same : (w : Sight A) → Matches R w w
+    same (es, some a) = (refl, r a)
+    same (es, none) = refl
 
-pub next-shows : {A B : Type 0} (t : Tree Writes A) (next next2 : A → Tree Writes B) → ((a : A) → Shows_in (next a) (next2 a)) → Shows_in (t >>= next) (t >>= next2)
-next-shows t next next2 h k = elim (split next k t) [
-  | inl w ↦ (k, inside next2 k t (watch k t).0 (ap (λ o. ((watch k t).0, o)) w.0) ∙ sym w.1)
+matches-then : {A B : Type 0} (R : A → B → Type 0) (es : List Event) (w : Sight A) (v : Sight B) → Matches R w v → Matches R (then_see es w) (then_see es v)
+matches-then R es (fs, some a) (gs, some b) m = (ap (λ l. es ++ l) m.0, m.1)
+matches-then R es (fs, none) (gs, none) m = ap (λ l. es ++ l) m
+matches-then R es (fs, some a) (gs, none) m = absurd m
+matches-then R es (fs, none) (gs, some b) m = absurd m
+
+no-end : {A B : Type 0} (R : A → B → Type 0) (w : Sight A) (v : Sight B) → w.1 ≡ none → Matches R w v → v ≡ (w.0, none)
+no-end R (fs, none) (gs, none) e m = ap (λ l. (l, none)) (sym m)
+no-end R (fs, none) (gs, some b) e m = absurd m
+no-end R (fs, some a) v e m = absurd (cc e)
+
+an-end : {A B : Type 0} (R : A → B → Type 0) (w : Sight A) (v : Sight B) (es : List Event) (a : A) → w ≡ (es, some a) → Matches R w v
+    → (b : B) × (v ≡ (es, some b)) × R a b
+an-end R (fs, some c) (gs, some b) es a e m =
+  let same : fs ≡ es = ap (λ w. w.0) e in
+  let who : c ≡ a = cc (ap (λ w. w.1) e) in
+  (b, ap (λ l. (l, some b)) (sym m.0 ∙ same), subst (λ x. R x b) who m.1)
+an-end R (fs, some c) (gs, none) es a e m = absurd m
+an-end R (fs, none) v es a e m = absurd (cc (ap (λ w. w.1) e))
+
+-- **One thing after another.**
+pub bind-like : {A B C D : Type 0} (R : A → B → Type 0) (S : C → D → Type 0) (t : Tree Writes A) (u : Tree Writes B) (next : A → Tree Writes C) (next2 : B → Tree Writes D)
+    → Shows_like R t u → ((a : A) (b : B) → R a b → Shows_like S (next a) (next2 b)) → Shows_like S (t >>= next) (u >>= next2)
+bind-like R S t u next next2 h h2 k = elim (split next k t) [
+  | inl w ↦
+      let a = h k in
+      let stop = inside next2 a.0 u (watch k t).0 (no-end R (watch k t) (watch a.0 u) w.0 a.1) in
+      (a.0, subst (λ v. Matches S v (watch a.0 (u >>= next2))) (sym w.1) (subst (λ v. Matches S ((watch k t).0, none) v) (sym stop) refl))
   | inr w ↦
-      let a = h w.3 w.1 in
-      let b = through next2 w.0 a.0 t w.2 w.3 w.4 in
-      (b.0, b.1 ∙ ap (then_see w.2) a.1 ∙ sym w.5)
+      let a = h w.0 in
+      let g = an-end R (watch w.0 t) (watch a.0 u) w.2 w.3 w.4 a.1 in
+      let d = h2 w.3 g.0 g.2 w.1 in
+      let r = through next2 a.0 d.0 u w.2 g.0 g.1 in
+      (r.0, subst (λ v. Matches S v (watch r.0 (u >>= next2))) (sym w.5)
+        (subst (λ v. Matches S (then_see w.2 (watch w.1 (next w.3))) v) (sym r.1) (matches-then S w.2 (watch w.1 (next w.3)) (watch d.0 (next2 g.0)) d.1)))
 ]
+
+event-like : {A B : Type 0} (R : A → B → Type 0) (e : Event) (t : Tree Writes A) (u : Tree Writes B) → Shows_like R t u
+    → Shows_like R (node (op e λ _. t)) (node (op e λ _. u))
+event-like R e t u h zero = (0, refl)
+event-like R e t u h (suc k) =
+  let a = h k in
+  (suc a.0, subst (λ v. Matches R v (watch (suc a.0) (node (op e λ _. u)))) (sym (ap (look (watch k)) (root-node (op e λ _. t))))
+    (subst (λ v. Matches R (then_see (e ∷ []) (watch k t)) v) (sym (ap (look (watch a.0)) (root-node (op e λ _. u)))) (matches-then R (e ∷ []) (watch k t) (watch a.0 u) a.1)))
+
+begin-node : {A : Type 0} (j : ℕ) (b : A) → ((t : Tree Writes A) (es : List Event) → watch j t ≡ (es, some b) → (p rest : List Event) → es ≡ p ++ rest → So_far t p)
+    → (n : Node Writes A (Tree Writes A)) (es : List Event) → look (watch j) n ≡ (es, some b) → (x : Event) (p rest : List Event) → es ≡ (x ∷ p) ++ rest
+    → (i : ℕ) × (look (watch i) n ≡ (x ∷ p, none))
+begin-node j b ih (ret a) es h x p rest e = absurd (cc (ap (λ w. w.0) h, e))
+begin-node j b ih fault es h x p rest e = absurd (cc (ap (λ w. w.1) h))
+begin-node j b ih (choose (fin zero) t) es h x p rest e = ih _ es h (x ∷ p) rest e
+begin-node j b ih (choose (fin (suc c)) t) es h x p rest e = absurd (cc (ap (λ w. w.1) h))
+begin-node j b ih (choose ω t) es h x p rest e = absurd (cc (ap (λ w. w.1) h))
+begin-node j b ih (op y t) es h x p rest e =
+  let all : y ∷ (watch j (t tt)).0 ≡ x ∷ (p ++ rest) = ap (λ w. w.0) h ∙ e in
+  let more : (watch j (t tt)).0 ≡ p ++ rest = cc (all) in
+  let who : y ≡ x = cc (all) in
+  let a = ih (t tt) (watch j (t tt)).0 (ap (λ o. ((watch j (t tt)).0, o)) (ap (λ w. w.1) h)) p rest more in
+  (a.0, ap (then_see (y ∷ [])) a.1 ∙ ap (λ z. (z ∷ p, none)) who)
+
+-- Whatever a tree writes before its end, some number of its nodes shows any beginning of it, and no more.
+begin-shown : {A : Type 0} (j : ℕ) (b : A) (u : Tree Writes A) (es : List Event) → watch j u ≡ (es, some b) → (p rest : List Event) → es ≡ p ++ rest → So_far u p
+begin-shown j b u es h [] rest e = (0, refl)
+begin-shown zero b u es h (x ∷ p) rest e = absurd (cc (ap (λ w. w.1) h))
+begin-shown (suc j) b u es h (x ∷ p) rest e = let a = begin-node j b (begin-shown j b) (root u) es h x p rest e in (suc a.0, a.1)
+
+-- **Two trees that write the same and end alike show alike,** however many silent steps each takes.
+pub ends-like : {A B : Type 0} (R : A → B → Type 0) (t : Tree Writes A) (u : Tree Writes B) (es : List Event) (a : A) (b : B) → Ends t es a → Ends u es b → R a b → Shows_like R t u
+ends-like R t u es a b h h2 r k = elim (any-look t es a h k) [
+  | inl e ↦ (h2.0, subst (λ v. Matches R v (watch h2.0 u)) (sym e) (subst (λ v. Matches R (es, some a) v) (sym h2.1) (refl, r)))
+  | inr c ↦
+      let i = begin-shown h2.0 b u es h2.1 (watch k t).0 c.1 c.2 in
+      let here : watch k t ≡ ((watch k t).0, none) = ap (λ o. ((watch k t).0, o)) c.0 in
+      (i.0, subst (λ v. Matches R v (watch i.0 u)) (sym here) (subst (λ v. Matches R ((watch k t).0, none) v) (sym i.1) refl))
+]
+
+cancel : {A : Type 0} (t a b : List A) → t ++ a ≡ t ++ b → a ≡ b
+cancel [] a b h = h
+cancel (x ∷ t) a b h = cancel t a b (cc (h))
+
+-- ---- What a caller sees
+
+abbrev pub Alike : Ended → Ended → Type 0
+Alike x y = (x.0 ≡ y.0) × (Machine.process x.1 ≡ Machine.process y.1)
 
 mod _ (ci : CodeInfo) (bs : Option (List CodeInfo)) where
+  -- An end, seen.
+  pure-like : (x y : Ended) → Alike x y → Shows_like Alike (close ci bs (pure x)) (close ci bs (pure y))
+  pure-like x y a zero = (0, refl)
+  pure-like x y a (suc k) = (1, subst (λ v. Matches Alike v (watch 1 (close ci bs (pure y)))) (sym (seen k x)) (subst (λ v. Matches Alike ([], some x) v) (sym (seen 0 y)) (refl, a)))
+    where
+      seen : (k : ℕ) (x : Ended) → watch (suc k) (close ci bs (pure x)) ≡ ([], some x)
+      seen k x = ap (look (watch k)) (root-close ci bs (pure x) ∙ ap (λ n. map_children (close ci bs) (close_node ci bs n)) (root-node (ret x)))
+
+  stopped-like : (es : List Event) (r : Result) (m m2 : Machine) → Machine.process m ≡ Machine.process m2
+      → Shows_like Alike (close ci bs (opened ci bs (es, stopped r m))) (close ci bs (opened ci bs (es, stopped r m2)))
+  stopped-like [] r m m2 p =
+    subst (λ t. Shows_like Alike (close ci bs t) (close ci bs (opened ci bs ([], stopped r m2)))) (sym (open-ended ci bs r m))
+      (subst (λ t. Shows_like Alike (close ci bs (pure (r, m))) (close ci bs t)) (sym (open-ended ci bs r m2)) (pure-like (r, m) (r, m2) (refl, p)))
+  stopped-like (e ∷ es) r m m2 p =
+    subst (λ t. Shows_like Alike t (close ci bs (opened ci bs (e ∷ es, stopped r m2)))) (sym (whole-event ci bs e es (stopped r m)))
+      (subst (λ t. Shows_like Alike (node (op e λ _. close ci bs (opened ci bs (es, stopped r m)))) t) (sym (whole-event ci bs e es (stopped r m2)))
+        (event-like Alike e _ _ (stopped-like es r m m2 p)))
+
+  -- A caller takes nothing from its callee's machine but the process.
+  back-seen : (c : Suspended) (r : Result) (m m2 : Machine) → Machine.process m ≡ Machine.process m2
+      → Shows_like Alike (close ci bs (opened ci bs (back c (r, m)))) (close ci bs (opened ci bs (back c (r, m2))))
+  back-seen c (finished (ok v)) m m2 p =
+    let same : back c (finished (ok v), m) ≡ back c (finished (ok v), m2) = ap (λ q. back c (finished (ok v), record { frame = Machine.frame m; process = q; world = Machine.world m })) p in
+    subst (λ x. Shows_like Alike (close ci bs (opened ci bs (back c (finished (ok v), m)))) (close ci bs (opened ci bs x))) same (shows-refl Alike (λ x. (refl, refl)) (close ci bs (opened ci bs (back c (finished (ok v), m)))))
+  back-seen c (finished (thrown y)) m m2 p =
+    let same : back c (finished (thrown y), m) ≡ back c (finished (thrown y), m2) = ap (λ q. back c (finished (thrown y), record { frame = Machine.frame m; process = q; world = Machine.world m })) p in
+    subst (λ x. Shows_like Alike (close ci bs (opened ci bs (back c (finished (thrown y), m)))) (close ci bs (opened ci bs x))) same (shows-refl Alike (λ x. (refl, refl)) (close ci bs (opened ci bs (back c (finished (thrown y), m)))))
+  back-seen c out_of_fuel m m2 p =
+    subst (λ es. Shows_like Alike (close ci bs (opened ci bs (back c (out_of_fuel, m)))) (close ci bs (opened ci bs (es, stopped out_of_fuel (hushed m2))))) (ap Process.trace p)
+      (stopped-like (trace_of m) out_of_fuel (hushed m) (hushed m2) (ap hushed_process p))
+
+  back-like : (c : Suspended) (x y : Ended) → Alike x y → Shows_like Alike (close ci bs (opened ci bs (back c x))) (close ci bs (opened ci bs (back c y)))
+  back-like c x y a = subst (λ r. Shows_like Alike (close ci bs (opened ci bs (back c x))) (close ci bs (opened ci bs (back c (r, y.1))))) a.0 (back-seen c x.0 x.1 y.1 a.1)
+
+  rest-like : (cs : List Suspended) (x y : Ended) → Alike x y → Shows_like Alike (close ci bs (rest ci bs cs x)) (close ci bs (rest ci bs cs y))
+  rest-like [] x y a = pure-like x y a
+  rest-like (c ∷ cs) x y a =
+    subst (λ t. Shows_like Alike t (close ci bs (rest ci bs (c ∷ cs) y))) (sym (close-bind ci bs (rest ci bs cs x) λ z. opened ci bs (back c z)))
+      (subst (λ t. Shows_like Alike (close ci bs (rest ci bs cs x) >>= λ z. close ci bs (opened ci bs (back c z))) t) (sym (close-bind ci bs (rest ci bs cs y) λ z. opened ci bs (back c z)))
+        (bind-like Alike Alike _ _ _ _ (rest-like cs x y a) (back-like c)))
+
   -- What waits below the running body.
   abbrev below : List Suspended → Ended → Tree Writes Ended
   below cs x = close ci bs (rest ci bs (map (refuel_caller (λ f. 0)) cs) x)
 
   -- **Anything that shows what the callee shows may run in its place.**
-  pub other-engine : (s : State) (u : Tree Writes Ended) → Shows_in (meaning ci bs (alone s)) u → Shows_in (meaning ci bs s) (u >>= below (State.callers s))
-  other-engine s u h = subst (λ t. Shows_in t (u >>= below (State.callers s))) (sym (call-is ci bs s)) (then-shows (meaning ci bs (alone s)) u (below (State.callers s)) h)
+  pub other-engine : (s : State) (u : Tree Writes Ended) → Shows_like Alike (meaning ci bs (alone s)) u → Shows_like Alike (meaning ci bs s) (u >>= below (State.callers s))
+  other-engine s u h = subst (λ t. Shows_like Alike t (u >>= below (State.callers s))) (sym (call-is ci bs s))
+    (bind-like Alike Alike (meaning ci bs (alone s)) u (below (State.callers s)) (below (State.callers s)) h (rest-like (map (refuel_caller (λ f. 0)) (State.callers s))))
 
-  pub stand-in : (s s2 : State) → State.callers s ≡ State.callers s2 → Shows_in (meaning ci bs (alone s)) (meaning ci bs (alone s2)) → Shows_in (meaning ci bs s) (meaning ci bs s2)
+  pub stand-in : (s s2 : State) → State.callers s ≡ State.callers s2 → Shows_like Alike (meaning ci bs (alone s)) (meaning ci bs (alone s2))
+      → Shows_like Alike (meaning ci bs s) (meaning ci bs s2)
   stand-in s s2 same h =
-    subst (Shows_in (meaning ci bs s)) (ap (λ cs. meaning ci bs (alone s2) >>= below cs) same ∙ sym (call-is ci bs s2)) (other-engine s (meaning ci bs (alone s2)) h)
+    subst (Shows_like Alike (meaning ci bs s)) (ap (λ cs. meaning ci bs (alone s2) >>= below cs) same ∙ sym (call-is ci bs s2)) (other-engine s (meaning ci bs (alone s2)) h)
+
+  -- ---- From plain data
+
+  -- Some moves that lead to an end, over plain data, are a look at the tree with its end.
+  pub walk-ends : (n : ℕ) (s : State) (r : Result) (m : Machine) → free_walk ci bs n s ≡ stopped r m
+      → (es : List Event) × (trace_of m ≡ trace_of (State.m s) ++ es) × Ends (meaning ci bs (quiet s)) es (r, hushed m)
+  walk-ends n s r m w =
+    let h = honest ci bs {L = Limit} {G = Unit} (λ g s. inr g) n tt s in
+    let at : hosted ci bs {L = Limit} {G = Unit} (λ g s. inr g) n tt s ≡ (over r, m) = free n s w in
+    let z = subst (λ x. (es : List Event) × (trace_of x.1 ≡ trace_of (State.m s) ++ es) × Honest ci bs s es x) at h in
+    (z.0, z.1, z.2.1)
+    where
+      free : (n : ℕ) (s : State) → free_walk ci bs n s ≡ stopped r m → hosted ci bs {L = Limit} {G = Unit} (λ g s. inr g) n tt s ≡ (over r, m)
+      free zero s w = absurd (cc w)
+      free (suc n) s w = elim (free_move ci bs s) as (λ x. free_move ci bs s ≡ x → hosted ci bs {L = Limit} {G = Unit} (λ g s. inr g) (suc n) tt s ≡ (over r, m)) [
+        | going u ↦ λ e. rw (e) (free n u (rw e at w))
+        | stopped r2 m2 ↦ λ e. rw (e) (ends_at r2 m2 (rw e at w))
+      ] refl
+        where
+          ends_at : (r2 : Result) (m2 : Machine) → stopped r2 m2 ≡ stopped r m → ◌≡◌ {A = Stands Limit × Machine} (over r2, m2) (over r, m)
+          ends_at r2 m2 e = cc (e)
+
+  -- **Two bodies that were proved, over plain data, to end alike from the same process may stand in for each other, in any program.**
+  pub swap : (s s2 : State) → State.callers s ≡ State.callers s2 → Machine.process (State.m s) ≡ Machine.process (State.m s2)
+      → (n n2 : ℕ) (r : Result) (m m2 : Machine) → free_walk ci bs n (alone s) ≡ stopped r m → free_walk ci bs n2 (alone s2) ≡ stopped r m2
+      → Machine.process m ≡ Machine.process m2 → Shows_like Alike (meaning ci bs (quiet s)) (meaning ci bs (quiet s2))
+  swap s s2 same from n n2 r m m2 w w2 p =
+    let a = walk-ends n (alone s) r m w in
+    let b = walk-ends n2 (alone s2) r m2 w2 in
+    let t = trace_of (State.m s) in
+    let both : t ++ a.0 ≡ t ++ b.0 = sym a.1 ∙ ap Process.trace p ∙ b.1 ∙ ap (λ q. Process.trace q ++ b.0) (sym from) in
+    let es : a.0 ≡ b.0 = cancel t a.0 b.0 both in
+    stand-in (quiet s) (quiet s2) same (ends-like Alike (meaning ci bs (alone (quiet s))) (meaning ci bs (alone (quiet s2))) a.0 (r, hushed m) (r, hushed m2)
+      a.2 (subst (λ l. Ends (meaning ci bs (alone (quiet s2))) l (r, hushed m2)) (sym es) b.2) (refl, ap hushed_process p))
+
+-- ---- Two bodies
+
+-- `same(x) = x`, and the longer way round: `same(x) = (y = x; y)`.
+abbrev pub SHORT : CodeInfo
+SHORT = record { code = ret (slot 2) ∷ []; slotnames = bytes "#self#" ∷ bytes "x" ∷ []; nargs = 2; isva = false; site = none }
+
+abbrev pub LONG : CodeInfo
+LONG = record { code = assign (to_slot 3) (rhs_atom (slot 2)) ∷ atom (slot 3) ∷ ret (ssa 2) ∷ [];
+  slotnames = bytes "#self#" ∷ bytes "x" ∷ bytes "y" ∷ []; nargs = 2; isva = false; site = none }
+
+-- A call that has just been made: of `body`, number `k`, on the function `f` and the argument `x`.
+abbrev pub just_called : ℕ → CodeInfo → Value → Value → Process → ℕ → List Suspended → State
+just_called k body f x p w cs = record { code = k; pc = 1; fuel = 0; m = record { frame = entry_frame body (f ∷ x ∷ []); process = p; world = w }; callers = cs }
+
+-- A walk's first move.
+first-move : (ci : CodeInfo) (bs : Option (List CodeInfo)) (n : ℕ) (s : State) (x : Moved) → free_move ci bs s ≡ x
+    → free_walk ci bs (suc n) s ≡ elim x [ | going u ↦ free_walk ci bs n u | stopped r m ↦ stopped r m ]
+first-move ci bs n s x e = ap (λ x. elim x [ | going u ↦ free_walk ci bs n u | stopped r m ↦ stopped r m ]) e
+
+-- **No program can tell the two apart,** whatever `x` is and whoever calls.
+pub short-for-long : (ci : CodeInfo) (bs : Option (List CodeInfo)) (k j : ℕ) → code_at ci bs k ≡ some SHORT → code_at ci bs j ≡ some LONG
+    → (f x : Value) (p : Process) (w : ℕ) (cs : List Suspended)
+    → Shows_like Alike (meaning ci bs (quiet (just_called k SHORT f x p w cs))) (meaning ci bs (quiet (just_called j LONG f x p w cs)))
+unfolding native.List.replicate
+short-for-long ci bs k j here there f x p w cs =
+  let s = just_called k SHORT f x p w [] in
+  let one : free_move ci bs s ≡ stopped (finished (ok x)) (State.m s) = rw (here) refl in
+  -- `y` set, then read, then returned.
+  let long : ℕ → Option Value → Option Value → State = λ pc y v. record { code = j; pc = pc; fuel = 0; callers = []; m = record { process = p; world = w;
+    frame = record { slots = some f ∷ some x ∷ y ∷ []; values = none ∷ v ∷ none ∷ []; handlers = [] } } } in
+  let set : free_move ci bs (long 1 none none) ≡ going (long 2 (some x) none) = rw (there) refl in
+  let read : free_move ci bs (long 2 (some x) none) ≡ going (long 3 (some x) (some x)) = rw (there) refl in
+  let back : free_move ci bs (long 3 (some x) (some x)) ≡ stopped (finished (ok x)) (State.m (long 3 (some x) (some x))) = rw (there) refl in
+  swap ci bs (just_called k SHORT f x p w cs) (just_called j LONG f x p w cs) refl refl 1 3 (finished (ok x)) (State.m s) (State.m (long 3 (some x) (some x)))
+    (first-move ci bs 0 s (stopped (finished (ok x)) (State.m s)) one)
+    (first-move ci bs 2 (long 1 none none) (going (long 2 (some x) none)) set ∙ first-move ci bs 1 (long 2 (some x) none) (going (long 3 (some x) (some x))) read
+      ∙ first-move ci bs 0 (long 3 (some x) (some x)) (stopped (finished (ok x)) (State.m (long 3 (some x) (some x)))) back) refl
