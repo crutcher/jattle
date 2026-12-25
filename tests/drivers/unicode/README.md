@@ -23,7 +23,8 @@ printf 'isspace 3000\ncategory 41\nruns isspace\n' | bazel-bin/tests/drivers/uni
 
 - **Input:** a request a line. `NAME p` asks for one function at the code point `p`, in hex; `runs
   NAME` asks for all of them. The names are `isprint`, `category`, `isspace`, `isletter`, `isnumeric`,
-  `ispunct`, `isassigned` and `textwidth`, those of `CRATES["unicode"]` in `difftest.py` and of
+  `ispunct`, `isassigned` and `textwidth`, those of `CRATE` in
+  [`tools/typescript/lib/difftest_gens/unicode.ts`](../../../tools/typescript/lib/difftest_gens/unicode.ts) and of
   [`tools/julia/difftest/unicode.jl`](../../../tools/julia/difftest/unicode.jl). Lines of fewer than two
   words are skipped.
 - **Output, `NAME p`:** one line, `1` or `0` for a test, the number in hex for `category` (utf8proc's
@@ -62,6 +63,6 @@ printf 'isspace 3000\ncategory 41\nruns isspace\n' | bazel-bin/tests/drivers/uni
   Latin-1, the BMP, the planes above, the surrogates' edges, U+10FFFF and past it, and past 0x1fffff)
   through the driver and Julia's oracle, one at a time, for regressions and a quick look; the presubmit
   runs it with the other crates'.
-- **The operation tables:** `tools/python/difftest_test.py` checks that the names this driver knows
-  (`is(op, b"...")`) are those of `difftest.py` and of `unicode.jl`, but `runs`, which is
+- **The operation tables:** `tools/typescript/src/difftest_gens.test.ts` checks that the names this driver
+  knows (`is(op, b"...")`) are those of `unicode.ts` and of `unicode.jl`, but `runs`, which is
   `unicode_check.sh`'s.
