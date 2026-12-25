@@ -2,17 +2,22 @@
 //! desugared, resolved with the globals that exist, lowered, numbered, and run by `eval_ir` in the
 //! process the statements before it left, with the method bodies the statements so far defined (#656).
 //! Either evaluator runs it (`Root`, #921): the recursion, or the machine; the `_by` functions choose.
+//! A program can also run part-way (`begin_program`, `advance`, `take_trace`, #921): for a host that
+//! writes what it does as it runs.
 
 use ast::{fold, spine, Expr, Span};
-use base::values::{Outcome, Value};
+use base::values::{Exception, Outcome, Value};
 use core::marker::Model;
-use eval::eval_ir::{eval_ir_by, eval_ir_in_by, Root, Run};
+use eval::eval_ir::{entry, eval_ir_by, eval_ir_in_by, room, s_listen, start_state, take_events, Root, Run, State};
 use eval::process::{start, BindingKind, Event, Gen, Global, Log, Process};
 use ir::CodeInfo;
 use syntax::parser::same_head;
 use syntax::tree::Head;
 
 ghost { from std.List use reverse, [], ◌∷◌ };
+ghost { from native.List use length };
+ghost { from Prim.Native.Nat use ℕ, ◌^◌ };
+ghost { from std.Option use none };
 ghost { use Rattle.lower.specs.Run as rn };
 ghost { use Rattle.lower.specs.Desugar as ds };
 ghost { use Rattle.eval.specs.Process as pr };
@@ -183,9 +188,27 @@ impl Model for Step {
     ghost Stop = { rn.stop };
 }
 
-/// One statement run in process `p` with `fuel` steps (`rn.run_one`), by evaluator `root`.
-pub fn run_one(root: Root, fuel: u64, e: Expr, p: Process) -> Step
-    ensures { result ≡ rn.run_one fuel e p }
+/// A statement begun (`rn.Begun`): lowered, its warnings logged, and the program's bodies taken out of its
+/// process, its code ready to run; or stopped by lowering.
+#[derive(Drop)]
+pub enum Begun {
+    /// The code, the program's bodies to run it with, and the process, which holds none.
+    Runs(CodeInfo, Option<Vec<CodeInfo>>, Process),
+    /// A lowering error, and the process as it was.
+    Stops(Ended, Process),
+}
+
+impl Model for Begun {
+    ghost Value = { rn.Begun };
+    ghost Runs = { rn.runs };
+    ghost Stops = { rn.stops };
+}
+
+/// Statement `e` lowered in process `p`, its warnings logged, and the bodies it runs with made: run to its
+/// end with any fuel, it does what `rn.run_one` does with that fuel.
+pub fn begin_one(e: Expr, p: Process) -> Begun
+    ensures { (fuel : ℕ) → rn.begun_end fuel result ≡ rn.run_one fuel e p }
+    ensures bare { rn.Bare result }
 {
     let known = names(&p.globals);
     let others = all_names(&p.globals);
@@ -196,7 +219,7 @@ pub fn run_one(root: Root, fuel: u64, e: Expr, p: Process) -> Step
     let (res, fresh, warns, defines, g1) = lower_stmt_warns(&known, &others, &p.naming, k, e);
     let ci = match res {
         Ok(ci) => ci,
-        Err(x) => return Step::Stop(Ended::LoweringError(x), p),
+        Err(x) => return Begun::Stops(Ended::LoweringError(x), p),
     };
     let mut p1 = p;
     p1.naming = g1;
@@ -204,7 +227,14 @@ pub fn run_one(root: Root, fuel: u64, e: Expr, p: Process) -> Step
     let mut old: Option<Vec<CodeInfo>> = None;
     core::mem::swap(&mut old, &mut p1.bodies);
     let bs = next_bodies(old, defines, fresh);
-    let (r, after) = run_code(root, fuel, &ci, bs, p1);
+    Begun::Runs(ci, bs, p1)
+}
+
+/// How a statement's run ended (`rn.ended_of`): out of fuel, an exception (recorded as uncaught), or a
+/// value.
+fn end_run(r: Run, after: Process) -> Step
+    ensures { result ≡ rn.ended_of (r, after) }
+{
     match r {
         Run::OutOfFuel => Step::Stop(Ended::RanOut, after),
         Run::Finished(Outcome::Thrown(y)) => {
@@ -213,6 +243,19 @@ pub fn run_one(root: Root, fuel: u64, e: Expr, p: Process) -> Step
             Step::Stop(Ended::Ran(Outcome::Thrown(y)), ended)
         }
         Run::Finished(Outcome::Ok(w)) => Step::GoOn(w, after),
+    }
+}
+
+/// One statement run in process `p` with `fuel` steps (`rn.run_one`), by evaluator `root`.
+pub fn run_one(root: Root, fuel: u64, e: Expr, p: Process) -> Step
+    ensures { result ≡ rn.run_one fuel e p }
+{
+    match begin_one(e, p) {
+        Begun::Stops(x, q) => Step::Stop(x, q),
+        Begun::Runs(ci, bs, p1) => {
+            let (r, after) = run_code(root, fuel, &ci, bs, p1);
+            end_run(r, after)
+        }
     }
 }
 
@@ -336,4 +379,183 @@ pub fn run_program_by(root: Root, fuel: u64, top: Expr) -> (Ended, Process)
 {
     let (_, rev) = spine(top);
     run_stmts(root, fuel, rev, start())
+}
+
+// ---- A program part-way (#921, docs/design/machine.md; re-ported from #1166)
+
+/// A statement's run in the machine (`rn.Inside`): its code, the program's bodies, and the machine's state.
+#[derive(Drop)]
+pub struct Inside {
+    ci: CodeInfo,
+    bodies: Option<Vec<CodeInfo>>,
+    state: State,
+}
+
+impl Model for Inside {
+    ghost Value = { rn.Inside };
+    ghost Inside = { λ ci bodies state. record { ci = ci; bodies = bodies; state = state } };
+}
+
+/// A begun statement's code in the machine, from its first statement with `fuel`: run to its end, it is
+/// `run_code`'s run (by `Agree.antt`, whichever evaluator `run_code` stands for).
+fn inside_of(fuel: u64, ci: CodeInfo, bs: Option<Vec<CodeInfo>>, p: Process) -> Inside
+    requires { pr.Process.bodies p ≡ none }
+    ensures { rn.inside_end result ≡ rn.ended_of (rn.run_code fuel ci bs p) }
+{
+    let state = start_state(fuel, entry(&ci, p));
+    Inside { ci, bodies: bs, state }
+}
+
+/// How the machine's run of a statement ended (`rn.ended_in`), `p` its process: with the program's bodies, a
+/// callee's `exhausted` is out of fuel, as `eval_ir_in` has it; the bodies go back into the process.
+fn end_one(r: Run, bodies: Option<Vec<CodeInfo>>, p: Process) -> Step
+    ensures { result ≡ rn.ended_in bodies r p }
+{
+    let r = match &bodies {
+        None => r,
+        Some(_) => match r {
+            Run::Finished(Outcome::Thrown(Exception::Exhausted)) => Run::OutOfFuel,
+            other => other,
+        },
+    };
+    let mut after = p;
+    after.bodies = bodies;
+    end_run(r, after)
+}
+
+/// Where a paused program is (`rn.Now`): between two statements, or inside one.
+#[derive(Drop)]
+enum Now {
+    Between(Process),
+    Inside(Inside),
+}
+
+impl Model for Now {
+    ghost Value = { rn.Now };
+    ghost Between = { rn.between };
+    ghost Inside = { rn.inside };
+}
+
+/// A paused program (`rn.Running`), to go on with `advance`: what it has left to do is `rn.whole_of`. `root`
+/// is the evaluator that runs it: the machine pauses at any move, the recursion between statements.
+#[derive(Drop)]
+pub struct Running {
+    root: Root,
+    fuel: u64,
+    last: Value,
+    k: u64,
+    kids: Vec<Expr>,
+    rest: Vec<Expr>,
+    now: Now,
+    /// The number of each child still to come fits `k`.
+    ghost fits: { k + length rest < 2 ^ 64 },
+}
+
+impl Model for Running {
+    ghost Value = { rn.Running };
+    ghost Running = { λ root fuel last k kids rest now. rn.running fuel last k kids rest now };
+}
+
+/// A program after `advance` (`rn.Going`): paused again; or over, with how it ended, its process, and the
+/// number of the top-level child that stopped it, or 0.
+#[derive(Drop)]
+pub enum Going {
+    More(Running),
+    Over(Ended, Process, u64),
+}
+
+impl Model for Going {
+    ghost Value = { rn.Going };
+    ghost More = { rn.more };
+    ghost Over = { rn.over };
+}
+
+/// A program about to run from a new process by evaluator `root`, each statement with `fuel` steps: all of
+/// it is left to do.
+pub fn begin_program(root: Root, fuel: u64, top: Expr) -> Running
+    ensures { rn.whole_of result ≡ rn.run_program_at fuel top }
+{
+    let (_, rest) = spine(top);
+    Running { root, fuel, last: Value::Nothing, k: 0, kids: Vec::new(), rest, now: Now::Between(start()) }
+}
+
+/// The next thing between two statements: the child's next statement begun (in the machine) or run (by the
+/// recursion), the next child opened, or the program over.
+fn next_statement(root: Root, fuel: u64, last: Value, k: u64, kids: Vec<Expr>, rest: Vec<Expr>, p: Process) -> Going
+    requires { k + length rest < 2 ^ 64 }
+    ensures { rn.left result ≡ rn.whole_of (rn.running fuel last k kids rest (rn.between p)) }
+    ensures nearer { rn.Nearer result (rn.running fuel last k kids rest (rn.between p)) }
+{
+    let mut kids = kids;
+    let mut rest = rest;
+    if let Some(e) = kids.pop() {
+        return match root {
+            Root::Machine => match begin_one(e, p) {
+                Begun::Runs(ci, bs, p1) => {
+                    let i = inside_of(fuel, ci, bs, p1);
+                    Going::More(Running { root, fuel, last, k, kids, rest, now: Now::Inside(i) })
+                }
+                Begun::Stops(x, q) => Going::Over(x, q, k),
+            },
+            Root::Recursion => match run_one(root, fuel, e, p) {
+                Step::GoOn(w, q) => Going::More(Running { root, fuel, last: w, k, kids, rest, now: Now::Between(q) }),
+                Step::Stop(x, q) => Going::Over(x, q, k),
+            },
+        };
+    }
+    let Some(e) = rest.pop() else {
+        return Going::Over(Ended::Ran(Outcome::Ok(last)), p, 0)
+    };
+    let (h, ks) = spine(e);
+    let opened = if top_head(&h) { ks } else { one_expr(fold(h, ks)) };
+    Going::More(Running { root, fuel, last, k: k + 1, kids: opened, rest, now: Now::Between(p) })
+}
+
+/// Up to `n` moves inside a statement, stopping after the first that makes an event (`s_listen`), and past
+/// its end if it ends.
+fn move_on(n: u64, root: Root, fuel: u64, last: Value, k: u64, kids: Vec<Expr>, rest: Vec<Expr>, i: Inside) -> Going
+    requires { k + length rest < 2 ^ 64 }
+    ensures { rn.left result ≡ rn.whole_of (rn.running fuel last k kids rest (rn.inside i)) }
+    ensures nearer { 0 < n → rn.Nearer result (rn.running fuel last k kids rest (rn.inside i)) }
+{
+    let Inside { ci, bodies, state } = i;
+    let mut s = state;
+    match s_listen(n, room(), &ci, &bodies, &mut s) {
+        None => Going::More(Running { root, fuel, last, k, kids, rest, now: Now::Inside(Inside { ci, bodies, state: s }) }),
+        Some(r) => match end_one(r, bodies, s.m.process) {
+            Step::GoOn(w, q) => Going::More(Running { root, fuel, last: w, k, kids, rest, now: Now::Between(q) }),
+            Step::Stop(x, q) => Going::Over(x, q, k),
+        },
+    }
+}
+
+/// A program taken a little further: a top-level child opened, a statement begun or (by the recursion) run,
+/// or up to `n` moves of the machine, to the first that makes an event. What it has left to do is what it
+/// had (`rn.whole_of`), so pausing changes nothing about how it ends; and if `n` isn't 0, it is over or
+/// nearer its end (`rn.Nearer`), so it can't stand still.
+pub fn advance(n: u64, r: Running) -> Going
+    ensures { rn.left result ≡ rn.whole_of r }
+    ensures nearer { 0 < n → rn.Nearer result r }
+{
+    let Running { root, fuel, last, k, kids, rest, now } = r;
+    match now {
+        Now::Between(p) => next_statement(root, fuel, last, k, kids, rest, p),
+        Now::Inside(i) => move_on(n, root, fuel, last, k, kids, rest, i),
+    }
+}
+
+/// What a paused program did so far, taken out of it. What it has left to do is the same, with these
+/// events before its own (`rn.whole_after`), so whoever runs it may perform them now, and keep none: the
+/// default binding's eager writes (#367), each before the program's next move on the machine.
+pub fn take_trace(r: &mut Running) -> Vec<Event>
+    ensures { rn.whole_of r.old ≡ rn.whole_after result (rn.whole_of r.new) }
+{
+    match &mut r.now {
+        Now::Between(p) => {
+            let mut out: Vec<Event> = Vec::new();
+            core::mem::swap(&mut out, &mut p.trace);
+            out
+        }
+        Now::Inside(i) => take_events(&mut i.state),
+    }
 }
