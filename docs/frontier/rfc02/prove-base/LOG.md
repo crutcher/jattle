@@ -29,7 +29,7 @@ The second half is somewhat harder than the first, so a gain there is not flatte
 
 ## Where it stands
 
-11:55 UTC. **Seven of ten are proved** and rechecked here from nothing. `binomial` and `power_by_squaring` (Opus) and `isqrt` (Sonnet) are at work with the second kit. The lead is building a heap for `reverse!` in a scratch copy (`w/mem`).
+12:31 UTC. **All ten are proved,** and both functions with memory, first for vectors that fill their memory and then for every vector. A proved Rattle `gcd` stands in for `Base`'s. Of a second ten, chosen and stated before any try, eight are proved; `gcdx` and `powermod` are at work. The claim on one page is [CLAIM.md](CLAIM.md).
 
 | Function | By | Lines | of them machine | Minutes | Checker runs | Kit |
 |---|---|---|---|---|---|---|
@@ -40,8 +40,26 @@ The second half is somewhat harder than the first, so a gain there is not flatte
 | `gcd` | Opus | 593 | 154, and 183 to join | 8 | 15 to 27 | first |
 | `fld` | Sonnet | 314 | 26 | 4 | 7, and 13 looks | second |
 | `lcm` | Opus | 301, 21 of them for the name | 44, and 102 to join | 5 | 9, and 17 looks | second |
+| `power_by_squaring` | Opus | 321 | 83, and 144 mixed | 5 | 8, and 28 looks | second |
+| `isqrt` | Sonnet | 698 | 30 | 10 | about 35, and 20 looks | second |
+| `binomial` | Opus | 597 | 232, and 108 to join | 11 | 13, and 36 looks | second |
+| `searchsortedfirst` | Opus | 160 | 39, and 57 to join | 3 | 10, and 9 looks | heap |
+| `reverse!` | Opus | 341 | 81, and 132 to join | 7 | 24 | heap |
+| both, for every vector | Opus | 116 and 195 | | 2 | 7 | from the two above |
+| `clamp` | Sonnet | 40 | 10 | 1 | 5 | third |
+| `factorial` (n ≤ 20) | Sonnet | 47 | 32 | under 1 | 3 | third |
+| `bitrotate` | Sonnet | 75 | 10 | 1 | 7 | third |
+| `nextpow(2, x)` | Sonnet | 77 | 17 | under 1 | 4 | third |
+| `checked_mul` | Opus | 111 | 6, and 23 to join | 2 | 3 | third |
+| `mod1` | Opus | 57 | 8, and 14 to join | 1.5 | 3 | third |
+| `cld` | Opus | 201 | 21, and 8 to join | 1 | 2 | third |
+| `fldmod` | Opus | 93 | 13, and 10 to join | 2.5 | 3 | third |
 
-What repeated in the five reports, most named first: where to stop the machine and how many steps (all five); a tracer (four wrote or wanted one); lemmas about signs and words; `ifelse` on two words, which stops a run (`gcd`, `mod`). The second kit answers each: `look.sh`, `trace.jl`, exported lemmas, `Fast.antt`. `_gcd`'s loop, done again with it, takes 75 lines (`ExampleLoop.antt`).
+Minutes are the provers' own, by the clock of this machine.
+
+**What repeated** in the first five reports: where to stop the machine and after how many steps (all five); a tracer (four wrote or wanted one); lemmas about signs and words; `ifelse` on two words, which stops a run. The second kit answers each: `look.sh`, `trace.jl`, exported lemmas, `Fast.antt`. In the second five reports the look-ups were the largest cost (13 to 36 for a function), and two asked for a tool that walks all branches by itself. That is `paths.py`, the third kit: it finds every path from the start or a loop's head to the next head or the end, keeps at a head only what is read later, and writes each path as a lemma that `refl` proves. For `gcd` it needs 20 s and gives 9 paths; the hand-made proof has 154 lines for them.
+
+**Did the kits halve the effort?** The second didn't: the median went from 3 minutes to 5, on harder functions. The third ended the look-ups (0 for eight functions), and machine lines fell from a median of 42 to 12. But these eight have no loop, and the provers had twelve finished proofs to take lemmas from.
 
 ## Decisions, with reasons
 
@@ -59,18 +77,24 @@ What repeated in the five reports, most named first: where to stop the machine a
 - **After the first five, two repairs to the kernel** that the review asks for: `trunc_int` and `fptosi` to a type without a width must fail (no run reaches this). Not before, so that the first five all have the same kernel.
 - **`lcm`'s claim is a formula,** a·b/gcd. Beside the proof there will be a theorem that this is the least common multiple.
 
+- **The image can grow.** The exporter takes functions in batches, and a new batch doesn't renumber an old one. All 164 old bodies came out the same beside 92 new ones, and all old proofs check on the grown image with no change.
+- **`checked_pow` was in the second ten and left before any try:** its named argument needs facts about tuples that the exporter can't write. `checked_mul` took its place. `factorial` above 20 isn't claimed: the kernel stops where the error's text is put together.
+- **`nextpow` is claimed as it is, not as it should be:** above 2^62 it gives a negative number. That is known (JuliaLang/julia issue 45880, open).
+
 ## What is proved or measured, and where
 
-- *Proved:* `Ispow2`, `Invmod`, `Gcd`, `Mod`, `Ndigits`. *Proved, by the lead:* `Local.antt` (a run never looks below its own frames), `Forget.antt` (wiping values out can't change how a run ends), `Logic.antt` (rules for calls and loops).
-- *Ran, by the reviewer:* each claim, transcribed over `BigInt`, against rc1 on edge values and 100,000 or more random inputs: no difference.
-
-- *Ran:* 12,989 answers of primitives (`Int64`, `UInt64`, `Int128`, `Int8`, `Float64`, on edge values) and 378 whole runs of the ten functions, computed by the checker and equal to rc1's: `export/run.sh`, then `antt/edges.sh`, 10 s. For runs that throw, only the exception's type is compared. The 17 primitives on types, structs and memory have no edge test of their own; only the runs use them.
+- *Proved:* the 20 functions of the table, by `antt/run.sh check --no-cache src`: 1,808 declarations, none refused, 8 s. *Proved, by the lead:* `Local` (a run never looks below its own frames), `Forget` and `HLogic` (wiping values out can't change how a run ends, without and with a heap), `Fast` (an `ifelse` that doesn't stop), `Logic` and `Cuts` (calls, loops, paths). *Proved:* `fast/` (Rattle): what this `gcd` gives is what running `Base`'s own gives, and 220,256 pairs agree with rc1 beside it.
+- *Ran, by the first reviewer:* the first ten claims, transcribed over `BigInt`, against rc1 on edge values and 100,000 or more random inputs: no difference. *By the lead:* the same for the second ten, 200,000 or 300,000 inputs each.
+- *Ran:* 15,321 answers of primitives and 807 whole runs, computed by the checker and equal to rc1's (`export/run.sh`, then `antt/edges.sh`, 8 s), and 129 runs over a heap, with the memory that rc1 left (`MemEdges.antt`). For runs that throw, only the type is compared. Primitives on types and structs are only seen through whole runs.
+- *Ran:* `export/survey.jl`. Of the public functions of `Base` in the files about numbers that take one to three `Int64`s, 174 (each count of arguments apart) already run on the Julia-side kernel as in rc1, on a few edge values and with primitives that the proved kernel has. 44 more need another primitive, mostly on floating point.
 
 ## What failed, and why
 
 - **The kernel's first try got stuck in 190 of 378 runs,** for two reasons: `getfield` on a type (`T.flags`), and the type of `Union{}`, which rc1 calls `Core.TypeofBottom`. Both are fixed. No primitive differed.
+- **The memory theorems said less than their words.** They held only for a vector that starts and ends with its memory; `push!` and `popfirst!` make others. The red team found it, and `ReverseAny` and `SearchAny` close it.
+- **The heap's runs were compared with Python's answers,** not with rc1's, while a brief said otherwise. `mem_edges.jl` asks rc1 now.
 - **A path of this machine was published:** `antt-project.json` in commit `53f1cff9` names the folder of AnTT's library. `run.sh` writes that file now, and git ignores it. The commit stays in the pushed history, since nothing is force-pushed: a line for the report.
 
 ## Next step
 
-Take the second five in as they come. Then: a function with memory, a licensed fast path, the red team, the report.
+`gcdx` and `powermod`, then the report. After that: a heap for `paths.py`, words that compute by themselves when they are closed, and a loop whose head has more frames below than one.
