@@ -114,4 +114,7 @@ So of nine, output is clean and proved, three are single functions with nothing 
 
 1. What the red team finds: fix it or report it.
 2. The report, then the clean-up of the scratch worktrees.
-3. For another day: a method's body replaced at all its calls at once. `same-call` replaces one body at one call; the calls below it run the old one. P7 calls the missing theorem `tie_respects`.
+3. For another day: **a method's body replaced at all its calls at once.** `same-call` replaces one body at one call; the calls below it run the old one. P7 calls the missing theorem `tie_respects`. A plan (*guess:* 200 to 300 lines):
+   - Relate two open trees (`Bodies.antt`) by depth: `Like 0` holds always; `Like (suc k) t u` says that `t`'s first node, after any silent steps on `u`'s side, is matched: ends that are `Alike`, the same event, or a call of the same state, whose continuations are `Like k` for any two `Alike` answers.
+   - Two lemmas by induction on the depth: `Like` goes through `>>=`; and if `begun s` and `begun2 s` are `Like` for every callee state `s`, then so are the closed trees, as looks (`Shows_like Alike`). A call's node costs one unit of depth, and that makes the induction go through where a program recurses for ever.
+   - Use it with two tables of bodies, `bs` and `bs2`, that differ in one entry. `s_apply` reads a body's argument count, `isva`, names and site, so the two must agree on those.
