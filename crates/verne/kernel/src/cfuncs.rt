@@ -73,7 +73,7 @@ functions! {
     GmpzSetbit "__gmpz_setbit", GmpzTstbit "__gmpz_tstbit", GmpzSizeinbase "__gmpz_sizeinbase", GmpzExport "__gmpz_export",
     GmpzImport "__gmpz_import", GmpzLimbsWrite "__gmpz_limbs_write", GmpzLimbsFinish "__gmpz_limbs_finish",
     GmpnPopcount "__gmpn_popcount", GmpnCmp "__gmpn_cmp", AddPtrFinalizer "jl_gc_add_ptr_finalizer",
-    SizeofStat "jl_sizeof_stat", VerMajor "jl_ver_major", VerMinor "jl_ver_minor", VerPatch "jl_ver_patch", ModuleOfBinding "jl_get_module_of_binding", UnixTime "jl_clock_now",  ModuleUuid "jl_module_uuid", IosFile "ios_file", IosClose "ios_close", IosAvailable "jl_nb_available", IosFill "ios_fillbuf",
+    SizeofStat "jl_sizeof_stat", VerMajor "jl_ver_major", VerMinor "jl_ver_minor", VerPatch "jl_ver_patch", ModuleOfBinding "jl_get_module_of_binding", UnixTime "jl_clock_now",  ModuleUuid "jl_module_uuid", IosFile "ios_file", IosFd "ios_fd", Cwd "uv_cwd", IosClose "ios_close", IosAvailable "jl_nb_available", IosFill "ios_fillbuf",
     IosReadAll "ios_readall", IosRead "ios_read", IosGetc "ios_getc", IosPeekc "ios_peekc", IosEof "ios_eof_blocking", IosPos "ios_pos",
     IosSeek "ios_seek", IosSkip "ios_skip", IosSeekEnd "ios_seek_end", IosFilesize "ios_filesize", ReadUntil "jl_readuntil", Stat "jl_stat", Lstat "jl_lstat", Fstat "jl_fstat", StatDev "jl_stat_dev", StatIno "jl_stat_ino",
     StatNlink "jl_stat_nlink", StatMode "jl_stat_mode", StatUid "jl_stat_uid", StatGid "jl_stat_gid", StatRdev "jl_stat_rdev",
@@ -89,7 +89,7 @@ functions! {
     GetTaskPool "jl_get_task_threadpoolid", SetTaskPool "jl_set_task_threadpoolid", ThreadPoolId "jl_threadpoolid", WakeupThread "jl_wakeup_thread",
     WakeupPool "jl_wakeup_threadpool", ProcessEvents "jl_process_events", SigatomicBegin "jl_sigatomic_begin", SigatomicEnd "jl_sigatomic_end",
     Exit "jl_exit", FinalizeNow "jl_finalize_th", InFinalizer "jl_gc_is_in_finalizer", IsTaskStarted "jl_is_task_started",
-    TaskGetNext "jl_task_get_next",
+    TaskGetNext "jl_task_get_next", TaggedGensym "jl_tagged_gensym",
     TimingBegin "jl_typeinf_timing_begin", TimingEnd "jl_typeinf_timing_end", GeneratingOutput "jl_generating_output",
     ImageDropsSource "jl_image_drops_source", PreserveIr "jl_get_type_infer_preserve_ir", AssertsBuild "jl_is_assertsbuild",
     EngineReserve "jl_engine_reserve", EngineFulfill "jl_engine_fulfill", NewCodeinst "jl_new_codeinst_uninit",
@@ -736,6 +736,9 @@ impl K {
             C::SymbolName => word(a[0].w + 24),
             C::SymbolN => {
                 let bytes = self.mem.bytes(a[0].w, a[1].w);
+                if bytes.iter().any(|b| *b == 0) {
+                    return Err(self.argument_error("Symbol name may not contain \\0"));
+                }
                 let s = self.symbol(&bytes);
                 Ok(self.obj(s))
             }
@@ -917,7 +920,19 @@ impl K {
             }
             C::Gensym => {
                 self.host.gensyms += 1;
-                let s = self.sym(&format!("##{}", 230 + self.host.gensyms));
+                let s = self.sym(&format!("##{}", self.roots.gensym + self.host.gensyms - 1));
+                Ok(self.obj(s))
+            }
+            C::TaggedGensym => {
+                let mut name = b"##".to_vec();
+                let text = if a[1].w == u64::MAX { self.c_string(a[0].w) } else { self.mem.bytes(a[0].w, a[1].w) };
+                if text.iter().any(|b| *b == 0) {
+                    return Err(self.argument_error("Symbol name may not contain \\0"));
+                }
+                name.extend_from_slice(&text);
+                self.host.gensyms += 1;
+                name.extend_from_slice(format!("#{}", self.roots.gensym + self.host.gensyms - 1).as_bytes());
+                let s = self.symbol(&name);
                 Ok(self.obj(s))
             }
             C::GetUname => {
@@ -1006,8 +1021,8 @@ impl K {
                 word(0)
             }
             C::GetBacktrace | C::BacktraceHere => {
-                // no backtraces are kept: an empty list of addresses, and one of the objects that they need
-                let bt = self.empty_backtrace()?;
+                // no backtraces are kept: see `unknown_backtrace`
+                let bt = self.unknown_backtrace()?;
                 let more = self.vector_any(&[])?;
                 let s = self.svec(&[bt, more]);
                 Ok(self.obj(s))
@@ -1276,8 +1291,7 @@ impl K {
                     let e = self.run.exceptions[i];
                     items.push(self.boxed(e));
                     if a[1].w != 0 {
-                        // no backtraces: an empty list of addresses, and one of the objects they need
-                        let bt = self.empty_backtrace()?;
+                        let bt = self.unknown_backtrace()?;
                         items.push(bt);
                         let more = self.vector_any(&[])?;
                         items.push(more);
@@ -1420,9 +1434,8 @@ impl K {
             }
             C::ModuleNextCounter => {
                 let w = self.mem.ld(a[0].w + 88);
-                let n = (w as u32).wrapping_add(1);
-                self.mem.st(a[0].w + 88, w >> 32 << 32 | n as u64);
-                word(n as u64)
+                self.mem.st(a[0].w + 88, w >> 32 << 32 | (w as u32).wrapping_add(1) as u64);
+                word(w as u32 as u64)
             }
             C::GetEdition => word(self.mem.ld(a[0].w + 88) >> 32),
             C::SetEdition => {
@@ -1501,10 +1514,14 @@ impl K {
         Ok(self.run.cpu)
     }
 
-    fn empty_backtrace(&mut self) -> R<u64> {
+    /// A backtrace has at least a frame, but which frames rc1 has, and at which addresses, isn't known here: one address that stands
+    /// for them. Whoever asks what is there is told that the kernel has no such operation (`jl_lookup_code_address`).
+    fn unknown_backtrace(&mut self) -> R<u64> {
         let nothing = self.known.nothing_t;
         let p = self.pointer_type(nothing)?;
-        self.new_vector(p, 0)
+        let v = self.new_vector(p, 1)?;
+        self.mem.st(self.mem.ld(v), 1);
+        Ok(v)
     }
 
     /// `jl_genericmemory_copyto`: `n` elements from one memory to another of the same type, from the places that two references say.

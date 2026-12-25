@@ -1,11 +1,15 @@
 //! C functions about the world outside: the state of files, who runs the program, and regular expressions through PCRE2's names.
 
+use std::io::{IsTerminal, Read};
 use std::os::linux;
 use crate::cfuncs::C;
 use crate::kernel::{K, R};
 use crate::mem::Val;
 use crate::not_supported;
 use crate::regex;
+
+/// The number that rc1 shows for the descriptor of standard input, which libuv has moved away from 0.
+pub const STDIN: u64 = 11;
 
 /// A file open for reading: its stream's address, what is in it, and how far it was read.
 #[derive(Drop)]
@@ -36,6 +40,28 @@ fn number(digits: &[u8]) -> u64 {
 }
 
 impl K {
+    /// Standard input as `init_stdio` makes it: a file or a device is an `IOStream`. A pipe or a terminal isn't read: the stream that
+    /// the image has says that it is open, and stops at the first C function that would read it.
+    pub fn open_stdin(&mut self) -> R<()> {
+        let mut buffer = vec![0u8; 144];
+        let ok = linux::fstat(0, &mut buffer) == 0;
+        let kind = u32::from_le_bytes([buffer[24], buffer[25], buffer[26], buffer[27]]) & 0o170000;
+        let name = self.sym("stdin");
+        let base = self.obj(self.roots.base);
+        if ok && (kind == 0o100000 || kind == 0o020000 && !std::io::stdin().is_terminal()) {
+            let fdio = self.sym("fdio");
+            let fdio = self.get_global(base, fdio, self.world)?;
+            let n = self.int(STDIN);
+            let stream = self.call_julia(fdio, &[n], self.world)?;
+            let b = self.module_binding(base.w, name);
+            self.set_global(b, stream, self.world)?;
+        } else {
+            let old = self.get_global(base, name, self.world)?;
+            self.mem.st(old.w + 8, 3);
+        }
+        Ok(())
+    }
+
     pub fn outside_function(&mut self, f: C, a: &[Val], ret: u64) -> R<Val> {
         let word = |w: u64| Ok(Val { t: ret, w });
         match f {
@@ -117,6 +143,33 @@ impl K {
                         word(0)
                     }
                 }
+            }
+            C::IosFd => {
+                // only standard input is opened this way: `program` in run.rt
+                if a[1].w != STDIN {
+                    not_supported!("a stream on a file descriptor");
+                }
+                let mut data = Vec::new();
+                if std::io::stdin().read_to_end(&mut data).is_err() {
+                    not_supported!("reading standard input");
+                }
+                self.host.files.push(File { at: a[0].w, data, place: 0 });
+                word(a[0].w)
+            }
+            C::Cwd => {
+                let path = match std::env::current_dir() {
+                    Ok(p) => p.to_string_lossy().to_string().into_bytes(),
+                    Err(_) => not_supported!("a program without a current directory"),
+                };
+                let room = self.mem.ld(a[1].w);
+                if room <= path.len() as u64 {
+                    self.mem.st(a[1].w, path.len() as u64 + 1);
+                    return word(-105i32 as u32 as u64);
+                }
+                self.write_bytes(a[0].w, &path);
+                self.mem.set_byte(a[0].w + path.len() as u64, 0);
+                self.mem.st(a[1].w, path.len() as u64);
+                word(0)
             }
             C::IosClose => {
                 if self.host.streams.iter().any(|s| s.at == a[0].w) {

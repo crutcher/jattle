@@ -4,6 +4,8 @@
 # The file is 64-bit words: MAGIC, the count of words, BASE, the count of roots, the roots (`Roots` in src/kernel.rt has their
 # order), and then memory from BASE on.
 
+# what a program finds when it begins: the world, and the number of the next `gensym`; before anything of this file is defined
+const (WORLD, GENSYM) = (Base.get_world_counter(), parse(UInt64, string(gensym())[3:end]))
 const BASE = UInt64(0x10000)
 const MAGIC = UInt64(0x31454e52454b4c4a)          # "JLKERNE1"
 
@@ -171,7 +173,7 @@ function fill_module!(p::UInt64, at::UInt64, m::Module)
     put!(at, 10, UInt64(unsafe_load(Ptr{UInt8}(p + IDS + 50)) != 0) | UInt64(unsafe_load(Ptr{UInt8}(p + IDS + 47)) != 0) << 1 |
         # whether inference is off here (0), and how many methods it looks at: -1 for no answer
         UInt64(ccall(:jl_get_module_infer, Cint, (Any,), m) % UInt8) << 8 | UInt64(ccall(:jl_get_module_max_methods, Cint, (Any,), m) % UInt8) << 16)
-    put!(at, 11, m === Main ? raw(p + IDS, 4) >> 32 << 32 : raw(p + IDS, 4)) # the exporter counts in Main too
+    put!(at, 11, m === Main ? raw(p + IDS, 4) >> 32 << 32 | 1 : raw(p + IDS, 4)) # the exporter counts in Main too
     put!(at, 12, UInt64(objectid(m)))
 end
 
@@ -424,7 +426,7 @@ function inference_cache()
             (mi === nothing || !isdefined(mi, :cache) || ours(mi.specTypes)) && continue
             ci = mi.cache
             while true
-                if ci.owner === nothing && ci.max_world == typemax(UInt) && isdefined(ci, :rettype) && isdefined(ci, :exctype) && ci.min_world <= Base.get_world_counter()
+                if ci.owner === nothing && ci.max_world == typemax(UInt) && isdefined(ci, :rettype) && isdefined(ci, :exctype) && ci.min_world <= WORLD
                     push!(found, ci)
                     break
                 end
@@ -509,10 +511,13 @@ function write_image(path::String, extra::Vector{Any} = Any[])
     push!(keep, Core.svec(datatypes...)); push!(found, visit(address(keep[end]))); drain()
     symbols = Any[object(p) for p in keys(place) if p in symbol_places]
     push!(keep, Core.svec(symbols...)); push!(found, visit(address(keep[end]))); drain()
-    push!(found, UInt64(Base.get_world_counter()))
+    late = count(m -> m.primary_world > WORLD, methods_seen)
+    late == 0 || error(late, " methods are newer than the program's world")
+    push!(found, UInt64(WORLD))
     append!(found, more)
     push!(keep, Core.svec(modules_seen...)); push!(found, visit(address(keep[end]))); drain()
     push!(found, cache)
+    push!(found, GENSYM)
     open(path, "w") do io
         write(io, MAGIC, UInt64(length(words)), BASE, UInt64(length(found)), found, words)
     end
