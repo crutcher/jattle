@@ -23,6 +23,18 @@ struct Decomposed{T<:Integer} <: Real
 end
 Base.decompose(x::Decomposed) = (x.num, x.pow, x.den)
 
+# The fixed-width integers (#1645), by their code in the `x…` operations: a word cut to the type's width,
+# read as the type; a result written back as its word.
+const FIXED = (UInt8, Int8, UInt16, Int16, UInt32, Int32, UInt64, Int64, UInt128, Int128)
+fixed(k, a) = (T = FIXED[Int(k) + 1]; reinterpret(T, unsigned(T)(a % (big(1) << (8 * sizeof(T))))))
+fword(x) = BigInt(reinterpret(unsigned(typeof(x)), x))
+fixed_outcome(f) = try
+    fword(f())
+catch e
+    e isa DivideError ? :DivideError : e isa InexactError ? :InexactError : rethrow()
+end
+fixed_op(op) = (k, a, b, c) -> op(fixed(k, a), fixed(k, b), Int64(c))
+
 const OPS = Dict(
     # Ryu's shortest digits and decimal exponent of a positive finite float; `skip` for the rest.
     "fshort" => (a, b) -> begin
@@ -126,4 +138,25 @@ const OPS = Dict(
     "ishl" => (a, b) -> word(i64(a) << i64(b)),
     "isshr" => (a, b) -> word(i64(a) >> i64(b)),
     "iushr" => (a, b) -> word(i64(a) >>> i64(b)),
+    "xadd" => fixed_op((x, y, c) -> fword(x + y)),
+    "xsub" => fixed_op((x, y, c) -> fword(x - y)),
+    "xmul" => fixed_op((x, y, c) -> fword(x * y)),
+    "xneg" => fixed_op((x, y, c) -> fword(-x)),
+    "xand" => fixed_op((x, y, c) -> fword(x & y)),
+    "xor" => fixed_op((x, y, c) -> fword(x | y)),
+    "xxor" => fixed_op((x, y, c) -> fword(x ⊻ y)),
+    "xnot" => fixed_op((x, y, c) -> fword(~x)),
+    "xdiv" => fixed_op((x, y, c) -> fixed_outcome(() -> div(x, y))),
+    "xrem" => fixed_op((x, y, c) -> fixed_outcome(() -> rem(x, y))),
+    "xmod" => fixed_op((x, y, c) -> fixed_outcome(() -> mod(x, y))),
+    "xfld" => fixed_op((x, y, c) -> fixed_outcome(() -> fld(x, y))),
+    "xcld" => fixed_op((x, y, c) -> fixed_outcome(() -> cld(x, y))),
+    "xlt" => fixed_op((x, y, c) -> x < y),
+    "xeq" => fixed_op((x, y, c) -> x == y),
+    "xshl" => fixed_op((x, y, c) -> fword(x << c)),
+    "xshr" => fixed_op((x, y, c) -> fword(x >> c)),
+    "xushr" => fixed_op((x, y, c) -> fword(x >>> c)),
+    # `convert(T, x)` and `rem(x, T)` of a word of the type `from` to the type `to`.
+    "xconv" => (to, from, a) -> fixed_outcome(() -> convert(FIXED[Int(to) + 1], fixed(from, a))),
+    "xwrap" => (to, from, a) -> fword(rem(fixed(from, a), FIXED[Int(to) + 1])),
 )

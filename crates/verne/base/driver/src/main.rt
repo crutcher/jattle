@@ -6,6 +6,7 @@ use base::int64;
 use base::int_power;
 use base::print;
 use base::shortest;
+use base::word::{self, Word};
 use base::values::{Exception, Outcome, Value};
 use driver::{hex_nat, hex_word, lines, put_hex_bytes, put_word, read_all, words, write_all};
 use nat::Nat;
@@ -50,6 +51,117 @@ fn bytes_of(n: u64, v: &Nat) -> Vec<u8> {
     out
 }
 
+/// The lowest 128 bits of a number in hex.
+fn hex_wide(text: &[u8]) -> u128 {
+    match hex_nat(text).low_bits(128).to_u128() {
+        Some(w) => w,
+        None => 0,
+    }
+}
+
+/// Writes a word of up to 128 bits in hex, with no leading zeros.
+fn put_wide(out: &mut Vec<u8>, w: u128) {
+    driver::put_nat(out, &Nat::from_u128(w));
+}
+
+/// A result of `word`'s, or `DivideError` (or `InexactError`, for a conversion) where it has none.
+fn put_option<T: Word>(out: &mut Vec<u8>, r: Option<T>, error: &[u8]) {
+    match r {
+        Some(x) => put_wide(out, x.wide()),
+        None => out.extend_from_slice(error),
+    }
+}
+
+/// One of `word`'s operations (`x…`) at the type of this width and signedness, on two words (each cut to
+/// the width) and a shift count (its sign and magnitude).
+fn fixed<T: Word>(out: &mut Vec<u8>, op: &[u8], signed: bool, a: u128, b: u128, neg: bool, k: u128) {
+    let x: T = T::narrow(a);
+    let y: T = T::narrow(b);
+    if op == b"xadd" {
+        put_wide(out, x.add_int(y).wide());
+    } else if op == b"xsub" {
+        put_wide(out, x.sub_int(y).wide());
+    } else if op == b"xmul" {
+        put_wide(out, x.mul_int(y).wide());
+    } else if op == b"xneg" {
+        put_wide(out, x.neg_int().wide());
+    } else if op == b"xand" {
+        put_wide(out, x.and_int(y).wide());
+    } else if op == b"xor" {
+        put_wide(out, x.or_int(y).wide());
+    } else if op == b"xxor" {
+        put_wide(out, x.xor_int(y).wide());
+    } else if op == b"xnot" {
+        put_wide(out, x.not_int().wide());
+    } else if op == b"xdiv" {
+        put_option(out, word::div(signed, x, y), b"DivideError");
+    } else if op == b"xrem" {
+        put_option(out, word::rem(signed, x, y), b"DivideError");
+    } else if op == b"xmod" {
+        put_option(out, word::modulo(signed, x, y), b"DivideError");
+    } else if op == b"xfld" {
+        put_option(out, word::fld(signed, x, y), b"DivideError");
+    } else if op == b"xcld" {
+        put_option(out, word::cld(signed, x, y), b"DivideError");
+    } else if op == b"xlt" {
+        out.push(if word::less(signed, x, y) { 49 } else { 48 });
+    } else if op == b"xeq" {
+        out.push(if x.eq_int(y) { 49 } else { 48 });
+    } else if op == b"xshl" {
+        put_wide(out, word::shl(signed, x, neg, k).wide());
+    } else if op == b"xshr" {
+        put_wide(out, word::shr(signed, x, neg, k).wide());
+    } else if op == b"xushr" {
+        put_wide(out, word::ushr(x, neg, k).wide());
+    } else {
+        out.extend_from_slice(b"unknown");
+    }
+}
+
+/// A type's code in the `x…` operations: 0 `UInt8`, 1 `Int8`, 2 `UInt16`, … 8 `UInt128`, 9 `Int128`.
+fn fixed_at(out: &mut Vec<u8>, op: &[u8], kind: u64, a: u128, b: u128, neg: bool, k: u128) {
+    let signed = kind % 2 == 1;
+    match kind / 2 {
+        0 => fixed::<u8>(out, op, signed, a, b, neg, k),
+        1 => fixed::<u16>(out, op, signed, a, b, neg, k),
+        2 => fixed::<u32>(out, op, signed, a, b, neg, k),
+        3 => fixed::<u64>(out, op, signed, a, b, neg, k),
+        _ => fixed::<u128>(out, op, signed, a, b, neg, k),
+    }
+}
+
+/// The value of a word of the type `kind`, as its sign and magnitude.
+fn value_at(kind: u64, a: u128) -> (bool, u128) {
+    let signed = kind % 2 == 1;
+    match kind / 2 {
+        0 => word::value(signed, u8::narrow(a)),
+        1 => word::value(signed, u16::narrow(a)),
+        2 => word::value(signed, u32::narrow(a)),
+        3 => word::value(signed, u64::narrow(a)),
+        _ => word::value(signed, u128::narrow(a)),
+    }
+}
+
+/// `convert(T, x)` (`xconv`), or `rem(x, T)` (`xwrap`), of a sign and magnitude to the type `kind`.
+fn convert_at(out: &mut Vec<u8>, wrap: bool, kind: u64, neg: bool, m: u128) {
+    let signed = kind % 2 == 1;
+    match kind / 2 {
+        0 => convert_to::<u8>(out, wrap, signed, neg, m),
+        1 => convert_to::<u16>(out, wrap, signed, neg, m),
+        2 => convert_to::<u32>(out, wrap, signed, neg, m),
+        3 => convert_to::<u64>(out, wrap, signed, neg, m),
+        _ => convert_to::<u128>(out, wrap, signed, neg, m),
+    }
+}
+
+fn convert_to<T: Word>(out: &mut Vec<u8>, wrap: bool, signed: bool, neg: bool, m: u128) {
+    if wrap {
+        put_wide(out, word::wrap::<T>(neg, m).wide());
+    } else {
+        put_option(out, word::convert::<T>(signed, neg, m), b"InexactError");
+    }
+}
+
 /// The driver's answer to its whole input: what `main` writes (its pure core, tested on its own).
 fn respond(src: &[u8]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
@@ -60,6 +172,29 @@ fn respond(src: &[u8]) -> Vec<u8> {
             continue;
         }
         let op = &line[w[0].0..w[0].1];
+        if op.len() > 1 && op[0] == 120 {
+            // `word`'s operations at each width (#1645): `xOP kind a b count` (a signed count, for shifts),
+            // and `xconv`/`xwrap to from a`.
+            let kind = hex_word(&line[w[1].0..w[1].1]);
+            if (op == b"xconv") | (op == b"xwrap") {
+                if w.len() < 4 {
+                    continue;
+                }
+                let (neg, m) = value_at(hex_word(&line[w[2].0..w[2].1]), hex_wide(&line[w[3].0..w[3].1]));
+                convert_at(&mut out, op == b"xwrap", kind, neg, m);
+            } else {
+                let a = hex_wide(&line[w[2].0..w[2].1]);
+                let b = if w.len() > 3 { hex_wide(&line[w[3].0..w[3].1]) } else { 0 };
+                let (neg, k) = if w.len() > 4 { hex_signed(&line[w[4].0..w[4].1]) } else { (false, Nat::from_u64(0)) };
+                let k = match k.to_u128() {
+                    Some(v) => v,
+                    None => u128::MAX,
+                };
+                fixed_at(&mut out, op, kind, a, b, neg, k);
+            }
+            out.push(10);
+            continue;
+        }
         if op == b"hashint" {
             // `Base.hash_integer(x, h)` of a signed integer.
             let (neg, u) = hex_signed(&line[w[1].0..w[1].1]);

@@ -1793,6 +1793,39 @@ def gen_shift_count(c):
     return edgy_word(c)
 
 
+# The fixed-width integers (#1645): a type's code (0 UInt8, 1 Int8, … 8 UInt128, 9 Int128); a word of up
+# to 128 bits, an edge of some width about half the time (each side cuts it to the type's width); and a
+# signed shift count, small, around a width, or large.
+FIXED_EDGES = sorted({e for k in (8, 16, 32, 64, 128) for e in
+                      (0, 1, 2, (1 << (k - 1)) - 1, 1 << (k - 1), (1 << (k - 1)) + 1, (1 << k) - 1, (1 << k) - 2)})
+
+
+def gen_fix_kind(c):
+    return c.draw(9)
+
+
+def gen_fix_word(c):
+    pick = c.draw(3)
+    if pick == 0:
+        return FIXED_EDGES[c.draw(len(FIXED_EDGES) - 1)]
+    if pick == 1:
+        return c.draw(300)
+    return c.draw((1 << [8, 16, 32, 64, 128][c.draw(4)]) - 1)
+
+
+def gen_fix_count(c):
+    k = c.draw(3)
+    if k == 0:
+        n = c.draw(20)
+    elif k == 1:
+        n = [7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129][c.draw(14)]
+    elif k == 2:
+        n = c.draw(1000)
+    else:
+        n = c.draw((1 << 63) - 1)
+    return -n if c.draw(1) else n
+
+
 F64_EDGES = [0, 1 << 63, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000000, 0xfff8000000000000,
              0x7ff8000000000001, 0xfff8000000000002, 0x7ff0000000000001, 0xfff0000000000003, 0x7ff7ffffffffffff,
              0x0000000000000001, 0x8000000000000001, 0x000fffffffffffff, 0x0010000000000000, 0x7fefffffffffffff,
@@ -2493,7 +2526,7 @@ GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "bigdecexp": gen_bigdecexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text, "charlit": gen_char_literal,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
-              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "defprog": gen_def_program, "astprog": gen_ast_program, "argsprog": gen_args_program, "callprog": gen_call_program, "nameprog": gen_name_program, "genprog": gen_gen_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "rangeprog": lambda c: gen_type_program(c, ranges=True), "subenvprog": gen_subenv_program, "subopenprog": gen_subopen_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den, "gnormprog": gen_gnorm_program, "hseed": gen_hash_seed, "hlen": gen_hash_len, "hpow": gen_hash_pow, "hden": gen_hash_den,
+              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "defprog": gen_def_program, "astprog": gen_ast_program, "argsprog": gen_args_program, "callprog": gen_call_program, "nameprog": gen_name_program, "genprog": gen_gen_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "rangeprog": lambda c: gen_type_program(c, ranges=True), "subenvprog": gen_subenv_program, "subopenprog": gen_subopen_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "fixkind": gen_fix_kind, "fixword": gen_fix_word, "fixcount": gen_fix_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den, "gnormprog": gen_gnorm_program, "hseed": gen_hash_seed, "hlen": gen_hash_len, "hpow": gen_hash_pow, "hden": gen_hash_den,
               "m4prog": gen_m4_program, "m5run": gen_m5_run_program, "defrun": gen_def_run_program, "typerun": gen_type_run_program, "lowerrun": gen_lower_run_program, "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
 
 
@@ -2675,6 +2708,26 @@ CRATES = {
             "ishl": ["word", "shiftcount"],
             "isshr": ["word", "shiftcount"],
             "iushr": ["word", "shiftcount"],
+            "xadd": ["fixkind", "fixword", "fixword", "fixcount"],
+            "xsub": ["fixkind", "fixword", "fixword", "fixcount"],
+            "xmul": ["fixkind", "fixword", "fixword", "fixcount"],
+            "xneg": ["fixkind", "fixword", "fixword", "fixcount"],
+            "xand": ["fixkind", "fixword", "fixword", "fixcount"],
+            "xor": ["fixkind", "fixword", "fixword", "fixcount"],
+            "xxor": ["fixkind", "fixword", "fixword", "fixcount"],
+            "xnot": ["fixkind", "fixword", "fixword", "fixcount"],
+            "xdiv": ["fixkind", "fixword", "fixword", "fixcount"],
+            "xrem": ["fixkind", "fixword", "fixword", "fixcount"],
+            "xmod": ["fixkind", "fixword", "fixword", "fixcount"],
+            "xfld": ["fixkind", "fixword", "fixword", "fixcount"],
+            "xcld": ["fixkind", "fixword", "fixword", "fixcount"],
+            "xlt": ["fixkind", "fixword", "fixword", "fixcount"],
+            "xeq": ["fixkind", "fixword", "fixword", "fixcount"],
+            "xshl": ["fixkind", "fixword", "fixword", "fixcount"],
+            "xshr": ["fixkind", "fixword", "fixword", "fixcount"],
+            "xushr": ["fixkind", "fixword", "fixword", "fixcount"],
+            "xconv": ["fixkind", "fixkind", "fixword"],
+            "xwrap": ["fixkind", "fixkind", "fixword"],
         },
     },
     "bigint": {
