@@ -134,7 +134,7 @@ def export():
         runner = runner.replace("(1, n, none, [], [])", "(1, n, some x, all_said o [], all_said e [])")
         (src / f"Run{i}.antt").write_text(runner)
         log.write_text(f"OK {took:.0f} s {terms[0]}\n{out}{err}")
-    each(one, ids("in", ".in"))
+    each(one, ids("in", ".in")[::-1 if "FROM_THE_END" in os.environ else 1])       # two machines can meet in the middle
     logs = [(W / "logs" / f"{i}.export").read_text().split("\n")[0] for i in ids("logs", ".export")]
     print(len(logs), "tried,", sum(l.startswith("OK") for l in logs), "exported")
 
@@ -148,7 +148,7 @@ def judge():
     (project / "julia/antt-project.json").write_text(conf("julia", mounts))
     (project / "antt-project.json").write_text(conf("many", dict(mounts, julia=str(project / "julia"))))
     env = {"ANTT_CACHE_DIR": str(W / "cache")}
-    images = [i for i in ids_all("project/src", ".antt") if i != "Lib"]
+    images = [i for i in ids_all("project/src", ".antt") if i != "Lib" and not i.startswith("Reach")]
     (project / "src/Lib.antt").write_text("".join(f"pub mod {i}\n" for i in images))
     # ROUNDS: gigabytes, seconds, at once
     rounds = [tuple(map(int, r.split(":"))) for r in os.environ.get("ROUNDS", "3:60:9,8:200:4,20:900:1").split(",")]
@@ -156,7 +156,8 @@ def judge():
     for room, limit, at_once in rounds:
         def one(i):
             f = said / f"{i}.json"
-            if f.exists(): return
+            tried = json.loads((said / f"{i}.not").read_text()) if (said / f"{i}.not").exists() else dict(room=0, limit=0)
+            if f.exists() or tried["room"] >= room and tried["limit"] >= limit: return
             code, out, err, took = run([antt, "nf", "--whole", "--memory-limit", f"{room}GiB", "--step-limit", "200000000000", f"src/Run{i}.antt", "answer"], project, limit, env)
             if code == 0 and out.strip():
                 f.write_text(json.dumps(dict(out=out.decode(), took=round(took, 1), room=room)))
@@ -169,6 +170,142 @@ def judge():
 
 def wanted(i): return len(sys.argv) < 4 or any(re.fullmatch(p, i) for p in sys.argv[3].split(","))
 def ids_all(folder, end): return sorted(p.name[:-len(end)] for p in (W / folder).glob("*" + end))
+
+# ---- What the programs reach: the same moves once more, with a note of each
+
+NAMES = lambda: (W / "project/julia/src/Names.antt").read_text()
+def constructors(text, data):
+    return re.findall(r"^  (\S+) : ", re.split(r"\n\n|\n--", text.split(f"pub data {data} : Type 0 where\n")[1])[0], re.M)
+FORMS = ["eval", "assign", "goto", "gotoifnot", "return", "enter", "enter with a scope", "leave", "pop_exception", "newvar", "latestworld", "skip", "a call that comes next", "a wait"]
+RHS = ["arg", "call", "new", "splatnew", "ccall", "cfunction", "closure", "isdefined", "the_exception", "copyast", "boundscheck", "preserve"]
+COMES = ["gives", "calls", "enters", "returns", "becomes", "asks", "rethrows", "chooses", "switches", "ends", "threw", "stopped"]
+ARGS = ["slot", "ssa", "lit", "global", "static"]
+BUILTIN, INTRINSIC, FOREIGN, METHOD = 1000, 2000, 3000, 1        # what is called
+
+# A note is what's called + 10^4 * (the form + 1) + 10^6 * (the right side + 1) + 10^8 * (what comes next + 1) + 10^10 * (its operands, a bit each)
+QUALIFIED = "\n".join(f"use julia.{m} as {a}" for m, a in dict(Names="N", State="S", Known="K", Lists="L", Verbs="V", Intrinsics="I", Calls="C", Step="M", Maps="P", Types="T").items())
+def noting(i):
+    names = NAMES()
+    of = lambda f, base, cs: "\n".join(f"{f} N.{c} = {base + n}" for n, c in enumerate(cs))
+    by_case = lambda x, cs: f"elim {x} [ " + " | ".join(f"{c} ↦ {v}" for c, v in cs) + " ]"
+    rhs = ["arg a", "call xs", "new xs", "splatnew t a", "ccall f t ts xs", "cfunction xs", "closure xs", "isdefined a", "the_exception", "copyast a", "boundscheck", "preserve xs"]
+    operands = ["one a", "all xs", "all xs", "bits_or (one t) (one a)", "bits_or (one f) (all xs)", "all xs", "all xs", "one a", "0", "one a", "0", "all xs"]
+    callee = ["0", "head xs", "0", "0", "first_of f", "0", "0", "0", "0", "0", "0", "0"]
+    comes = ["gives v", "calls f vs w", "enters fr", "returns v", "becomes t", "asks q", "rethrows e", "chooses r", "switches", "ends n"]
+    text = (W / "project/src" / f"Run{i}.antt").read_text()
+    text = text.replace("from julia.State use\n", QUALIFIED + "\nfrom julia.State use\n", 1).replace("from Prim.Native.Nat use ℕ, suc, zero, ", "from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ", 1)
+    return text + f"""
+abbrev n_of_builtin : N.Builtin → ℕ
+{of("n_of_builtin", BUILTIN, constructors(names, "Builtin"))}
+
+abbrev n_of_foreign : N.Foreign → ℕ
+{of("n_of_foreign", FOREIGN, [c for c in constructors(names, "Foreign") if c != "other"])}
+n_of_foreign (N.other x) = {FOREIGN + 999}
+
+abbrev one : S.Arg → ℕ
+one (S.slot n) = 1
+one (S.ssa n) = 2
+one (S.lit v) = 4
+one (S.global m x) = 8
+one (S.static n) = 16
+
+-- both sets of bits, for sets of five
+abbrev bits_or : ℕ → ℕ → ℕ
+bits_or m n = bit 1 + bit 2 + bit 4 + bit 8 + bit 16
+  where
+    bit : ℕ → ℕ
+    bit k = cond (leb k (m % (2 * k)) || leb k (n % (2 * k))) k 0
+
+abbrev all : List S.Arg → ℕ
+all [] = 0
+all (a ∷ xs) = bits_or (one a) (all xs)
+
+abbrev head : List S.Arg → Option S.Arg
+head [] = none
+head (a ∷ xs) = some a
+
+abbrev n_of_callee : S.Defs → Val → ℕ
+n_of_callee D (S.ptr t (S.entry g) n) = n_of_foreign g
+n_of_callee D (S.bits t n) = cond (T.alike K.IntrinsicFunction t) ({INTRINSIC} + n) {METHOD}
+n_of_callee D v = elim (C.builtin_of D v) [ some b ↦ n_of_builtin b | none ↦ {METHOD} ]
+
+abbrev n_of_arg : S.Ref → State → S.Frame → Option S.Arg → ℕ
+n_of_arg me s fr none = 0
+n_of_arg me s fr (some a) = let (g, s2) = V.perform me (M.operand fr a) s in elim g [ V.got v ↦ n_of_callee s.defs v | _ ↦ 0 ]
+
+abbrev n_of_rhs : S.Ref → State → S.Frame → S.Rhs → ℕ
+""" + "\n".join(f"n_of_rhs me s fr {'(S.' + r + ')' if ' ' in r else 'S.' + r} = n_of_arg me s fr {'none' if c == '0' else '(some f)' if c == 'first_of f' else '(head xs)'} + {1000000 * (n + 1)} + 10000000000 * ({o})"
+        for n, (r, o, c) in enumerate(zip(rhs, operands, callee))) + f"""
+
+abbrev n_of_stmt : S.Ref → State → S.Frame → S.Stmt → ℕ
+n_of_stmt me s fr (S.eval r) = 10000 + n_of_rhs me s fr r
+n_of_stmt me s fr (S.assign n r) = 20000 + n_of_rhs me s fr r
+n_of_stmt me s fr (S.goto n) = 30000
+n_of_stmt me s fr (S.gotoifnot a n) = 40000 + 10000000000 * one a
+n_of_stmt me s fr (S.return a) = 50000 + 10000000000 * one a
+n_of_stmt me s fr (S.enter n none) = 60000
+n_of_stmt me s fr (S.enter n (some a)) = 70000
+n_of_stmt me s fr (S.leave n) = 80000
+n_of_stmt me s fr (S.pop_exception n) = 90000
+n_of_stmt me s fr (S.newvar n) = 100000
+n_of_stmt me s fr S.latestworld = 110000
+n_of_stmt me s fr S.skip = 120000
+
+abbrev n_of_doing : S.Ref → State → S.Task → S.Doing → ℕ
+n_of_doing me s t S.statement = elim t.stack [ [] ↦ 0 | fr ∷ below ↦ elim (L.at1 fr.body.code fr.pc) [ some x ↦ n_of_stmt me s fr x | none ↦ 0 ] ]
+n_of_doing me s t (S.calling f vs w) = 130000 + n_of_callee s.defs f
+n_of_doing me s t (S.waiting q) = 140000
+
+abbrev n_of_next : V.Got C.Next → ℕ
+n_of_next (V.got n) = elim n [ {" | ".join(f"C.{c} ↦ {100000000 * (n + 1)}" for n, c in enumerate(comes))} ]
+n_of_next (V.threw e) = {100000000 * 11}
+n_of_next (V.stopped w) = {100000000 * 12}
+
+-- `move`, of Step.antt, line by line, with the note
+abbrev noted : S.Input → State → ℕ × State
+noted u s = elim s.over [
+    some e ↦ (0, s)
+  | none ↦ elim (L.nth s.threads 0) [
+    none ↦ (0, s)
+  | some th ↦ elim (P.get th.runs s.tasks) [
+    none ↦ (0, move careful 0 u s)
+  | some t ↦ let (g, s') = V.perform th.runs (M.does careful th t t.doing u) s in
+      (n_of_doing th.runs s t t.doing + n_of_next g, M.settled 0 th (M.outcome th.runs t g) s')
+  ] ] ]
+
+-- each note is worked out at once, so that it doesn't keep the state that it's about
+abbrev follow : ℕ → ℕ → List ℕ → State → List ℕ
+follow zero k ns s = 0 ∷ ns
+follow (suc n) k ns s = elim s.over [
+    some e ↦ ns
+  | none ↦ elim (asked (view s)) [
+      some q ↦ let (m, after) = noted (answers (host k q)) s in cond (eqb m 0) ns (follow n (suc k) (m ∷ ns) after)
+    | none ↦ let (m, after) = noted quiet s in cond (eqb m 0) ns (follow n k (m ∷ ns) after)
+    ]
+  ]
+
+abbrev followed : {{A : Type 0}} → Option (Val × A × List ℕ × List ℕ) → List ℕ
+followed none = []
+followed (some (f, v, out, err)) = follow {MOVES} 0 [] (booted image f [])
+
+abbrev pub notes : List ℕ
+notes = followed ({text[text.rindex("(nth ") + 1:].strip().rstrip(")")})
+"""
+
+def reach():
+    from collections import Counter
+    antt, out = os.environ["ANTT"], W / "reach"; out.mkdir(exist_ok=True)
+    room, limit, at_once = map(int, os.environ.get("ROUNDS", "4:150:6").split(":"))
+    lib = W / "project/src/Lib.antt"; images = [i for i in ids_all("project/src", ".antt") if i != "Lib" and not i.startswith("Reach")]
+    todo = [i for i in ids_all("said", ".json") if wanted(i) and not (out / f"{i}.json").exists()]
+    for i in todo: (W / "project/src" / f"Reach{i}.antt").write_text(noting(i))
+    lib.write_text("".join(f"pub mod {i}\n" for i in images + [f"Reach{i}" for i in todo]))
+    def one(i):
+        code, o, err, took = run([antt, "nf", "--whole", "--memory-limit", f"{room}GiB", "--step-limit", "200000000000", f"src/Reach{i}.antt", "notes"], W / "project", limit, {"ANTT_CACHE_DIR": str(W / "cache")})
+        if code == 0 and o.strip(): (out / f"{i}.json").write_text(json.dumps(Counter(map(int, re.findall(rb"\d+", o)))))
+        else: (out / f"{i}.not").write_text(f"{code} {took:.0f} s\n" + err.decode(errors="replace")[-1500:])
+    with ThreadPoolExecutor(at_once) as pool: list(pool.map(one, todo))
+    print(len(todo), "tried,", len(ids_all("reach", ".json")), "noted")
 
 # ---- The table
 
@@ -187,6 +324,7 @@ def sort_one(i):         # its class, why, and its moves
     want = clean(bytes(a["out"]))
     log = (W / "logs" / f"{i}.export").read_text().split("\n")[0]
     if a["out"] != b["out"] and want != clean(bytes(b["out"])): return "chance", "rc1 itself prints something else each time", ""
+    if log.startswith("CANT over"): return "too long", log[5:] + " of the exporter's", ""
     if log.startswith("CANT"): return "not wrapped", log[5:], ""
     f = W / "said" / f"{i}.json"
     if not f.exists():
@@ -220,4 +358,4 @@ def table():
         print(f"| {part} | {sum(c.values())} | " + " | ".join(str(c[k]) for k in kinds) + f" | right of ended or stopped: {100 * c['right'] / max(1, ended):.1f}%")
 
 if __name__ == "__main__":
-    {"collect": collect, "rc1": lambda: rc1(*sys.argv[3:4]), "export": export, "judge": judge, "table": table}[stage]()
+    {"collect": collect, "rc1": lambda: rc1(*sys.argv[3:4]), "export": export, "judge": judge, "reach": reach, "table": table}[stage]()
