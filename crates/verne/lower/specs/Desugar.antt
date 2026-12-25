@@ -14,7 +14,7 @@ from Rattle.ast.specs use bool as lit_bool
 from Rattle.ast.specs use Span, literal_power, negative
 from Rattle.ast.specs use lit as e_lit, sym as e_sym, head as e_head, kw as e_kw, named as e_named, app as e_app
 from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Block, Call, Tuple, Juxtapose, Parameters, Curly, Splat
-from Rattle.syntax.types use Braces, Comparison
+from Rattle.syntax.types use Comparison
 from Rattle.lexer.specs.Lex use same
 from text.TextBytes use bytes
 from Rattle.lexer.types use Eq, KwLocal, KwGlobal, KwWhile, KwFor, KwLet, KwOuter, Amp, KwFunction, ColonColon, KwAbstract, Subtype, KwStruct, KwQuote, Dot
@@ -154,9 +154,6 @@ abbrev pub is_block : Expr → Bool
 is_block (e_head h _) = same_head h Block
 is_block other = false
 
-abbrev pub is_braces : Expr → Bool
-is_braces (e_head h _) = same_head h Braces
-is_braces other = false
 
 -- The parts of a `let`'s bindings or a `for`'s specs: a `block`'s arguments, or the one.
 abbrev pub parts : Expr → List Expr
@@ -457,9 +454,18 @@ is_where (e_app f a) = is_where f
 is_where (e_head g sp) = same_head g (HeadToken KwWhere)
 is_where other = false
 
--- A `where` signature's call, its bounds dropped: `f(x::T)` of `f(x::T) where T where S`.
+-- The call under a `where` signature, `(where x b…)` (ast splices braces of bounds, #296 layer 4), its
+-- bounds dropped, and under each `where` around it: `f(x::T)` of `f(x::T) where {T, S} where U`. None if
+-- the expression isn't a `where` over a first argument.
+unfoldable pub where_inner : Expr → Option Expr
+where_inner (e_app (e_head g sp) x) = cond (same_head g (HeadToken KwWhere)) (some (elim (where_inner x) [ | some c ↦ c | none ↦ x ])) none
+where_inner (e_app f a) = where_inner f
+where_inner other = none
+
+-- A `where` signature's call, its bounds dropped. (By clauses, so that it stays folded where `e` is
+-- unknown, as in `eq_of`'s other branches.)
 abbrev pub where_call : Expr → Expr
-where_call (e_app (e_app (e_head g sp) x) b) = cond (same_head g (HeadToken KwWhere)) (where_call x) (e_app (e_app (e_head g sp) x) b)
+where_call (e_app f a) = elim (where_inner (e_app f a)) [ | some c ↦ c | none ↦ e_app f a ]
 where_call other = other
 
 -- A method with static parameters (#1235) isn't supported yet (#1236 adds their IR): `bad` applied to the
@@ -637,17 +643,11 @@ tv_shape d other args = none
 abbrev pub tv_of : (Expr → Core) → Expr → Option (List ℕ × List Core)
 tv_of d e = let (h, args) = spine e in tv_shape d h args
 
--- The bounds in braces (`where {T, S<:T}`), each by `tv_of`, after `acc`.
+-- A `where`'s bounds, each by `tv_of`, after `acc`: ast splices braces, so `A where {T, S<:T}` is
+-- `(where A T (<: S T))` and `A where {}` is `(where A)` (#296 layer 4).
 abbrev pub tv_bounds : (Expr → Core) → List (List ℕ × List Core) → List Expr → Option (List (List ℕ × List Core))
 tv_bounds d acc [] = some acc
 tv_bounds d acc (b ∷ bs) = elim (tv_of d b) [ | some x ↦ tv_bounds d (acc ++ (x ∷ [])) bs | none ↦ none ]
-
--- A `where`'s bounds, by the spine of what follows it: braces of bounds, or one.
-abbrev pub where_shape : (Expr → Core) → Expr → List Expr → Option (List (List ℕ × List Core))
-where_shape d h args = cond (is_braces h) (tv_bounds d [] args) (elim (tv_shape d h args) [ | some x ↦ some (x ∷ []) | none ↦ none ])
-
-abbrev pub where_bounds : (Expr → Core) → Expr → Option (List (List ℕ × List Core))
-where_bounds d b = let (h, args) = spine b in where_shape d h args
 
 -- One bound around `body`, as Julia 1.14 lowers `body where T`: a hard block whose own local `T` starts as
 -- `Core.TypeVar(:T, …)`, evaluated outside it, and whose value is `Core.UnionAll(T, body)`.
@@ -704,11 +704,11 @@ curly_of d h [] = head h
 -- `body where bounds` (#1235), in an expression: its bounds around the body. A bound Julia refuses isn't
 -- supported. (A method's `where` is its signature's, which `function_of` and `def_of` read.)
 abbrev pub where_of : (Expr → Core) → List Expr → Core
-where_of d (body ∷ b ∷ []) = elim (where_bounds d b) [
-  | some bs ↦ wrap_where bs (d body)
+where_of d (body ∷ bs) = elim (tv_bounds d [] bs) [
+  | some xs ↦ wrap_where xs (d body)
   | none ↦ bad
 ]
-where_of d other = bad
+where_of d [] = bad
 
 -- `a.x`, a name after a dot (#740): `getproperty(a, :x)`, as Julia lowers it. Any other dot isn't
 -- supported.

@@ -1256,31 +1256,36 @@ fn is_where(e: &Expr) -> bool
     }
 }
 
+/// The call under a `where` signature, its bounds dropped, and under each `where` around it
+/// (`ds.where_inner`, #1235); none if it isn't a `where` over a first argument.
+fn where_inner(e: &Expr) -> Option<Expr>
+    ensures { result ≡ ds.where_inner e.now }
+{
+    match e {
+        Expr::App(p) => match &p.0 {
+            Expr::Head(g, _) => {
+                if same_head(*g, Head::Token(TokenKind::KwWhere)) {
+                    match where_inner(&p.1) {
+                        Some(c) => Some(c),
+                        None => Some(ast::copy_expr(&p.1)),
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => where_inner(&p.0),
+        },
+        _ => None,
+    }
+}
+
 /// A `where` signature's call, its bounds dropped (`ds.where_call`, #1235).
 fn where_call(e: Expr) -> Expr
     ensures { result ≡ ds.where_call e }
 {
-    match e {
-        Expr::App(p) => {
-            let (f, b) = *p;
-            match f {
-                Expr::App(q) => {
-                    let (g, x) = *q;
-                    match g {
-                        Expr::Head(hd, sp) => {
-                            if same_head(hd, Head::Token(TokenKind::KwWhere)) {
-                                where_call(x)
-                            } else {
-                                Expr::App(Box::new((Expr::App(Box::new((Expr::Head(hd, sp), x))), b)))
-                            }
-                        }
-                        other => Expr::App(Box::new((Expr::App(Box::new((other, x))), b))),
-                    }
-                }
-                other => Expr::App(Box::new((other, b))),
-            }
-        }
-        other => other,
+    match where_inner(&e) {
+        Some(c) => c,
+        None => e,
     }
 }
 
@@ -1391,16 +1396,6 @@ fn dot_of(n: u64, rev: Vec<Expr>) -> Core
     }
 }
 
-/// Whether a node is braces (`ds.is_braces`, #1235).
-fn is_braces(e: &Expr) -> bool
-    ensures { result ≡ ds.is_braces e.now }
-{
-    match e {
-        Expr::Head(h, _) => same_head(*h, Head::Braces),
-        _ => false,
-    }
-}
-
 /// `T<:U` and `T>:L`, by the head (`ds.tv_pair`, #1235): the variable, and its `Core.TypeVar`'s arguments
 /// after its name.
 fn tv_pair(n: u64, g: Head, t: Vec<u8>, u: Expr) -> Option<(Vec<u8>, Vec<Core>)>
@@ -1481,7 +1476,7 @@ fn tv_of(n: u64, e: Expr) -> Option<(Vec<u8>, Vec<Core>)>
     tv_shape(n, h, rev)
 }
 
-/// The bounds in braces, given the latest first (`ds.tv_bounds`, #1235).
+/// A `where`'s bounds, given the latest first (`ds.tv_bounds`, #1235): ast splices braces.
 fn tv_bounds(n: u64, rev: Vec<Expr>) -> Option<Vec<(Vec<u8>, Vec<Core>)>>
     ensures { result ≡ ds.tv_bounds (ds.dsg n) [] (reverse rev) }
 {
@@ -1493,28 +1488,6 @@ fn tv_bounds(n: u64, rev: Vec<Expr>) -> Option<Vec<(Vec<u8>, Vec<Core>)>>
         acc.push(x);
     }
     Some(acc)
-}
-
-/// A `where`'s bounds, by the spine of what follows it (`ds.where_shape`, #1235): braces of bounds, or
-/// one.
-fn where_shape(n: u64, h: Expr, rev: Vec<Expr>) -> Option<Vec<(Vec<u8>, Vec<Core>)>>
-    ensures { result ≡ ds.where_shape (ds.dsg n) h (reverse rev) }
-{
-    if is_braces(&h) {
-        return tv_bounds(n, rev);
-    }
-    let Some(x) = tv_shape(n, h, rev) else { return None };
-    let mut one: Vec<(Vec<u8>, Vec<Core>)> = Vec::new();
-    one.push(x);
-    Some(one)
-}
-
-/// A `where`'s bounds (`ds.where_bounds`, #1235).
-fn where_bounds(n: u64, b: Expr) -> Option<Vec<(Vec<u8>, Vec<Core>)>>
-    ensures { result ≡ ds.where_bounds (ds.dsg n) b }
-{
-    let (h, rev) = spine(b);
-    where_shape(n, h, rev)
 }
 
 /// `f` applied to the arguments, in order (`ds.capply`).
@@ -1557,12 +1530,8 @@ fn where_of(n: u64, rev: Vec<Expr>) -> Core
     ensures { result ≡ ds.where_of (ds.dsg n) (reverse rev) }
 {
     let mut rest = rev;
-    if rest.len() != 2 {
-        return Core::Bad;
-    }
     let Some(body) = rest.pop() else { return Core::Bad };
-    let Some(b) = rest.pop() else { return Core::Bad };
-    let Some(bs) = where_bounds(n, b) else { return Core::Bad };
+    let Some(bs) = tv_bounds(n, rest) else { return Core::Bad };
     wrap_where(bs, dsg(n, body))
 }
 
