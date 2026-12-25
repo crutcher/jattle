@@ -178,7 +178,7 @@ bun tools/typescript/src/adr_refs.ts || fail "an ADR names machinery that moved:
 echo "all of them"
 
 step "ADR 0001's fixed cases are written up, tabled and cited (#142)"
-python3 tools/python/adr_cases.py --check || fail "tools/python/adr_cases.py --check found a case out of step"
+bun tools/typescript/src/adr_cases.ts --check || fail "tools/typescript/src/adr_cases.ts --check found a case out of step"
 
 step "Each generated file matches its generator (#141)"
 bun tools/typescript/src/generated.ts --check || fail "a generated file differs from what its generator writes: rerun it (tools/typescript/src/generated.ts lists them)"
