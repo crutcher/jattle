@@ -13,8 +13,8 @@ counts, each stack's summary): Handoff is mergeable by the agent once triaged, F
 ## Milestone finish days
 
 The top graph has one row per open milestone with a forecast, in order of its day: a dot at the day
-it finishes at the measured room, inside a band from the day at the fastest recent day's room to the
-day at the slowest's, cyan for feature milestones (M) and pink for tooling ones (T). Each row is
+it finishes at the measured room, inside a band over the interquartile range of the last week's days,
+cyan for feature milestones (M) and pink for tooling ones (T). Each row is
 labelled at its band with the milestone's short name (`short_name`: the title after its code, as
 "Parametric types" for "M9 Parametric types"; cut at a dash, colon or comma past five words; else the
 description's first clause; else the code), as is every list of milestones on the page; the code,
@@ -28,8 +28,9 @@ on every build, from `schedule.py`'s own code, so the console and the project's 
   first day with room in both budgets, costing its `Estimate (h)` and `Layers`, or the median actuals
   while it has none. Epics take no room. A milestone finishes on its last open issue's day.
 - **The cone** (`budget_forecast`) runs that packing three times: at the measured room (the dot), and
-  at the room times the fastest and the slowest of the recent days' agent-hours over their mean
-  (`spread_of`; the band's ends).
+  at the room times the third and the first quartile of the last 7 days' agent-hours over their
+  median (`spread_of`; the band's ends): the interquartile range, the likely range rather than the
+  worst day, while the actuals fill in.
 - **Planned**: each milestone also shows the last Day iteration the project gives it, as the last
   `schedule.py sync --apply` placed it.
 - **No forecast**: a milestone with no open issues is *done*; one whose open issues are none of them
@@ -39,7 +40,7 @@ The queue's rows show each item's Day iteration and its estimates in the hover. 
 iteration (and earlier ones), with everything claimed, in review or waiting on a decision; Next is
 tomorrow's; Later the rest, the day after tomorrow's counting as Soon (`bands_by_day`). A tile shows
 the estimate coverage: how many open tasks carry an `Estimate (h)` (and `Layers`, in its hover).
-`trajectory.json`'s `estimate` holds the room, the medians, the recent days, the cone's factors, the
+`trajectory.json`'s `estimate` holds the room, the medians, the last 7 days, the cone's factors, the
 coverage and the scale, which the page's note reads.
 
 Its **Domains** section is the high-level view: one bar per domain (the Julia surface map, then the
