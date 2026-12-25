@@ -172,7 +172,7 @@ intr(k, a, b, c) = show_value(INTRINSICS[k + 1](a, b, c))
 const STR_NAMES = ["length", "ncodeunits", "codeunit", "getindex", "iterate", "thisind", "nextind", "lastindex",
     "firstindex", "*", "==", "isless", "<", "isequal", "string", "repr", "print", "println",
     "prevind", "isvalid", "cmp", "startswith", "endswith", "occursin", "^",
-    "findfirst", "findnext", "getindex", "reverse", "Symbol"]
+    "findfirst", "findnext", "getindex", "reverse", "Symbol", "lpad", "rpad"]
 
 # A string call's argument, as the driver's `str_arg` reads it: the first hex digit is its kind, and the rest
 # its payload: `1` an `Int64` (16 digits), `2` a `String` (hex pairs), `3` a `Char` (Julia's word, 8 digits),
