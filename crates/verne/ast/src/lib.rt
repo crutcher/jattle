@@ -9,6 +9,7 @@
 //! are the code's reversed.
 
 use core::marker::Model;
+use nat::Nat;
 use lexer::scan::same as same_text;
 use lexer::token::Kind;
 use syntax::literal::{int_literal, minus, scaled, sign_width, IntLiteral, Scaled};
@@ -327,6 +328,13 @@ pub enum Rule {
     Let,
     /// A string: its chunks joined (#70).
     Str,
+    /// A generator, rebuilt nested: a `generator` for each `for`, and a `flatten` around each but the
+    /// innermost (#296 layer 5).
+    Generator,
+    /// `filter`: its condition first, then its iteration's specs.
+    Filter,
+    /// `ncat`, `nrow` and `typed_ncat`: the dimension, first (second after `typed_ncat`'s type).
+    Ncat,
 }
 
 impl Model for Rule {
@@ -357,6 +365,9 @@ impl Model for Rule {
     ghost For = { specs.r_for };
     ghost Let = { specs.r_let };
     ghost Str = { specs.r_string };
+    ghost Generator = { specs.r_generator };
+    ghost Filter = { specs.r_filter };
+    ghost Ncat = { specs.r_ncat };
 }
 
 /// A node's rule: the table (`specs.rule_of`).
@@ -441,6 +452,15 @@ pub fn rule_of(n: &Node) -> Rule
     if same_head(h, Head::Token(Kind::KwTry)) {
         return Rule::Try;
     }
+    if same_head(h, Head::Generator) {
+        return Rule::Generator;
+    }
+    if same_head(h, Head::Filter) {
+        return Rule::Filter;
+    }
+    if same_head(h, Head::Ncat) | same_head(h, Head::Nrow) | same_head(h, Head::TypedNcat) {
+        return Rule::Ncat;
+    }
     Rule::Plain
 }
 
@@ -476,6 +496,9 @@ fn inner_expr(n: &Node, c: &Node, sp: Span, rev: Vec<Expr>) -> Expr
         Rule::For => first_node(First::For, n.head, sp, rev),
         Rule::Let => first_node(First::Let, n.head, sp, rev),
         Rule::Str => string_node(n.head, sp, rev),
+        Rule::Generator => gen_node(sp, rev),
+        Rule::Filter => filter_expr(fold(Expr::Head(n.head, sp), rev)),
+        Rule::Ncat => ncat_node(n, sp, rev),
     }
 }
 
@@ -1880,6 +1903,112 @@ fn try_tail(sp: Span, e: Option<Expr>, f: Option<Expr>) -> Vec<Expr>
         }
     }
     out
+}
+
+// ---- Generators and n-d arrays (#296 layer 5)
+
+/// An iteration's specs, each as `=`, in source order; anything else, a `filter`, alone
+/// (`specs.iter_specs`, JuliaSyntax's `_append_iterspec!`).
+fn iter_specs(f: Expr) -> Vec<Expr>
+    ensures { result ≡ specs.iter_specs f }
+{
+    if has_head(Head::Iteration, &f) {
+        let (_, rev) = spine(retag(f));
+        reversed(rev)
+    } else {
+        let mut one = Vec::new();
+        one.push(f);
+        one
+    }
+}
+
+/// One `for` of a generator, `f`, around `g` (`specs.gen_step`): a `generator` over `g` and the
+/// `for`'s specs, in a `flatten` if a generator is within.
+fn gen_step(sp: Span, inner: bool, g: Expr, f: Expr) -> Expr
+    ensures { result ≡ specs.gen_step sp inner g f }
+{
+    let made = apply_all(Expr::App(Box::new((Expr::Head(Head::Generator, sp), g))), iter_specs(f));
+    if inner {
+        Expr::App(Box::new((Expr::Named(b"flatten".to_vec(), sp), made)))
+    } else {
+        made
+    }
+}
+
+/// The `for`s, the last at the end of `fors`, each around what the later ones made of `g`
+/// (`specs.gen_nest`).
+fn gen_nest(sp: Span, inner: bool, g: Expr, fors: Vec<Expr>) -> Expr
+    ensures { result ≡ specs.gen_nest sp inner g (reverse fors) }
+{
+    let mut out = g;
+    let mut within = inner;
+    let mut rest = fors;
+    while rest.len() > 0 {
+        match rest.pop() {
+            Some(f) => {
+                out = gen_step(sp, within, out, f);
+                within = true;
+            }
+            None => {}
+        }
+    }
+    out
+}
+
+/// A generator, from its arguments given the latest first (`specs.gen_rule`): its body, popped first,
+/// and its `for`s rebuilt nested around it.
+fn gen_node(sp: Span, rev: Vec<Expr>) -> Expr
+    ensures { result ≡ specs.gen_rule sp (reverse rev) }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        Some(body) => gen_nest(sp, false, body, reversed(rest)),
+        None => Expr::Head(Head::Generator, sp),
+    }
+}
+
+/// `filter` over its iteration and its condition as the condition first, then the specs
+/// (`specs.filter_expr`).
+fn filter_expr(e: Expr) -> Expr
+    ensures { result ≡ specs.filter_expr e }
+{
+    match e {
+        Expr::App(p) => {
+            let (f, c) = *p;
+            match f {
+                Expr::App(q) => {
+                    let (h, it) = *q;
+                    match h {
+                        Expr::Head(hd, sp) => apply_all(Expr::App(Box::new((Expr::Head(hd, sp), c))), iter_specs(it)),
+                        other => Expr::App(Box::new((Expr::App(Box::new((other, it))), c))),
+                    }
+                }
+                other => Expr::App(Box::new((other, c))),
+            }
+        }
+        other => other,
+    }
+}
+
+/// The dimension of an `ncat`, `nrow` or `typed_ncat`, from its numeric flags (`specs.dim_expr`).
+fn dim_expr(n: &Node, sp: Span) -> Expr
+    ensures { result ≡ specs.dim_expr n.now sp }
+{
+    let d = (n.flags / 256) % 256;
+    let digits: u64 = if d >= 100 { 3 } else if d >= 10 { 2 } else { 1 };
+    Expr::Lit(Lit::Int(false, IntLiteral { value: Nat::from_u64(d as u64), base: 10, digits }), sp)
+}
+
+/// An `ncat`, `nrow` or `typed_ncat`, from its arguments given the latest first (`specs.ncat_rule`):
+/// the dimension first, or second after a `typed_ncat`'s type.
+fn ncat_node(n: &Node, sp: Span, rev: Vec<Expr>) -> Expr
+    ensures { result ≡ specs.ncat_rule n.now sp (reverse rev) }
+{
+    let mut args = reversed(rev);
+    let j: usize = if same_head(n.head, Head::TypedNcat) { 1 } else { 0 };
+    let k = if j <= args.len() { j } else { args.len() };
+    args.insert(k, dim_expr(n, sp));
+    apply_all(Expr::Head(n.head, sp), args)
 }
 
 /// The `Expr` of a tree (`specs.to_expr`): none unless the nodes are one tree with an `Expr`. The

@@ -943,12 +943,59 @@ def gen_name_program(c):
     return int.from_bytes(sep.join(stmt() for _ in range(1 + c.draw(2))), "big")
 
 
+def gen_gen_program(c):
+    """Generators and n-d arrays (#296 layer 5), for ast's conversion: generators and comprehensions
+    (bare, in brackets, typed, as a call's argument) with one to three `for`s of one or two specs each
+    (`in`, `=` or `∈`, over a name or a tuple), an `if` after a `for`'s specs; and `ncat`, `nrow` and
+    `typed_ncat`, from runs of `;` of each depth between rows, a trailing run, and the empty ones."""
+    name = lambda: [b"a", b"b", b"x", b"y1"][c.draw(3)]
+
+    def atom():
+        return [name(), b"1", b"g(" + name() + b")", b"(" + name() + b" + 1)"][c.draw(3)]
+
+    def spec():
+        lhs = [name(), b"(" + name() + b", " + name() + b")"][c.draw(1)]
+        return lhs + [b" in ", b" = ", b" \xe2\x88\x88 "][c.draw(2)] + [name().upper(), b"1:3"][c.draw(1)]
+
+    def for_part():
+        text = b" for " + b", ".join(spec() for _ in range(1 + c.draw(1)))
+        if c.draw(2) == 0:
+            text += b" if " + atom()
+        return text
+
+    def generator():
+        inner = atom() + b"".join(for_part() for _ in range(1 + c.draw(2)))
+        return [b"(" + inner + b")", b"[" + inner + b"]", b"T[" + inner + b"]", b"f(" + inner + b")",
+                b"sum(" + inner + b")"][c.draw(4)]
+
+    def array():
+        k = c.draw(9)
+        if k == 9:
+            return [b"[;;]", b"[;;;]", b"[1;;]", b"T[;;]", b"[1 2;;;]", b"[;]"][c.draw(5)]
+        # A row written with spaces is along the second dimension already, so `;;` can't follow it.
+        wide = c.draw(1) == 0
+        depths = [1, 3, 4] if wide else [1, 2, 3, 4]
+        row = lambda: b" ".join(atom() for _ in range(1 + (c.draw(1) if wide else 0)))
+        items = [row()]
+        for _ in range(1 + c.draw(3)):
+            items.append(b";" * depths[c.draw(len(depths) - 1)])
+            items.append(row())
+        sep = [b" ", b""][c.draw(1)]
+        text = sep.join(items)
+        if c.draw(3) == 0:
+            text += b";" * (3 if wide else 2 + c.draw(1))
+        return [b"", b"T", b"Int"][c.draw(2)] + b"[" + text + b"]"
+
+    sep = [b"; ", b"\n"][c.draw(1)]
+    return int.from_bytes(sep.join([generator, array][c.draw(1)]() for _ in range(1 + c.draw(2))), "big")
+
+
 def gen_ast_program(c):
-    """For ast's conversion: a sixth each function definitions (`gen_def_program`), heads with rows
+    """For ast's conversion: a seventh each function definitions (`gen_def_program`), heads with rows
     (`gen_args_program`), the rewrites of calls (`gen_call_program`), names and definitions
-    (`gen_name_program`) and string and character literals (`gen_string_program`), the rest M5's
-    programs."""
-    k = c.draw(5)
+    (`gen_name_program`), generators and n-d arrays (`gen_gen_program`) and string and character
+    literals (`gen_string_program`), the rest M5's programs."""
+    k = c.draw(6)
     if k == 0:
         return gen_def_program(c)
     if k == 1:
@@ -959,6 +1006,8 @@ def gen_ast_program(c):
         return gen_call_program(c)
     if k == 4:
         return gen_name_program(c)
+    if k == 5:
+        return gen_gen_program(c)
     return gen_m5_program(c)
 
 
@@ -2228,7 +2277,7 @@ GENERATORS = {"text": gen_text, "signedtext": gen_signed_text, "int": gen_int, "
               "precision": gen_precision, "mode": gen_mode, "bfmode": gen_bfmode, "bfexp": gen_bfexp, "f64": gen_f64, "decexp": gen_decexp, "floattext": gen_float_text,
               "floatlit": gen_float_literal, "esctext": gen_escape_text, "charlit": gen_char_literal,
               "chartext": gen_char_text, "invalidtext": gen_invalid_text,
-              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "defprog": gen_def_program, "astprog": gen_ast_program, "argsprog": gen_args_program, "callprog": gen_call_program, "nameprog": gen_name_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "rangeprog": lambda c: gen_type_program(c, ranges=True), "subenvprog": gen_subenv_program, "subopenprog": gen_subopen_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
+              "source": gen_source_text, "intlit": gen_int_literal, "anytext": gen_any_text, "m4expr": gen_m4_expr, "m5prog": gen_m5_program, "defprog": gen_def_program, "astprog": gen_ast_program, "argsprog": gen_args_program, "callprog": gen_call_program, "nameprog": gen_name_program, "genprog": gen_gen_program, "nametext": gen_name_text, "reporttext": gen_report_text, "programtext": gen_program_text, "pathtext": gen_path_text, "typeprog": gen_type_program, "rangeprog": lambda c: gen_type_program(c, ranges=True), "subenvprog": gen_subenv_program, "subopenprog": gen_subopen_program, "msprog": gen_ms_program, "dispatchprog": gen_dispatch_program, "valueprog": gen_value_program, "scopeknown": gen_scope_known, "scopetle": gen_scope_tle, "shiftcount": gen_shift_count, "f64bits": gen_f64_bits, "f64whole": gen_f64_whole, "intnear": gen_int_near, "rationum": gen_ratio_num, "f64print": gen_f64_print, "ratioden": gen_ratio_den,
               "m4prog": gen_m4_program, "m5run": gen_m5_run_program, "defrun": gen_def_run_program, "typerun": gen_type_run_program, "lowerrun": gen_lower_run_program, "builtin": gen_builtin, "arity": gen_arity, "vtag": gen_vtag, "vword": gen_vword}
 
 

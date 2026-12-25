@@ -14,6 +14,7 @@ from native.Bool use eqb, leb
 from native.List use drop, length, take, get_elem?
 from Rattle.syntax.types use tree-Head as Head, tree-Node as Node, Call, Dotcall, Macrocall, Ref, Curly, Tuple, Vect, Braces, Parens, Tombstone, Token as HeadToken, Parameters, Block, Iteration, OpEq, DotsIdentifier
 from Rattle.syntax.types use Juxtapose, Comparison, DotOpEq, MacroName, StrMacroName, CmdMacroName, Importpath, Splat, Placeholder
+from Rattle.syntax.types use Generator, Filter, Ncat, Nrow, TypedNcat
 from Rattle.syntax.types use Error as ErrorHead
 from Rattle.normalize.specs use symbol_of
 from Rattle.lexer.specs.Lex use same as same_text
@@ -110,6 +111,13 @@ pub data Rule : Type 0 where
   r_let : Rule
   -- A string: its chunks joined (`_string_to_Expr`, #70).
   r_string : Rule
+  -- A generator, rebuilt nested: a `generator` for each `for`, and a `flatten` around each but the
+  -- innermost (#296 layer 5).
+  r_generator : Rule
+  -- `filter`: its condition first, then its iteration's specs.
+  r_filter : Rule
+  -- `ncat`, `nrow` and `typed_ncat`: the dimension, first (second after `typed_ncat`'s type).
+  r_ncat : Rule
 
 -- `f` applied to the arguments, the first first.
 -- How many nodes an expression has: a measure for recursion over it.
@@ -674,6 +682,54 @@ abbrev pub string_of : Head → Span → List Expr → Expr
 string_of h sp (lit (str s) ls ∷ []) = lit (str s) sp
 string_of h sp parts = node h sp parts
 
+-- ---- Generators and n-d arrays (#296 layer 5), `_node_to_expr`'s branches for them
+
+-- `_append_iterspec!`: an `iteration`'s specs, each as `=` (`retag`), spliced; anything else, a
+-- `filter`, as it is.
+abbrev pub iter_specs : Expr → List Expr
+iter_specs e = cond (has_head Iteration e) (spine (retag e)).1 (e ∷ [])
+
+-- `flatten`, the head around each generator but the innermost, which no green node has.
+abbrev pub flatten_text : List ℕ
+flatten_text = 102 ∷ 108 ∷ 97 ∷ 116 ∷ 116 ∷ 101 ∷ 110 ∷ []
+
+-- One `for` of a generator, `f`, around `g`, what the later `for`s made of the body: a `generator` over
+-- `g` and the `for`'s specs, in a `flatten` if a generator is within (`inner`).
+abbrev pub gen_step : Span → Bool → Expr → Expr → Expr
+gen_step sp inner g f = let made = node Generator sp (g ∷ iter_specs f) in cond inner (app (named flatten_text sp) made) made
+
+-- The `for`s, the last first, each around what the later ones made.
+abbrev pub gen_nest : Span → Bool → Expr → List Expr → Expr
+gen_nest sp inner g [] = g
+gen_nest sp inner g (f ∷ rest) = gen_nest sp true (gen_step sp inner g f) rest
+
+-- A generator from its body and its `for`s in source order, rebuilt nested as Julia's `Expr` has it:
+-- `(x for a in A for b in B)` is `(flatten (generator (generator x (= b B)) (= a A)))`.
+abbrev pub gen_rule : Span → List Expr → Expr
+gen_rule sp [] = node Generator sp []
+gen_rule sp (b ∷ fors) = gen_nest sp false b (reverse fors)
+
+-- `filter` over its iteration and its condition is the condition first, then the specs:
+-- `(filter c (= a A))`.
+abbrev pub filter_expr : Expr → Expr
+filter_expr (app (app (head h sp) it) c) = apply (app (head h sp) c) (iter_specs it)
+filter_expr e = e
+
+-- The dimension of an `ncat`, `nrow` or `typed_ncat`: its numeric flags (bits 8 to 15,
+-- `numeric_flags`), as an `Int` written in decimal.
+abbrev pub dim_digits : ℕ → ℕ
+dim_digits d = cond (leb 100 d) 3 (cond (leb 10 d) 2 1)
+
+abbrev pub dim_expr : Node → Span → Expr
+dim_expr n sp = lit (int false (record { value = n.flags / 256 % 256; base = 10; digits = dim_digits (n.flags / 256 % 256) })) sp
+
+-- Where the dimension goes: second in a `typed_ncat`, after its type; first in an `ncat` or `nrow`.
+abbrev pub dim_at : Node → ℕ
+dim_at n = cond (same_head n.head TypedNcat) 1 0
+
+abbrev pub ncat_rule : Node → Span → List Expr → Expr
+ncat_rule n sp args = node n.head sp (insert_at (dim_at n) (dim_expr n sp) args)
+
 -- ---- The table (#296): every head's rule, in one place
 
 -- Which head is which rule: JuliaSyntax's `_node_to_expr`, a branch each, and `r_plain` for a head
@@ -705,7 +761,11 @@ rule_of n =
                                             (cond (same_head n.head (HeadToken Arrow)) r_arrow
                                               (cond (same_head n.head (HeadToken KwFunction)) r_function
                                                 (cond (same_head n.head (HeadToken KwCatch)) r_catch
-                                                  (cond (same_head n.head (HeadToken KwTry)) r_try r_plain))))))))))))))))))))))))
+                                                  (cond (same_head n.head (HeadToken KwTry)) r_try
+                                                    (cond (same_head n.head Generator) r_generator
+                                                      (cond (same_head n.head Filter) r_filter
+                                                        (cond (same_head n.head Ncat || same_head n.head Nrow || same_head n.head TypedNcat) r_ncat
+                                                          r_plain)))))))))))))))))))))))))))
 
 -- A node by its rule, from its arguments in source order; `c` is its first child (`firstchildhead`,
 -- whose kind and flags some rules read), or the node itself if it has none.
@@ -736,6 +796,9 @@ rewrite r_elseif n c sp args = node n.head sp (first_arg (first_rule r_elseif sp
 rewrite r_for n c sp args = node n.head sp (first_arg (first_rule r_for sp) args)
 rewrite r_let n c sp args = node n.head sp (first_arg (first_rule r_let sp) args)
 rewrite r_string n c sp args = string_of n.head sp (join_strs args)
+rewrite r_generator n c sp args = gen_rule sp args
+rewrite r_filter n c sp args = filter_expr (node n.head sp args)
+rewrite r_ncat n c sp args = ncat_rule n sp args
 
 -- An inner node, from its arguments in source order and its first child, `c`.
 abbrev pub inner_expr : Node → Node → Span → List Expr → Expr

@@ -87,6 +87,16 @@ fn tag(e: &Expr) -> Vec<u8> {
                 b"do".to_vec()
             } else if same_head(*h, Head::Token(Kind::Arrow)) {
                 b"->".to_vec()
+            } else if same_head(*h, Head::Generator) {
+                b"generator".to_vec()
+            } else if same_head(*h, Head::Filter) {
+                b"filter".to_vec()
+            } else if same_head(*h, Head::Ncat) {
+                b"ncat".to_vec()
+            } else if same_head(*h, Head::Nrow) {
+                b"nrow".to_vec()
+            } else if same_head(*h, Head::TypedNcat) {
+                b"typed_ncat".to_vec()
             } else {
                 b"head".to_vec()
             }
@@ -138,6 +148,20 @@ fn sexp(src: &[u8]) -> Vec<u8> {
     match first(src) {
         Some(e) => deep(&e),
         None => Vec::new(),
+    }
+}
+
+/// The first statement's `k`th argument, if an integer literal, as its decimal digits.
+fn int_arg(src: &[u8], k: usize) -> Vec<u8> {
+    let Some(e) = first(src) else { return Vec::new() };
+    let (_, args) = spine(e);
+    // `spine` gives the arguments last first.
+    if k >= args.len() {
+        return Vec::new();
+    }
+    match args.get(args.len() - 1 - k) {
+        Some(Expr::Lit(Lit::Int(_, v), _)) => v.value.to_text(10),
+        _ => Vec::new(),
     }
 }
 
@@ -339,6 +363,35 @@ fn names_and_definitions() -> u8
         expect_that_pure!(log, sexp(b"try\n x\ncatch e\n y\nelse\n w\nend"), eq(b"(head (head x) e (head y) false (head w))".to_vec()));
         expect_that_pure!(log, sexp(b"try\n x\ncatch e\n y\nelse\n w\nfinally\n z\nend"),
             eq(b"(head (head x) e (head y) (head z) (head w))".to_vec()));
+        Ok(())
+    }).finish()
+}
+
+#[test]
+#[partial]
+fn generators_and_arrays() -> u8
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        // A generator's specs are `=`; each further `for` nests a generator in a `flatten` (#296 layer 5).
+        expect_that_pure!(log, sexp(b"(x for a in A)"), eq(b"(generator x (head a A))".to_vec()));
+        expect_that_pure!(log, sexp(b"(x for a in A, b = B)"), eq(b"(generator x (head a A) (head b B))".to_vec()));
+        expect_that_pure!(log, sexp(b"(x for a in A for b in B)"),
+            eq(b"(flatten (generator (generator x (head b B)) (head a A)))".to_vec()));
+        expect_that_pure!(log, sexp(b"[x for a in A for b in B for c in C]"),
+            eq(b"(head (flatten (generator (flatten (generator (generator x (head c C)) (head b B))) (head a A))))".to_vec()));
+        // `filter` holds its condition first, then the specs.
+        expect_that_pure!(log, sexp(b"(x for a in A, b in B if c)"), eq(b"(generator x (filter c (head a A) (head b B)))".to_vec()));
+        expect_that_pure!(log, sexp(b"(x for a in A if c for b in B)"),
+            eq(b"(flatten (generator (generator x (head b B)) (filter c (head a A))))".to_vec()));
+        // `ncat` and `nrow` hold their dimension first, `typed_ncat` second.
+        expect_that_pure!(log, sexp(b"[1 2;;; 3 4]"), eq(b"(ncat int (head int int) (head int int))".to_vec()));
+        expect_that_pure!(log, int_arg(b"[1 2;;; 3 4]", 0), eq(b"3".to_vec()));
+        expect_that_pure!(log, sexp(b"[1;2;;3;4]"), eq(b"(ncat int (nrow int int int) (nrow int int int))".to_vec()));
+        expect_that_pure!(log, int_arg(b"[1;2;;3;4]", 0), eq(b"2".to_vec()));
+        expect_that_pure!(log, sexp(b"T[1;;2]"), eq(b"(typed_ncat T int int int)".to_vec()));
+        expect_that_pure!(log, int_arg(b"T[1;;2]", 1), eq(b"2".to_vec()));
+        expect_that_pure!(log, int_arg(b"[1;;;;2]", 0), eq(b"4".to_vec()));
         Ok(())
     }).finish()
 }
