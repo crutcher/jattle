@@ -1,0 +1,104 @@
+//! lexer_testing's tests: the lexer's laws on a few hundred cases each, and a false law found and shrunk.
+
+use super::laws::{Lossless, NoEnd, Prefixes, LOOKAHEAD};
+use super::text;
+use check::{check_all_pure, falsify, Choices, Config, Property};
+use lexer::kinds::code;
+use expect::{eq, verify_that_pure, verify_true_pure};
+use lexer::token::Kind;
+use lexer::lexer::tokenize;
+use show::Text;
+use testkit::{Env, Failure, Log, Rng};
+
+/// Every text lexes to one token at most, which is false, to show that a false law is found and shrunk.
+struct OneToken;
+
+impl Property for OneToken {
+    fn holds(&self, c: &mut Choices, _why: &mut Text) -> bool {
+        let src = text(c);
+        tokenize(&src).len() <= 1
+    }
+}
+
+#[test]
+#[partial]
+fn finds_a_false_law() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|_log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let found = falsify(&OneToken, Config::new());
+        verify_true_pure!(matches!(found, Some(_)))?;
+        if let Some((stream, _)) = found {
+            // Two bytes of two kinds, or two pieces: a handful of choices.
+            verify_true_pure!(stream.len() <= 8)?;
+        }
+        Ok(())
+    }).finish()
+}
+
+#[test]
+#[partial]
+fn laws() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        check_all_pure!(log, Config { cases: 500, seed: 1 }; Lossless, NoEnd, Prefixes);
+        Ok(())
+    }).finish()
+}
+
+/// The find that gave `Prefixes` its window: `<--` is one token, but its prefix `<-` is `<` and `-`, so
+/// `<` is decided by the byte two past its end. With the window, the prefix's tokens are not compared.
+#[test]
+#[partial]
+fn lookahead_find() -> u8
+    always io { ⊤ }
+{
+    Env::new().check_partial(|_log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let full = tokenize(b"<--");
+        let part = tokenize(b"<-");
+        verify_that_pure!((full.len(), part.len()), eq((1usize, 2usize)))?;
+        verify_true_pure!(full[0].kind == Kind::LongLeftArrow)?;
+        verify_true_pure!(part[0].kind == Kind::Less && part[0].length == 1)?;
+        verify_true_pure!(LOOKAHEAD >= 3)?;
+        Ok(())
+    }).finish()
+}
+
+/// `text` reaches every kind the lexer makes, on 50,000 fresh cases: all 131 codes but `Unsupported`
+/// (105), which `lex` never makes, and `EndMarker` (130), which is the parser's. A piece taken away, or a
+/// kind added, shows here.
+#[test]
+#[partial]
+fn reaches_every_kind() -> u8
+    always io { ⊤ }
+{
+    Env::new().check_partial(|_log: &mut Log, _rng: &mut Rng| -> Result<(), Failure> {
+        let mut seen: Vec<bool> = Vec::new();
+        for _ in 0..131 {
+            seen.push(false);
+        }
+        for seed in 0..50000u64 {
+            let mut c = Choices::random(seed);
+            let src = text(&mut c);
+            for t in tokenize(&src) {
+                let k = code(t.kind) as usize;
+                if k < seen.len() {
+                    seen[k] = true;
+                }
+            }
+        }
+        let mut missing: Vec<u64> = Vec::new();
+        for i in 0..seen.len() {
+            if !seen[i] {
+                missing.push(i as u64);
+            }
+        }
+        verify_that_pure!(missing, eq(vec![105u64, 130u64]))?;
+        Ok(())
+    }).finish()
+}

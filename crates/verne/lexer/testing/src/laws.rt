@@ -1,0 +1,108 @@
+//! The lexer's laws, as `check` properties, one public unit struct a law (docs/CRATES.md, a testing
+//! subcrate): what the lexer keeps, on arbitrary bytes and on Julia-like text (`crate::text`). The tests
+//! check each on a few hundred cases, and `crates/verne/lexer/fuzz` runs the same structs for as long as
+//! it is given. Each reports every token's kind as a feature (`kind`, `kinds::code`), so that the fuzzer
+//! keeps a text that reaches a kind no other did.
+//!
+//! `Lossless` and `NoEnd` are proved of the spec (`lex-total`, `lex-no_end`) and of `tokenize`; here they
+//! are run on the compiled lexer. `Prefixes` is not proved.
+
+use check::{word, Choices, Property};
+use expect::{eq, note, verify_that_why};
+use lexer::kinds::code;
+use lexer::lexer::tokenize;
+use lexer::token::{Kind, Token};
+use show::Text;
+use crate::text;
+
+/// Reports each token's kind as a feature.
+fn report(c: &mut Choices, tokens: &[Token]) {
+    for t in tokens {
+        c.feature(b"kind", code(t.kind) as u64);
+    }
+}
+
+/// The tokens cover the text exactly (#21): each has a length, each ends inside the text where the next
+/// begins, and the last ends at its end, so their texts, one after another, are the text.
+pub struct Lossless;
+
+impl Property for Lossless {
+    fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+        let src = text(c);
+        let tokens = tokenize(&src);
+        report(c, &tokens);
+        note!(why, src);
+        // Where the first token that is empty or ends past the text is, or the number of tokens.
+        let mut end: usize = 0;
+        let mut bad: usize = tokens.len();
+        for (i, t) in tokens.iter().enumerate() {
+            let room = src.len().saturating_sub(end);
+            if bad == tokens.len() && (t.length == 0 || t.length > room) {
+                bad = i;
+            }
+            end = end.saturating_add(t.length);
+        }
+        verify_that_why!(why, bad, eq(tokens.len())) && verify_that_why!(why, end, eq(src.len()))
+    }
+}
+
+/// No token is `EndMarker`, which is the parser's (#702).
+pub struct NoEnd;
+
+impl Property for NoEnd {
+    fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+        let src = text(c);
+        let tokens = tokenize(&src);
+        report(c, &tokens);
+        note!(why, src);
+        let mut first_end: usize = tokens.len();
+        for (i, t) in tokens.iter().enumerate() {
+            if first_end == tokens.len() && t.kind == Kind::EndMarker {
+                first_end = i;
+            }
+        }
+        verify_that_why!(why, first_end, eq(tokens.len()))
+    }
+}
+
+/// How far past a token's end the lexer may look to decide it, in bytes: `<--` is one token, but `<-`
+/// is `<` and `-`, so `<` is decided three bytes on; an identifier looks at the next character, and a ZWJ
+/// in one at the character after it, two characters of up to four bytes each.
+pub const LOOKAHEAD: usize = 8;
+
+/// Lexing a prefix of the text agrees with lexing the text, up to where the cut could matter: each token
+/// of the prefix that ends `LOOKAHEAD` bytes or more before the cut is the text's token at the same
+/// place, the same kind and length. A later one may differ, since the prefix cuts it short or takes away
+/// what the lexer looked ahead at.
+pub struct Prefixes;
+
+impl Property for Prefixes {
+    fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+        let src = text(c);
+        let k = word(c, 0, src.len() as u64) as usize;
+        let full = tokenize(&src);
+        report(c, &full);
+        let part = if k <= src.len() { tokenize(&src[..k]) } else { Vec::new() };
+        note!(why, src, k);
+        // How many of the prefix's tokens end `LOOKAHEAD` bytes or more before the cut.
+        let mut end: usize = 0;
+        let mut last: usize = 0;
+        for t in &part {
+            end = end.saturating_add(t.length);
+            if end.saturating_add(LOOKAHEAD) <= k {
+                last = last.saturating_add(1);
+            }
+        }
+        // The first of those that differs from the text's token there, or `last` if none does.
+        let mut at: usize = last;
+        for i in 0..last {
+            if at == last && (i >= part.len() || i >= full.len() || !(part[i].kind == full[i].kind) || part[i].length != full[i].length) {
+                at = i;
+            }
+        }
+        if at < last && at < part.len() && at < full.len() {
+            note!(why, at, part[at].kind, part[at].length, full[at].kind, full[at].length);
+        }
+        verify_that_why!(why, at, eq(last))
+    }
+}
