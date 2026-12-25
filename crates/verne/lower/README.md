@@ -49,7 +49,7 @@ that scopes don't care about. It adds forms for what they do care about:
 | `destructure p v` | `a, (b, c) = v` (#378): the pattern (a `tuple` head over names and patterns, `pat`), then the value; `local a, b = v` and `global a, b = v` declare each of the pattern's names (`pnames`) first. A left side that is no pattern (`t[1] = v`) stays `=` over its arguments |
 | `fn_decl f` | `function f end` (#656) |
 | `type_decl t s` | `abstract type t end` and `abstract type t <: s end` (#740): the type's name and its supertype's (none: `Any`), read by `type_sig`. Not yet: parametric types and other supertype expressions (`bad`) |
-| `struct_decl t s m ns ts ps` | `struct t <: s … end` and `mutable struct` (#740): the name and supertype (`struct_sig`), whether mutable, the fields' names and types (`fields_of`: `a`, or `a::T` with `T` a parameter's type, `ptype_of`), and the parameters of `struct P{T, U<:B}` (#1702, `vars_of`: a name, or a name bounded by a name). Not yet: inner constructors, docstrings, a supertype with parameters, a bound or a curly field type that names a parameter, and a field or parameter named twice (Julia's syntax error) (`bad`). Linearize doesn't lower one with parameters yet (`struct_or`: `unreachable`) |
+| `struct_decl t s m ns ts ps` | `struct t <: s … end` and `mutable struct` (#740): the name and supertype (`struct_sig`), whether mutable, the fields' names and types (`fields_of`: `a`, or `a::T` with `T` a parameter's type, `ptype_of`), and the parameters of `struct P{T, U<:B}` (#1702, `vars_of`: a name, or a name bounded by a name). Not yet: inner constructors, docstrings, a supertype with parameters, a bound or a curly field type that names a parameter, and a field or parameter named twice (Julia's syntax error) (`bad`). |
 | `method f at params body` | `function f(x::T, y) … end` and `f(x) = …` (#656): the name, where the definition starts (`at`, its first byte, which the body's `CodeInfo` keeps as its `site`, #642), a `tuple` head over `param x T`s (`T` a `PType`: a name, `tname`; a curly, `Type{T}`, `Union{…}` or `Tuple{…}`, nested as deep as the parser admits (`CURLY_DEPTH`, its depth; RFC 12, #1248), as its nodes in postorder, each a name or a head of `k`, `tcurly`, #655, #739, #764, which lowering makes `Core.apply_type` calls innermost first, as Julia does (`curly_ops`); or a vararg, `tva_any` and `tva`, #739; or a type only Core's path names, `Core.IntrinsicFunction` or `Core.Builtin`, `tcore` (`core_type_expr`, #1650), which lowering reads as Core's global; none for `Any`), the body. Not yet: defaults, keywords, other computed types (`bad` parameters), a return type, `where` (`bad`) |
 | `bad` | what isn't supported, or no parse gives |
 
@@ -330,7 +330,11 @@ as a method's parameters' (`type_ops`), `declare_struct` and `latestworld`, then
 field's type isn't `Any` (`conv_flags`, `any_flag`) the converting `T(x…)`, its parameters `Any`
 (`any_types`): each typed field is `Base.convert(Core.fieldtype(Main.T, i), x)` before `new`
 (`new_fields`; Julia tests `isa` first, but `convert` gives a value of its type unchanged), both as
-`_defaultctors` defines them (`struct_decl_node`, #740). The callees are qualified, so a program's own
+`_defaultctors` defines them (`struct_decl_node`, #740). A struct with parameters (#1702, `struct_or`,
+`param_struct_node`) lowers to each parameter's `Core.TypeVar(:T)` or `Core.TypeVar(:T, Main.B)`
+(`tv_call`, `tv_ops`), as 1.14 makes them before `resolve_typegroup`; then `declare_struct` with the
+fields' types, a parameter's its `TypeVar` (`ftype_op`), and the `TypeVar`s as its parameters
+(`env_ops`), and `latestworld`. Its default constructors are #1703's. The callees are qualified, so a program's own
 `convert` can't capture them; `function f end` to `declare_function f`,
 `latestworld`, and `f`'s value (`fn_decl_node`), and a method to those, then `define_method f types k` and `latestworld`
 again, as 1.14 does (`method_node`): its types are `Main`'s names, the value of

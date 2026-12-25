@@ -1305,7 +1305,7 @@ fn cmp(n: u64, c: &Ctx, x: Res, b: &mut Build) -> LOperand
             LOperand::Literal(Value::Nothing)
         }
         Res::StructDecl(at, t, s, m, ns, ts, ps) => {
-            if ps.len() == 0 { struct_decl_node(at, t, s, m, ns, ts, b) } else { unsupported(b) }
+            if ps.len() == 0 { struct_decl_node(at, t, s, m, ns, ts, b) } else { param_struct_node(t, s, m, ns, ts, ps, b) }
         }
         Res::New(t, ns, cs) => {
             let mut xs: Vec<LOperand> = Vec::new();
@@ -1607,6 +1607,97 @@ fn struct_decl_node(at: usize, t: Vec<u8>, s: Option<Vec<u8>>, m: bool, ns: Vec<
         let body2 = Res::New(copy(&t), ir::copy_names(&ns), cs);
         method_def(t, at, self_and(&ns), anys, body2, b);
     }
+    LOperand::Literal(Value::Nothing)
+}
+
+/// A struct's parameter's `Core.TypeVar` call (`lw.tv_call`, #1702).
+fn tv_call(v: &(Vec<u8>, Option<Vec<u8>>)) -> LStmt
+    ensures { result ≡ lw.tv_call v.now }
+{
+    let mut xs: Vec<LOperand> = Vec::new();
+    xs.push(LOperand::Global(Module::Core, b"TypeVar".to_vec()));
+    xs.push(LOperand::Literal(Value::Symbol(Box::new(copy(&v.0)))));
+    if let Some(u) = &v.1 {
+        xs.push(LOperand::Global(Module::Main, copy(u)));
+    }
+    LStmt::Call(xs)
+}
+
+/// The parameters' `Core.TypeVar`s, each name bound to its call's operand (`lw.tv_ops`, #1702).
+fn tv_ops(ps: &[(Vec<u8>, Option<Vec<u8>>)], b: &mut Build) -> Vec<(Vec<u8>, LOperand)>
+    ensures { result ≡ (lw.tv_ops ps.now b.old).0 }
+    ensures { b.new ≡ (lw.tv_ops ps.now b.old).1 }
+{
+    match ps.split_first() {
+        Some((v, rest)) => {
+            let o = emit(tv_call(v), b);
+            let more = tv_ops(rest, b);
+            let mut out: Vec<(Vec<u8>, LOperand)> = Vec::new();
+            out.push((copy(&v.0), o));
+            for p in more {
+                out.push(p);
+            }
+            out
+        }
+        None => Vec::new(),
+    }
+}
+
+/// The bound operands (`lw.env_ops`, #1702).
+fn env_ops(env: &[(Vec<u8>, LOperand)]) -> Vec<LOperand>
+    ensures { result ≡ lw.env_ops env.now }
+{
+    let mut out: Vec<LOperand> = Vec::new();
+    for p in env {
+        out.push(dup(&p.1));
+    }
+    out
+}
+
+/// A field's type with the parameters bound (`lw.ftype_op`, #1702).
+fn ftype_op(env: &[(Vec<u8>, LOperand)], t: &Option<PType>, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.ftype_op env.now t.now b.old).0 }
+    ensures { b.new ≡ (lw.ftype_op env.now t.now b.old).1 }
+{
+    if let Some(PType::Name(x)) = t {
+        if let Some(o) = ssa_op(x, env) {
+            return o;
+        }
+    }
+    type_op(t, b)
+}
+
+/// The fields' types with the parameters bound (`lw.ftype_ops`, #1702).
+fn ftype_ops(env: &[(Vec<u8>, LOperand)], ts: &[Option<PType>], b: &mut Build) -> Vec<LOperand>
+    ensures { result ≡ (lw.ftype_ops env.now ts.now b.old).0 }
+    ensures { b.new ≡ (lw.ftype_ops env.now ts.now b.old).1 }
+{
+    match ts.split_first() {
+        Some((t, rest)) => {
+            let op = ftype_op(env, t, b);
+            let more = ftype_ops(env, rest, b);
+            let mut out: Vec<LOperand> = Vec::new();
+            out.push(op);
+            for o in more {
+                out.push(o);
+            }
+            out
+        }
+        None => Vec::new(),
+    }
+}
+
+/// `struct P{T<:B…} <: S … end` (`lw.param_struct_node`, #1702): the parameters' `TypeVar`s, the
+/// fields' types, the struct declared with the `TypeVar`s, and the world advanced. No default
+/// constructors yet (#1703).
+fn param_struct_node(t: Vec<u8>, s: Option<Vec<u8>>, m: bool, ns: Vec<Vec<u8>>, ts: Vec<Option<PType>>, ps: Vec<(Vec<u8>, Option<Vec<u8>>)>, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.param_struct_node t s m ns ts ps b.old).0 }
+    ensures { b.new ≡ (lw.param_struct_node t s m ns ts ps b.old).1 }
+{
+    let env = tv_ops(&ps, b);
+    let ops = ftype_ops(&env, &ts, b);
+    emit_(LStmt::DeclareStruct(t, sup_operand(s), m, ns, ops, env_ops(&env)), b);
+    emit_(LStmt::LatestWorld, b);
     LOperand::Literal(Value::Nothing)
 }
 

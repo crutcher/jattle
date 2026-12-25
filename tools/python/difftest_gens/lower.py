@@ -173,6 +173,55 @@ def gen_closure_run_program(c):
     return int.from_bytes(b"\n".join(stmts) + b"\n", "big")
 
 
+def gen_param_run_program(c):
+    """Structs with parameters (#1702): up to two abstract types, then up to two structs, each with one or
+    two parameters, plain or bounded by a name (a builtin abstract type or one defined before), under
+    `Any` or one of those types, mutable or not, its fields typed by a parameter, a name or nothing. Then
+    printed: a struct's name, its type (`UnionAll`), its instance at arguments in or out of the bounds
+    (declared builtin types, another struct's instance), that instance's type, and whether two instances
+    are the same (`===`). An argument outside its bound ends the run with Julia's `TypeError`. Default
+    constructors are #1703's, so no instance is built."""
+    abstract = [b"Real", b"Number", b"Integer", b"Signed", b"AbstractFloat", b"Any"]
+    # Declared types only: `instantiate_struct` doesn't take `Any`, a union, a tuple or `Type{…}` yet.
+    args = [b"Int", b"Int64", b"Float64", b"Bool", b"String", b"Nothing", b"Real", b"Integer", b"Symbol",
+            b"Number", b"Signed", b"AbstractFloat"]
+    stmts = []
+    supers = []
+    for k in range(c.draw(2)):
+        name = b"A%d" % k
+        stmts.append(b"abstract type " + name + b" <: " + abstract[c.draw(len(abstract) - 1)] + b" end")
+        abstract.append(name)
+        supers.append(name)
+    structs = []
+    for k in range(1 + c.draw(1)):
+        name = b"P%d" % k
+        ps = [b"T", b"U"][:1 + c.draw(1)]
+        bounded = [p + (b"" if c.draw(1) else b"<:" + abstract[c.draw(len(abstract) - 1)]) for p in ps]
+        sup = b" <: " + supers[c.draw(len(supers) - 1)] if supers and c.draw(1) else b""
+        word = [b"struct ", b"mutable struct "][c.draw(1)]
+        field = lambda i: [b"x%d" % i, b"x%d::" % i + ps[c.draw(len(ps) - 1)], b"x%d::Int" % i,
+                           b"x%d::Union{Int, Nothing}" % i][c.draw(3)]
+        fields = b"".join(b"\n    " + field(i) for i in range(c.draw(2)))
+        stmts.append(word + name + b"{" + b", ".join(bounded) + b"}" + sup + fields + b"\nend")
+        structs.append((name, len(ps)))
+        args.append(name + b"{Int" + (b", Bool}" if len(ps) == 2 else b"}"))
+    inst = lambda s: s[0] + b"{" + b", ".join(args[c.draw(len(args) - 1)] for _ in range(s[1])) + b"}"
+    for _ in range(1 + c.draw(5)):
+        s = structs[c.draw(len(structs) - 1)]
+        k = c.draw(4)
+        if k == 0:
+            stmts.append(b"println(" + s[0] + b")")
+        elif k == 1:
+            stmts.append(b"println(typeof(" + s[0] + b"))")
+        elif k == 2:
+            stmts.append(b"println(typeof(" + inst(s) + b"))")
+        elif k == 3:
+            stmts.append(b"println(" + inst(s) + b" === " + inst(s) + b")")
+        else:
+            stmts.append(b"println(" + inst(s) + b")")
+    return int.from_bytes(b"\n".join(stmts), "big")
+
+
 def gen_lower_run_program(c):
     """For lowering's runs: a quarter programs with definitions (`gen_def_run_program`), a quarter with
     closures (`gen_closure_run_program`, #1578), the rest M5's."""
@@ -244,6 +293,7 @@ GENERATORS = {
     "scopetle": gen_scope_tle,
     "typerun": gen_type_run_program,
     "lowerrun": gen_lower_run_program,
+    "paramrun": gen_param_run_program,
 }
 
 CRATE = {
@@ -255,5 +305,6 @@ CRATE = {
         # The same programs run by the machine (#921): the other evaluator, which agrees.
         "mrun": ["lowerrun"],
         "types": ["typerun"],
+        "params": ["paramrun"],
     },
 }
