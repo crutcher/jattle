@@ -10,7 +10,7 @@ Written at 11:43 UTC, before the translator or the engine had run on any of the 
 - One round of timing on the Mac: 4 wins at n = 4,096 and at 65,536 (SearchSorted, ChiSquareTest, PNorm, BlackScholes), a fifth at 65,536 only (CoprimePairs). The kill line is 7.5.
 - The rule for frames is proved for the model (`frames/`), and runs as `writer` in `tr/graph.jl`; `results/rule.txt` has its verdict on every recursion that the 30 reach.
 - The vector loop of six instructions is proved (`running/`).
-- The 12 sealed loops are still sealed. They open when the translator is frozen.
+- **13:35 UTC: the translator and the engine are frozen** at the commit "frozen". The 12 sealed loops are opened after it. A wrong answer may still be fixed, and is then listed under "What failed"; nothing is made faster any more.
 
 ## Decisions, with reasons
 
@@ -23,6 +23,8 @@ Written at 11:43 UTC, before the translator or the engine had run on any of the 
 5. **Conditions that don't change in the loop** (is this step 1? is the exponent 3?) are looked at when the loop starts, and the program is made for them. Made once for each set of answers, then kept.
 6. **A recursion whose calls of itself all come last is a loop.** Otherwise its calls go into frames, if the rule allows it. A frame that can't go on (deeper than 400, or errors of two sorts) stops the block; the block takes its stores back, tries half as many lanes, and gives up at one.
 7. **Giving up is a result of its own,** never counted as a translated loop. `tr/check.jl` prints it as `GIVES UP`.
+
+8. **Arrays that share memory, or don't start where their memory does, are refused at the call** (a few compares). Julia's in-place `f(a, a)` therefore gives up.
 
 ## The design, in ten lines
 

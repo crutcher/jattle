@@ -33,6 +33,16 @@ end
     for k in 1:NI; push!(b.args, :(@inbounds ins[$k] = raw(xs[$k]))); end
     for (k, (a, d)) in enumerate(D); push!(b.args, :(@inbounds ins[$(NI + k)] = $(fieldtype(xs, NI + a) <: Array ? :(size(xs[$(NI + a)], $d)) : :(length(xs[$(NI + a)]))) % UInt64)); end
     for k in 1:NA; push!(b.args, :(@inbounds arrs[$(2k + 1)] = UInt(pointer(xs[$(NI + k)])); @inbounds arrs[$(2k + 2)] = length(xs[$(NI + k)]) % UInt)); end
+    # A written array that shares memory with another: the order of loads and stores was found as if they were apart. And places in an array are
+    # counted from the start of its memory, which isn't where it starts after `popfirst!`.
+    for k in 1:NA
+        A = fieldtype(xs, NI + k); x = :(xs[$(NI + k)])
+        A <: Array && push!(b.args, :(pointer($x) == pointer($x.ref.mem) || shifted()))
+        for j in 1:NA; j == k && continue
+            push!(b.args, :(@inbounds l.written[$k] && $(j < k ? :(!l.written[$j]) : true) && arrs[$(2k + 1)] < arrs[$(2j + 1)] + arrs[$(2j + 2)] * $(Base.elsize(fieldtype(xs, NI + j))) &&
+                arrs[$(2j + 1)] < arrs[$(2k + 1)] + arrs[$(2k + 2)] * $(Base.elsize(A)) && shared()))
+        end
+    end
     push!(b.args, :(l.dec === nothing || decide!(l, $(NI + length(D)))))
     call = :(@ccall LIB.lanes_run(l.m::Ptr{Cvoid}, ins::Ptr{UInt64}, l.first::Csize_t, $(NI + length(D))::Csize_t, arrs::Ptr{UInt}, outs::Ptr{UInt64}, l.regs::Ptr{UInt32}, $(fieldcount(O))::Csize_t)::Int64)
     push!(b.args, :(st = GC.@preserve xs $call), :(st == 0 || failed(l, st)))
@@ -42,6 +52,8 @@ end
 for n in 0:48      # one method for each number of arguments, so that each is compiled for its own types
     xs = [Symbol(:x, k) for k in 1:n]; @eval (l::Loop)($(xs...)) = go(l, ($(xs...),))
 end
+@noinline shared() = throw(GaveUp("a written array shares its memory with another"))
+@noinline shifted() = throw(GaveUp("an array that doesn't start where its memory does"))
 @noinline function failed(l, st); (k, w) = l.sites[st]; k === :fail ? throw(Failed(w)) : throw(GaveUp(w)); end
 
 struct Machine; m::Ptr{Cvoid}; first::Int; regs::Vector{UInt32}; sites::Vector{Any}; prog::Any; lanes::Int; outs::Vector{UInt64}; end
@@ -140,7 +152,7 @@ function make(ci, p, only, force)
         b, q, _, _ = best(p, outs; only, force, assume=[(c, key >> (k - 1) & 1 == 1) for (k, c) in enumerate(conds)], inputs=prog.inputs)
         length(q.inputs) == length(prog.inputs) ? machine(q, b) : whole
     catch e; e isa GiveUp || rethrow(); whole; end
-    L = Loop{length(nums),length(arrs),D,Tuple{types...}}(whole.m, whole.first, zeros(UInt64, max(1, length(perm))), av, zeros(UInt64, max(1, length(outs))), whole.regs, whole.sites, Bool[], p, prog, B,
+    L = Loop{length(nums),length(arrs),D,Tuple{types...}}(whole.m, whole.first, zeros(UInt64, max(1, length(perm))), av, zeros(UInt64, max(1, length(outs))), whole.regs, whole.sites, Bool[k in u.loops[p.loop].writes for k in arrs], p, prog, B,
         dec, typemax(UInt64), Dict{UInt64,Any}(typemax(UInt64) => whole), special)
     push!(TABLES, L)          # compiled code names it, and nothing else holds it
     Made(L, args, values, whichs, p.exits, types, B, prog, all_, whys)
