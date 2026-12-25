@@ -501,6 +501,8 @@ export function parseArgs(argv: string[]): Args | string {
   return args;
 }
 
+// Output goes through console.log and console.error, which wait for a pipe to take it: with
+// process.stdout.write, process.exit can cut a long output short when a pipe reads it.
 export function main(argv: string[]): number {
   const args = parseArgs(argv);
   if (args === "help") {
@@ -515,20 +517,20 @@ export function main(argv: string[]): number {
   if (args.missing) {
     const found = missing(repo, args.since);
     const out = found.map(([crate, name, where]) => `${crate}: \`${name}\` (${where}) has a contract and no ledger row\n`);
-    process.stdout.write(`${out.join("")}${found.length} contracts without a ledger row\n`);
+    console.log(`${out.join("")}${found.length} contracts without a ledger row`);
     return 0;
   }
   const { claims, errors } = load(repo);
-  for (const e of errors) process.stderr.write(`error: ${e}\n`);
+  for (const e of errors) console.error(`error: ${e}`);
   const levels = transitive(claims);
   if (args.claim) {
     if (!claims.has(args.claim)) {
-      process.stderr.write(`error: no claim \`${args.claim}\`\n`);
+      console.error(`error: no claim \`${args.claim}\``);
       return 1;
     }
-    process.stdout.write(`${explain(claims, levels, args.claim).join("\n")}\n`);
+    console.log(explain(claims, levels, args.claim).join("\n"));
   } else {
-    process.stdout.write(`${claims.size} claims in ${repo.ledgers().length} ledgers\n${summary(claims, levels)}\n`);
+    console.log(`${claims.size} claims in ${repo.ledgers().length} ledgers\n${summary(claims, levels)}`);
   }
   return errors.length ? 1 : 0;
 }
