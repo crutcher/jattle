@@ -6,8 +6,10 @@ Written at 11:43 UTC, before the translator or the engine had run on any of the 
 
 ## Where it stands
 
-- 13:10 UTC: 27 of the 30 give Julia's bits at 7 sizes, bad inputs included. QuickSort is refused by the rule for frames; LogisticSGD and ParseIntegers aren't translated.
-- One round of timing on the Mac: 4 wins at n = 4,096 and at 65,536 (SearchSorted, ChiSquareTest, PNorm, BlackScholes), a fifth at 65,536 only (CoprimePairs). The kill line is 7.5.
+- 27 of the 30 give Julia's bits at 7 sizes, bad inputs included, on the Mac and on x86. QuickSort is refused by the rule for frames; LogisticSGD and ParseIntegers aren't translated.
+- Of the 12 sealed loops, 10 give Julia's bits. XoshiroFill is refused; on Utf8Length the translator crashes.
+- **Five rounds on the Mac** (`results/TABLE.md`): at n = 4,096 the engine wins 4 of 30 and 0 of 12; at 65,536 it wins 6 of 30 and 2 of 12. **The kill test fires** (7.5 of 30 were needed).
+- **The same graphs as PTX** (`gpu/`): the main nest of 17 of the 42 loops runs on the RTX 4090 with Julia's bits.
 - The rule for frames is proved for the model (`frames/`), and runs as `writer` in `tr/graph.jl`; `results/rule.txt` has its verdict on every recursion that the 30 reach.
 - The vector loop of six instructions is proved (`running/`).
 - **13:35 UTC: the translator and the engine are frozen** at the commit "frozen". The 12 sealed loops are opened after it. A wrong answer may still be fixed, and is then listed under "What failed"; nothing is made faster any more.
@@ -45,6 +47,10 @@ Written at 11:43 UTC, before the translator or the engine had run on any of the 
 | One vector loop makes its lanes' moves at once: six instructions, 15 to 21 lines for each further one, 243 shared | proved, for a copy of the loop with other casts | `running/`, `running/run.sh` |
 | 27 of 30 loops give Julia's bits, errors included | ran | `results/check.txt` |
 | Frames on eight small recursions: Julia's bits, or giving up | ran | `results/check.mini3.txt` |
+| 10 of the 12 sealed loops give Julia's bits, with the translator frozen before they were opened | ran | `results/check.sealed.txt` |
+| 6 of 30 and 2 of 12 beat Julia at n = 65,536; 4 and 0 at 4,096 | ran, five rounds on the Mac, twins within 3% for all of these | `results/TABLE.md` |
+| 17 of 42 main nests on the GPU with Julia's bits | ran | `results/gpu.txt`, `results/gpu.sealed.txt` |
+| Storing at once and taking back is cheaper than two passes for 12 of 13 loops, up to two times | ran on a busy machine: a hint | `results/gpu.time.txt` |
 | A column instruction costs at least 0.116 ns a lane on the M2, most of it loads and stores | ran, once | `tr/opcost.jl` |
 
 ## What failed, and why
@@ -59,4 +65,4 @@ Written at 11:43 UTC, before the translator or the engine had run on any of the 
 
 ## Next step
 
-Speed by general rules (RealizedVolatility, ResistorTolerance and CalendarDays are within 10%), then freeze the translator, open the 12, time everything in five rounds.
+The red team's findings, then the report.
