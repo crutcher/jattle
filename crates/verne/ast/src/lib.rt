@@ -303,6 +303,14 @@ pub enum Rule {
     Importpath,
     /// `where {T, S}`: the braces spliced.
     Where,
+    /// `x -> body`: a lone argument out of its tuple, and the body in a block.
+    Arrow,
+    /// The long form of `function`: `function (xs...)`'s signature is `(... xs)`.
+    Function,
+    /// `catch` with no variable has `false` for it.
+    Catch,
+    /// `try`: its clauses as Julia's `Expr(:try, body, var, catch, [finally], [else])`.
+    Try,
     /// `..` or `...` as a name.
     Dots,
     /// `f(x) = body`.
@@ -336,6 +344,10 @@ impl Model for Rule {
     ghost Scope = { specs.r_scope };
     ghost Importpath = { specs.r_importpath };
     ghost Where = { specs.r_where };
+    ghost Arrow = { specs.r_arrow };
+    ghost Function = { specs.r_function };
+    ghost Catch = { specs.r_catch };
+    ghost Try = { specs.r_try };
     ghost Dots = { specs.r_dots };
     ghost ShortFn = { specs.r_short_fn };
     ghost Struct = { specs.r_struct };
@@ -417,6 +429,18 @@ pub fn rule_of(n: &Node) -> Rule
     if same_head(h, Head::Token(Kind::KwWhere)) {
         return Rule::Where;
     }
+    if same_head(h, Head::Token(Kind::Arrow)) {
+        return Rule::Arrow;
+    }
+    if same_head(h, Head::Token(Kind::KwFunction)) {
+        return Rule::Function;
+    }
+    if same_head(h, Head::Token(Kind::KwCatch)) {
+        return Rule::Catch;
+    }
+    if same_head(h, Head::Token(Kind::KwTry)) {
+        return Rule::Try;
+    }
     Rule::Plain
 }
 
@@ -429,7 +453,7 @@ fn inner_expr(n: &Node, c: &Node, sp: Span, rev: Vec<Expr>) -> Expr
         Rule::Plain => fold(Expr::Head(n.head, sp), rev),
         Rule::Parens => parens(n.head, sp, rev),
         Rule::Args => args_node(n, sp, rev),
-        Rule::Call => call_node(n, sp, rev),
+        Rule::Call => call_node(n, sp, cmd_fix(c, rev)),
         Rule::Juxtapose => juxtapose(sp, rev),
         Rule::DotOpEq => op_eq(true, n.head, sp, rev),
         Rule::Comparison => apply_all(Expr::Head(n.head, sp), dot_ops(rev)),
@@ -439,6 +463,10 @@ fn inner_expr(n: &Node, c: &Node, sp: Span, rev: Vec<Expr>) -> Expr
         Rule::Scope => scope_decl(n, sp, rev),
         Rule::Importpath => apply_all(Expr::Head(Head::Token(Kind::Dot), sp), unquote_all(rev)),
         Rule::Where => where_expr(n, sp, rev),
+        Rule::Arrow => arrow_expr(n, c, sp, rev),
+        Rule::Function => function_expr(n, c, sp, rev),
+        Rule::Catch => catch_expr(n, c, sp, rev),
+        Rule::Try => try_expr(n, sp, rev),
         Rule::Dots => Expr::Sym(dots_name(n.flags), sp),
         Rule::ShortFn => short_fn(sp, rev),
         Rule::Struct => struct_expr(n, sp, rev),
@@ -622,7 +650,8 @@ fn short_fn(sp: Span, rev: Vec<Expr>) -> Expr
     let body = rest.pop();
     match (sig, body) {
         (Some(sig), Some(body)) => {
-            let body = if has_head(Head::Block, &body) { body } else { Expr::App(Box::new((Expr::Head(Head::Block, sp), body))) };
+            let keep = has_head(Head::Block, &body) | has_head(Head::Token(Kind::Prime), &sig);
+            let body = if keep { body } else { Expr::App(Box::new((Expr::Head(Head::Block, sp), body))) };
             let mut args = Vec::new();
             args.push(body);
             args.push(sig);
@@ -1234,6 +1263,48 @@ fn call_head(n: &Node, h: Head, sp: Span, args: Vec<Expr>) -> Expr
     }
 }
 
+/// A custom command macro's string, `c` in ``c`a` ``: its `cmdstring` is the string it holds
+/// (`specs.uncmd`).
+fn uncmd(e: Expr) -> Expr
+    ensures { result ≡ specs.uncmd e }
+{
+    match e {
+        Expr::App(p) => {
+            let (f, x) = *p;
+            match f {
+                Expr::Head(h, hs) => {
+                    if same_head(h, Head::Cmdstring) { x } else { Expr::App(Box::new((Expr::Head(h, hs), x))) }
+                }
+                other => Expr::App(Box::new((other, x))),
+            }
+        }
+        other => other,
+    }
+}
+
+/// A `macrocall`'s arguments, given the latest first, its second unwrapped by `uncmd` if its first
+/// child `c` is a `CmdMacroName` (`specs.cmd_fix`).
+fn cmd_fix(c: &Node, rev: Vec<Expr>) -> Vec<Expr>
+    ensures { reverse result ≡ specs.cmd_fix c.now (reverse rev) }
+{
+    let n = rev.len();
+    if (n < 2) | !same_head(c.head, Head::CmdMacroName) {
+        return rev;
+    }
+    let mut rest = rev;
+    match rest.pop() {
+        Some(a) => match rest.pop() {
+            Some(b) => {
+                rest.push(uncmd(b));
+                rest.push(a);
+                rest
+            }
+            None => Vec::new(),
+        },
+        None => Vec::new(),
+    }
+}
+
 /// A call, `dotcall` or `macrocall`, from its arguments given the latest first (`specs.rewrite
 /// specs.r_call`, `specs.call_rule`).
 fn call_node(n: &Node, sp: Span, rev: Vec<Expr>) -> Expr
@@ -1537,6 +1608,278 @@ fn where_expr(n: &Node, sp: Span, rev: Vec<Expr>) -> Expr
     let mut args = reorder(2, reversed(inner));
     args.insert(0, a);
     apply_all(Expr::Head(n.head, sp), args)
+}
+
+/// A keyword argument as an assignment, `(kw b 1)` as `(= b 1)` (`specs.un_kw`).
+fn un_kw(sp: Span, e: Expr) -> Expr
+    ensures { result ≡ specs.un_kw sp e }
+{
+    match e {
+        Expr::App(p) => {
+            let (g, b) = *p;
+            match g {
+                Expr::App(q) => {
+                    let (h, a) = *q;
+                    match h {
+                        Expr::Kw => Expr::App(Box::new((Expr::App(Box::new((Expr::Head(Head::Token(Kind::Eq), sp), a))), b))),
+                        other => Expr::App(Box::new((Expr::App(Box::new((other, a))), b))),
+                    }
+                }
+                other => Expr::App(Box::new((other, b))),
+            }
+        }
+        other => other,
+    }
+}
+
+/// Whether a node has at most one argument (`specs.small`).
+fn small(e: &Expr) -> bool
+    ensures { result ≡ specs.small e.now }
+{
+    match e {
+        Expr::Head(_, _) => true,
+        Expr::App(p) => match &p.0 {
+            Expr::Head(_, _) => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// `(a; b=1) -> …`'s arguments as `(block a (= b 1))` (`specs.params_block`).
+fn params_block(sp: Span, y: Expr, p: Expr) -> Expr
+    ensures { result ≡ specs.params_block sp y p }
+{
+    let block = Expr::App(Box::new((Expr::Head(Head::Block, sp), y)));
+    match p {
+        Expr::App(q) => {
+            let (f, a) = *q;
+            match f {
+                Expr::Head(_, _) => Expr::App(Box::new((block, un_kw(sp, a)))),
+                _ => block,
+            }
+        }
+        _ => block,
+    }
+}
+
+/// `->`'s arguments, read with its tuple's flags (`specs.arrow_left`): one argument alone leaves the
+/// tuple, but for `(x,)`; `(a; b=1)` is a block.
+fn arrow_left(c: &Node, sp: Span, e: Expr) -> Expr
+    ensures { result ≡ specs.arrow_left c.now sp e }
+{
+    match e {
+        Expr::App(p) => {
+            let (f, x) = *p;
+            match f {
+                Expr::Head(h, hs) => {
+                    let paren = (c.flags / 256) % 2 == 1;
+                    let comma = (c.flags / 512) % 2 == 1;
+                    if same_head(h, Head::Tuple) & (!paren | !comma) & !is_params(&x) {
+                        x
+                    } else {
+                        Expr::App(Box::new((Expr::Head(h, hs), x)))
+                    }
+                }
+                Expr::App(q) => {
+                    let (g, pp) = *q;
+                    match g {
+                        Expr::Head(h, hs) => {
+                            if same_head(h, Head::Tuple) & is_params(&pp) & small(&pp) & !has_head(Head::Splat, &x) {
+                                params_block(sp, x, pp)
+                            } else {
+                                Expr::App(Box::new((Expr::App(Box::new((Expr::Head(h, hs), pp))), x)))
+                            }
+                        }
+                        other => Expr::App(Box::new((Expr::App(Box::new((other, pp))), x))),
+                    }
+                }
+                other => Expr::App(Box::new((other, x))),
+            }
+        }
+        other => other,
+    }
+}
+
+/// `x -> body`, from its arguments given the latest first (`specs.arrow_expr`): its arguments by
+/// `arrow_left`, its body in a block unless it is one.
+fn arrow_expr(n: &Node, c: &Node, sp: Span, rev: Vec<Expr>) -> Expr
+    ensures { result ≡ specs.arrow_expr n.now c.now sp (reverse rev) }
+{
+    if rev.len() != 2 {
+        return fold(Expr::Head(n.head, sp), rev);
+    }
+    let mut rest = rev;
+    let a = match rest.pop() {
+        Some(a) => a,
+        None => return Expr::Kw,
+    };
+    let b = match rest.pop() {
+        Some(b) => b,
+        None => return Expr::Kw,
+    };
+    let body = if has_head(Head::Block, &b) { b } else { Expr::App(Box::new((Expr::Head(Head::Block, sp), b))) };
+    let left = arrow_left(c, sp, a);
+    Expr::App(Box::new((Expr::App(Box::new((Expr::Head(n.head, sp), left))), body)))
+}
+
+/// A long-form `function`'s signature (`specs.anon_sig`): `function (xs...)`'s is `(... xs)`.
+fn anon_sig(c: &Node, e: Expr) -> Expr
+    ensures { result ≡ specs.anon_sig c.now e }
+{
+    match e {
+        Expr::App(p) => {
+            let (f, x) = *p;
+            match f {
+                Expr::Head(h, hs) => {
+                    if same_head(h, Head::Tuple) & ((c.flags / 512) % 2 != 1) & has_head(Head::Splat, &x) {
+                        x
+                    } else {
+                        Expr::App(Box::new((Expr::Head(h, hs), x)))
+                    }
+                }
+                other => Expr::App(Box::new((other, x))),
+            }
+        }
+        other => other,
+    }
+}
+
+/// A long-form `function`, from its arguments given the latest first (`specs.function_expr`).
+fn function_expr(n: &Node, c: &Node, sp: Span, rev: Vec<Expr>) -> Expr
+    ensures { result ≡ specs.function_expr n.now c.now sp (reverse rev) }
+{
+    if rev.len() < 2 {
+        return fold(Expr::Head(n.head, sp), rev);
+    }
+    let mut rest = rev;
+    match rest.pop() {
+        Some(a) => {
+            rest.push(anon_sig(c, a));
+            fold(Expr::Head(n.head, sp), rest)
+        }
+        None => Expr::Kw,
+    }
+}
+
+/// A `catch`, from its arguments given the latest first (`specs.catch_expr`): `false` for a missing
+/// variable, a `Placeholder` first child.
+fn catch_expr(n: &Node, c: &Node, sp: Span, rev: Vec<Expr>) -> Expr
+    ensures { result ≡ specs.catch_expr n.now c.now sp (reverse rev) }
+{
+    let mut rest = rev;
+    if same_head(c.head, Head::Placeholder) {
+        match rest.pop() {
+            Some(_) => rest.push(Expr::Lit(Lit::Bool(false), sp)),
+            None => {}
+        }
+    }
+    fold(Expr::Head(n.head, sp), rest)
+}
+
+/// A `try`'s clause read into its parts so far (`specs.try_part`): the `catch` variable and body, the
+/// `else` and the `finally`.
+fn try_part(acc: (Option<Expr>, Option<Expr>, Option<Expr>, Option<Expr>), a: Expr) -> (Option<Expr>, Option<Expr>, Option<Expr>, Option<Expr>)
+    ensures { result ≡ specs.try_part acc a }
+{
+    let (v0, b0, e0, f0) = acc;
+    match a {
+        Expr::App(p) => {
+            let (g, x) = *p;
+            match g {
+                Expr::App(q) => {
+                    let (h, v) = *q;
+                    match h {
+                        Expr::Head(hd, _) => {
+                            if same_head(hd, Head::Token(Kind::KwCatch)) {
+                                (Some(v), Some(x), e0, f0)
+                            } else {
+                                (v0, b0, e0, f0)
+                            }
+                        }
+                        _ => (v0, b0, e0, f0),
+                    }
+                }
+                Expr::Head(hd, _) => {
+                    if same_head(hd, Head::Token(Kind::KwElse)) {
+                        (v0, b0, Some(x), f0)
+                    } else if same_head(hd, Head::Token(Kind::KwFinally)) {
+                        (v0, b0, e0, Some(x))
+                    } else {
+                        (v0, b0, e0, f0)
+                    }
+                }
+                _ => (v0, b0, e0, f0),
+            }
+        }
+        _ => (v0, b0, e0, f0),
+    }
+}
+
+/// A `try`'s clauses, given the latest first, read into their parts (`specs.try_parts`).
+fn try_parts(rev: Vec<Expr>) -> (Option<Expr>, Option<Expr>, Option<Expr>, Option<Expr>)
+    ensures { result ≡ specs.try_parts (none, none, none, none) (reverse rev) }
+{
+    let mut rest = rev;
+    let mut acc: (Option<Expr>, Option<Expr>, Option<Expr>, Option<Expr>) = (None, None, None, None);
+    while rest.len() > 0 {
+        match rest.pop() {
+            Some(a) => {
+                acc = try_part(acc, a);
+            }
+            None => {}
+        }
+    }
+    acc
+}
+
+/// A part, or `false` if it is missing (`specs.or_false`).
+fn or_false(sp: Span, x: Option<Expr>) -> Expr
+    ensures { result ≡ specs.or_false sp x }
+{
+    match x {
+        Some(x) => x,
+        None => Expr::Lit(Lit::Bool(false), sp),
+    }
+}
+
+/// A `try`, from its arguments given the latest first (`specs.try_expr`): its body, the `catch`
+/// variable and body, then the `finally` and the `else`, if either.
+fn try_expr(n: &Node, sp: Span, rev: Vec<Expr>) -> Expr
+    ensures { result ≡ specs.try_expr n.now sp (reverse rev) }
+{
+    let mut rest = rev;
+    let t = match rest.pop() {
+        Some(t) => t,
+        None => return Expr::Head(n.head, sp),
+    };
+    let (v, b, e, f) = try_parts(rest);
+    let front = Expr::App(Box::new((Expr::App(Box::new((Expr::App(Box::new((Expr::Head(n.head, sp), t))), or_false(sp, v)))), or_false(sp, b))));
+    apply_all(front, try_tail(sp, e, f))
+}
+
+/// A `try`'s `finally` and `else`, if either, with `false` for a missing `finally` (`specs.try_tail`).
+fn try_tail(sp: Span, e: Option<Expr>, f: Option<Expr>) -> Vec<Expr>
+    ensures { result ≡ specs.try_tail sp e f }
+{
+    let mut out: Vec<Expr> = Vec::new();
+    match f {
+        None => match e {
+            None => {}
+            Some(x) => {
+                out.push(Expr::Lit(Lit::Bool(false), sp));
+                out.push(x);
+            }
+        },
+        Some(y) => {
+            out.push(y);
+            match e {
+                None => {}
+                Some(x) => out.push(x),
+            }
+        }
+    }
+    out
 }
 
 /// The `Expr` of a tree (`specs.to_expr`): none unless the nodes are one tree with an `Expr`. The

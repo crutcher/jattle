@@ -842,9 +842,10 @@ def gen_call_program(c):
 
 
 def gen_name_program(c):
-    """Names and definitions (#296 layer 4), for ast's conversion: macro calls (`@m`, `@.`, `@A.m`, with
-    and without parentheses, with a `do` block), `var"…"`, `module` and `baremodule`, `local` and
-    `global` with `const` or a tuple, `import` and `using` paths, and `where` with braces."""
+    """Names and definitions (#296 layer 4), for ast's conversion: macro calls (`@m`, `@.`, with and
+    without parentheses, with a `do` block), `var"…"`, `module` and `baremodule`, `local` and `global`
+    with `const` or a tuple, `import` and `using` paths, `where` with braces, `->` with each shape of
+    arguments, the anonymous `function (xs...)`, and `try` with each set of clauses."""
     name = lambda: [b"a", b"b", b"x", b"y1"][c.draw(3)]
 
     def atom():
@@ -853,7 +854,11 @@ def gen_name_program(c):
     def macro():
         # `@A.m` waits on QuoteNode (layer 6): Julia quotes the `@m`.
         m = [b"@m", b"@.", b"@show"][c.draw(2)]
-        k = c.draw(3)
+        k = c.draw(4)
+        if k == 4:
+            # String and command macros; `A.c`…`` keeps Julia's `@cmd` call, which waits on GlobalRef.
+            quote = [b'"', b"`", b'"""'][c.draw(2)]
+            return name() + quote + [b"a", b"x y", b"a\\b", b""][c.draw(3)] + quote
         if k == 0:
             return m
         if k == 1:
@@ -868,8 +873,39 @@ def gen_name_program(c):
         dots = [b"", b".", b".."][c.draw(2)]
         return dots + b".".join(name().upper() for _ in range(1 + c.draw(2)))
 
+    def arrow():
+        left = [name(), b"(" + name() + b")", b"(" + name() + b",)", b"(" + name() + b", " + name() + b")",
+                b"(" + name() + b"; " + name() + b"=1)", b"(" + name() + b";)", b"(;" + name() + b"=1)", b"()",
+                b"(" + name() + b"...)", b"(" + name() + b"...; " + name() + b"=1)", name() + b"::Int",
+                b"(" + name() + b"; " + name() + b")"][c.draw(11)]
+        body = [atom(), b"begin " + atom() + b" end"][c.draw(1)]
+        k = c.draw(2)
+        if k == 0:
+            return left + b" -> " + body
+        if k == 1:
+            return b"f(" + atom() + b", " + left + b" -> " + body + b")"
+        return b"g = " + left + b" -> " + body
+
+    def try_stmt():
+        clauses = [b"\ncatch " + name() + b"\n " + atom(), b"\ncatch\n " + atom(), b""][c.draw(2)]
+        if clauses and c.draw(1):
+            clauses += b"\nelse\n " + atom()
+        if not clauses or c.draw(1):
+            clauses += b"\nfinally\n " + atom()
+        return b"try\n " + atom() + clauses + b"\nend"
+
     def stmt():
-        k = c.draw(7)
+        k = c.draw(10)
+        if k == 8:
+            return arrow()
+        if k == 9:
+            return try_stmt()
+        if k == 10:
+            sig = [b"(" + name() + b"...)", b"(" + name() + b"...,)", b"(" + name() + b")", b"(" + name() + b", " + name() + b")",
+                   b"(" + name() + b"::Int...)"][c.draw(4)]
+            return b"function " + sig + b"\n " + atom() + b"\nend"
+        if k == 7:
+            return name() + b" where " + [b"T", b"{T}", b"{T, S}"][c.draw(2)]
         if k == 0:
             return macro()
         if k == 1:
