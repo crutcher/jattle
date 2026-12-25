@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { capturing } from "../lib/output.ts";
 import {
   agree,
   applyProfileDifferences,
@@ -258,14 +259,15 @@ describe("the command line", () => {
   const run = (args: string[], input = "") => {
     const out: string[] = [];
     const err: string[] = [];
-    const [log, error, write] = [console.log, console.error, process.stdout.write];
+    const [log, error] = [console.log, console.error];
     console.log = (s: string) => void out.push(`${s}\n`);
     console.error = (s: string) => void err.push(`${s}\n`);
-    process.stdout.write = ((b: Buffer) => (out.push(b.toString("latin1")), true)) as typeof process.stdout.write;
     try {
-      return { code: main(args, () => Buffer.from(input, "latin1")), out: out.join(""), err: err.join("") };
+      const kept = capturing(() => main(args, () => Buffer.from(input, "latin1")));
+      out.push(kept.out.toString("latin1"));
+      return { code: kept.result, out: out.join(""), err: err.join("") };
     } finally {
-      [console.log, console.error, process.stdout.write] = [log, error, write];
+      [console.log, console.error] = [log, error];
     }
   };
   const report = join(ROOT, "tests/conformance/reports/divide_error.jl");

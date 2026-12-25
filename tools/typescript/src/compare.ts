@@ -65,6 +65,7 @@
 import { readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { ROOT } from "../lib/toolkit.ts";
+import { writeOut } from "../lib/output.ts";
 
 export const MODES = ["exact", "paths", "frames", "worlds", "gensyms", "addresses", "merged", "float"] as const;
 export type Mode = (typeof MODES)[number];
@@ -402,7 +403,7 @@ export function main(argv: string[], stdin: () => Buffer = () => readFileSync(0)
       if (!o.merged) modes = modes.filter((m) => m !== "merged");
       modes = modes.filter((m) => !o.without.includes(m));
       const place = { path: o.as ?? resolve(file), home: process.env.HOME ?? "" };
-      process.stdout.write(Buffer.from(normalize(stdin().toString("latin1"), modes, place), "latin1"));
+      writeOut(Buffer.from(normalize(stdin().toString("latin1"), modes, place), "latin1"));
       return 0;
     }
     if (command === "agree" && o.files.length === 3) {
