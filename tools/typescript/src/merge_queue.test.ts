@@ -31,6 +31,9 @@ test("a TypeScript name imported twice after a merge (B29's join)", () => {
 test("definitions in Rattle and AnTT, and the ones a diff removes for good", () => {
   expect(definedName("pub fn closed_of(g: &[GNode]) -> u64", "a.rt")).toBe("closed_of");
   expect(definedName("    fn holds(&self) -> bool {", "a.rt")).toBe("holds");
+  // B34's #1914 turned `fn ziv` into `macro_rules! ziv`: moved, not removed
+  expect(definedName("macro_rules! ziv {", "a.rt")).toBe("ziv");
+  expect(removedDefinitions("+++ b/t.rt\n-fn ziv(n: &Nat) -> BigFloat {\n+macro_rules! ziv {\n")).toEqual([]);
   expect(definedName("abbrev pub closed_of : List GNode → ℕ → Option ℕ", "a.antt")).toBe("closed_of");
   expect(definedName("pub found-of : (m : St) → ⊤", "a.antt")).toBe("found-of");
   expect(definedName("  let x : ℕ = 1", "a.antt")).toBeNull();
@@ -46,6 +49,9 @@ test("a name one layer removes and another still uses (B31's closed_of)", () => 
   commit("b.rt", "fn user() -> u64 { closed_of(1) }\n", "a layer uses it");
   commit("a.rt", "pub fn node_of(x: u64) -> u64 { x }\n", "a layer removes it");
   expect(removedButUsed(run, work, "origin/main").map(f => f.detail)).toEqual(["`closed_of`: b.rt:1:fn user() -> u64 { closed_of(1) }"]);
+  // a file whose own local has the name means its own (B34's `refused`, `pairs`)
+  commit("c.rt", "fn other() -> u64 { let closed_of = 2; closed_of }\n// closed_of, in a comment\n", "a local");
+  expect(removedButUsed(run, work, "origin/main").length).toBe(1);
   commit("b.rt", "fn user() -> u64 { node_of(1) }\n", "fixed");
   expect(removedButUsed(run, work, "origin/main")).toEqual([]);
 });
