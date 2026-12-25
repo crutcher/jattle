@@ -4,10 +4,10 @@
     suite.py KERNEL IMAGE JULIA NATIVE [--jobs N] [--seconds N] [--skips N] FILE...
 
 IMAGE has `Test` and `Random` in it (`export.sh JULIA OUT Test Random`). A statement at which the kernel stops ("not supported",
-"gave up", out of time) is left out and the file is run again, at most --skips times. NATIVE is a folder that keeps rc1's results.
+"gave up") is left out and the file is run again, at most --skips times, and for at most --seconds in all. NATIVE is a folder that keeps rc1's results.
 """
-import argparse, os, re, subprocess, sys
-from concurrent.futures import ThreadPoolExecutor
+import argparse, os, re, subprocess, time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 here = os.path.dirname(os.path.abspath(__file__))
 driver = os.path.join(here, "driver.jl")
@@ -43,14 +43,15 @@ def one(path, a):
         open(keep, "w").write(text)
     native, _, _ = counts(open(keep).read())
     skip, stops, done, end = [], [], {}, None
+    last = time.time() + a.seconds
     while True:
-        text = run([a.kernel, a.image, "run", driver, "--limit", str(a.limit)], path, skip, a.seconds, os.path.dirname(path))
+        text = run([a.kernel, a.image, "run", driver, "--limit", str(a.limit)], path, skip, max(1, last - time.time()), os.path.dirname(path))
         done, begun, end = counts(text)
         if end:
             break
         m = re.search(r"^kernel: (.*)$", text, re.M)
         stops.append((begun, m[1] if m else text.strip().splitlines()[-1] if text.strip() else "no output"))
-        if len(skip) == a.skips or begun in skip or begun == 0:
+        if len(skip) == a.skips or begun in skip or begun == 0 or time.time() > last - 5:
             break
         skip.append(begun)
     same = sum(1 for n, r in done.items() if native.get(n) == r)
@@ -71,15 +72,17 @@ def main():
     p.add_argument("files", nargs="+", type=os.path.abspath)
     a = p.parse_args()
     os.makedirs(a.native, exist_ok=True)
+    results = []
     with ThreadPoolExecutor(a.jobs) as pool:
-        results = list(pool.map(lambda f: one(f, a), a.files))
-    for r in results:
-        print(f"{r['name']:<18} passed {r['passed']:>7} of {r['native']:>8}; statements the same {r['same']:>4} of {r['statements']:>4}"
-              + ("  WHOLE" if r["whole"] else ""))
-        for n, got, want in r["other"][:4]:
-            print(f"      statement {n}: {got}, rc1 {want}")
-        for n, why in r["stops"]:
-            print(f"      stopped in {n}: {why[:200]}")
+        for done in as_completed([pool.submit(one, f, a) for f in a.files]):
+            r = done.result()
+            results.append(r)
+            print(f"{r['name']:<18} passed {r['passed']:>7} of {r['native']:>8}; statements the same {r['same']:>4} of {r['statements']:>4}"
+                  + ("  WHOLE" if r["whole"] else ""), flush=True)
+            for n, got, want in r["other"][:4]:
+                print(f"      statement {n}: {got}, rc1 {want}", flush=True)
+            for n, why in r["stops"]:
+                print(f"      stopped in {n}: {why[:200]}", flush=True)
     print(sum(r["whole"] for r in results), "of", len(results), "files whole;", sum(len(r["other"]) for r in results), "statements differ;",
           sum(r["passed"] for r in results), "tests passed")
 
