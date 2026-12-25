@@ -194,19 +194,25 @@ pub world-frame : (store : List Node) (ds : List Decl) (table : List Entry) (e :
 
 ### 2. Semantic type stability of a statement (Jules's Def. 4.4(1), statement level; #2112)
 
-```antt
--- Every run of `x` with Main's `n` an `Int64` that returns gives a value of type `R`.
-abbrev pub Stable : Expr → (ℕ → Process) → (Value → Bool) → Type 0
-Stable x P R = (w : ℕ) → w < i64.W → (k : ℕ) (v : Value) (q : Process)
-    → ((f : ℕ) → run_one (k + f) x (P w) ≡ go_on v q) → R v ≡ true
+Stage 1 is proved, in `crates/verne/lower/proofs/Stable.antt`:
 
-pub greater-stable : Stable stmt P is_bool
+```antt
+-- For every input `i` of kind `In`, a run of `x` from `P i` that goes on gives a value `R` accepts.
+abbrev pub Stable : {A : Type 0} → (A → Type 0) → (A → pr.Process) → a.Expr → (Value → Bool) → Type 0
+Stable {A} In P x R = (i : A) → In i → (k : ℕ) (v : Value) (q : pr.Process)
+    → ((f : ℕ) → run_one (k + f) x (P i) ≡ go_on v q) → R v ≡ true
+
+pub greater-stable : Stable Int64 P stmt is_bool
+pub and-unstable : (Stable Int64 P and_stmt is_int → ⊥) × (Stable Int64 P and_stmt is_bool → ⊥)
 ```
 
-- **Cost:** for one statement, a corollary of a claim like `greater`, about 20 lines. For every
-  statement in a class, it is a small type checker over M4, proved sound against `eval`, and
-  carried over by `stmt-runs`. That checker is the seed of Req. 4.1, and so of RFC 13's inference
-  pass.
+- **What it took:** `same-run`, which shows that two "every fuel past `k`" claims name one value.
+  With it, `stable-of` turns a claim like `greater` into stability, in one line. `and-unstable` is
+  for `n > 0 && n`, Jules's kind of unstable code: `5` at `n = 5`, `false` at `n = 0`, as in Julia.
+  It comes from the binary's step at those two points.
+- **Stage 2 (#2127):** for every statement in a class, a small type checker over M4, proved sound
+  against `eval` and carried over by `stmt-runs`. The forecast is 400–800 lines. That checker is the
+  seed of Req. 4.1, and so of RFC 13's inference pass.
 - **Use:** a stated type for a statement in the fragment, the property Julia programmers check with
   `@code_warntype`.
 

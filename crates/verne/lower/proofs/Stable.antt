@@ -1,0 +1,131 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Stable ⦃this_target : ThisTarget⦄ where
+
+-- Type stability, stated semantically, for a statement (#2112): Jules's Def. 4.4(1) (Pelenitsyn et al.,
+-- *Type Stability in Julia*, OOPSLA 2021) asks that inference give a method a concrete return type for
+-- given concrete argument types. Verne has no inference, so this is the property inference would have to
+-- be sound for: every run of a statement, on inputs of the given kind, that goes on, goes on with a
+-- value of the given type. `greater-stable` is `Claims.greater`'s instance; `n > 0 && n` is the
+-- textbook unstable statement, and `and-unstable` shows it is stable for neither `Int64` nor `Bool`.
+from Prim.Native.Nat use ℕ, ◌+◌
+from RattleGenerated.Prelude use ◌<◌
+from std.List use List, [], ◌∷◌
+from std.Bool use Bool, true, false, not
+from std.Option use Option, some, none
+from std.Path use refl, sym, ap, subst, ◌≡◌, ◌∙◌
+from text.TextBytes use bytes
+from native.Bool use eqb
+from native.List use length
+use Rattle.ast.specs as a
+use Rattle.eval.specs.Eval as e
+use Rattle.eval.specs.Process as pr
+use Rattle.base.specs.Int64 as i64
+use Rattle.lower.specs.Lower as lw
+from Rattle.base.specs use Value, int, ok, bool
+from Rattle.eval.specs.Builtins use is_bool
+from Rattle.lower.specs.Run use flat, run_one, go_on, Step
+from Rattle.facts.specs.Lemmas.State use done
+from Rattle.lower.specs.Desugar use desugar
+from Rattle.lower.specs.Scopes use block as r_block
+from Rattle.ir.specs.Linear use Linear
+from Rattle.ir.specs.Lemmas.Renumber use count
+from Rattle.lower.crate.proofs.Front use inner_fuel, glob, StmtOk, M4, OneRuns, stmt-runs
+from Rattle.lower.crate.proofs.Claims use program_of, S, P, matches, tmax, greater, stmt
+use Rattle.lexer.specs.Lex as lx
+
+-- ---- The property
+
+-- A step's value, or `d` when it stopped.
+abbrev pub value_or : Value → Step → Value
+value_or d st = elim st.0 [ | done w ↦ w | other ↦ d ]
+
+-- Two claims that a statement goes on, each for every fuel past its own threshold, name one value.
+pub same-run : (x : a.Expr) (p : pr.Process) (k1 k2 : ℕ) (v1 v2 : Value) (q1 q2 : pr.Process)
+    → ((f : ℕ) → run_one (k1 + f) x p ≡ go_on v1 q1) → ((f : ℕ) → run_one (k2 + f) x p ≡ go_on v2 q2) → v1 ≡ v2
+same-run x p k1 k2 v1 v2 q1 q2 h1 h2 =
+  let ek : k1 + k2 ≡ k2 + k1 = omega in
+  let st : go_on v1 q1 ≡ go_on v2 q2 = sym (h1 k2) ∙ ap (λ z. run_one z x p) ek ∙ h2 k1 in
+  ap (value_or v1) st
+
+-- **Stable:** for every input `i` of the kind `In`, run from the process `P i`, a run of `x` that goes on
+-- (with every fuel past some `k`) goes on with a value of the type `R` tests for. A run that throws, or
+-- never ends, is allowed, as Jules's soundness allows an error at a call (Req. 4.1).
+abbrev pub Stable : {A : Type 0} → (A → Type 0) → (A → pr.Process) → a.Expr → (Value → Bool) → Type 0
+Stable {A} In P x R = (i : A) → In i → (k : ℕ) (v : Value) (q : pr.Process)
+    → ((f : ℕ) → run_one (k + f) x (P i) ≡ go_on v q) → R v ≡ true
+
+-- What a claim about each input's run gives: stability, for its values' type.
+pub stable-of : {A : Type 0} (In : A → Type 0) (P : A → pr.Process) (x : a.Expr) (R : Value → Bool)
+    → ((i : A) → In i → (k : ℕ) × (v : Value) × (q : pr.Process) × ((f : ℕ) → run_one (k + f) x (P i) ≡ go_on v q) × (R v ≡ true))
+    → Stable In P x R
+stable-of In P x R h i ii k v q r =
+  let c = h i ii in subst (λ u. R u ≡ true) (same-run x (P i) c.0 k c.1 v c.2 q c.3 r) c.4
+
+-- A step that goes on with `v` is not stable for a type `v` isn't.
+pub unstable-at : {A : Type 0} (In : A → Type 0) (P : A → pr.Process) (x : a.Expr) (R : Value → Bool)
+    → (i : A) → In i → (k : ℕ) (v : Value) (q : pr.Process) → ((f : ℕ) → run_one (k + f) x (P i) ≡ go_on v q)
+    → R v ≡ false → Stable In P x R → ⊥
+unstable-at In P x R i ii k v q r nf st = absurd (grind (nf, st i ii k v q r))
+
+-- An `Int64`, as a `Value` holds it.
+abbrev pub Int64 : ℕ → Type 0
+Int64 w = w < i64.W
+
+abbrev pub is_int : Value → Bool
+is_int (int k) = true
+is_int other = false
+
+-- ---- `n + 1 > n` is stable: a `Bool` for every `Int64`
+
+pub greater-stable : Stable Int64 P stmt is_bool
+greater-stable = stable-of Int64 P stmt is_bool (λ w hw.
+  let g = greater w hw in (g.0, bool (not (eqb w tmax)), g.1, g.2, refl))
+
+-- ---- `n > 0 && n` is not: an `Int64` when `n` is positive, `false` otherwise
+
+abbrev pub and_src : List ℕ
+and_src = bytes "n > 0 && n\n"
+
+abbrev pub and_stmt : a.Expr
+and_stmt = elim (flat (a.spine (program_of and_src)).1) [ | [] ↦ a.kw | x ∷ rest ↦ x ]
+
+pub and-eval-5 : e.eval inner_fuel and_stmt (S 5) ≡ (ok (int 5), S 5)
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater lx.ampersand
+and-eval-5 = refl
+
+pub and-eval-0 : e.eval inner_fuel and_stmt (S 0) ≡ (ok (bool false), S 0)
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater lx.ampersand
+and-eval-0 = refl
+
+pub and-m4 : M4 3 and_stmt
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater lx.ampersand
+and-m4 = ((((tt, (tt, tt)), refl, λ h. grind (h)), tt))
+
+pub and-count : count (Linear.items (lw.lower [] (r_block [] (glob (desugar and_stmt))))) ≡ 10
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater lx.ampersand
+and-count = refl
+
+pub and-labels : Linear.labels (lw.lower [] (r_block [] (glob (desugar and_stmt)))) ≡ 2
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater lx.ampersand
+and-labels = refl
+
+pub and-slots : length (Linear.slotnames (lw.lower [] (r_block [] (glob (desugar and_stmt))))) ≡ 1
+unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater native.List.replicate lx.ampersand
+and-slots = refl
+
+pub and-ok : StmtOk and_stmt
+and-ok = (3, and-m4, grind, subst (λ (j : ℕ). j < lw.top) (sym and-count) (grind), subst (λ (j : ℕ). j < lw.top) (sym and-labels) (grind),
+  subst (λ (j : ℕ). j < lw.top) (sym and-slots) (grind))
+
+-- The binary's step, at `n = 5` and at `n = 0`.
+pub and-runs-5 : OneRuns and_stmt (P 5) (ok (int 5)) (S 5)
+and-runs-5 = subst (λ z. OneRuns and_stmt (P 5) z.0 z.1) and-eval-5 (stmt-runs and_stmt (P 5) (S 5) and-ok (matches 5))
+
+pub and-runs-0 : OneRuns and_stmt (P 0) (ok (bool false)) (S 0)
+and-runs-0 = subst (λ z. OneRuns and_stmt (P 0) z.0 z.1) and-eval-0 (stmt-runs and_stmt (P 0) (S 0) and-ok (matches 0))
+
+-- **Not stable** for `Int64`, nor for `Bool`: Julia 1.14.0-rc1 prints `5` and `false`.
+pub and-unstable : (Stable Int64 P and_stmt is_int → ⊥) × (Stable Int64 P and_stmt is_bool → ⊥)
+and-unstable =
+  (unstable-at Int64 P and_stmt is_int 0 (grind) and-runs-0.0 (bool false) and-runs-0.1 and-runs-0.2 refl,
+   unstable-at Int64 P and_stmt is_bool 5 (grind) and-runs-5.0 (int 5) and-runs-5.1 and-runs-5.2 refl)

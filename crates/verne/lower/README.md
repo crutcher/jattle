@@ -329,6 +329,12 @@ A first worked use of the theorems above, from a program's bytes to what the bin
 one `grind` gives the Int64 fact (`succ-less`), and `stmt-runs` carries it to `run_one`. Lexing in
 the kernel opens `util/unicode`'s grapheme table, so `lower` names that crate directly.
 
+`proofs/Stable.antt` (#2112) states type stability semantically, as Jules's Def. 4.4(1) would be with
+a sound inference: `Stable In P x R`, every run of `x` on an input of kind `In` that goes on gives a
+value `R` accepts. `same-run` shows two "every fuel past `k`" claims name one value, so `stable-of`
+turns a claim like `greater` into stability (`greater-stable`). `and-unstable` shows `n > 0 && n`
+stable for neither `Int64` nor `Bool`, from its runs at `n = 5` and `n = 0`.
+
 ## Running programs
 
 `specs/Run.antt` (#335, layer 3). A program's statements are its top-level expression's arguments,
