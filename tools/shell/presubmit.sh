@@ -338,7 +338,7 @@ python3 -c 'import sys; open(sys.argv[1], "w").write("x = 1\n" * 300000 + "print
 rm -f "$long"
 
 step "The binary writes what Julia does, on the conformance programs (#313)"
-python3 tools/python/binary_check.py || fail "verne's binary differs from Julia on a conformance program"
+bun tools/typescript/src/binary_check.ts || fail "verne's binary differs from Julia on a conformance program"
 
 step "The differential tests agree with Julia $reference_julia"
 if [ $build = yes ] && have_julia; then

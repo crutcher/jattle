@@ -8,7 +8,7 @@
  *     bun tools/typescript/src/compare.ts normalize [--fallback MODES] [--as PATH] [--without MODES] [--merged] FILE
  *         stdin, the output of a run of FILE, normalised by FILE's modes, to stdout. `--as`: the path the
  *         run named FILE by (its absolute path by default); `--without`: modes the caller applies its
- *         own way (binary_check.py puts paths back into the expectation); `--merged`: stdin is the
+ *         own way (binary_check.ts puts paths back into the expectation); `--merged`: stdin is the
  *         merged stream, cut at its first `ERROR: ` (and refused if FILE isn't `merged`).
  *     bun tools/typescript/src/compare.ts agree [--fallback MODES] FILE EXPECTED ACTUAL
  *         whether ACTUAL, a run of FILE, agrees with EXPECTED, Julia's (both already normalised): FILE's
@@ -31,9 +31,9 @@
  *
  * A program's `# compare:` header, or its folder's default (`tests/conformance/compare_defaults.txt`),
  * names its modes, and each mode is one named normalisation of the Relation class, applied to both
- * sides alike. This is the one copy for the tools: `tests/conformance/regenerate.sh`,
- * `tools/shell/compare_julia.sh` and `tools/python/binary_check.py` all use it through the command line
- * above. The in-process check, `tests/conformance/run_check` (Rattle, `src/compare.rt`), reads the same
+ * sides alike. This is the one copy for the tools: `tests/conformance/regenerate.sh` and
+ * `tools/shell/compare_julia.sh` use it through the command line above, and
+ * `tools/typescript/src/binary_check.ts` calls its functions. The in-process check, `tests/conformance/run_check` (Rattle, `src/compare.rt`), reads the same
  * two files (embedded) and implements the same header reading, float relation, renaming modes and
  * profile differences; a change to either is made to both. The float relation's cases are one file,
  * `tests/conformance/compare_cases.txt`, and the renaming modes' another, `rename_cases.txt` (#1571):

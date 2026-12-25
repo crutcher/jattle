@@ -133,7 +133,7 @@ As built (#1535): the header is a comment before the program's first line of cod
 `tests/conformance/compare_defaults.txt` gives where one rule covers a whole folder (`run/`: `paths
 merged`; `syntax_errors/`: `paths`; `reports/`: `paths frames untraced`). One library,
 `tools/typescript/src/compare.ts`, reads the headers and applies the modes for `regenerate.sh`,
-`tools/shell/compare_julia.sh` and `tools/python/binary_check.py`, and says exactly what each does.
+`tools/shell/compare_julia.sh` and `tools/typescript/src/binary_check.ts`, and says exactly what each does.
 `merged` is the merged-stream mode: stdout and stderr through one pipe, in the order they happen (#957),
 up to Julia's first `ERROR: `, recorded as `.merged` where that holds more than stdout alone.
 `structure` is the relation of "Structural result tests", below.
