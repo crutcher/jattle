@@ -6,9 +6,13 @@ from Rattle.eval.crate.needs use reflect-find_field-returns-then-same-goal, refl
     reflect-index_names-loop-i-preserved-goal, reflect-fields_of-returns-then-d-len-goal, reflect-field_at-returns-goal,
     reflect-getproperty_of-returns-goal, builtins-has_ref-returns-goal, builtins-refs_in-has_ref-smaller-goal,
     builtins-refs_in-returns-then-has_ref-goal, builtins-refs_in-loop-i-preserved-goal, reflect-immutable_error-returns-goal
-from Rattle.eval.specs.Reflect use immutable_error, member, heap_args, materialize_all, print_fuel
+from Rattle.eval.specs.Reflect use immutable_error, heap_args, materialize_all, print_fuel
 from Rattle.eval.specs.Process use Cell
-from Rattle.eval.crate.needs use reflect-materialize-returns-goal, reflect-member-returns-then-cs-c-goal, reflect-member-loop-i-preserved-goal,
+from Rattle.eval.crate.needs use reflect-join-loop-j-init-goal, reflect-join-loop-j-preserved-goal
+from Rattle.types.types use Node, Decl
+from Prim.Native.Nat use ◌≤◌
+from native.List use length, drop_of_length-le, get_elem?-eq-get_or
+from Rattle.eval.crate.needs use reflect-fields_in-returns-goal, reflect-materialize-returns-goal, reflect-circular-returns-goal, reflect-levels_up-returns-then-same-goal, reflect-levels_up-loop-i-preserved-goal,
     reflect-run_builtin-returns-then-o-refs_in-goal, reflect-run_builtin-returns-then-o-refs_in-clause-process-goal,
     reflect-run_builtin-returns-goal, reflect-run_builtin-returns-clause-process-goal,
     eval-named_call-returns-then-o-refs_in-goal, eval-named_call-returns-then-o-refs_in-clause-state-goal,
@@ -31,6 +35,7 @@ from Prim.Native.Nat use ◌-◌, ◌<◌
 from std.List use ◌++◌, append_assoc
 from Rattle.eval.specs.Reflect use find_field
 from Rattle.lexer.specs.Lex use same
+from RattleOwnership.References use RefValue
 from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_at
 from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌-◌
 from native.Bool use eqb
@@ -171,24 +176,60 @@ reflect-immutable_error-returns known = elim known.match-u.branch [
   | inr way ↦ grind (way.in_default.is, way.value-is)
 ]
 
+-- ---- `fieldtype` (#836)
+
+-- The last type, joined, is itself.
+pub join-last : (st : List Node) (ds : List Decl) (hs : List ℕ) (j h : ℕ) → get_elem? hs j ≡ some h → length hs ≤ suc j
+    → rf.join st ds (drop j hs) ≡ (st, some h)
+join-last st ds hs j h found past = rw (drop_at hs j found, drop_of_length-le hs {i = suc j} past) refl
+
+-- The types from `j` on, joined, are the `j`th in a union with the rest's.
+pub join-step : (st : List Node) (ds : List Decl) (hs : List ℕ) (j h : ℕ) → get_elem? hs j ≡ some h → suc j < length hs
+    → rf.join st ds (drop j hs) ≡ rf.union_with ds h (rf.join st ds (drop (suc j) hs))
+join-step st ds hs j h found inside =
+    let next = get_elem?-eq-get_or hs 0 {n = suc j} inside in
+    rw (drop_at hs j found, drop_at hs (suc j) next) refl
+
+pub reflect-join-loop-j-init {𝓁} : reflect-join-loop-j-init-goal {𝓁}
+reflect-join-loop-j-init known =
+    let hs = known.args.hs.now in
+    let lt : known.j.result < length hs = grind (known.j.is, known.len.ensures.value, known.len-2.ensures.value, known.if-len-eq0.is) in
+    let past : length hs ≤ suc known.j.result = grind (known.j.is, known.len-2.ensures.value) in
+    (lt, sym (join-last known.args.st.old known.args.ds.now hs known.j.result known.element-hs.value known.element-hs.is past))
+
+pub reflect-join-loop-j-preserved {𝓁} : reflect-join-loop-j-preserved-goal {𝓁}
+reflect-join-loop-j-preserved known =
+    let hs = known.args.hs.now in
+    let inv = known.loop-j.invariant in
+    let j = known.j-2.result in
+    let back : known.loop-j.j ≡ suc j = grind (known.j-2.is, known.loop-j-test.is) in
+    let inside : suc j < length hs = rw (← back) (inv.0) in
+    let rest = inv.1 ∙ ap (λ n. rf.join known.args.st.old known.args.ds.now (drop n hs)) back in
+    let step = join-step known.args.st.old known.args.ds.now hs j known.element-hs-2.value known.element-hs-2.is inside in
+    (grind (inside), known.union_with-r.ensures.value ∙ ap (rf.union_with known.args.ds.now known.element-hs-2.value) rest ∙ sym step)
+
 -- ---- Printing mutable instances (#740, layer 2c)
 
--- Looking for `c` from `i` is looking at the `i`th cell, then the rest.
-pub member-step : (cs : List ℕ) (c i x : ℕ) → get_elem? cs i ≡ some x
-    → member c (drop i cs) ≡ (eqb c x || member c (drop (i + 1) cs))
-member-step cs c i x found =
-    let next : drop (i + 1) cs ≡ drop (suc i) cs = ap (λ n. drop n cs) (let e : i + 1 ≡ suc i = omega in e) in
-    rw (drop_at cs i found, next) refl
+-- Looking from the `i`th level is looking at it, then at the rest (#836).
+pub levels_up-step : (v : Value) (up : List (RefValue Value)) (i : ℕ) (u : RefValue Value) → get_elem? up i ≡ some u
+    → rf.levels_up v (rf.looked (drop i up)) (i + 1)
+      ≡ cond (bs.identical v u.now) (some (i + 1)) (rf.levels_up v (rf.looked (drop (i + 1) up)) (i + 1 + 1))
+levels_up-step v up i u found =
+    let next : drop (i + 1) up ≡ drop (suc i) up = ap (λ k. drop k up) (let e : i + 1 ≡ suc i = omega in e) in
+    let at : rf.levels_up v (rf.looked (drop (i + 1) up)) (i + 1 + 1) ≡ rf.levels_up v (rf.looked (drop (suc i) up)) (suc (i + 1)) =
+      ap (λ k. rf.levels_up v (rf.looked (drop k up)) (k + 1)) (let e : i + 1 ≡ suc i = omega in e)
+        ∙ ap (rf.levels_up v (rf.looked (drop (suc i) up))) (let e : suc i + 1 ≡ suc (i + 1) = omega in e) in
+    rw (drop_at up i found, at) refl
 
-pub reflect-member-returns-then-cs-c {𝓁} : reflect-member-returns-then-cs-c-goal {𝓁}
-reflect-member-returns-then-cs-c known =
-    let step = member-step known.args.cs.now known.args.c known.loop-i.i known.element-cs.value known.element-cs.is in
-    grind (known.loop-i.invariant, step, known.if-cs-c.is)
+pub reflect-levels_up-returns-then-same {𝓁} : reflect-levels_up-returns-then-same-goal {𝓁}
+reflect-levels_up-returns-then-same known =
+    let step = levels_up-step known.args.v.now known.args.up.now known.loop-i.i known.element-up.value known.element-up.is in
+    grind (known.loop-i.invariant, step, known.if-same.is, known.same.ensures)
 
-pub reflect-member-loop-i-preserved {𝓁} : reflect-member-loop-i-preserved-goal {𝓁}
-reflect-member-loop-i-preserved known =
-    let step = member-step known.args.cs.now known.args.c known.loop-i.i known.element-cs.value known.element-cs.is in
-    grind (known.loop-i.invariant, step, known.if-cs-c.is, known.i.is, known.loop-i-test.is, known.len.ensures.value)
+pub reflect-levels_up-loop-i-preserved {𝓁} : reflect-levels_up-loop-i-preserved-goal {𝓁}
+reflect-levels_up-loop-i-preserved known =
+    let step = levels_up-step known.args.v.now known.args.up.now known.loop-i.i known.element-up.value known.element-up.is in
+    grind (known.loop-i.invariant, step, known.if-same.is, known.same.ensures, known.i.is, known.loop-i-test.is, known.len.ensures)
 
 -- `heap_args` by its condition, so that a proof need not unfold it (its fuel is a large numeral).
 pub heap_args-print : (h : List Cell) (n : List ℕ) (vs : List Value)
@@ -368,30 +409,56 @@ eval-named_call-returns-clause-state known =
     let ha = heap_args-plain (e.State.heap known.args.st.old) known.args.n.now known.args.vs c in
     let r = named_call-some known.args.n.now known.args.vs known.args.st.old known.args.vs pf ha in
     grind (r, known.call-r-2.ensures.printed, known.emit-2.ensures.value, known.new-out-2.ensures.value)
--- Materializing a value (#740): by its constructor, each with its fuel spent.
+-- The text for an instance met again inside itself (#836): its three parts.
+pub reflect-circular-returns {𝓁} : reflect-circular-returns-goal {𝓁}
+reflect-circular-returns known =
+    let c1 = known.extend_from_slice.ensures.value in
+    let l1 : c1.0 ≡ known.args.n.now = equal_clones known.args.n.now c1.0 c1.1 in
+    let c2 = known.extend_from_slice-2.ensures.value in
+    let l2 : c2.0 ≡ bytes "(#= circular reference @-" = equal_clones (bytes "(#= circular reference @-") c2.0 c2.1 in
+    let c3 = known.extend_from_slice-3.ensures.value in
+    let l3 : c3.0 ≡ bytes " =#)" = equal_clones (bytes " =#)") c3.0 c3.1 in
+    grind (known.new-shown.ensures.value, c1.2, l1, c2.2, l2, known.print_int.ensures.value, c3.2, l3, append_assoc)
+
+pub reflect-fields_in-returns {𝓁} : reflect-fields_in-returns-goal {𝓁}
+reflect-fields_in-returns known = elim known.match-t.branch [
+  | inl way ↦ grind (way.in-Tuple.is, way.deref.ensures.value, way.value-is, to_list-of_list)
+  | inr way ↦ grind (way.in_default.is, way.value-is)
+]
+
+-- Materializing a value (#740): by its constructor, each with its fuel spent; what is met again inside
+-- itself has returned already (#836).
 pub reflect-materialize-returns {𝓁} : reflect-materialize-returns-goal {𝓁}
 reflect-materialize-returns known =
     let fs : known.args.f ≡ suc (known.args.f - 1) = grind (known.if-f-eq0.is) in
     elim known.match-v.branch [
-      | inl way ↦
-          let e = way.extend_from_slice.ensures.value in
-          let cp : e.0 ≡ known.args.vis.now = equal_clones known.args.vis.now e.0 e.1 in
-          elim way.match-materialize_all.branch [
-            | inl w ↦ grind (fs, way.in-Ref.is, way.member.ensures.value, way.if-member.is, way.len.ensures.value, way.if-c-len.is,
-                way.new-inner.ensures.value, way.push.ensures.value, e.2, cp, way.element-h.is, way.fields_of-h.is, way.deref-in-Ref.ensures.value,
-                way.materialize_all.ensures.value, w.in-Some.is, w.deref-n.ensures.value, w.deref-in-Some.ensures.value,
-                w.copy_bytes.ensures.value, w.new.ensures.value, w.new-in-Some.ensures.value, w.value-is, way.value-is)
-            | inr w ↦ grind (fs, way.in-Ref.is, way.member.ensures.value, way.if-member.is, way.len.ensures.value, way.if-c-len.is,
-                way.new-inner.ensures.value, way.push.ensures.value, e.2, cp, way.element-h.is, way.fields_of-h.is, way.deref-in-Ref.ensures.value,
-                way.materialize_all.ensures.value, w.in-None.is, w.value-is, way.value-is)
-          ]
+      | inl way ↦ elim way.match-materialize_all.branch [
+          | inl w ↦ grind (fs, way.in-Ref.is, way.levels_up.ensures.value, way.in-None.is, way.element-h.is, way.fields_of-h.is,
+              way.inside.ensures.value, way.deref-in-Ref.ensures.value, way.deref-in-Ref-2.ensures.value, way.materialize_all.ensures.value,
+              w.in-Some-materialize_all.is, w.deref-n-in-Some.ensures.value, w.deref-in-Some.ensures.value, w.copy_bytes.ensures.value,
+              w.new.ensures.value, w.new-in-Some.ensures.value, w.value-is, way.value-is)
+          | inr w ↦ grind (fs, way.in-Ref.is, way.levels_up.ensures.value, way.in-None.is, way.element-h.is, way.fields_of-h.is,
+              way.inside.ensures.value, way.deref-in-Ref.ensures.value, way.deref-in-Ref-2.ensures.value, way.materialize_all.ensures.value,
+              w.in-None-materialize_all.is, w.value-is, way.value-is)
+        ]
       | inr (inl way) ↦ elim way.match-materialize_all-in-Tuple.branch [
-            | inl w ↦ grind (fs, way.in-Tuple.is, way.deref-in-Tuple.ensures.value, way.materialize_all-in-Tuple.ensures.value,
-                w.in-Some-materialize_all.is, w.value-is, way.value-is, to_list-of_list)
-            | inr w ↦ grind (fs, way.in-Tuple.is, way.deref-in-Tuple.ensures.value, way.materialize_all-in-Tuple.ensures.value,
-                w.in-None-materialize_all.is, w.value-is, way.value-is, to_list-of_list)
-          ]
-      | inr (inr (inl way)) ↦ grind (fs, way.in-Instance.is, way.deref-t.ensures.value, way.materialize.ensures.value, way.value-is)
+          | inl w ↦ grind (fs, way.in-Tuple.is, way.levels_up-in-Tuple.ensures.value, way.in-None-levels_up.is, way.inside-in-Tuple.ensures.value,
+              way.deref-in-Tuple.ensures.value, way.deref-in-Tuple-2.ensures.value, way.materialize_all-in-Tuple.ensures.value,
+              w.in-Some-materialize_all-2.is, w.value-is, way.value-is, to_list-of_list)
+          | inr w ↦ grind (fs, way.in-Tuple.is, way.levels_up-in-Tuple.ensures.value, way.in-None-levels_up.is, way.inside-in-Tuple.ensures.value,
+              way.deref-in-Tuple.ensures.value, way.deref-in-Tuple-2.ensures.value, way.materialize_all-in-Tuple.ensures.value,
+              w.in-None-materialize_all-2.is, w.value-is, way.value-is, to_list-of_list)
+        ]
+      | inr (inr (inl way)) ↦ elim way.match-materialize_all-in-Instance.branch [
+          | inl w ↦ grind (fs, way.in-Instance.is, way.levels_up-in-Instance.ensures.value, way.in-None-levels_up-2.is,
+              way.inside-in-Instance.ensures.value, way.deref-in-Instance.ensures.value, way.deref-t.ensures.value, way.fields_in.ensures.value,
+              way.materialize_all-in-Instance.ensures.value, w.in-Some-materialize_all-3.is, w.deref-n-in-Some-3.ensures.value,
+              w.deref-in-Some-3.ensures.value, w.copy_bytes-in-Some.ensures.value, w.new-in-Some-2.ensures.value,
+              w.new-in-Some-3.ensures.value, w.value-is, way.value-is)
+          | inr w ↦ grind (fs, way.in-Instance.is, way.levels_up-in-Instance.ensures.value, way.in-None-levels_up-2.is,
+              way.inside-in-Instance.ensures.value, way.deref-in-Instance.ensures.value, way.deref-t.ensures.value, way.fields_in.ensures.value,
+              way.materialize_all-in-Instance.ensures.value, w.in-None-materialize_all-3.is, w.value-is, way.value-is)
+        ]
       | inr (inr (inr way)) ↦ elim way.in_default.is [
           | inl d ↦ grind (fs, d.is, way.clone.ensures.value, way.value-is)
           | inr (inl d) ↦ grind (fs, d.is, way.clone.ensures.value, way.value-is)
@@ -403,4 +470,3 @@ reflect-materialize-returns known =
           | inr (inr (inr (inr (inr (inr (inr d)))))) ↦ grind (fs, d.is, way.clone.ensures.value, way.value-is)
         ]
     ]
-
