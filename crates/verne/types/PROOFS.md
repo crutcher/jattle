@@ -174,6 +174,8 @@ What `types` claims, and how each claim stands (#369; the format is `tools/types
 | `types.specific-term` | `specific::term` is `specs/Specific.antt`'s `term`: a union's components, or the type itself | proved: `term` | |
 | `types.cov_any` | `subtype::cov_any` is `specs/Atoms.antt`'s `cov_any`: some type of the list covers the atom | proved: `cov_any` | |
 | `types.specific-irrefl` | `more_specific a a` is false, for `a` in a well-formed, declared store | proved: `more_specific-irrefl` | `types.teq-equiv` |
+| `types.ms-stable` | Stage A's `ms` is stable in its fuel: on `Ok` terms (handles below the store's length, no more of them than that) in a well-formed store whose unions are `Narrow`, any fuel past `meas` gives the same answer; every call `ms_step` makes is on a smaller pair (`ms_step-cong`) (#646) | proved: `ms-stable` | |
+| `types.ms-fuel` | `fuel store` is past `meas` of any two handles' terms (`fuel-enough`), so `ms` at `fuel store` is its answer at every fuel past `meas` (#646) | proved: `ms-fuel` | `types.ms-stable` |
 | `types.specific-asym` | `more_specific a b` gives not `more_specific b a` | open: #646 | |
 | `types.specific-strict` | for a tuple `a` with values, `is_sub a b` and not `is_sub b a` give `more_specific a b` | open: #646 | |
 | `types.typeof` | `type_of::typeof_value` is `specs/Typeof.antt`'s `typeof_v`: `Int64`, `Float64`, `Bool`, `Nothing`, `UnitRange{Int64}`, a function's own declaration (#653), a type's kind (#1004), and a tuple of its elements' types, interned bottom-up | proved: `typeof_value` | `types.intern` |
