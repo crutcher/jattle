@@ -13,6 +13,7 @@ the console is not refreshed.
 import datetime
 import json
 import os
+import random
 import re
 import statistics
 import subprocess
@@ -140,23 +141,127 @@ def units(item):
     return max(1, sum(1 for l in item["layers"] if not l["done"]))
 
 
-def forecast(items, rate, today):
-    """Each ranked item's place in the queue and the range of dates by which it should be done,
-    from the close rate: the fast end at the upper quartile, the slow end at the lower one. The range
-    is given as dates (`from`, `to`) and as days from `today` (`days_from`, `days_to`)."""
+# The ETA estimate (#1687): a Monte Carlo resampling of the window's daily throughput, recomputed on
+# every build. Each trial first resamples the window's days (with replacement), which stands for how
+# fast the coming weeks might be given what was seen, then draws each future day's throughput from
+# that resampled window until the queue is done. The first draw carries the uncertainty of the rate
+# itself, which falls as the window holds more days and as its days agree; the second, the day-to-day
+# noise. An ETA is the 10th, 50th and 90th percentile of the trials' completion days.
+TRIALS = 2000
+SEED = 1
+PERCENTILES = (10, 50, 90)
+HORIZON_DAYS = 730
+MIN_HISTORY_DAYS = 3
+MIN_HISTORY_UNITS = 5
+
+
+def history_check(counts, min_days=MIN_HISTORY_DAYS, min_units=MIN_HISTORY_UNITS):
+    """Whether the window's daily counts are enough to estimate from: at least `min_days` days and
+    `min_units` units closed in them. A summary of the window either way: days, units, the mean day
+    and its standard deviation."""
+    n, total = len(counts), sum(counts)
+    return {"days": n, "units": total, "mean": round(total / n, 2) if n else 0,
+            "sd": round(statistics.pstdev(counts), 2) if n else 0,
+            "enough": n >= min_days and total >= min_units}
+
+
+def percentile(sorted_days, p):
+    """The `p`th percentile of the sorted trial days by nearest rank; None (beyond the horizon) where
+    that trial never finished."""
+    return sorted_days[max(0, min(len(sorted_days) - 1, -(-p * len(sorted_days) // 100) - 1))]
+
+
+def simulate(counts, thresholds, trials=TRIALS, seed=SEED, horizon=HORIZON_DAYS):
+    """For each of `thresholds` (cumulative units of work, ascending), the sorted days on which each
+    trial reaches it, None for a trial that doesn't within `horizon` days (sorted last). `counts` are
+    the window's units closed a day. Deterministic for a given `seed`."""
+    rng = random.Random(seed)
+    out = [[] for _ in thresholds]
+    n = len(counts)
+    for _ in range(trials):
+        window = [counts[rng.randrange(n)] for _ in range(n)] if n else []
+        got, day, cum, k = [None] * len(thresholds), 0, 0, 0
+        if sum(window):
+            while k < len(thresholds) and day < horizon:
+                day += 1
+                cum += window[rng.randrange(n)]
+                while k < len(thresholds) and cum >= thresholds[k]:
+                    got[k], k = day, k + 1
+        for i, d in enumerate(got):
+            out[i].append(d)
+    big = horizon + 1
+    return [sorted(ds, key=lambda d: big if d is None else d) for ds in out]
+
+
+def eta_of(days, today):
+    """The ETA from a threshold's sorted trial days: the 10th, 50th and 90th percentile days as dates
+    (`from`, `mid`, `to`) and as days from `today` (`days_from`, `days_mid`, `days_to`). A percentile
+    beyond the horizon is None; with the median beyond it too, None."""
+    lo, mid, hi = (percentile(days, p) for p in PERCENTILES)
+    if mid is None:
+        return None
+    at = lambda d: d is not None and (today + datetime.timedelta(days=d)).isoformat()
+    return {"from": at(lo), "mid": at(mid), "to": at(hi) or None,
+            "days_from": lo, "days_mid": mid, "days_to": hi}
+
+
+def forecast(items, counts, today, trials=TRIALS, seed=SEED):
+    """Each ranked item's place in the queue (cumulative units, in rank order: `units`) and its ETA
+    (`eta_of`) from the window's daily counts; no ETA for any item when the window is too short
+    (`history_check`). Returns the history summary."""
     done_before = 0
     for item in items:
         done_before += units(item)
-        fast, slow = rate["high"], rate["low"]
         item["queue"] = done_before
-        if not fast:
-            item["eta"] = None
-            continue
-        first = today + datetime.timedelta(weeks=done_before / fast)
-        last = today + datetime.timedelta(weeks=done_before / slow) if slow else None
-        item["eta"] = {"from": first.isoformat(), "to": last and last.isoformat(),
-                       "days_from": (first - today).days, "days_to": last and (last - today).days}
-    return items
+    hist = history_check(counts)
+    days = simulate(counts, [i["queue"] for i in items], trials, seed) if hist["enough"] and items else []
+    for item, ds in zip(items, days or [None] * len(items)):
+        item["eta"] = eta_of(ds, today) if ds else None
+    return hist
+
+
+MILESTONE_CODE = re.compile(r"^\s*([A-Za-z]+\d+)\b\s*[:.\-\u2013\u2014]?\s*(.*)$", re.S)
+NAME_BREAK = re.compile(r"\s+[\u2013\u2014-]\s+|:\s|;\s|,\s|\s\(")
+SHORT_WORDS = 5
+
+
+def short_name(title, description=""):
+    """A milestone's short human name, for the console's labels: its title after the code ("M9
+    Parametric types", "M9: Parametric types" -> "Parametric types"), cut at a dash, colon, comma or
+    parenthesis when that leaves more than `SHORT_WORDS` words. With no name in the title, the first
+    clause of the description, if short enough; else the code (or the whole title, with no code)."""
+    m = MILESTONE_CODE.match(title or "")
+    code, name = (m.group(1), m.group(2).strip()) if m else ((title or "").strip(), "")
+    if not m and code:
+        return code
+    if not name:
+        lead = NAME_BREAK.split((description or "").strip().split("\n")[0], maxsplit=1)[0].strip().rstrip(".")
+        name = lead if lead and len(lead.split()) <= SHORT_WORDS else ""
+    if len(name.split()) > SHORT_WORDS:
+        name = NAME_BREAK.split(name, maxsplit=1)[0].strip()
+    return name or code
+
+
+def milestone_etas(milestones, queue, hist):
+    """Each milestone with its ETA: the ETA of its last item in the ranked queue, since the queue is
+    worked in rank order. `status` says which: "done" (no open issues), "unqueued" (open issues, none of
+    them ranked in the queue), "history" (too little history to estimate: `history_check`), "beyond"
+    (the median trial doesn't finish within the horizon) or "eta". `left` is the units of its queued
+    items, `queue` its last item's place, `short` its short name (`short_name`)."""
+    last, left = {}, {}
+    for i in queue:
+        if i.get("milestone"):
+            last[i["milestone"]] = i
+            left[i["milestone"]] = left.get(i["milestone"], 0) + units(i)
+    out = []
+    for m in milestones:
+        it = last.get(m["title"])
+        row = {**m, "short": short_name(m["title"], m.get("description")), "left": left.get(m["title"], 0), "queue": it and it["queue"],
+               "last": it and it["number"], "eta": it and it.get("eta")}
+        row["status"] = ("done" if not m["open"] else "unqueued" if not it else "history" if not hist["enough"]
+                         else "eta" if row["eta"] else "beyond")
+        out.append(row)
+    return out
 
 
 STEP = re.compile(r"^##\s*Plan step\s+(\d+)\s*(?:\(([^)]*)\))?\s*:?\s*(.*)$", re.M)
@@ -415,11 +520,21 @@ def queue_of(open_items):
 
 def handoff_view(issues, stacks, today):
     """The console's Handoff panel: the stacks of PRs in Handoff or Float (`schedule.stacks_of`, each PR
-    with its `parked`), and the issues (`queue_of`'s third list)."""
+    with its `parked`), the issues (`queue_of`'s third list), and `counts`: the PRs and issues in
+    Handoff and in Float, kept apart (Handoff is mergeable by the agent, Float never; FLOW.md). A PR in
+    a stack only as the base of a parked one counts in neither."""
     def age(t):
         return max(0, (today - datetime.date.fromisoformat(t[:10])).days) if t else None
 
-    return {"stacks": [{"base": st["base"], "main": st["main"], "prs": [
+    counts = {k: {"prs": 0, "issues": 0} for k in ("handoff", "float")}
+    for st in stacks:
+        for p in st["prs"]:
+            if p.get("parked") in counts:
+                counts[p["parked"]]["prs"] += 1
+    for i in issues:
+        if i.get("parked") in counts:
+            counts[i["parked"]]["issues"] += 1
+    return {"counts": counts, "stacks": [{"base": st["base"], "main": st["main"], "prs": [
                 {"number": p["number"], "title": p["title"], "url": p["url"], "author": p.get("author"),
                  "mergeable": p.get("mergeable"), "parked": p.get("parked"), "age": age(p.get("created")),
                  "base": p.get("base"), "head": p.get("head")} for p in st["prs"]]} for st in stacks],
@@ -437,7 +552,7 @@ def build(today=None):
                      "--search", f"closed:>={since}", "--json", "number,createdAt,closedAt,stateReason,labels,issueType")
     closed_dates = [datetime.date.fromisoformat(c["closedAt"][:10]) for c in closed if queued_work(c)]
     rate = close_rate(closed_dates, today)
-    forecast(queue, rate, today)
+    hist = forecast(queue, [d["closed"] for d in rate["days"]], today)
     for i in queue:
         i["state"] = state_of(i)
     band = bands([(i["number"], i["state"]) for i in queue])
@@ -451,12 +566,16 @@ def build(today=None):
     found = schedule.audit(schedule.items(proj), repo_open, datetime.datetime.now(datetime.timezone.utc),
                            prs=project_prs, main_at=schedule.main_moved_at())
     waiting = schedule.parked_work([], project_prs, schedule.open_prs())
-    milestones = [{"title": m["title"], "open": m["open_issues"], "closed": m["closed_issues"], "due": m.get("due_on")}
+    milestones = [{"title": m["title"], "open": m["open_issues"], "closed": m["closed_issues"], "due": m.get("due_on"),
+                   "description": (m.get("description") or "")[:300]}
                   for m in gh_json("api", f"repos/{OWNER}/{REPO}/milestones?state=all&per_page=100")]
     return {
         "generated": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="minutes"),
         "today": today.isoformat(),
         "rate": rate,
+        "estimate": {**hist, "trials": TRIALS, "seed": SEED, "percentiles": list(PERCENTILES),
+                     "window": RATE_DAYS, "horizon": HORIZON_DAYS, "min_days": MIN_HISTORY_DAYS,
+                     "min_units": MIN_HISTORY_UNITS},
         "steps": plan_steps(log["comments"]),
         "queue": [{
             "number": i["number"], "title": i["title"], "url": i["url"], "kind": i["kind"],
@@ -466,7 +585,8 @@ def build(today=None):
         "upstream": upstream,
         "handoff": handoff_view(parked_issues, waiting["stacks"], today),
         "domains": doms,
-        "milestones": sorted(milestones, key=lambda m: (m["title"][0], int(re.sub(r"\D", "", m["title"].split()[0]) or 0))),
+        "milestones": milestone_etas(sorted(milestones, key=lambda m: (m["title"][0], int(re.sub(r"\D", "", m["title"].split()[0]) or 0))),
+                                     queue, hist),
         "health": {k: {"label": schedule.AUDIT_NAMES[k], "items": [list(x) if isinstance(x, tuple) else x for x in v]}
                    for k, v in found.items()},
     }
@@ -480,7 +600,9 @@ def main(argv=None):
     with open(path, "w") as f:
         json.dump(data, f, indent=None, separators=(",", ":"))
     print(f"{path}: {len(data['queue'])} queued, {sum(len(v) for v in data['upstream'].values())} upstream, "
-          f"{len(data['steps'])} plan steps, rate {data['rate']['low']}-{data['rate']['high']}/week")
+          f"{len(data['steps'])} plan steps, rate {data['rate']['low']}-{data['rate']['high']}/week, "
+          f"ETAs from {data['estimate']['days']} days of history"
+          f"{'' if data['estimate']['enough'] else ' (not enough history)'}")
 
 
 if __name__ == "__main__":
