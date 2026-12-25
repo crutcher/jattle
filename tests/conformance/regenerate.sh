@@ -46,7 +46,21 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 "${compare[@]}" modes run/*.jl syntax_errors/*.jl reports/*.jl > "$work/modes"
 normal() { "${compare[@]}" normalize "$@"; }
-merged() { awk -F '\t' -v f="$1" '$1 == f && $2 ~ /(^| )merged( |$)/ { m = 1 } END { exit !m }' "$work/modes"; }
+has_mode() { awk -F '\t' -v f="$1" -v m="$2" '$1 == f && (" " $2 " ") ~ (" " m " ") { y = 1 } END { exit !y }' "$work/modes"; }
+merged() { has_mode "$1" merged; }
+
+# `record SOURCE TARGET`: stdin, a new expectation for SOURCE, written to TARGET. A `float` program's
+# (#1634) is kept as it was where the new one agrees with it by the float relation, so that a profile's
+# last-place wobble in a float doesn't rewrite it; any other change, and every `exact` program's,
+# rewrites it.
+record() {
+  local source=$1 target=$2
+  cat > "$work/new"
+  if [ -f "$target" ] && has_mode "$source" float && "${compare[@]}" agree "$source" "$target" "$work/new" 2> /dev/null; then
+    return
+  fi
+  mv "$work/new" "$target"
+}
 
 # A `merged` program (#957): what one pipe that takes both streams gets, in order, up to the error that
 # ends the run, if one does, where that holds more than stdout alone. (Into a file Julia buffers stdout,
@@ -57,7 +71,7 @@ record_merged() {
   if normal "$source" < "$stdout" | cmp -s - "$work/merged"; then
     rm -f "${source%.jl}.merged"
   else
-    mv "$work/merged" "${source%.jl}.merged"
+    record "$source" "${source%.jl}.merged" < "$work/merged"
   fi
 }
 
@@ -74,7 +88,7 @@ for source in run/*.jl; do
     status=$(sed -n 's/^ERROR: \(LoadError: \)\{0,1\}//p' "$err" | head -1)
   fi
   warnings=$(sed -n -e '/^┌ Warning: /p' -e '/^└ @ /p' "$err")
-  { echo "$status"; [ -z "$warnings" ] || echo "$warnings"; cat "$out"; } | normal "$source" > "${source%.jl}.out"
+  { echo "$status"; [ -z "$warnings" ] || echo "$warnings"; cat "$out"; } | normal "$source" | record "$source" "${source%.jl}.out"
   if merged "$source"; then record_merged "$source" "$out"; fi
 done
 
@@ -82,7 +96,7 @@ done
 # that `julia FILE` writes to stderr, by their modes (by default, the path written FILE, which
 # binary_check.py puts back, #487; and for `reports/`, the stack trace cut, which Verne doesn't write).
 for source in syntax_errors/*.jl reports/*.jl; do
-  { "${julia[@]}" "$source" 2>&1 > /dev/null || true; } | normal "$source" > "${source%.jl}.err"
+  { "${julia[@]}" "$source" 2>&1 > /dev/null || true; } | normal "$source" | record "$source" "${source%.jl}.err"
   if merged "$source"; then
     { "${julia[@]}" "$source" 2> /dev/null || true; } > "$work/out"
     record_merged "$source" "$work/out"

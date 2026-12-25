@@ -113,7 +113,7 @@ comment, in place of the ad hoc `sed` in `tests/conformance/regenerate.sh` and
 `tools/shell/compare_julia.sh`:
 
 ```julia
-# compare: exact | worlds | gensyms | addresses | paths | frames | merged | structure
+# compare: exact | worlds | gensyms | addresses | paths | frames | merged | float | structure
 ```
 
 `exact` is the default. Each other mode is one named normalisation of the Relation class, applied to
@@ -128,6 +128,59 @@ merged`; `syntax_errors/`: `paths`; `reports/`: `paths frames`). One library,
 `merged` is the merged-stream mode: stdout and stderr through one pipe, in the order they happen (#957),
 up to Julia's first `ERROR: `, recorded as `.merged` where that holds more than stdout alone.
 `structure` is #1537's, and refused until it is built.
+
+**Float and exact tests** (the maintainer, on #923, 2026-12-24; #1634). Julia doesn't give one answer
+for some float intrinsics even on the reference profile: run at top level, or called as a value, an
+intrinsic goes through Julia's interpreter, which calls C, and compiled code, which Verne's specs
+follow, differs (#1539, #1595). So each conformance program is in one of two classes:
+- **exact**, the default: integers, logic and text, compared byte for byte (after its other modes);
+- **float**: a program that prints a float that **arithmetic produced** (`+ - * /`, `sqrt`, an
+  accumulation, a library function's result), named by the mode `float` in its header
+  (`# compare: paths merged float`). Its output is compared by the **float relation**:
+  - each float that `show` writes (`2.5`, `1.0e-5`, `1.5f0`, `Inf`, `NaN32`) is read as a float of its
+    type, Float64 or Float32 (a Float16 prints as `Float16(2.5)`, and its number is read as a Float64,
+    which is stricter);
+  - two finite floats of one type agree when their bit patterns, as unsigned integers, differ by at
+    most **4**: at most 4 ULPs apart;
+  - any NaN agrees with any NaN of its type, and with nothing else; `Inf` agrees only with `Inf`;
+  - all other text, a float's sign, integers, and the number of floats are compared byte for byte, so
+    `-0.0` against `0.0` and `NaN` against `0.0` differ.
+
+**Float only if computed** (the maintainer, 2026-12-24, on #1634). A program is `float` only if a
+float it prints comes from arithmetic. One that prints only float literals (`2.5`, `NaN`) or exact
+conversions (`Float64(3)`, `convert(Float64, 9007199254740993)` printing `9.007199254740992e15`,
+`float(p)` in an error message) stays `exact`, byte for byte: those are the Exact class, `show`'s and the
+conversion's bits, and a printing or rounding bug there must not hide inside the tolerance. So `float`
+is never a folder's default; it is written per program, on the programs whose floats are computed.
+
+**Why ULPs, not a relative bound.** Julia's `show` writes the shortest decimal that reads back as the
+float, so the text names the float exactly, and the distance between two of them is an integer: the
+same in each implementation of the relation (`tools/typescript/src/compare.ts`, and
+`tests/conformance/run_check` in Rattle), with no float arithmetic and no epsilon to choose near zero or
+among subnormals. What the relation is for, a `muladd` fused or not, or a reduction in another order,
+moves a result by a few roundings; a wrong algorithm or constant moves it by far more. 4 leaves room
+for a few roundings in a chain.
+
+**What no tolerance absorbs** is a **known profile difference**, listed with its reason in
+`tests/conformance/profile_differences.txt`: per program, a whole line of Julia's against Verne's. The
+entries on record, probed on the reference profile:
+
+| Expression, at top level | Julia (interpreter) | Compiled, which Verne follows |
+|---|---|---|
+| `Core.Intrinsics.fptosi(Int64, 1e300)` | `0` | `-9223372036854775808` |
+| `reinterpret(UInt64, ceil_llvm(x))`, `x` a signalling NaN | `0x7ff4000000000000` | `0x7ffc000000000000` (quieted) |
+| `reinterpret(UInt64, fma_float(1.0, 1.0, x))`, the same `x` | `0x7ff4000000000000` | `0x7ffc000000000000` |
+| `muladd_float(0.1, 10.0, -1.0)` | `0.0` (unfused) | `5.551115123125783e-17` (fused) |
+
+NaN payloads are bits, printed as integers, so the float relation doesn't reach them; and a `muladd`
+whose result cancels is not a few roundings off. An unfused `muladd` that doesn't cancel is within the
+tolerance, and needs no entry.
+
+This is a relation of the conformance harness, not a profile axis: the reference profile is still the
+one above, and Julia's interpreter isn't a profile. Where a float's bits are stated, they stay Exact or
+Profile: the crates' difftests against compiled Julia and the intrinsics' specs (#1539) are bit-exact.
+The `float` relation is a named relation, written in the program's header, so no tolerance is implied
+anywhere else.
 
 **Stack traces** are compared on the error line, `in expression starting at`, and the *user* frames:
 name, signature, `file:line:column`. Base frames, `[inlined]` markers and `repeated N times` counts are
