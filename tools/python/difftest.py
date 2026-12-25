@@ -1005,7 +1005,7 @@ def gen_type_run_program(c):
     `convert(T, v)` among Int64, Float64 and Bool, to abstract types, whether or not `v` is in them, and to
     `Union{Nothing, T}` (#836; an inexact one
     is an `InexactError`). A quarter of them also print mutable structs whose fields hold one another, bare, in
-    tuples and in structs (`cyclic_prints`, #836). Now and then it ends with a `TypeError` (`isa` or `<:` given a value that isn't
+    tuples and in structs (`cyclic_prints`, #836). Now and then a type is called (#1052). Now and then it ends with a `TypeError` (`isa` or `<:` given a value that isn't
     a type) or a `FieldError`."""
     abstract = [b"Any", b"Real", b"Number", b"Integer", b"Signed", b"AbstractFloat"]
     types = abstract + [b"Int", b"Int64", b"Bool", b"Float64", b"Nothing", b"Function", b"Unsigned",
@@ -1060,6 +1060,17 @@ def gen_type_run_program(c):
             stmts.append(b"println(fieldtype(" + of + [b", 1))", b", 2))"][c.draw(1)])
         else:
             stmts.append(b"println(" + ty() + b" <: " + ty() + b" <: " + ty() + b")")
+    if c.draw(4) == 0:
+        # A type called, by its name or as a parameter's value (#1052), but no struct: one under a number
+        # type differs from Julia (#1070, #1071).
+        t = [x for x in types if x not in structs]
+        v = [x for x in values if not x.startswith(b"S")]
+        call = t[c.draw(len(t) - 1)], v[c.draw(len(v) - 1)]
+        if c.draw(1):
+            stmts.append(b"mk(T, x) = T(x)")
+            stmts.append(b"println(mk(%s, %s))" % call)
+        else:
+            stmts.append(b"println(%s(%s))" % call)
     if c.draw(3) == 0:
         stmts += cyclic_prints(c)
     if c.draw(7) == 0:
@@ -2240,9 +2251,10 @@ def run_julia(crate, lines):
 
 def compare(crate, cases):
     """For each case, None if the driver and Julia agree, or else both answers. A driver's `refused` agrees
-    with any answer: verne refusing what it doesn't support is never a wrong answer (#5). Julia's `open`
-    agrees with any answer too: it marks a question Julia leaves undetermined, as a static parameter its
-    method matching doesn't fix (#1230), where any answer verne proves is right."""
+    with any answer: verne refusing what it doesn't support is never a wrong answer (#5). So does a program
+    of an operation in `MAY_REFUSE` that stops at `Unsupported`, if what it printed first is what Julia did.
+    Julia's `open` agrees with any answer too: it marks a question Julia leaves undetermined, as a static
+    parameter its method matching doesn't fix (#1230), where any answer verne proves is right."""
     lines = [line(op, args) for op, args in cases]
     if not lines:
         return []
@@ -2253,8 +2265,20 @@ def compare(crate, cases):
         if g == "unknown" or w == "unknown":
             side = "the driver" if g == "unknown" else "Julia"
             sys.exit(f"error: {side} doesn't know the operation in `{text}`: the operation tables are out of step")
-    REFUSED[0] += sum(1 for g in got if g == "refused")
-    return [None if g == w or g == "refused" or w == "open" else (g, w) for g, w in zip(got, want)]
+    no = [g == "refused" or (op in MAY_REFUSE and stopped(g, w)) for (op, _), g, w in zip(cases, got, want)]
+    REFUSED[0] += sum(no)
+    return [None if g == w or n or w == "open" else (g, w) for g, w, n in zip(got, want, no)]
+
+
+# The operations whose programs may use what verne doesn't support: `types`, which calls types (#1052).
+MAY_REFUSE = {"types"}
+
+
+def stopped(got, want):
+    """Whether a run's answer, its outcome and what it printed in hex, is a refusal after the start of
+    Julia's output."""
+    outcome, _, out = got.partition(" ")
+    return outcome == "Unsupported" and want.partition(" ")[2].startswith(out)
 
 
 def slow(verdict):

@@ -10,7 +10,7 @@
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌^◌
 from native.Bool use eqb, ltb, leb
 from native.List use length, get_elem?, get_or, set, replicate, take, drop
-from std.Bool use Bool, cond, true, false, ◌&&◌, not
+from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌, not
 from std.List use List, [], ◌∷◌, ◌++◌, map
 from std.Option use Option, some, none
 from Rattle.base.specs use Value, ref, bool, function, typ, int, float, nothing, tuple, range, of_list, exhausted, stack_overflow, Outcome, ok, thrown, Exception, undef_var_error, main_scope, local_scope, type_error, unsupported, method_error, method_ambiguity, method_candidates, type_error_in
@@ -41,9 +41,10 @@ use Rattle.dispatch.specs as dp
 use Rattle.eval.specs.Ambiguity as am
 use Rattle.eval.specs.Closest as cl
 from Rattle.dispatch.types use Entry, Runs, NoMethod, Ambiguous
-from Rattle.types.types use Node, TypeOf, Nominal, Decl, builtins-ANYTYPE, builtins-UNION, builtins-COUNT
+from Rattle.types.types use Node, Any, TypeOf, Nominal, Decl, builtins-ANYTYPE, builtins-UNION, builtins-COUNT, builtins-FUNCTION, builtins-NUMBER
+use Rattle.types.specs.Flags as fl
 from Rattle.types.specs.Show use show_type
-from Rattle.types.specs use intern
+from Rattle.types.specs use intern, nominal_le
 
 -- ---- The machine
 
@@ -178,6 +179,20 @@ abbrev pub is_typ : Value → Bool
 is_typ (typ h n) = true
 is_typ other = false
 
+-- Whether Julia may have constructors that Verne lacks for a type with this node (#1052), so that finding
+-- none here says nothing of Julia's: a builtin's own (`Integer(1)`), but for `Any` and `Function`, which have
+-- none; a union's, a tuple's and a `Type{T}`'s; and `T(x::T) where T<:Number`, for a program's type under
+-- `Number`. Last, one with no candidates (`bare`) has no constructors in Julia's words only if it is abstract:
+-- `typeof(f)`, which isn't, has another message.
+abbrev pub lacks_node : List Decl → Bool → Node → Bool
+lacks_node ds bare Any = false
+lacks_node ds bare (Nominal d) = (ltb d builtins-COUNT && not (eqb d builtins-FUNCTION)) || nominal_le ds d builtins-NUMBER
+  || (bare && not (fl.decl_abstract ds d))
+lacks_node ds bare other = true
+
+abbrev pub lacks_ctors : List Node → List Decl → ℕ → Bool → Bool
+lacks_ctors store ds h bare = elim (get_elem? store h) [ | some n ↦ lacks_node ds bare n | none ↦ true ]
+
 -- The callee's frame: slot 1 the function, then the arguments, the rest undefined; in the caller's world.
 abbrev pub call_entry : CodeInfo → List Value → Machine → Machine
 call_entry body vals m = record {
@@ -213,7 +228,7 @@ args_for body vs = cond (CodeInfo.isva body)
 
 -- The method a call runs, by dispatch in the frame's world on `Tuple{typeof(f), typeof(x)…}`: its body
 -- run by `r`; `MethodError` if no method applies, with the closest candidates, or the call is ambiguous
--- (#642).
+-- (#642). A type with no method here, which Julia may have constructors for, isn't supported (`lacks_ctors`).
 -- The store must be well formed and addressable, as `dispatch` needs. A method that is `isva` (#739)
 -- takes the arguments past its fixed ones as one tuple (`args_for`).
 abbrev pub apply : (CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → ℕ → Value → List Value → MS Machine Value
@@ -236,8 +251,10 @@ apply r bs dl fv vs m =
                 ]
               | none ↦ (stop unsupported, m2)
             ]
-          | NoMethod ↦ (stop (method_candidates (fn_name fv) vs
-              (cl.closest ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (fn_name fv) (Machine.world m) ct) (is_typ fv)), m2)
+          | NoMethod ↦
+              let cs = cl.closest ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (fn_name fv) (Machine.world m) ct in
+              cond (is_typ fv && lacks_ctors ty.0 (pr.Defs.decls defs) dl (eqb (length cs) 0)) (stop unsupported, m2)
+                (stop (method_candidates (fn_name fv) vs cs (is_typ fv)), m2)
           | Ambiguous a ↦
               let r = am.ambiguity ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (fn_name fv) a in
               (stop (method_ambiguity (fn_name fv) vs r.1 r.2), with_process (pr.set_defs (d.with_store r.0 defs) p) m)
