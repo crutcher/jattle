@@ -493,7 +493,7 @@ function step!(st::State)
     try
         run_statement!(st, fr, fr.code.info.code[fr.pc])
     catch e
-        e isa Union{InterruptException,Stop} && rethrow()
+        e isa Stop && rethrow()
         raise!(st, e)
     end
     nothing

@@ -8,16 +8,15 @@ from std.Option use Option, none, some
 from text.TextBytes use bytes
 use julia.Known as K
 from julia.State use
-    Defs, Text, Ty, Val, Vals, Var, abstract, bits, bottom, def, empty, every, gap, more, named, only, primitive, ptr, ref, start,
-    struct, sym, tvar, typ, type, union, var, vararg, varargs
+    Defs, Text, Ty, Val, Vals, Var, abstract, bits, bottom, def, empty, every, gap, more, named, only, primitive, ptr, ref, start, struct,
+    sym, tvar, typ, type, union, var, vararg, varargs
 from julia.Lists use each, join, len, nth, same
 from julia.Verbs use Do, definitions, give, new, throw, ◌>>=◌, ◌>>◌
 from julia.Types use
     alike, decl, field_names, field_types, given, is_named, isa_type, kind_of, lower, members, open_ty, pack, place_of, put_ty, same_ty,
-    spread, typeof, under_one, union_of, upper, var_name, var_ref
+    same_val, spread, typeof, under_one, union_of, upper, var_name, var_ref
 from julia.Layout use by_kind, concrete, element, fields_placed, is_bits, layout_of, stride
-from julia.Rows use
-    Judge, bool, can't_happen, complain, decimal, int, not_yet, out_of_bounds, settle, tuple_of, type_error
+from julia.Rows use Judge, bool, can't_happen, complain, decimal, int, not_yet, out_of_bounds, settle, tuple_of, type_error
 from julia.Fields use elements
 
 -- `Type`, as a program writes it. Its variable's name is never compared with that of an object, so it may be the main task's.
@@ -202,6 +201,7 @@ no_more (v ∷ vs) = false
 
 abbrev pub last_param : Val → Do (List Val)
 last_param (typ (vararg bottom)) = give []  -- there are none
+last_param (typ (varargs bottom (bits t zero))) = give []
 last_param (typ (varargs bottom n)) = complain K.ErrorException (bytes "Tuple field type cannot be Union{}")
 last_param v = give (v ∷ [])
 
@@ -354,6 +354,7 @@ apply_type_row J (typ (vararg t) ∷ (v ∷ [])) = do
   D ← definitions
   cond (alike K.Any t) (many_of D v (give (typ (vararg (the_type v))))) (counted D v (give (typ (varargs t v))))
 apply_type_row J (typ (vararg t) ∷ (v ∷ (n ∷ []))) = do D ← definitions; counted D n (many_of D v (give (typ (varargs (the_type v) n))))
+apply_type_row J (typ (vararg t) ∷ (v ∷ (n ∷ (o ∷ vs)))) = complain K.ArgumentError (bytes "apply_type: too many arguments (expected 3)")
 apply_type_row J (v ∷ vs) = type_error "Type{...} expression" "" K.UnionAll v
 apply_type_row J [] = can't_happen "apply_type of nothing"
 
@@ -397,11 +398,28 @@ fieldtype_in (suc n) J D strict (union a b) f = do
     of_member : Ty → Do Ty → Do Ty
     of_member (type z) go = give bottom
     of_member u go = go
+fieldtype_in (suc n) J D strict (named k (more names (more (typ (var v)) empty))) f = cond (eqb k K.NamedTuple′)
+  (elim (number_of names f) [
+      some i ↦ cond (alike K.Any (upper v)) (give K.Any) (fieldtype_in n J D strict (upper v) i)  -- `NamedTuple{(:a,)}`: some type in a tuple
+    | none ↦ own_field D strict (named k (more names (more (typ (var v)) empty))) f
+    ])
+  (own_field D strict (named k (more names (more (typ (var v)) empty))) f)
+  where
+    number_of : Val → Val → Option Val
+    number_of (struct t vs) (sym x) = elim (place_of (sym x) (given vs) 0) [ some i ↦ some (int (suc i)) | none ↦ none ]
+      where
+        place_of : Val → List Val → ℕ → Option ℕ
+        place_of x [] i = none
+        place_of x (y ∷ ys) i = cond (same_val x y) (some i) (place_of x ys (suc i))
+    number_of (struct t vs) (bits u i) = cond (leb 1 i && leb i (len (given vs))) (some (bits u i)) none
+    number_of v f = none
 fieldtype_in (suc n) J D strict (named k ps) f = own_field D strict (named k ps) f
 fieldtype_in (suc n) J D strict t f = type_error "fieldtype" "" K.DataType (typ t)
 
 abbrev pub fieldtype_row : Judge → Val → List Val → Do Val
-fieldtype_row J (typ t) (f ∷ _) = do D ← definitions; u ← fieldtype_in 100 J D true t f; give (typ u)
+fieldtype_row J (typ t) (f ∷ []) = do D ← definitions; u ← fieldtype_in 100 J D true t f; give (typ u)
+fieldtype_row J (typ t) (f ∷ (b ∷ _)) = cond (alike K.Bool (typeof b)) (do D ← definitions; u ← fieldtype_in 100 J D true t f; give (typ u))
+  (type_error "fieldtype" "" K.Bool b)
 fieldtype_row J v fs = type_error "fieldtype" "" K.DataType v
 
 -- ---- sizeof

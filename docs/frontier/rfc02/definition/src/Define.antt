@@ -15,12 +15,12 @@ from julia.State use
 from julia.Lists use all_of, each, join, len, nth, or_else, same
 from julia.Verbs use Do, defines, definitions, give, new, ◌>>=◌, ◌>>◌
 from julia.Types use
-    alike, as_params, decl, field_names, given, late_super, open_ty, pack, put_ty, same_ty, typeof, types_given, tys_of, under, upper,
-    var_name, var_ref
-from julia.Rows use Judge, bool, complain, equal_types, in_table, not_yet, settle, tuple_of, type_error, undefined_behavior, unit
-from julia.TypeRows use TYPE, applied, tidy, united
-from julia.Fields use vector_of_any
-from julia.Globals use module_name, own, read_global
+    alike, as_params, decl, field_names, given, late_super, open_ty, pack, put_ty, same_ty, same_val, typeof, types_given, tys_of, under,
+    upper, var_name, var_ref
+from julia.Rows use Judge, bool, complain, decimal, equal_types, in_table, not_yet, settle, tuple_of, type_error, undefined_behavior, unit
+from julia.TypeRows use TYPE, applied, bad_param, tidy, united
+from julia.Fields use is_empty, vector_of_any
+from julia.Globals use it_is, meaning, module_name, own, read_global
 from julia.Code use body_of
 from julia.Maps use get
 
@@ -45,13 +45,24 @@ generic_row m x = do
   D ← definitions
   elim (own m x D.events) [
       some a ↦ elim a [
-        constant (some f) ↦ give f
-      | imported k y b ↦ read_global (len D.events) k y
-      | variable r t ↦ complain K.ErrorException (join (bytes "cannot define function ") (join x (bytes "; it already has a value")))
+        constant (some f) ↦ callable f
+      | imported k y true ↦ do f ← read_global (len D.events) k y; callable f
+      | imported k y false ↦ do
+          f ← read_global (len D.events) k y
+          complain K.ErrorException (join (bytes "invalid method definition in ") (join (module_name D m) (join (bytes ": function ")
+            (join (module_name D k) (join (46 ∷ y) (bytes " must be explicitly imported to be extended"))))))
+      | variable r t ↦ VALUE
       | _ ↦ new_function m x
       ]
     | none ↦ new_function m x
     ]
+  where
+    VALUE : Do Val
+    VALUE = complain K.ErrorException (join (bytes "cannot define function ") (join x (bytes "; it already has a value")))
+    callable : Val → Do Val
+    callable (struct t vs) = cond (is_empty (given vs)) (give (struct t vs)) VALUE
+    callable (typ t) = give (typ t)
+    callable f = VALUE
 
 -- ---- Methods
 
@@ -164,10 +175,11 @@ declared_now m x ps fields consts atomics kind = type_error "_structtype" "" K.S
 abbrev pub abstracttype_row : ℕ → Val → Val → Do Val
 abstracttype_row m x ps = declared_now m x ps [] [] [] abstract
 
-abbrev pub primitivetype_row : ℕ → Val → Val → ℕ → Do Val
-primitivetype_row m (sym x) ps n =
-  cond (leb 1 n && not (leb (2 ^ 23) n)) (declared_now m (sym x) ps [] [] [] (primitive n))
-    (complain K.ErrorException (join (bytes "invalid number of bits in primitive type ") x))
+abbrev pub primitivetype_row : ℕ → Val → Val → Val → Do Val
+primitivetype_row m (sym x) ps (bits u n) = cond (not (alike K.Int64 u)) (complain K.ErrorException (join (bytes "invalid declaration of primitive type ") x))
+  (cond (leb 1 n && not (leb (2 ^ 23) n)) (declared_now m (sym x) ps [] [] [] (primitive n))
+    (complain K.ErrorException (join (bytes "invalid number of bits in primitive type ") x)))
+primitivetype_row m (sym x) ps v = complain K.ErrorException (join (bytes "invalid declaration of primitive type ") x)
 primitivetype_row m x ps n = type_error "_primitivetype" "" K.Symbol x
 
 abbrev pub texts : List Val → List Text
@@ -180,8 +192,18 @@ abbrev pub marked : Text → List Val → List ℕ
 marked x (bits t n ∷ (sym y ∷ vs)) = cond (same x y) ((n - 1) ∷ marked x vs) (marked x vs)
 marked x _ = []
 
+-- marks come in pairs, a field's number and `:const` or `:atomic`
+abbrev pub marks_fit : ℕ → Bool → List Val → Do (Unit {0})
+marks_fit n is_mut (bits t i ∷ (sym y ∷ vs)) = cond (not (leb 1 i && leb i n)) (complain K.ErrorException (join (bytes "invalid field attribute ") (decimal i)))
+  (cond (not (same y (bytes "const") || same y (bytes "atomic"))) (complain K.ErrorException (join (bytes "invalid field attribute ") y))
+  (cond is_mut (marks_fit n is_mut vs) (complain K.ErrorException (join (bytes "invalid field attribute ") (join y (bytes " for immutable struct"))))))
+marks_fit n is_mut (bits t i ∷ (v ∷ vs)) = type_error "typeassert" "" K.Symbol v
+marks_fit n is_mut (v ∷ (w ∷ vs)) = type_error "typeassert" "" K.Int64 v
+marks_fit n is_mut vs = give tt
+
 abbrev pub structtype_row : ℕ → Val → Val → List Val → List Val → Bool → ℕ → Do Val
-structtype_row m x ps fields marks is_mut n =
+structtype_row m x ps fields marks is_mut n = do
+  marks_fit (len fields) is_mut marks
   declared_now m x ps (texts fields) (marked (bytes "const") marks) (marked (bytes "atomic") marks) (cond is_mut (mutable n) (plain n))
 
 abbrev pub not_a_supertype : {A : Type 0} → Text → String → Do A
@@ -212,21 +234,48 @@ may_be_super J D n x (named k ps) = cond (eqb k n) (not_a_supertype x "a type ca
       (cond (is_abstract D (named k ps)) (give tt) (not_a_supertype x "can only subtype abstract types."))))))
 may_be_super J D n x t = not_yet "the text of an error: a supertype that is no type"
 
+abbrev pub has_super : Defs → ℕ → Bool
+has_super D n = elim (nth D.types n) [ some d ↦ elim d.super [ some t ↦ true | none ↦ late D.events ] | none ↦ true ]
+  where
+    late : List Event → Bool
+    late [] = false
+    late (sets_super k u ∷ es) = eqb k n || late es
+    late (e ∷ es) = late es
+
 abbrev pub setsuper_row : Judge → Val → Val → Do Val
 setsuper_row J (typ t) (typ u) = do
   D ← definitions
   elim (head_number t) [
       none ↦ type_error "_setsuper!" "" K.DataType (typ t)
-    | some n ↦ do may_be_super J D n (elim (nth D.types n) [ some d ↦ d.name | none ↦ [] ]) u; defines [] [] (sets_super n u ∷ []); give unit
+    | some n ↦ do
+        let x : Text = elim (nth D.types n) [ some d ↦ d.name | none ↦ [] ]
+        cond (has_super D n) (not_a_supertype x "type already has a supertype.") (do may_be_super J D n x u; defines [] [] (sets_super n u ∷ []); give unit)
     ]
 setsuper_row J t v = type_error "_setsuper!" "" K.DataType t
 
+-- `_typebody!(T, svec(field types...))`, once
 abbrev pub typebody_row : Val → Option (List Val) → Do Val
 typebody_row (typ t) none = give (typ t)
-typebody_row (typ t) (some vs) = elim (head_number t) [
-    none ↦ type_error "_typebody!" "" K.DataType (typ t)
-  | some n ↦ do defines [] [] (sets_types n (tys_of vs) ∷ []); give (typ t)
-  ]
+typebody_row (typ t) (some vs) = do
+  D ← definitions
+  elim (head_number t) [
+      none ↦ type_error "_typebody!" "" K.DataType (typ t)
+    | some n ↦ do
+        are_types (elim (nth D.types n) [ some d ↦ d.name | none ↦ [] ]) vs
+        cond (has_body D n) (complain K.ErrorException (bytes "Internal Error: Expected type fields to be unset"))
+          (do defines [] [] (sets_types n (tys_of vs) ∷ []); give (typ t))
+    ]
+  where
+    are_types : Text → List Val → Do (Unit {0})
+    are_types x [] = give tt
+    are_types x (typ u ∷ us) = are_types x us
+    are_types x (v ∷ us) = bad_param x (bytes "type definition") TYPE v
+    late : ℕ → List Event → Bool
+    late n [] = false
+    late n (sets_types k us ∷ es) = eqb k n || late n es
+    late n (e ∷ es) = late n es
+    has_body : Defs → ℕ → Bool
+    has_body D n = late n D.events || elim (nth D.types n) [ some d ↦ not (is_empty d.types) | none ↦ true ]
 typebody_row t vs = type_error "_typebody!" "" K.DataType t
 
 -- ---- Struct types: a group of them at once, since they may contain each other. rc1's `jl_resolve_typegroup`
@@ -410,18 +459,47 @@ abbrev pub using_row : Val → Val → Do Val
 using_row (def t m) (def u k) = do defines [] [] (uses m k ∷ []); give unit
 using_row a b = type_error "_using" "" K.Module a
 
+-- `import K.there as here_`, or `using K: there as here_`, which can't be given methods. If the name means something else already, rc1 prints
+-- a warning and goes on.
 abbrev pub import_row : Val → Val → Val → Val → Bool → Do Val
 import_row (def t m) (def u k) (sym here_) (sym there) b = do
   D ← definitions
   elim (own m here_ D.events) [
-      none ↦ do defines [] [] (means m here_ (imported k there b) ∷ []); give unit
+      none ↦ next
     | some a ↦ elim a [
-        imported k' y b' ↦ do defines [] [] (means m here_ (imported k there b) ∷ []); give unit
-      | declared r ↦ do defines [] [] (means m here_ (imported k there b) ∷ []); give unit
-      | _ ↦ complain K.ErrorException (join (bytes "importing ") (join there (join (bytes " into ") (join (module_name D m) (bytes " conflicts with an existing global")))))
+        imported k' y b' ↦ cond (eqb k k' && same there y) (cond (b && not b') next (give unit)) WARNS
+      | constant (some v) ↦ do
+          theirs ← meaning (len D.events) k there
+          cond (elim theirs [ it_is (constant (some w)) ↦ same_val v w | _ ↦ false ]) (give unit) WARNS
+      | _ ↦ cond (eqb m k && same here_ there) (give unit) WARNS
       ]
     ]
+  where
+    next : Do Val
+    next = do defines [] [] (means m here_ (imported k there b) ∷ []); give unit
+    WARNS : Do Val
+    WARNS = not_yet "the warning that an import is ignored, since the name means something else"
 import_row a b c d e = type_error "_import" "" K.Module a
+
+-- `import K`, or `using K`: the name of the module itself
+abbrev pub import_module_row : Val → Val → Val → Do Val
+import_module_row (def t m) k (sym x) = do
+  D ← definitions
+  elim (own m x D.events) [
+      none ↦ next
+    | some a ↦ elim a [
+        declared r ↦ next
+      | constant (some v) ↦ cond (same_val v k) (give unit) (taken D)
+      | imported n y b ↦ do v ← read_global (len D.events) n y; cond (same_val v k) (give unit) (taken D)
+      | _ ↦ taken D
+      ]
+    ]
+  where
+    next : Do Val
+    next = do defines [] [] (means m x (constant (some k)) ∷ []); give unit
+    taken : Defs → Do Val
+    taken D = complain K.ErrorException (join (bytes "importing ") (join x (join (bytes " into ") (join (module_name D m) (bytes " conflicts with an existing global")))))
+import_module_row m k x = type_error "_import" "" K.Module m
 
 -- ---- `Expr(head, args...)`: three objects, since its arguments are a `Vector{Any}`
 

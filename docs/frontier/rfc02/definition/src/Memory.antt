@@ -15,13 +15,13 @@ from julia.State use
 from julia.Lists use all_of, if_some, join, len, same
 from julia.Verbs use Do, cell, definitions, give, head, new, whose, write, ◌>>=◌, ◌>>◌
 from julia.Types use alike, decl, field_types, is_named, isa_type, params, same_ty, typeof, wrapper
-from julia.Layout use Layout, element, fields_placed, layout_of, stride
+from julia.Layout use Layout, concrete, element, fields_placed, layout_of, stride
 from julia.Bytes use byte_list, cut, fresh, is_pointer, of_byte_list, of_number, shifted, spliced, to_number
 from julia.Record use is_atomic, layout_record
 from julia.Written use written_place, written_val
 from julia.Rows use
     Judge, bool, can't_happen, complain, int, not_yet, out_of_bounds, pointer_to, settle, type_error, undefined_behavior, unit
-from julia.Fields use cells, elements, filled, loaded, memory_type, ref_type, store_of, window
+from julia.Fields use cells, elements, filled, is_memory, loaded, memory_type, ref_type, store_of, window
 from julia.Orders use Access, fitting, order_of, reading, refused, two_orders, writing
 
 -- ---- Making a Memory
@@ -48,16 +48,31 @@ memorynew_row t n = type_error "memorynew" "" K.DataType t
 
 -- ---- References to elements. rc1's runtime checks the bounds whatever the flag says, and so does this
 
+-- `memoryref(m)`, `memoryref(m, i)`, `memoryref(ref, i)`; a last argument says whether to check bounds, and they are always checked
 abbrev pub memoryrefnew_row : List Val → Do Val
-memoryrefnew_row (ref t r ∷ []) = give (item (ref_type t) r 0)
-memoryrefnew_row (ref t r ∷ (bits _ i ∷ _)) = do
-  n ← elements r
-  cond (leb 1 i && leb i n) (give (item (ref_type t) r (i - 1))) (out_of_bounds (ref t r) (int i))
-memoryrefnew_row (item t r e ∷ (bits _ i ∷ _)) = do
-  n ← elements r
-  let to = (e + i + (2 ^ 64 - 1)) % 2 ^ 64
-  cond (ltb to n) (give (item t r to)) (out_of_bounds (item t r e) (int i))
-memoryrefnew_row _ = not_yet "memoryrefnew of these"
+memoryrefnew_row [] = can't_happen "memoryrefnew of nothing"
+memoryrefnew_row (m ∷ []) = cond (is_memory (typeof m)) (whole m) (no_memory K.GenericMemory′ m)
+  where
+    no_memory : ℕ → Val → Do Val
+    no_memory n v = do D ← definitions; type_error "memoryrefnew" "" (elim (wrapper D n) [ some t ↦ t | none ↦ K.Any ]) v
+    whole : Val → Do Val
+    whole (ref t r) = give (item (ref_type t) r 0)
+    whole v = can't_happen "a Memory that is no object"
+memoryrefnew_row (m ∷ (i ∷ how)) = cond (not (alike K.Int64 (typeof i))) (type_error "memoryrefnew" "" K.Int64 i)
+  (elim how [ check ∷ _ ↦ cond (alike K.Bool (typeof check)) (at m i) (type_error "memoryrefnew" "" K.Bool check) | [] ↦ at m i ])
+  where
+    at : Val → Val → Do Val
+    at (item t r e) (bits u i) = do
+      n ← elements r
+      let to = (e + i + (2 ^ 64 - 1)) % 2 ^ 64
+      cond (ltb to n) (give (item t r to)) (out_of_bounds (item t r e) (int i))
+    at (ref t r) (bits u i) = cond (not (is_memory t)) (no_ref (ref t r)) (do
+      n ← elements r
+      cond (leb 1 i && leb i n) (give (item (ref_type t) r (i - 1))) (out_of_bounds (ref t r) (int i)))
+      where
+        no_ref : Val → Do Val
+        no_ref v = do D ← definitions; type_error "memoryrefnew" "" (elim (wrapper D K.GenericMemoryRef′) [ some t ↦ t | none ↦ K.Any ]) v
+    at v i = do D ← definitions; type_error "memoryrefnew" "" (elim (wrapper D K.GenericMemoryRef′) [ some t ↦ t | none ↦ K.Any ]) v
 
 abbrev pub memoryrefoffset_row : Val → Do Val
 memoryrefoffset_row (item t r e) = give (int (e + 1))
@@ -263,6 +278,24 @@ poke _ o n x = undefined_behavior "a write to what never changes"
 abbrev pub target : Ty → Ty
 target t = elim (params t) [ typ u ∷ _ ↦ u | _ ↦ K.Any ]
 
+-- types whose values have more in them than their fields: no pointer reads or writes one
+abbrev pub hides_more : Ty → Bool
+hides_more t = is_memory t || is_named K.Array′ t || alike K.String t || alike K.Symbol t || alike K.SimpleVector t || alike K.Module t
+
+-- What a program may use a `Ptr{T}` for: T is Any, or it has a layout. In one move, only for 1, 2, 4, 8 or 16 bytes.
+abbrev pub pointer_fits : String → Val → Bool → Do (Unit {0})
+pointer_fits who (ptr t p o) at_once = do
+  D ← definitions
+  cond (alike K.Any (target t)) (give tt)
+    (cond (not (concrete D (target t)) || hides_more (target t)) (complain K.ErrorException (join (bytes who) (bytes ": invalid pointer")))
+    (elim (layout_of D (target t)) [
+        none ↦ not_yet "a type nested so deep"
+      | some l ↦ cond (not l.inline) (not_yet "an object's own bytes, through a pointer")
+          (cond (at_once && not (eqb l.size 0 || eqb l.size 1 || eqb l.size 2 || eqb l.size 4 || eqb l.size 8 || eqb l.size 16))
+            (complain K.ErrorException (join (bytes who) (bytes ": invalid pointer for atomic operation"))) (give tt))
+      ]))
+pointer_fits who v at_once = do D ← definitions; type_error who "" (elim (wrapper D K.Ptr′) [ some t ↦ t | none ↦ K.Any ]) v
+
 -- The `i`th value of type `T` from a pointer. If `T` is a reference, the cell itself.
 abbrev pub pointerref_row : Val → Val → Do Val
 pointerref_row (ptr t (entry (N.other x)) o) (bits _ i) = cond (same x (bytes "jl_n_threads_per_pool")) (give (ptr (target t) (entry (N.other POOLS)) 0))
@@ -291,12 +324,12 @@ pointerset_row J (ptr t p o) v (bits _ i) = do
   cond ok
     (elim (layout_of D (target t)) [
         none ↦ not_yet "a type nested so deep"
-      | some l ↦ do
+      | some l ↦ cond (not l.inline || l.pointers) (to_cell D l) (do
           u ← flat v
           elim (to_number D u) [
               some x ↦ do poke p ((o + (i + (2 ^ 64 - 1)) * stride l) % 2 ^ 64) l.size x; give (ptr t p o)
             | none ↦ to_cell D l
-            ]
+            ])
     ])
     (type_error "pointerset" "" (target t) v)
   where
@@ -463,7 +496,8 @@ abbrev pub bitcast_row : Val → Val → Do Val
 bitcast_row (typ t) v = do
   D ← definitions
   elim (primitive_bits D t) [
-      none ↦ complain K.ErrorException (bytes "bitcast: target type not a leaf primitive type")
+      none ↦ cond (elim (decl D t) [ some d ↦ true | none ↦ false ]) (complain K.ErrorException (bytes "bitcast: target type not a leaf primitive type"))
+        (type_error "bitcast" "" K.DataType (typ t))
     | some n ↦ elim (primitive_bits D (typeof v)) [
         none ↦ complain K.ErrorException (bytes "bitcast: value not a primitive type")
       | some m ↦ cond (not (eqb n m)) (complain K.ErrorException (bytes "bitcast: argument bitsize does not match bitsize of target type")) (seen_as v)

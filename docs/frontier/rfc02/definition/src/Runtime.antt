@@ -1,7 +1,7 @@
 -- C functions that ask nothing of the outside: on strings and memory, on types, and on modules.
 from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
-from native.Bool use eqb, ltb
-from std.Bool use Bool, cond, false
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from text.TextBytes use bytes
@@ -9,21 +9,23 @@ use julia.Known as K
 use julia.Names as N
 from julia.Names use Foreign, name_of
 from julia.State use
-    Cell, Defs, Place, Ref, Text, Ty, Val, bits, constant, def, empty, gap, inside, letters, more, nowhere, ptr, ref, struct, sym, typ, var
-from julia.Lists use all_of, each, from, len, nth, upto
+    Cell, Defs, Place, Ref, Text, Ty, Val, bits, constant, def, empty, gap, inside, letters, more, mutable, nowhere, plain, ptr, ref, struct,
+    sym, typ, var
+from julia.Lists use all_of, each, from, len, nth, same, upto
 from julia.Maps use same_ref
 from julia.Verbs use Do, definitions, give, head, new, throw, ◌>>=◌, ◌>>◌
-from julia.Types use alike, any_free, field_names, field_types, pack, place_of, same_ty, under_one, var_ref
-from julia.Layout use element, fields_placed, stride
-from julia.Bytes use byte_list
+from julia.Types use alike, any_free, decl, field_names, field_types, pack, place_of, same_ty, under_one, var_ref
+from julia.Layout use concrete, element, fields_placed, stride
+from julia.Bytes use byte_list, is_pointer
 from julia.Fields use Store, VOID, elements, memory_of, new_row, store_of, window
-from julia.Memory use cell_at, move_elements, peek, poke, read_cells, read_text
+from julia.Memory use cell_at, hides_more, move_elements, peek, poke, read_cells, read_text
 from julia.Characters use category, category_name, in_name, is_lower, is_upper, lower_case, operator, sign_break, starts_name, title_case, upper_case, width
 from julia.Bindings use binding, module_of_row, partition_row, restriction_row
 from julia.Globals use it_is, meaning, module_name, read_global
 from julia.Hash use object_id
 from julia.Rows use
-    Judge, can't_happen, complain, equal_types, int, letter_cells, new_text, no_row, not_yet, out_of_bounds, svec, undefined_behavior, unit
+    Judge, can't_happen, complain, equal_types, int, letter_cells, new_text, no_row, not_yet, out_of_bounds, svec, type_error,
+    undefined_behavior, unit
 
 -- ---- Texts behind a pointer
 
@@ -142,12 +144,17 @@ runtime N.memchr J w t (ptr u p o ∷ bits v c ∷ (bits z n ∷ [])) = do
   give (elim (first_byte (c % 256) x 0) [ some i ↦ ptr t p (o + i) | none ↦ ptr t nowhere 0 ])
 runtime N.jl_genericmemory_copyto J w t (ref a r ∷ ptr b p o ∷ (ref c s ∷ (ptr d q i ∷ (bits v n ∷ [])))) =
   cond (same_ty a c) (copied a p o q i n) (complain K.ArgumentError (bytes "jl_genericmemory_copyto requires source and dest to have same type"))
-runtime N.jl_new_structv J w t (T ∷ ptr u (inside r) o ∷ (bits v n ∷ [])) = do
+runtime N.jl_new_structv J w t (typ u ∷ ptr _ (inside r) o ∷ (bits v n ∷ [])) = do
   D ← definitions
-  c ← cell_at D r o
-  cs ← elim c [ some x ↦ read_cells r x.0 n | none ↦ undefined_behavior "values where no cell begins" ]
-  vs ← all_there cs
-  new_row J T vs
+  cond (not (concrete D u) || hides_more u) (type_error "new" "" K.DataType (typ u)) (do
+    let fs = field_types D u
+    let required : ℕ = elim (decl D u) [ some d ↦ elim d.kind [ plain k ↦ k | mutable k ↦ k | _ ↦ len fs ] | none ↦ len fs ]
+    cond (not (leb required n && leb n (len fs))) (complain K.ErrorException (bytes "invalid struct allocation")) (do
+      c ← cell_at D r o
+      cs ← elim c [ some x ↦ read_cells r x.0 n | none ↦ undefined_behavior "values where no cell begins" ]
+      vs ← all_there cs
+      new_row J (typ u) vs))
+runtime N.jl_new_structv J w t (v ∷ _) = type_error "new" "" K.DataType v
 runtime N.jl_copy_code_info J w t (ref u r ∷ []) = do
   h ← head r
   elim h [
@@ -164,7 +171,7 @@ runtime N.jl_field_index J w t (typ a ∷ sym y ∷ (bits u err ∷ [])) = do
 -- characters, and the names of operators
 runtime N.utf8proc_category J w t (bits u c ∷ []) = give (bits t (category c))
 runtime N.utf8proc_category_string J w t (bits u c ∷ []) = give (ptr t (letters (category_name c)) 0)
-runtime N.utf8proc_charwidth J w t (bits u c ∷ []) = give (bits t (width c))
+runtime N.utf8proc_charwidth J w t (bits u c ∷ []) = give (bits t (cond (leb 1114112 c) 1 (width c)))
 runtime N.utf8proc_toupper J w t (bits u c ∷ []) = give (bits t (upper_case c))
 runtime N.utf8proc_tolower J w t (bits u c ∷ []) = give (bits t (lower_case c))
 runtime N.utf8proc_totitle J w t (bits u c ∷ []) = give (bits t (title_case c))
@@ -177,7 +184,10 @@ runtime N.utf8proc_grapheme_break_stateful J w t (bits u c ∷ bits v d ∷ (ptr
   give (bits t (cond r.0 1 0))
 runtime N.jl_id_start_char J w t (bits u c ∷ []) = give (bits t (starts_name c))
 runtime N.jl_id_char J w t (bits u c ∷ []) = give (bits t (in_name c))
-runtime N.jl_is_operator J w t (ptr u p o ∷ []) = do x ← text_at p o; give (bits t (elim (operator x) [ some r ↦ 1 | none ↦ 0 ]))
+-- `in` and `isa` have a precedence and are no operators, and `!` is one without
+runtime N.jl_is_operator J w t (ptr u p o ∷ []) = do
+  x ← text_at p o
+  give (bits t (cond (same x (bytes "!")) 1 (cond (same x (bytes "in") || same x (bytes "isa")) 0 (elim (operator x) [ some r ↦ 1 | none ↦ 0 ]))))
 runtime N.jl_operator_precedence J w t (ptr u p o ∷ []) = do x ← text_at p o; give (bits t (elim (operator x) [ some r ↦ r.0 | none ↦ 0 ]))
 runtime N.jl_is_syntactic_operator J w t (ptr u p o ∷ []) = do x ← text_at p o; give (bits t (elim (operator x) [ some r ↦ cond r.1 1 0 | none ↦ 0 ]))
 runtime N.jl_types_equal J w t (typ a ∷ typ b ∷ []) = do D ← definitions; same_ ← equal_types J D a b; give (bits t (cond same_ 1 0))
@@ -192,7 +202,7 @@ runtime N.jl_module_globalref J w t (def u m ∷ sym x ∷ []) = give (struct K.
 runtime N.jl_get_module_binding J w t (def u m ∷ sym x ∷ (_ ∷ [])) = give (binding m x)
 runtime N.jl_get_binding_partition J w t (b ∷ bits u v ∷ []) = partition_row b v
 runtime N.jl_bpart_get_restriction_value J w t (p ∷ []) = restriction_row p
-runtime N.jl_get_module_of_binding J w t (def u m ∷ sym x ∷ []) = module_of_row w m x
+runtime N.jl_get_module_of_binding J w t (def u m ∷ sym x ∷ []) = cond (is_pointer t) (not_yet "a module's address") (module_of_row w m x)
 -- no event says that a name is deprecated, so nothing is
 runtime N.jl_is_binding_deprecated J w t (def u m ∷ sym x ∷ []) = give (bits t 0)
 runtime N.jl_is_const J w t (def u m ∷ sym x ∷ []) = do
@@ -207,9 +217,6 @@ runtime N.jl_get_ptls_states J w t [] = give (ptr t nowhere 0)
 runtime N.jl_cpu_wake J w t [] = give unit
 runtime N.jl_cpu_suspend J w t [] = give unit
 runtime N.jl_gc_safepoint J w t [] = give unit
-runtime N.jl_enter_threaded_region J w t [] = give unit
-runtime N.jl_exit_threaded_region J w t [] = give unit
-runtime N.jl_in_threaded_region J w t [] = give (bits t 0)
 runtime N.jl_sigatomic_begin J w t [] = give unit
 runtime N.jl_sigatomic_end J w t [] = give unit
 runtime N.jl_iolock_begin J w t [] = give unit
@@ -226,6 +233,7 @@ runtime N.jl_throw J w t (e ∷ []) = throw e
 runtime N.jl_set_zero_subnormals J w t (bits u n ∷ []) = give (bits t (cond (eqb n 0) 0 1))
 runtime N.jl_get_zero_subnormals J w t [] = give (bits t 0)
 runtime N.jl_wakeup_thread J w t vs = give unit
-runtime N.jl_set_task_threadpoolid J w t vs = give (bits t 1)
-runtime N.jl_get_task_threadpoolid J w t vs = give (bits t 0)
+-- pool 1 is the default one. The interactive one, 0, has no thread, and `Base` puts no task there
+runtime N.jl_set_task_threadpoolid J w t (_ ∷ bits u n ∷ []) = cond (eqb n 1) (give (bits t 1)) (cond (eqb n 0 || eqb n 255) (not_yet "a task in another pool") (give (bits t 0)))
+runtime N.jl_get_task_threadpoolid J w t vs = give (bits t 1)
 runtime f J w t vs = no_row (name_of f)

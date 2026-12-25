@@ -411,6 +411,13 @@ const COLLECTOR = Switch(true)
 gc_enable(on::Cint) = (was = COLLECTOR.on; COLLECTOR.on = on != 0; Cint(was))
 gc_is_enabled() = Cint(COLLECTOR.on)
 
+# `Threads.@threads` counts itself in and out, so that one with `:static` inside another can be refused
+mutable struct Count; n::Int; end
+const IN_LOOP = Count(0)
+enter_loop() = (IN_LOOP.n = add_int(IN_LOOP.n, 1); nothing)
+exit_loop() = (IN_LOOP.n = Core.Intrinsics.sub_int(IN_LOOP.n, 1); nothing)
+in_loop() = IN_LOOP.n === 0 ? Cint(0) : Cint(1)
+
 # A Memory over somebody else's bytes (`unsafe_wrap`): the pointer, and how many elements. A program sees it as a `Memory{T}`, never as this.
 mutable struct Window
     const at::Any
