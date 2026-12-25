@@ -24,7 +24,7 @@ from Rattle.eval.specs.Lemmas.Phase use Halt, self, limited, Run, Phase, seq, gi
 from Rattle.eval.specs.Lemmas.Code use Stop, threw, not_supported, gave_up, stop_of, Fair_end, run_end, cut_by, code, code_run, begin, left_by, raw-end
 use Rattle.ast.specs as a
 from Rattle.lower.specs.Run use
-    Ended, ran, lowering_error, ran_out, Step, go_on, stop, run_code, next_bodies, ended_of, told, after_lower, run_one, steps, parts, run_at, run_program_at,
+    Ended, ran, lowering_error, ran_out, Step, go_on, stop, run_code, next_bodies, ended_of, told, after_lower, run_one, steps, parts, cont, run_at, run_program_at,
     lower_stmt, stmt_bodies, stmt_warns, stmt_gen, logs_of, names, all_names, settled
 from Rattle.lower.specs.Desugar use has_def, desugar
 from Rattle.lower.specs.Scopes use Error
@@ -44,6 +44,7 @@ m ⟫ k = seq (λ x. x) (λ l. l) k m
 
 -- Main's naming state, moved on.
 unfoldable pub renamed : {X Y : Type 0} → Gen → Phase X Y Unit
+unfolding give
 renamed {X} {Y} g = record {
   run = λ lim fuel p. (done tt, set_naming g p);
   tree = λ p. pure (done tt, set_naming g p);
@@ -94,17 +95,104 @@ today (halt (self (rejected x)), p) = stop (lowering_error x) p
 today (halt (limited fuel_steps), p) = stop ran_out p
 today (halt (limited calls), p) = told (stack_overflow, p)
 
+-- A file's end, as `run_program_at` tells it: with the number of the child that stopped it, or 0.
+abbrev pub numbered : ℕ → Step → Ended × Process × ℕ
+numbered k (done v, p) = (ran (ok v), p, 0)
+numbered k (halt x, p) = (x, p, k)
+
+abbrev pub today_at : Run (Own × ℕ) (Limit × ℕ) Value → Ended × Process × ℕ
+today_at (done v, p) = (ran (ok v), p, 0)
+today_at (halt (self x), p) = numbered x.1 (today (halt (self x.0), p))
+today_at (halt (limited l), p) = numbered l.1 (today (halt (limited l.0), p))
+
 abbrev pub in_statement : Run Stop Limit Value → Run Own Limit Value
 in_statement x = next_run in_code (λ l. l) x (λ v q. (done v, q))
+
+settled-fair : (bs : Option (List CodeInfo)) (y : Exception) → limit_of y ≡ none → settled bs (finished (halt y)) ≡ finished (halt y)
+settled-fair none y f = refl
+settled-fair (some bs) exhausted f = absurd (cc (f))
+settled-fair (some bs) y f = refl
+
+thrown-today : (y : Exception) (q : Process) → limit_of y ≡ none → ended_of (finished (halt y), q) ≡ today (in_statement (run_end (finished (halt y)), q))
+thrown-today stack_overflow q f = absurd (cc (f))
+thrown-today exhausted q f = absurd (cc (f))
+thrown-today y q f = refl
 
 fair-today : (bs : Option (List CodeInfo)) (r : Result) (q : Process) → Fair_end r → ended_of (settled bs r, q) ≡ today (in_statement (run_end r, q))
 fair-today none (finished (done v)) q f = refl
 fair-today (some bs) (finished (done v)) q f = refl
-fair-today bs (finished (halt y)) q f = ?thrown
+fair-today bs (finished (halt y)) q f = ap (λ r. ended_of (r, q)) (settled-fair bs y f) ∙ thrown-today y q f
 fair-today bs out_of_fuel q f = absurd f
 
-cut-today : (bs : Option (List CodeInfo)) (l : Limit) (q : Process) → ended_of (settled bs (cut_by l), q) ≡ today (halt (limited l), q)
+cut-today : (bs : Option (List CodeInfo)) (l : Limit) (q : Process) → ended_of (settled bs (cut_by l), q) ≡ today (in_statement (run_end (cut_by l), q))
 cut-today none fuel_steps q = refl
 cut-today none calls q = refl
 cut-today (some bs) fuel_steps q = refl
 cut-today (some bs) calls q = refl
+
+-- A statement's code: `ended_of` of today's run is `today` of the honest one.
+code-today : (fuel : ℕ) (ci : CodeInfo) (bs : Option (List CodeInfo)) (p : Process) → (bs ≡ none → Process.bodies p ≡ none)
+    → ended_of (run_code fuel ci bs p) ≡ today (in_statement (code_run ci bs depth fuel p))
+code-today fuel ci bs p h =
+  let x = s_run depth ci bs (begin ci fuel p) in
+  ap ended_of (run_code-closed fuel ci bs p h) ∙ elim (raw-end ci bs depth fuel p) [
+    | inl f ↦ fair-today bs x.0 (left_by bs x.1) f
+    | inr c ↦ ap (λ r. ended_of (settled bs r, left_by bs x.1)) c.1 ∙ cut-today bs c.0 (left_by bs x.1)
+        ∙ ap (λ r. today (in_statement (run_end r, left_by bs x.1))) (sym c.1)
+  ]
+
+-- ---- `run_program_at` is the file's run, told that way
+
+-- What follows a stop is nothing, and what follows a value starts from it.
+then-today : (x : Run Own Limit Value) (k : Value → Process → Step) (k2 : Value → Process → Run Own Limit Value)
+    → ((v : Value) (q : Process) → k v q ≡ today (k2 v q)) → bind_step (today x) k ≡ today (next_run (λ x. x) (λ l. l) x k2)
+then-today (done v, p) k k2 h = h v p
+then-today (halt (self (in_code (threw y c))), p) k k2 h = refl
+then-today (halt (self (in_code not_supported)), p) k k2 h = refl
+then-today (halt (self (in_code gave_up)), p) k k2 h = refl
+then-today (halt (self (rejected x)), p) k k2 h = refl
+then-today (halt (limited fuel_steps), p) k k2 h = refl
+then-today (halt (limited calls), p) k k2 h = refl
+
+lowered-today : (fuel : ℕ) (e : a.Expr) (p : Process) (lo : RResult CodeInfo Error) → after_lower fuel e p lo ≡ today ((lowered e p lo).run depth fuel p)
+unfolding give seq say renamed code
+lowered-today fuel e p (Err x) = refl
+lowered-today fuel e p (Ok ci) =
+  let N = names (Process.globals p) in
+  let O = all_names (Process.globals p) in
+  let bs = next_bodies (Process.bodies p) (has_def (desugar e)) (stmt_bodies N O (Process.naming p) (length (prog_bodies (Process.bodies p))) e) in
+  code-today fuel ci bs (emit_all (logs_of (stmt_warns N e)) (set_naming (stmt_gen N O (Process.naming p) e) p)) (next-none (Process.bodies p) _ _)
+
+pub statement-today : (fuel : ℕ) (e : a.Expr) (p : Process) → run_one fuel e p ≡ today ((statement e).run depth fuel p)
+unfolding given
+statement-today fuel e p = lowered-today fuel e p
+  (lower_stmt (names (Process.globals p)) (all_names (Process.globals p)) (Process.naming p) (length (prog_bodies (Process.bodies p))) e)
+
+pub statements-today : (fuel : ℕ) (v : Value) (es : List a.Expr) (p : Process) → steps fuel v es p ≡ today ((statements v es).run depth fuel p)
+unfolding give seq
+statements-today fuel v [] p = refl
+statements-today fuel v (e ∷ es) p =
+  ap (λ r. bind_step r (λ w q. steps fuel w es q)) (statement-today fuel e p)
+  ∙ then-today ((statement e).run depth fuel p) (λ w q. steps fuel w es q) (λ w. (statements w es).run depth fuel) (λ w q. statements-today fuel w es q)
+
+child-today : (fuel k : ℕ) (es : List a.Expr) (k2 : Value → Process → Run (Own × ℕ) (Limit × ℕ) Value)
+    → ((v : Value) (q : Process) → run_at fuel v (k + 1) es q ≡ today_at (k2 v q))
+    → (x : Run Own Limit Value) → cont fuel k es (today x) ≡ today_at (next_run (λ x. (x, k)) (λ l. (l, k)) x k2)
+child-today fuel k es k2 h (done v, p) = h v p
+child-today fuel k es k2 h (halt (self (in_code (threw y c))), p) = refl
+child-today fuel k es k2 h (halt (self (in_code not_supported)), p) = refl
+child-today fuel k es k2 h (halt (self (in_code gave_up)), p) = refl
+child-today fuel k es k2 h (halt (self (rejected x)), p) = refl
+child-today fuel k es k2 h (halt (limited fuel_steps), p) = refl
+child-today fuel k es k2 h (halt (limited calls), p) = refl
+
+pub children-today : (fuel : ℕ) (v : Value) (k : ℕ) (es : List a.Expr) (p : Process) → run_at fuel v k es p ≡ today_at ((children v k es).run depth fuel p)
+unfolding give seq
+children-today fuel v k [] p = refl
+children-today fuel v k (e ∷ es) p =
+  ap (cont fuel k es) (statements-today fuel v (parts e) p)
+  ∙ child-today fuel k es (λ w. (children w (k + 1) es).run depth fuel) (λ w q. children-today fuel w (k + 1) es q) ((statements v (parts e)).run depth fuel p)
+
+-- **What the binary's spec runs is the file's run at the binary's limits,** told in today's words.
+pub file-today : (fuel : ℕ) (top : a.Expr) → run_program_at fuel top ≡ today_at ((file top).run depth fuel start)
+file-today fuel top = children-today fuel nothing 1 (a.spine top).1 start
