@@ -1,0 +1,87 @@
+"""Tests of tools/python/difftest_cases.py, the server of difftest's cases (#1948).
+
+    python3 -m unittest discover -s tools/python -p '*_test.py'
+"""
+
+import json
+import random
+import subprocess
+import sys
+import unittest
+
+import difftest
+import difftest_cases
+from difftest import CRATES, Choices, line, make_case, show_stream
+
+SERVER = [sys.executable, str(difftest.ROOT / "tools/python/difftest_cases.py")]
+
+
+def drawn(crate, ops, n, seed):
+    """The cases `difftest.py` generates: its own loop, as the server's answers write them."""
+    spec, rng, out = CRATES[crate], random.Random(seed), []
+    for _ in range(n):
+        c = Choices(rng=rng)
+        out.append(f"{line(*make_case(spec, sorted(spec['ops']) if ops is None else ops, c))}\t{show_stream(c.made)}")
+    return out
+
+
+def ask(args, text):
+    done = subprocess.run(SERVER + args, input=text, capture_output=True, text=True, timeout=600)
+    return done.returncode, done.stdout, done.stderr
+
+
+class ServeTest(unittest.TestCase):
+    def test_fuzz_gives_difftests_cases_for_every_crate(self):
+        for crate in CRATES:
+            for seed in (1, 7):
+                spec = CRATES[crate]
+                got = difftest_cases.serve(spec, sorted(spec["ops"]), f"fuzz 2000 {seed}")
+                self.assertEqual(got, drawn(crate, None, 2000, seed), f"{crate}, seed {seed}")
+
+    def test_make_replays_a_stream_and_clamps_it(self):
+        spec = CRATES["nat"]
+        ops = sorted(spec["ops"])
+        for case in drawn("nat", None, 50, 3):
+            text, stream = case.split("\t")
+            self.assertEqual(difftest_cases.serve(spec, ops, f"make {stream}"), [case])
+        # A choice past its bound is cut to it, and the stream is what was used.
+        (first,) = difftest_cases.serve(spec, ops, "make ffff")
+        self.assertEqual(first.split("\t")[0].split()[0], ops[-1])
+        self.assertTrue(first.split("\t")[1].startswith(format(len(ops) - 1, "x")))
+
+    def test_the_empty_stream_is_a_case(self):
+        spec = CRATES["nat"]
+        (case,) = difftest_cases.serve(spec, sorted(spec["ops"]), "make")
+        self.assertEqual(case.split("\t")[0], "add 0 0")
+
+    def test_a_bad_request_stops_the_server(self):
+        with self.assertRaises(SystemExit):
+            difftest_cases.serve(CRATES["nat"], ["add"], "mystery 1 2")
+
+
+class ServerTest(unittest.TestCase):
+    def test_crates_lists_drivers_and_sorted_operations(self):
+        status, out, _ = ask(["--crates"], "")
+        self.assertEqual(status, 0)
+        table = json.loads(out)
+        self.assertEqual(list(table), list(CRATES))
+        for crate, spec in CRATES.items():
+            self.assertEqual(table[crate], {"driver": spec["driver"], "binary": spec["binary"],
+                                            "ops": sorted(spec["ops"])})
+
+    def test_batches_are_answered_in_order_with_only(self):
+        status, out, _ = ask(["nat", "--only", "mul", "add"], "fuzz 20 7\nmake 1\nend\nfuzz 3 7\nend\n")
+        self.assertEqual(status, 0)
+        first = drawn("nat", ["mul", "add"], 20, 7)
+        (made,) = difftest_cases.serve(CRATES["nat"], ["mul", "add"], "make 1")
+        self.assertEqual(out, "\n".join(first + [made, "end"] + first[:3] + ["end"]) + "\n")
+        self.assertTrue(made.startswith("add "))
+
+    def test_an_unknown_crate_is_a_usage_error(self):
+        status, _, err = ask(["nope"], "")
+        self.assertEqual(status, 1)
+        self.assertIn("usage: difftest_cases.py", err)
+
+
+if __name__ == "__main__":
+    unittest.main()
