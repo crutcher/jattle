@@ -1,7 +1,13 @@
 # Operations of eval's driver, for oracle.jl: Julia's builtins called by name on Int64, Bool, Float64,
 # integers of other widths and nothing, with what they print.
 
-const NAMES = ["+", "-", "*", "÷", "div", "%", "rem", "mod", "fld", "cld", "&", "|", "⊻", "xor", "<<", ">>", ">>>", "==", "!=", "≠", "<", "<=", "≤", ">", ">=", "≥", "===", "≡", "!==", "≢", "!", "~", "println", "print", "/", "Float64", "Int64", "Bool", "^", "Char", "codeunit", "codepoint", "UInt8", "Int8", "UInt16", "Int16", "UInt32", "Int32", "UInt64", "Int128", "UInt128"]
+# The names eval's driver calls, by index: `builtins.tsv`'s rows flagged `fuzz`, in table order (#1766), the
+# same rows the driver's generated `names.rt` lists.
+const NAMES = let root = dirname(dirname(dirname(@__DIR__))),
+        eval_dir = readchomp(`bun $(joinpath(root, "tools", "typescript", "src", "crate_dirs.ts")) eval`),
+        rows = split.(readlines(joinpath(root, eval_dir, "builtins.tsv"))[2:end], '\t')
+    [String(r[2]) for r in rows if length(r) == 8 && "fuzz" in split(r[8], ',')]
+end
 
 # Tags 4 to 12 are integers of other widths (#1645), as the driver's `value` makes them.
 const WIDE = (UInt8, Int8, UInt16, Int16, UInt32, Int32, UInt64)

@@ -369,10 +369,12 @@ a sibling layer, so the rule is what to do before handing off.
 - **Don't name a proof step after a number other layers move.** `INTRINSIC_DECL` is `COUNT + OPS`;
   a sibling added a builtin, and `if-d-eq96` had to become `if-d-eq97` in `Tuples.antt` (#1646).
   Name the step for what it is about.
-- **Builtin op numbers are allocated by hand, so parallel layers take the same ones.** Three rebases
+- **Builtin op numbers were allocated by hand, so parallel layers took the same ones.** Three rebases
   in one day repaired `canon`, `op_of` and hand-kept ranges in `eval/src/builtins.rt` (#744's layers,
-  #1556, #1574 and #1583). Until the table is one definition (#1766), write the numbers you take
-  on your issue before you write the code.
+  #1556, #1574 and #1583). Since #1766 a builtin is a row of `eval/builtins.tsv`, numbered by its
+  place, and the rest is generated: after a rebase that merged two layers' rows, rerun
+  `bun tools/typescript/src/builtins_table.ts` and take its outputs, never either side's. Handwritten
+  code still compares op numbers until `is_<key>` predicates replace them (#1766's next layer).
 - **A change to a driver's wire format lands alone, first.** The `types` driver moved from hex text to
   bytes while three sibling layers added ops in the old format; the driver, `types.jl` and three
   generators each needed a repair in the batch (#1664).

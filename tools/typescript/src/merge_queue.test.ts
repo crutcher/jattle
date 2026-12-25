@@ -305,3 +305,35 @@ test("a symbolic link or node_modules a batch adds (B41's node_modules link)", (
     { check: "node_modules added", detail: "x/node_modules/p.js" },
   ]);
 });
+
+test("two layers that each add a builtin: the table merges by rows, and its outputs are regenerated, not merged", () => {
+  const { work, commit } = fixture();
+  const put = (f: string, t: string) => { mkdirSync(join(work, f, ".."), { recursive: true }); writeFileSync(join(work, f), t); };
+  // A fake generator: the output lists the table's rows, and counts them (a line both layers change).
+  put("tools/typescript/src/builtins_table.ts", [
+    'import { readFileSync, writeFileSync } from "node:fs";',
+    'if (process.argv.includes("--outputs")) { console.log(JSON.stringify({ table: "t.tsv", outputs: ["out.txt"] })); process.exit(0); }',
+    'const rows = readFileSync("t.tsv", "utf8").trim().split("\\n");',
+    'writeFileSync("out.txt", rows.join("\\n") + `\\ncount ${rows.length}\\n`);',
+  ].join("\n") + "\n");
+  put("t.tsv", "a\n");
+  put("out.txt", "a\ncount 1\n");
+  git(run, work, "add", ".");
+  git(run, work, "commit", "-q", "-m", "table");
+  git(run, work, "push", "-q", "origin", "HEAD:main");
+  git(run, work, "checkout", "-q", "-b", "layer");
+  put("t.tsv", "a\nc\n");
+  git(run, work, "add", "t.tsv");
+  const addC = commit("out.txt", "a\nc\ncount 2\n", "adds c");
+  git(run, work, "checkout", "-q", "-b", "batch", "main");
+  put("t.tsv", "a\nb\n");
+  git(run, work, "add", "t.tsv");
+  commit("out.txt", "a\nb\ncount 2\n", "adds b");
+  // The table conflicts too without the rows driver: resolveText keeps both added rows.
+  const r = pickAll(run, work, [addC]);
+  expect(r.stoppedAt).toBeNull();
+  expect(readFileSync(join(work, "t.tsv"), "utf8")).toBe("a\nb\nc\n");
+  expect(readFileSync(join(work, "out.txt"), "utf8")).toBe("a\nb\nc\ncount 3\n");
+  expect(r.notes.join("\n")).toContain("regenerated 1 output(s)");
+  expect(git(run, work, "status", "--porcelain")).toBe("");
+});
