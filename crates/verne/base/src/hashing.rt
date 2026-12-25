@@ -4,7 +4,10 @@
 
 use nat::Nat;
 
+use crate::int64::{add, is_neg, mag, of_signed, sub};
+
 ghost { use Rattle.base.specs.Hashing as hs };
+ghost { from Rattle.base.specs.Int64 use is_neg, mag };
 
 /// `HASH_SEED` (hashing.jl:3): `hash(x)` is `hash(x, HASH_SEED)`.
 pub const HASH_SEED: u64 = 13679853920966426665;
@@ -181,8 +184,15 @@ fn le_bytes(u: &Nat, k: u128) -> Vec<u8>
 fn byte_count(u: &Nat) -> u128
     ensures { result ≡ hs.byte_count u.now }
 {
-    let w = u.bit_length();
+    let w = bit_len(u);
     if w == 0 { 1 } else { w / 8 + if w % 8 == 0 { 0 } else { 1 } }
+}
+
+/// `top_set_bit(u)`: the bit length, 0 for 0.
+fn bit_len(u: &Nat) -> u128
+    ensures { result ≡ hs.bit_len u.now }
+{
+    u.bit_length()
 }
 
 /// `hash_integer` (hashing.jl:146-159) of the integer with sign `neg` and magnitude `u`: the sign xored
@@ -192,6 +202,249 @@ pub fn hash_integer(neg: bool, u: &Nat, seed: u64) -> u64
 {
     let bytes = le_bytes(u, byte_count(u));
     hash_bytes(&bytes, seed ^ if neg { 1 } else { 0 })
+}
+
+// ---- Floats and the numeric tower (RFC 08 §2): `hash(1) == hash(1.0)`.
+
+/// The bits of `NaN`, `Inf` and `-Inf`, and the sign bit.
+const NAN_BITS: u64 = 9221120237041090560;
+const INF_BITS: u64 = 9218868437227405312;
+const NEG_INF_BITS: u64 = 18442240474082181120;
+const SIGN_BIT: u64 = 9223372036854775808;
+
+/// `2^x`, below 2^64.
+fn pow2(x: u64) -> u64
+    requires { x < 64 }
+    ensures { result ≡ 2 ^ x }
+{
+    1 << x
+}
+
+/// The magnitude `sig * 2^k` of a float whose power is at least 1075, when it is below 2^64.
+fn up(sig: u64, k: u64) -> Option<u64>
+    requires { 2 ^ 52 ≤ sig }
+    requires { sig < 2 ^ 53 }
+    ensures { result ≡ hs.up sig k }
+{
+    if k >= 12 {
+        // The significand has its hidden bit, so the magnitude is 2^64 or more.
+        return None;
+    }
+    Some(sig << k)
+}
+
+/// The magnitude `sig / 2^d` of a float whose power is below 1075, when no bit is cut off.
+fn down(sig: u64, d: u64) -> Option<u64>
+    requires { sig < 2 ^ 53 }
+    ensures { result ≡ hs.down sig d }
+{
+    if d >= 64 {
+        return if sig == 0 { Some(0) } else { None };
+    }
+    if sig % pow2(d) == 0 { Some(sig >> d) } else { None }
+}
+
+/// The word of a sign and a magnitude, a negative one from -2^63 and never -0.
+fn signed_whole(neg: bool, whole: Option<u64>) -> Option<u64>
+    ensures { result ≡ hs.signed_whole neg whole }
+{
+    match whole {
+        Some(m) => {
+            if neg {
+                if (0 < m) & (m <= SIGN_BIT) { Some(m.wrapping_neg()) } else { None }
+            } else {
+                Some(m)
+            }
+        }
+        None => None,
+    }
+}
+
+/// The word of the `Int64` (hashing.jl:166-170) or `UInt64` (:171-175) that a float equals by `isequal`,
+/// if any: whole, from -2^63 below 2^64, and not -0.0.
+fn int_word(w: u64) -> Option<u64>
+    ensures { result ≡ hs.int_word w }
+{
+    let e = (w >> 52) % 2048;
+    let f = w % 4503599627370496;
+    let sig = if e == 0 { f } else { f + 4503599627370496 };
+    let sh = if e == 0 { 1 } else { e };
+    let whole = if sh >= 1075 { up(sig, sh - 1075) } else { down(sig, 1075 - sh) };
+    signed_whole(w >= SIGN_BIT, whole)
+}
+
+/// `hash(x::Float64, h)` (hashing.jl:164-182) of a float's bits: as the `Int64` or `UInt64` it equals, a
+/// NaN as `hx_NaN ⊻ h`, and anything else by its bits.
+pub fn hash_float64(w: u64, h: u64) -> u64
+    ensures { result ≡ hs.hash_float64 w h }
+{
+    if ((w >> 52) % 2048 == 2047) & (w % 4503599627370496 != 0) {
+        return hash_uint64(NAN_BITS, HASH_SEED) ^ h;
+    }
+    match int_word(w) {
+        Some(v) => hash_uint64(v, h),
+        None => hash_uint64(w, h),
+    }
+}
+
+/// `decompose(x::Float64)` (base/float.jl:769-778) of a float's bits: `num`, `pow` and `den` as `Int64`
+/// words, with `x == num * 2^pow / den`; `(0, 0, 0)` for a NaN and `(±1, 0, 0)` for an infinity.
+pub fn decompose_float64(w: u64) -> (u64, u64, u64)
+    ensures { result ≡ hs.decompose w }
+{
+    let e = (w >> 52) % 2048;
+    let f = w % 4503599627370496;
+    let den: u64 = if w >= SIGN_BIT { 18446744073709551615 } else { 1 };
+    if e == 2047 {
+        if f != 0 {
+            return (0, 0, 0);
+        }
+        return (den, 0, 0);
+    }
+    let s = if e == 0 { f } else { f + 4503599627370496 };
+    let sh: u64 = if e == 0 { 1 } else { e };
+    (s, sh.wrapping_sub(1075), den)
+}
+
+/// The lowest 64 bits of `n`.
+fn low_word(n: &Nat) -> u64
+    ensures { result ≡ n.now % 2 ^ 64 }
+{
+    match n.low_bits(64).to_u64() {
+        Some(w) => w,
+        None => 0,
+    }
+}
+
+/// `trailing_zeros(u)` of a magnitude that isn't 0, and has fewer than 2^62 bits (so its count fits).
+fn low_zeros(u: &Nat) -> u64
+    requires { 0 < u.now }
+    requires { u.now < 2 ^ hs.max_bits }
+    ensures { result ≡ hs.tz u.now }
+    ensures below { result < 2 ^ 62 }
+    ensures below_len { result < hs.bit_len u.now }
+{
+    match u.trailing_zeros() {
+        Some(z) => (z % 18446744073709551616) as u64,
+        None => 0,
+    }
+}
+
+/// `m * 2^k`, for `m` below 2^l with `l + k ≤ 53`: below 2^53.
+fn scaled(m: u64, l: u64, k: u64) -> u64
+    requires { m < 2 ^ l }
+    requires { l + k ≤ 53 }
+    ensures { result ≡ m * 2 ^ k }
+    ensures below { result < 2 ^ 53 }
+{
+    m * pow2(k)
+}
+
+/// The bits of `ldexp(±m, p)` (hashing.jl:225-226), exact: `m` below 2^l, `l ≤ 53`, and `p` an `Int64`
+/// word from -1074 to `1024 - l`.
+fn float_bits(neg: bool, m: u64, l: u64, p: u64) -> u64
+    requires { l ≤ 53 }
+    requires { m < 2 ^ l }
+    requires { is_neg p ≡ true → mag p ≤ 1074 }
+    requires { is_neg p ≡ false → p + l ≤ 1024 }
+    ensures { result ≡ hs.float_bits neg m l p }
+{
+    let sign: u64 = if neg { SIGN_BIT } else { 0 };
+    if is_neg(p) {
+        let mg = mag(p);
+        if mg < l + 1022 {
+            sign + (l + 1021 - mg) * 4503599627370496 + scaled(m, l, 53 - l)
+        } else {
+            sign + scaled(m, l, 1074 - mg)
+        }
+    } else {
+        sign + (l + 1021 + p) * 4503599627370496 + scaled(m, l, 53 - l)
+    }
+}
+
+/// The generic tail of `hash(x::Real, h)` (hashing.jl:232-243): `pow`, then the numerator less whole bytes
+/// of trailing zeros, from `h1`, `h` with what came before.
+fn hash_tail(nn: bool, num: &Nat, nz: u64, p: u64, h1: u64) -> u64
+    requires { nz < 2 ^ 62 }
+    ensures { result ≡ hs.hash_tail nn num.now nz p h1 }
+{
+    let r = if !is_neg(p) & (p > 0) { p % 8 } else { 0 };
+    if nz < r {
+        hash_integer(nn, &num.shl(r - nz), h1)
+    } else {
+        hash_integer(nn, &num.shr(nz - r), h1)
+    }
+}
+
+/// The generic path (hashing.jl:231-243), from `h` with the denominator already mixed in.
+fn generic(nn: bool, num: &Nat, nz: u64, p: u64, dn: bool, h: u64) -> u64
+    requires { nz < 2 ^ 62 }
+    ensures { result ≡ hs.generic nn num.now nz p dn h }
+{
+    let h1 = hash_integer(is_neg(p), &Nat::from_u64(mag(p)), h) ^ if dn { 1 } else { 0 };
+    hash_tail(nn, num, nz, p, h1)
+}
+
+/// A denominator of ±1 (hashing.jl:214-230): as an `Int64` or `UInt64` by its word, as a `Float64`, or else
+/// the generic path.
+fn unit_den(nn: bool, num: &Nat, nz: u64, p: u64, dn: bool, h: u64) -> u64
+    requires { nz < 2 ^ 62 }
+    requires { nz < hs.bit_len num.now }
+    ensures { result ≡ hs.unit_den nn num.now nz p dn h }
+{
+    let nsd = bit_len(num) - nz as u128;
+    let xsb = nn != dn;
+    let at_least_min = !is_neg(p) | (p >= 18446744073709550542);
+    if at_least_min & !is_neg(p) & (nsd <= 64) {
+        if (p as u128) + (if xsb { 1 } else { 0 }) <= 64 - nsd {
+            let unum = of_signed(nn, low_word(&num.shr(nz)));
+            let v = if dn { unum.wrapping_neg() } else { unum };
+            return hash_uint64(v << p, h);
+        }
+    }
+    if at_least_min & (nsd <= 53) {
+        if is_neg(p) | ((p as u128) + nsd <= 1024) {
+            return hash_float64(float_bits(xsb, low_word(&num.shr(nz)), nsd as u64, p), h);
+        }
+    }
+    generic(nn, num, nz, p, dn, h)
+}
+
+/// `hash(x::Real, h)` (hashing.jl:186-244) of `decompose(x)`: a numerator with sign `nn` and magnitude
+/// `num`, a power of two as an `Int64` word `pw`, and a denominator with sign `dn` and magnitude `den`.
+/// Each magnitude has fewer than 2^62 bits, as every `BigInt` has (GMP counts limbs in an `int`).
+pub fn hash_real(nn: bool, num: &Nat, pw: u64, dn: bool, den: &Nat, h: u64) -> u64
+    requires { num.now < 2 ^ hs.max_bits }
+    requires { den.now < 2 ^ hs.max_bits }
+    ensures { result ≡ hs.hash_real nn num.now pw dn den.now h }
+{
+    let num_zero = num.is_zero();
+    let den_zero = den.is_zero();
+    if num_zero & den_zero {
+        return hash_float64(NAN_BITS, h);
+    }
+    if num_zero {
+        return hash_float64(if dn { SIGN_BIT } else { 0 }, h);
+    }
+    if den_zero {
+        return hash_float64(if nn { NEG_INF_BITS } else { INF_BITS }, h);
+    }
+    let nz = low_zeros(num);
+    let dz = low_zeros(den);
+    let p = sub(add(pw, nz), dz);
+    let d = den.shr(dz);
+    if d.equal(&Nat::from_u64(1)) {
+        unit_den(nn, num, nz, p, dn, h)
+    } else {
+        generic(nn, num, nz, p, dn, hash_integer(dn, &d, h ^ if dn { 1 } else { 0 }))
+    }
+}
+
+/// `hash_real` of parts that fit 128 bits: an `Int64`, a `Float64`'s `decompose`, a ratio of words.
+pub fn hash_real_small(nn: bool, num: u128, pw: u64, dn: bool, den: u128, h: u64) -> u64
+    ensures { result ≡ hs.hash_real nn num pw dn den h }
+{
+    hash_real(nn, &Nat::from_u128(num), pw, dn, &Nat::from_u128(den), h)
 }
 
 #[cfg(test)]

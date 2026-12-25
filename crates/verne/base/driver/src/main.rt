@@ -30,6 +30,12 @@ fn hex_signed(text: &[u8]) -> (bool, Nat) {
     }
 }
 
+/// A signed integer in hex as an `Int64` word (its magnitude below 2^63).
+fn hex_int_word(text: &[u8]) -> u64 {
+    let (neg, u) = hex_signed(text);
+    int64::of_signed(neg, driver::low_word(&u))
+}
+
 /// `n` bytes of `v`, the lowest first (`v`'s bytes past the top are 0).
 fn bytes_of(n: u64, v: &Nat) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
@@ -70,6 +76,40 @@ fn respond(src: &[u8]) -> Vec<u8> {
             let v = hex_nat(&line[w[2].0..w[2].1]);
             let seed = hex_word(&line[w[3].0..w[3].1]);
             put_word(&mut out, hashing::hash_bytes(&bytes_of(n, &v), seed));
+            out.push(10);
+            continue;
+        }
+        if op == b"hashrat" {
+            // `hash(num // den)`: the ratio in lowest terms, through the generic `Real` method; `skip` for 0//0.
+            let (neg, num) = hex_signed(&line[w[1].0..w[1].1]);
+            let den = hex_nat(&line[w[2].0..w[2].1]);
+            if w.len() < 4 {
+                continue;
+            }
+            let h = hex_word(&line[w[3].0..w[3].1]);
+            if num.is_zero() & den.is_zero() {
+                out.extend_from_slice(b"skip");
+            } else {
+                let g = num.gcd(&den);
+                let (n, _) = num.divrem(&g);
+                let (d, _) = den.divrem(&g);
+                put_word(&mut out, hashing::hash_real(neg, &n, 0, false, &d, h));
+            }
+            out.push(10);
+            continue;
+        }
+        if (op == b"hashreal") | (op == b"hashbf") {
+            // `hash` of a `Real` whose `decompose` is `(num, pow, den)` (`hashreal num pow den h`), and of the
+            // `BigFloat` `num * 2^pow` (`hashbf num pow h`, its `decompose` Julia's own).
+            let bf = op == b"hashbf";
+            if w.len() < (if bf { 4 } else { 5 }) {
+                continue;
+            }
+            let (nn, num) = hex_signed(&line[w[1].0..w[1].1]);
+            let pw = hex_int_word(&line[w[2].0..w[2].1]);
+            let (dn, den) = if bf { (false, Nat::from_u64(1)) } else { hex_signed(&line[w[3].0..w[3].1]) };
+            let h = hex_word(&line[w[if bf { 3 } else { 4 }].0..w[if bf { 3 } else { 4 }].1]);
+            put_word(&mut out, hashing::hash_real(nn, &num, pw, dn, &den, h));
             out.push(10);
             continue;
         }
@@ -221,6 +261,20 @@ fn respond(src: &[u8]) -> Vec<u8> {
         } else if (op == b"hashu") | (op == b"hashi") {
             // `hash` of a `UInt64`, and of an `Int64` by its word.
             put_word(&mut out, hashing::hash_uint64(a, b));
+        } else if op == b"hashf" {
+            put_word(&mut out, hashing::hash_float64(a, b));
+        } else if op == b"decf" {
+            // `decompose` of a float, as three `Int64` words.
+            let (n, p, d) = hashing::decompose_float64(a);
+            put_word(&mut out, n);
+            out.push(32);
+            put_word(&mut out, p);
+            out.push(32);
+            put_word(&mut out, d);
+        } else if op == b"hashdec" {
+            // The generic `Real` method on a float's `decompose`.
+            let (n, p, d) = hashing::decompose_float64(a);
+            put_word(&mut out, hashing::hash_real_small(int64::is_neg(n), int64::mag(n) as u128, p, int64::is_neg(d), int64::mag(d) as u128, b));
         } else if op == b"hashb" {
             put_word(&mut out, hashing::hash_bool(a % 2 == 1, b));
         } else if op == b"ilt" {

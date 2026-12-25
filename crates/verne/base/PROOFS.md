@@ -5,6 +5,7 @@ What `base` claims, and how each claim stands (#369; the format is `tools/python
 | Id | Claim | Status | Rests on |
 |---|---|---|---|
 | `base.int64` | the `Int64` builtins are two's complement arithmetic, as Julia's | proved: `add` | |
+| `base.int64-of-signed` | `of_signed` is the `Int64` word of a sign and a magnitude, two's complement (`specs/Int64.antt`) | proved: `of_signed` | |
 | `base.power` | `power` is `x ^ p` mod 2^64 (#940) | proved: `power` | |
 | `base.pow` | `Int64 ^ Int64` is that power, 1 or -1 for one of those to a negative power, and otherwise a `DomainError` with its text (#940) | proved: `pow` | `base.power` |
 | `base.bool-pow` | `Bool ^ Int64` is a `Bool`, and a negative power of `false` a `DomainError` (#940) | proved: `bool_pow` | |
@@ -26,7 +27,11 @@ What `base` claims, and how each claim stands (#369; the format is `tools/python
 | `base.hash-bool` | `hash_bool` is `hash` of a `Bool`, through `Int64` (hashing.jl:77) | proved: `hash_bool` | `base.hash-word` |
 | `base.hash-bytes` | `hash_bytes` is rapidhash as hashing.jl:410-480 computes it on a byte array | proved: `hash_bytes` | `base.hash-mix` |
 | `base.hashing` | `hash_integer` is `_hash_integer` (hashing.jl:146-159): the magnitude's little-endian bytes, at least one, hashed from the seed with the sign xored in | proved: `hash_integer` | `base.hash-bytes` |
-| `base.hashing-julia` | those transcriptions are Julia's `hash`, bit for bit | checked: `difftest base hashu`, `difftest base hashi`, `difftest base hashb`, `difftest base hashint` and `difftest base hashbytes` | `base.hash-word`, `base.hash-bool`, `base.hashing` |
+| `base.hash-float` | `hash_float64` is `hash` of a `Float64` (hashing.jl:113-123): a whole value in `Int64` or `UInt64` hashes as that word, NaN as `hx_NaN`, the rest by their bits | proved: `hash_float64` | `base.hash-word` |
+| `base.decompose` | `decompose_float64` is `decompose` of a `Float64` (float.jl:671-680), as three `Int64` words | proved: `decompose_float64` | |
+| `base.hash-real` | `hash_real` is the generic `hash(x::Real)` (hashing.jl:186-230) on `decompose`'s three parts, of any size: a whole value in a word hashes as that word, a float's value as that float, the rest by `hash_integer` of `den`, then of `num`, mixed with the power | proved: `hash_real` | `base.hash-float`, `base.hashing` |
+| `base.hash-real-small` | `hash_real_small` is `hash_real` on parts of at most 128 bits | proved: `hash_real_small` | `base.hash-real` |
+| `base.hashing-julia` | those transcriptions are Julia's `hash`, bit for bit, across the numeric tower: `Int64`, `Bool`, `Float64`, `BigInt`, `Rational` and `BigFloat` agree wherever the values are equal | checked: `difftest base hashu`, `difftest base hashi`, `difftest base hashb`, `difftest base hashint`, `difftest base hashbytes`, `difftest base hashf`, `difftest base decf`, `difftest base hashdec`, `difftest base hashrat`, `difftest base hashreal` and `difftest base hashbf` | `base.hash-word`, `base.hash-bool`, `base.hashing`, `base.hash-float`, `base.decompose`, `base.hash-real` |
 | `base.julia` | the builtins are Julia's | checked: `difftest base iadd`, and the other ops of `difftest base` | |
 | `base.marks` | every function ends and never panics, but those that state an exemption with its reason (`#[partial]` for a printer or a test, `panics_only_if` for an abort by design); a caller's proof uses both | proved: `marks` | |
 | `base.exception-kind` | `Exception::kind` is an exception's Julia type, `specs.exception_kind` (MethodError's three printings and TypeError's two each one kind) | proved: `Exception::kind` | |

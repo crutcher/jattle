@@ -3,12 +3,31 @@
 use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
 use nat::Nat;
 
-use crate::hashing::{hash_bool, hash_bytes, hash_integer, hash_uint64, HASH_SEED};
+use crate::float64::to_float;
+use crate::hashing::{decompose_float64, hash_bool, hash_bytes, hash_float64, hash_integer, hash_real_small, hash_uint64, HASH_SEED};
+use crate::int64::{is_neg, mag};
 
 /// `Base.hash_integer(x, HASH_SEED)` of a magnitude given as two words, `hi * 2^64 + lo`, and a sign.
 fn of_integer(neg: bool, hi: u64, lo: u64) -> u64 {
     let u = Nat::from_u128((hi as u128) * 18446744073709551616 + lo as u128);
     hash_integer(neg, &u, HASH_SEED)
+}
+
+/// `hash(num // den)` of a ratio in lowest terms with words for parts, as the generic `Real` method
+/// computes it (`decompose` is `(num, 0, den)`).
+fn of_ratio(neg: bool, num: u64, den: u64) -> u64 {
+    hash_real_small(neg, num as u128, 0, false, den as u128, HASH_SEED)
+}
+
+/// `hash(x)` of a `BigInt` given as two words, `hi * 2^64 + lo`, through the generic `Real` method.
+fn of_big(neg: bool, hi: u64, lo: u64) -> u64 {
+    hash_real_small(neg, (hi as u128) * 18446744073709551616 + lo as u128, 0, false, 1, HASH_SEED)
+}
+
+/// The generic `Real` method on a float's `decompose`, which Julia's `Float64` method must agree with.
+fn of_decomposed(w: u64, h: u64) -> u64 {
+    let (n, p, d) = decompose_float64(w);
+    hash_real_small(is_neg(n), mag(n) as u128, p, is_neg(d), mag(d) as u128, h)
 }
 
 /// `n` bytes, `(37i + 11) % 256` for `i` from 1.
@@ -89,6 +108,91 @@ fn integers_hash_as_julia_does() -> u8
         expect_that_pure!(log, of_integer(true, 1, 0), eq(0xe51b688a6c0cb043));
         expect_that_pure!(log, of_integer(false, 38917, 6048575297968530377), eq(0x97fbafc591fa0ffb));
         expect_that_pure!(log, of_integer(true, 38917, 6048575297968530377), eq(0x971579a2c1cfa5b0));
+        Ok(())
+    }).finish()
+}
+
+#[test]
+#[partial]
+fn floats_hash_as_julia_does() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        // hash(10.0) == hash(10), and hash(1.0) == hash(1).
+        expect_that_pure!(log, hash_float64(0x4024000000000000, HASH_SEED), eq(0x77828d6bc2c80d0e));
+        expect_that_pure!(log, hash_float64(0x3ff0000000000000, HASH_SEED), eq(0xbfbe65526f075843));
+        // 0.0 is 0; -0.0 isn't (isequal), so it hashes by its bits, as typemin(Int64), -2.0^63 and 2.0^63 do.
+        expect_that_pure!(log, hash_float64(0, HASH_SEED), eq(0x23238f9f15dcda9e));
+        expect_that_pure!(log, hash_float64(0x8000000000000000, HASH_SEED), eq(0x3969366b98f98664));
+        expect_that_pure!(log, hash_float64(0xc3e0000000000000, HASH_SEED), eq(0x3969366b98f98664));
+        expect_that_pure!(log, hash_float64(0x43e0000000000000, HASH_SEED), eq(0x3969366b98f98664));
+        expect_that_pure!(log, hash_uint64(0x8000000000000000, HASH_SEED), eq(0x3969366b98f98664));
+        // Every NaN hashes alike.
+        expect_that_pure!(log, hash_float64(0x7ff8000000000000, HASH_SEED), eq(0x68b5f9d32263ecc5));
+        expect_that_pure!(log, hash_float64(0xfff8000000000000, HASH_SEED), eq(0x68b5f9d32263ecc5));
+        expect_that_pure!(log, hash_float64(0x7ff0000000000001, HASH_SEED), eq(0x68b5f9d32263ecc5));
+        // Infinities, 2.0^64 (past a UInt64) and a fraction, by their bits; 5e-324's bits are 1, so hash(1).
+        expect_that_pure!(log, hash_float64(0x7ff0000000000000, HASH_SEED), eq(0xbb0bff200058e2c1));
+        expect_that_pure!(log, hash_float64(0xfff0000000000000, HASH_SEED), eq(0xa4c658538fbe3178));
+        expect_that_pure!(log, hash_float64(0x43f0000000000000, HASH_SEED), eq(0x79ffb35d7522c4ff));
+        expect_that_pure!(log, hash_float64(0x3ff8000000000000, HASH_SEED), eq(0xca4a9014ef80555b));
+        expect_that_pure!(log, hash_float64(1, HASH_SEED), eq(0xbfbe65526f075843));
+        // hash(-3.0) == hash(-3).
+        expect_that_pure!(log, hash_float64(0xc008000000000000, HASH_SEED), eq(0x3229bc1efa117f41));
+        expect_that_pure!(log, hash_uint64(0xfffffffffffffffd, HASH_SEED), eq(0x3229bc1efa117f41));
+        Ok(())
+    }).finish()
+}
+
+#[test]
+#[partial]
+fn the_tower_hashes_as_julia_does() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        // hash(1//1) == hash(big(1)) == hash(1), and hash(1//2) == hash(0.5).
+        expect_that_pure!(log, of_ratio(false, 1, 1), eq(0xbfbe65526f075843));
+        expect_that_pure!(log, of_big(false, 0, 1), eq(0xbfbe65526f075843));
+        expect_that_pure!(log, of_ratio(false, 1, 2), eq(0xc4c0d19bf34d759c));
+        expect_that_pure!(log, hash_float64(0x3fe0000000000000, HASH_SEED), eq(0xc4c0d19bf34d759c));
+        // Ratios that no float is: 1//3, -7//3.
+        expect_that_pure!(log, of_ratio(false, 1, 3), eq(0xe706b370874b00e9));
+        expect_that_pure!(log, of_ratio(true, 7, 3), eq(0x4233647167fe91b1));
+        // big(2)^64 == 2.0^64, and big(3)^50, which no float is.
+        expect_that_pure!(log, of_big(false, 1, 0), eq(0x79ffb35d7522c4ff));
+        expect_that_pure!(log, of_big(false, 38917, 6048575297968530377), eq(0xacdf32c36e2061ac));
+        // typemin(Int64) as a BigInt goes by the Float64 path, as Julia's does, and agrees.
+        expect_that_pure!(log, of_big(true, 0, 0x8000000000000000), eq(0x3969366b98f98664));
+        // -1//0 is -Inf.
+        expect_that_pure!(log, of_ratio(true, 1, 0), eq(0xa4c658538fbe3178));
+        Ok(())
+    }).finish()
+}
+
+#[test]
+#[partial]
+fn the_generic_method_agrees_with_the_word_and_float_ones() -> u8
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, rng: &mut Rng| -> Result<(), Failure> {
+        let mut k: u64 = 0;
+        while k < 2000 {
+            let w = rng.next();
+            let h = if k % 2 == 0 { HASH_SEED } else { rng.next() };
+            // An Int64 as a BigInt: (n, 0, 1).
+            expect_that_pure!(log, hash_real_small(is_neg(w), mag(w) as u128, 0, false, 1, h), eq(hash_uint64(w, h)));
+            // Any float's bits, and a whole float near an integer: decompose, then the generic method.
+            expect_that_pure!(log, of_decomposed(w, h), eq(hash_float64(w, h)));
+            // Float64(n) of an Int64 that a float holds exactly (|n| ≤ 2^53) hashes as n.
+            let n = w % 9007199254740993;
+            let small = if w % 3 == 0 { n.wrapping_neg() } else { n };
+            expect_that_pure!(log, hash_float64(to_float(small).to_bits(), h), eq(hash_uint64(small, h)));
+            k += 1;
+        }
         Ok(())
     }).finish()
 }

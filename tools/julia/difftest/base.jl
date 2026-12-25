@@ -13,6 +13,16 @@ end
 f64(x) = reinterpret(Float64, UInt64(x))
 bits(x::Float64) = reinterpret(UInt64, x)
 
+fits64(x) = typemin(Int64) <= x <= typemax(Int64)
+
+# A `Real` that is only its `decompose`, so that `hash` takes the generic method (hashing.jl:186) on any parts.
+struct Decomposed{T<:Integer} <: Real
+    num::T
+    pow::Int
+    den::T
+end
+Base.decompose(x::Decomposed) = (x.num, x.pow, x.den)
+
 const OPS = Dict(
     # Ryu's shortest digits and decimal exponent of a positive finite float; `skip` for the rest.
     "fshort" => (a, b) -> begin
@@ -99,6 +109,19 @@ const OPS = Dict(
         Base.hash_integer(Int64(x), UInt64(h)) : Base.hash_integer(x, UInt64(h)),
     "hashbytes" => (n, v, s) -> Base.hash_bytes(UInt8[(v >> (8 * (i - 1))) & 0xff for i in 1:Int(n)], UInt64(s),
         Base.HASH_SECRET),
+    # The numeric tower (RFC 08 §2): `hash` of a `Float64`; `decompose` of one, as three words; the generic
+    # `Real` method on that `decompose`; a ratio, through `Rational{Int64}`'s method when its parts fit and
+    # `Rational{BigInt}`'s when not; any `decompose` (`Decomposed`); and the `BigFloat` `num * 2^pow`.
+    "hashf" => (a, h) -> hash(f64(a), UInt64(h)),
+    "decf" => (a, b) -> join((string(reinterpret(UInt64, Int64(v)), base = 16) for v in Base.decompose(f64(a))), " "),
+    "hashdec" => (a, h) -> invoke(hash, Tuple{Real, UInt}, f64(a), UInt64(h)),
+    "hashrat" => (n, d, h) -> iszero(n) && iszero(d) ? "skip" :
+        hash(fits64(n) && fits64(d) ? Int64(n) // Int64(d) : n // d, UInt64(h)),
+    "hashreal" => (n, p, d, h) -> hash(fits64(n) && fits64(d) ? Decomposed(Int64(n), Int(p), Int64(d)) :
+        Decomposed(n, Int(p), d), UInt64(h)),
+    "hashbf" => (n, p, h) -> setprecision(BigFloat, max(2, Base.top_set_bit(abs(n)))) do
+        hash(ldexp(BigFloat(n), Int(p)), UInt64(h))
+    end,
     "ilt" => (a, b) -> i64(a) < i64(b),
     "ishl" => (a, b) -> word(i64(a) << i64(b)),
     "isshr" => (a, b) -> word(i64(a) >> i64(b)),
