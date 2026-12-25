@@ -1,7 +1,7 @@
 # nat_driver: Nat's operations, a line at a time
 
 Runs [`Nat`](../../../crates/math/nat)'s operations on lines of standard input, for the differential test against Julia
-([`tools/python/difftest.py`](../../../tools/python/difftest.py) `nat`). It is the first difftest driver that is
+([`tools/typescript/src/difftest.ts`](../../../tools/typescript/src/difftest.ts) `nat`). It is the first difftest driver that is
 proved (#1049): its answer to its input, `respond`, is total and never panics, and each answer is the one
 `Nat`'s specs give for the operation. Its IO and hex are
 [`driver`](../../driver)'s, which are std's `io::write_all` and `Nat`'s own proved `from_text`, `to_text` and
@@ -58,13 +58,13 @@ printf 'add ff 1\nsub 1 2\nround ff 4 2\n' | bazel-bin/tests/drivers/nat/nat_dri
   against what the driver wrote for them when the difftest agreed with Julia. They also check the edges
   the proof made total: blank lines, a malformed operand, missing operands and each guarded `requires`,
   and a few answers of each shape (`round`'s parts, `none`, a test, `fromtext`).
-- **The differential test:** `tools/python/difftest.py nat` builds the driver, runs the regressions in
+- **The differential test:** `tools/typescript/src/difftest.ts nat` builds the driver, runs the regressions in
   [`tests/difftest/nat/regressions.txt`](../../difftest/nat/regressions.txt) and 1000
   generated cases through it and through Julia's oracle
   ([`tools/julia/difftest/oracle.jl`](../../../tools/julia/difftest/oracle.jl)), and reports each difference,
   shrunk. A line that differs is a bug in the driver, in `Nat`, or in `nat.jl`.
 - **Presubmit** runs it with `--fuzz 5000 --seed 1`, and a smoke check runs `--fuzz 500` when
-  `crates/math/nat/`, `tools/python/difftest.py` or its oracle (`tools/julia/difftest/`) changes. Both are skipped, with a warning, when the reference Julia (`tools/reference_julia`) isn't
+  `crates/math/nat/`, `tools/typescript/src/difftest.ts` or its oracle (`tools/julia/difftest/`) changes. Both are skipped, with a warning, when the reference Julia (`tools/reference_julia`) isn't
   on the PATH ([PITFALLS.md](../../../docs/PITFALLS.md)).
 - **The operation tables:** `tools/python/difftest_test.py` checks that the operations this driver names
   (`op == b"..."`) are those of `difftest.py` and of `nat.jl`.

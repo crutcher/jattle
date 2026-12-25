@@ -19,7 +19,8 @@ single file over to them.
 **The layout.** `tools/python/difftest_gens/NAME.py` holds what only crate NAME's operations reach: its
 generators and their helpers, then `GENERATORS` (generator names to functions) and `CRATE` (its driver
 and operations), each entry on a line of its own. `common.py` holds what more than one crate reaches.
-`difftest.py` keeps the engine, and whatever no crate's operations reach. So two layers that add a
+`difftest.py` keeps the choice streams and the runners (the engine is `tools/typescript/src/difftest.ts`, #1948), and
+whatever no crate's operations reach. So two layers that add a
 generator for two crates touch two files, and two that add one for one crate each add lines.
 
 **Where an item goes** is decided by reach, not by hand: from a crate's `CRATE` entry (the generator

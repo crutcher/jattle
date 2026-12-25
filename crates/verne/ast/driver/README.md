@@ -1,7 +1,7 @@
 # ast_driver_unproved: ast's conversion, a line at a time
 
 Runs [`ast`](..)'s conversion on lines of standard input, for the differential test against
-JuliaSyntax ([`tools/python/difftest.py`](../../../../tools/python/difftest.py) `ast`). The conversion is proved; this
+JuliaSyntax ([`tools/typescript/src/difftest.ts`](../../../../tools/typescript/src/difftest.ts) `ast`). The conversion is proved; this
 driver is unproved because it only reads and writes.
 
 ## Running it

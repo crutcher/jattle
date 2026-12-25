@@ -245,7 +245,7 @@ Take a method whose signature is type-equal to an existing one's, such as `r(::I
 - **The checks.** A transcription can only be checked against what it transcribes, so the
   evidence is the difftest:
   - a driver prints `more_specific` for pairs of type expressions;
-  - `tools/python/difftest.py` compares them with `Base.morespecific`, over a generator of Stage A
+  - `tools/typescript/src/difftest.ts` compares them with `Base.morespecific`, over a generator of Stage A
     types (tuples, `Vararg`s, unions, `Type{}` and kinds) and the survey's hand-picked cases.
 - **The theorems**, for what dispatch relies on:
   - irreflexive;

@@ -1,7 +1,7 @@
 # bigint_driver: BigInt's operations, a line at a time
 
 Runs [`BigInt`](../../../crates/math/bigint)'s operations on lines of standard input, for the differential test against Julia
-([`tools/python/difftest.py`](../../../tools/python/difftest.py) `bigint`). It is proved, by the pattern of
+([`tools/typescript/src/difftest.ts`](../../../tools/typescript/src/difftest.ts) `bigint`). It is proved, by the pattern of
 [`nat_driver`](../nat) (#1049, #1883): its answer to its input is total and never panics, and each answer
 is `BigInt`'s spec of the operation. Its IO is [`driver`](../../driver)'s, which is std's.
 
@@ -49,12 +49,12 @@ printf 'add -ff 1\ndiv 7 0\n' | bazel-bin/tests/drivers/bigint/bigint_driver
   crates under `crates/` today (#1096).
 - **Tests** (`src/tests.rt`, #1189): the tests check `respond` on each kind of operation, against what
   the driver wrote for them when the difftest agreed with Julia, and on the edges the proof made total.
-- **The differential test:** `tools/python/difftest.py bigint` builds the driver, runs generated cases
+- **The differential test:** `tools/typescript/src/difftest.ts bigint` builds the driver, runs generated cases
   through it and through Julia's oracle ([`tools/julia/difftest/oracle.jl`](../../../tools/julia/difftest/oracle.jl)),
   and reports each difference, shrunk. There is no regressions file yet; `--save` starts one in
   `tests/difftest/bigint/`.
 - **Presubmit** runs it with `--fuzz 5000 --seed 1`, and a smoke check runs `--fuzz 500` when
-  `crates/math/bigint/`, `tools/python/difftest.py` or its oracle (`tools/julia/difftest/`) changes. Both are skipped, with a warning, when the reference Julia (`tools/reference_julia`)
+  `crates/math/bigint/`, `tools/typescript/src/difftest.ts` or its oracle (`tools/julia/difftest/`) changes. Both are skipped, with a warning, when the reference Julia (`tools/reference_julia`)
   isn't on the PATH ([PITFALLS.md](../../../docs/PITFALLS.md)).
 - **The operation tables:** `tools/python/difftest_test.py` checks that the operations this driver names
   are those of `difftest.py` and of `bigint.jl`.

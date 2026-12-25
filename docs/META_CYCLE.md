@@ -151,7 +151,7 @@ an issue or one step of it. Its exits:
 ### Check: the tests that apply
 
 - `bazel test //...`.
-- Against Julia, where there is a driver: `tools/python/difftest.py`, hand-picked edges, and conformance
+- Against Julia, where there is a driver: `bun tools/typescript/src/difftest.ts`, hand-picked edges, and conformance
   outputs regenerated with `tests/conformance/regenerate.sh`.
 - For a foundation library: its laws (`check`, `expect`) and a mutation run (`tools/python/mutants.py`),
   with each survivor explained.

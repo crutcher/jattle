@@ -63,7 +63,7 @@ constants, and the table exists once.
   starters that compose. It checks the spec too: composing through a mark of the same class, planted
   in both spec and code (so the proofs pass), fails it. `symbols` checks `symbol_of` on the folds,
   composition and ASCII.
-- **Difftest:** `tools/python/difftest.py ast --only symbol` runs `symbol_of` against JuliaSyntax's
+- **Difftest:** `tools/typescript/src/difftest.ts ast --only symbol` runs `symbol_of` against JuliaSyntax's
   `normalize_identifier` on generated names (the folded characters, marks, composites and their
   parts, singletons, exclusions, Hangul, and any scalar value): 20000 agree (seed 527). Dropping
   `ℏ`'s fold in both spec and code fails it.

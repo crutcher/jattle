@@ -135,7 +135,7 @@ tools/shell/presubmit.sh --static              # READMEs, links, ledgers, the to
 bazel build //crates/GROUP/NAME                # builds and proves the crates you changed
 bazel test //crates/GROUP/NAME/...             # their tests
 tools/shell/presubmit.sh --smoke origin/main   # what depends on your changes, and a short Julia comparison
-tools/python/difftest.py NAME                  # the crate's comparison with Julia, if it has one (needs Julia)
+bun tools/typescript/src/difftest.ts NAME      # the crate's comparison with Julia, if it has one (needs Julia)
 ```
 
 `tools/bazel` lets at most two Bazel builds run at once on a machine, and queues the rest. A probe of

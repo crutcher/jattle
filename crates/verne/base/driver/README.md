@@ -1,7 +1,7 @@
 # base_driver_unproved: base's builtins, a line at a time
 
 Runs [`base`](..)'s builtins on lines of standard input, for the differential test against Julia
-([`tools/python/difftest.py`](../../../../tools/python/difftest.py) `base`). The builtins are proved; this driver is
+([`tools/typescript/src/difftest.ts`](../../../../tools/typescript/src/difftest.ts) `base`). The builtins are proved; this driver is
 unproved because it only reads and writes.
 
 ## Running it
@@ -49,7 +49,7 @@ printf 'idiv 8000000000000000 ffffffffffffffff\nisshr fffffffffffffff8 1\n' | ba
 - **Output:** the result as a word in hex (a float's bits), `1` or `0` for `ilt`, `bpow`, `havefma` and the float
   comparisons, `skip` for `ftwomul` of a NaN product, two words for `hashsym`, or `DivideError`, `DomainError` or `InexactError`.
 - **A line of fewer than three words gives no output line,** so the answers no longer line up with
-  the input; `difftest.py` stops when the counts differ.
+  the input; `difftest.ts` stops when the counts differ.
 - **Exit code:** 1 if reading or writing fails, and 0 otherwise.
 
 ## How it is checked

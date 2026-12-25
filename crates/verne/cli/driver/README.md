@@ -1,7 +1,7 @@
 # cli_driver_unproved: a syntax error's report, a line at a time
 
 Runs [`cli`](..)'s syntax error report on lines of standard input, for the differential test against
-JuliaSyntax ([`tools/python/difftest.py`](../../../../tools/python/difftest.py) `cli`). The report is proved; this
+JuliaSyntax ([`tools/typescript/src/difftest.ts`](../../../../tools/typescript/src/difftest.ts) `cli`). The report is proved; this
 driver is unproved because it only reads and writes.
 
 ## Running it

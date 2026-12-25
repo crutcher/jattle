@@ -214,12 +214,12 @@ A run doesn't depend on its trace: `Rattle.eval.specs.Lemmas.Trace` (re-ported f
   more element, and `close-of_list`). Three planted bugs were refused (`(1,)`'s comma after two
   elements, `,` without its space, and `close` without the comma in the spec). `src/builtins_tests.rt`
   checks `print` and `println` of tuples, nested and empty, against what Julia 1.14 prints.
-- **The differential test:** [`tools/python/difftest.py`](../../../tools/python/difftest.py) `eval` calls each builtin through [`driver`](driver). It uses zero to three arguments of each type, Int64 words near the edges, small divisors and shift counts, against Julia's `Base` functions ([`tools/julia/difftest/eval.jl`](../../../tools/julia/difftest/eval.jl)), including what they print. 65,000 cases on four seeds agree, with the regressions in [`tests/difftest/eval`](../../../tests/difftest/eval).
-- **Float literals:** `tools/python/difftest.py eval`'s `floatlit` runs `floatlit`'s literals against Julia's
+- **The differential test:** [`tools/typescript/src/difftest.ts`](../../../tools/typescript/src/difftest.ts) `eval` calls each builtin through [`driver`](driver). It uses zero to three arguments of each type, Int64 words near the edges, small divisors and shift counts, against Julia's `Base` functions ([`tools/julia/difftest/eval.jl`](../../../tools/julia/difftest/eval.jl)), including what they print. 65,000 cases on four seeds agree, with the regressions in [`tests/difftest/eval`](../../../tests/difftest/eval).
+- **Float literals:** `tools/typescript/src/difftest.ts eval`'s `floatlit` runs `floatlit`'s literals against Julia's
   own values, bit for bit. These are decimal and hex literals at the edges of the range, ties below the least
   subnormal, and long mantissas. 30,000 agree, with 12 regressions. Three planted bugs in
   `float_lit` were refused.
-- **Whole programs:** `tools/python/difftest.py eval` also runs generated programs (`m4prog`) through `run`, against Julia's `include_string` in a fresh module whose `print` and `println` write to a buffer. The programs set globals, print, and use every builtin, chains, `&&`, `||` and `begin` blocks. 20,000 programs on four seeds agree, as do the regressions:
+- **Whole programs:** `tools/typescript/src/difftest.ts eval` also runs generated programs (`m4prog`) through `run`, against Julia's `include_string` in a fresh module whose `print` and `println` write to a buffer. The programs set globals, print, and use every builtin, chains, `&&`, `||` and `begin` blocks. 20,000 programs on four seeds agree, as do the regressions:
   - the chain order;
   - `&&` and `||` on non-`Bool`s;
   - typemin;
