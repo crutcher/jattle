@@ -3,7 +3,8 @@
 //! diagonal rule's tests, a binder's occurrences counted in its body (`occurs`, stopping at two) and
 //! whether a closed type is a leaf (`is_leaf`), as subtype.c's `is_leaf_bound` and `is_leaf_typevar`.
 //! Layer 2: an open term closed under its binders' values and interned as a Stage A type (`close_at`).
-//! Layer 4: a closed type checked against a run of binders, given their values (`check`), sound by
+//! Layer 4: a closed type checked against a run of binders, given their values (`check`; a tuple that stops
+//! short of an unclosed `Vararg` tail by `short_tail`, #1322), sound by
 //! `lemmas/GSets.antt`'s `check-sound`.
 
 use crate::flags::is_concrete;
@@ -344,20 +345,74 @@ fn ub_ok(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], sigma: &[u32
     }
 }
 
-/// `a` below handle `h` closed by `Find` (`check_node`'s last case).
-fn body_ok(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], sigma: &[u32], a: u32, h: u32) -> bool
-    ensures { result ≡ elim (sg.found_at f ds.now g.now sigma.now h store.old) [ | Some c ↦ sa.is_sub store.old ds.now a c | None ↦ false ] }
+/// Each of `a`'s elements `ys` below its open element in `xs` closed by `Find`, the lists as long
+/// (`sg.short_tail_elems`).
+fn short_tail_elems(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], sigma: &[u32], ys: &[u32], xs: &[u32]) -> bool
+    ensures { result ≡ sg.short_tail_elems f store.old ds.now g.now sigma.now ys.now xs.now }
+    ensures { store.new ≡ store.old }
+{
+    match ys.split_first() {
+        None => match xs.split_first() {
+            None => true,
+            Some(_) => false,
+        },
+        Some((y, yr)) => match xs.split_first() {
+            None => false,
+            Some((x, xr)) => {
+                let here = match found_at(f, store, ds, g, sigma, *x) {
+                    Some(c) => is_subtype(store, ds, *y, c),
+                    None => false,
+                };
+                here & short_tail_elems(f, store, ds, g, sigma, yr, xr)
+            }
+        },
+    }
+}
+
+/// Whether `a` is a tuple that stops short of body `n`'s `Vararg` tail (`sg.short_tail`, #1322): as long
+/// as the fixed elements, each below its own closed by `Find`. The tail is repeated zero times, so it
+/// needn't close.
+fn short_tail(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], sigma: &[u32], a: u32, n: &GNode) -> bool
+    ensures { result ≡ sg.short_tail f store.old ds.now g.now sigma.now a n.now }
+    ensures { store.new ≡ store.old }
+{
+    match n {
+        GNode::GVararg(xs, _) => {
+            let i = a as usize;
+            if i >= store.len() {
+                return false;
+            }
+            let ys: Vec<u32> = match &store[i] {
+                Node::Tuple(ys) => ys.to_vec(),
+                _ => return false,
+            };
+            short_tail_elems(f, store, ds, g, sigma, &ys, xs)
+        }
+        _ => false,
+    }
+}
+
+/// `a` below handle `h` closed by `Find` (`check_node`'s last case), or, where it doesn't close, `a`
+/// short of its node `n`'s `Vararg` tail, the parts closed with fuel `k`.
+fn body_ok(f: usize, k: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], sigma: &[u32], a: u32, h: u32, n: &GNode) -> bool
+    ensures {
+        result ≡ elim (sg.found_at f ds.now g.now sigma.now h store.old) [
+          | Some c ↦ sa.is_sub store.old ds.now a c
+          | None ↦ sg.short_tail k store.old ds.now g.now sigma.now a n.now
+        ]
+    }
     ensures { store.new ≡ store.old }
 {
     match found_at(f, store, ds, g, sigma, h) {
         Some(c) => is_subtype(store, ds, a, c),
-        None => false,
+        None => short_tail(k, store, ds, g, sigma, a, n),
     }
 }
 
 /// `a <: h` under `sigma`, with `env` (outermost first) as the values of `h`'s run of binders
 /// (`sg.check_find`): each value a handle of the store, between its bounds closed under the values
-/// before it, a leaf if the binder is diagonal; then `a` below the body closed under all of them.
+/// before it, a leaf if the binder is diagonal; then `a` below the body closed under all of them,
+/// or, where it doesn't close, a tuple short of its `Vararg` tail (`short_tail`).
 pub fn check_find(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], sigma: &[u32], env: &[u32], a: u32, h: u32) -> bool
     ensures { result ≡ sg.check_find f store.old ds.now g.now sigma.now env.now a h }
     ensures { store.new ≡ store.old }
@@ -372,7 +427,7 @@ pub fn check_find(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], sig
     let k = f - 1;
     let node = &g[i];
     match env.split_first() {
-        None => body_ok(f, store, ds, g, sigma, a, h),
+        None => body_ok(f, k, store, ds, g, sigma, a, h, node),
         Some((t, rest)) => match node {
             GNode::All(_, l, u, b) => {
                 if (*t as usize) >= store.len() {
