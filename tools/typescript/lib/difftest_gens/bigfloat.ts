@@ -1,0 +1,178 @@
+/**
+ * bigfloat's difftest generators and operations (#1980; ported from `tools/python/difftest_gens/bigfloat.py`):
+ * what only bigfloat's operations reach, then `GENERATORS` and `CRATE`, one entry a line. What other
+ * crates use too is in `common.ts`.
+ */
+import { at, bytesInt, type Choices, type Generator, genF64, genInt, genPrecision } from "./common.ts";
+import type { Crate } from "./index.ts";
+
+/** A sign drawn first (1 is negative), applied to `n`. */
+const signed = (negative: boolean, n: bigint) => (negative ? -n : n);
+
+/** One of Julia's five rounding modes for BigFloat. */
+export const genBfmode = (c: Choices): bigint => c.draw(4);
+
+/** A decimal exponent within BigFloat's DECIMAL_LIMIT (30000): small, a few hundred, or near it. */
+export function genDecexp(c: Choices): bigint {
+  const negative = c.draw(1) === 1n;
+  const k = c.draw(2);
+  const n = k === 0n ? c.draw(30) : k === 1n ? c.draw(400) : 30000n - c.draw(20);
+  return signed(negative, n);
+}
+
+/**
+ * A decimal exponent at any size Ziv's strategy takes (#253): just past DECIMAL_LIMIT, up to a million,
+ * near where 10^e leaves MPFR's range (about ±1.388·10^18, overflow above and underflow below), or
+ * anywhere up to 2^62; and past 2^62, where every value is an overflow or an underflow (#1572): just
+ * past it, or anywhere up to 2^63.
+ */
+export function genBigdecexp(c: Choices): bigint {
+  const negative = c.draw(1) === 1n;
+  const k = c.draw(5);
+  let n: bigint;
+  if (k === 0n) n = 30000n + c.draw(40);
+  else if (k === 1n) n = c.draw(1000000);
+  else if (k === 2n) n = 1388255822130839000n + c.draw(1000);
+  else if (k === 3n) n = c.draw((1n << 62n) - 1n);
+  else if (k === 4n) n = (1n << 62n) - 8n + c.draw(16);
+  else n = c.draw((1n << 63n) - 1n);
+  return signed(negative, n);
+}
+
+const utf8 = (s: string) => [...Buffer.from(s, "utf8")];
+const ascii = (s: string) => [...s].map((ch) => ch.charCodeAt(0));
+
+const LEADING = [" ", "\t", "\n", "\x0b", "\x0c", "\r"].map(ascii);
+const SIGNS = ["", "", "-", "+"].map(ascii);
+const WORDS = ["inf", "infinity", "nan", "@inf@", "@nan@", "nan()", "nan(x_1)", "nan(", "infin"].map(ascii);
+const RADIXES = [
+  ["", "0123456789"],
+  ["0x", "0123456789abcdefABCDEF"],
+  ["0X", "0123456789aF"],
+  ["0b", "01"],
+  ["0B", "01"],
+].map(([prefix, digits]) => [ascii(prefix as string), ascii(digits as string)] as const);
+const EXPONENT_MARKS = ["e", "E", "p", "P", "@"].map(ascii);
+const EXPONENT_SIGNS = ["", "-", "+"].map(ascii);
+const TRAILING = [" ", "\t", "\u00a0", "\u2000", "\u3000", "\u0085", "\u202f", "\u2028"].map(utf8);
+
+/**
+ * Text for parse(BigFloat, ...), as a number whose bytes are the text: spaces, a sign, then a word (inf,
+ * infinity, nan with a tail, @inf@, @nan@) in any case or a number (an optional 0x or 0b prefix, digits,
+ * a point, and an exponent with e, p or @), then trailing spaces, Unicode ones too. Sometimes a byte is
+ * replaced with any byte but a digit, 0 included. Exponents mostly have up to four digits, and
+ * sometimes up to 18, past DECIMAL_LIMIT (Ziv's strategy, #253), or 19 to 30, past 2^62, 2^64 and
+ * 2^66, where every value is an overflow or an underflow (#1572).
+ */
+export function genFloatText(c: Choices): bigint {
+  const out: number[] = [];
+  for (let i = c.draw(2) === 0n ? c.draw(3) : 0n; i > 0n; i--) out.push(...at(LEADING, c.draw(5)));
+  out.push(...at(SIGNS, c.draw(3)));
+  if (c.draw(4) === 0n) {
+    for (const ch of at(WORDS, c.draw(8))) out.push(97 <= ch && ch <= 122 && c.draw(1) !== 0n ? ch ^ 32 : ch);
+  } else {
+    const [prefix, digits] = at(RADIXES, c.draw(1) !== 0n ? c.draw(4) : 0n);
+    out.push(...prefix);
+    for (let i = c.draw(6); i > 0n; i--) out.push(at(digits, c.draw(digits.length - 1)));
+    if (c.draw(1) !== 0n) {
+      out.push(0x2e);
+      for (let i = c.draw(5); i > 0n; i--) out.push(at(digits, c.draw(digits.length - 1)));
+    }
+    if (c.draw(1) !== 0n) {
+      out.push(...at(EXPONENT_MARKS, c.draw(4)));
+      out.push(...at(EXPONENT_SIGNS, c.draw(2)));
+      const count = c.draw(3) !== 0n ? c.draw(4) : c.draw(2) !== 0n ? c.draw(18) : 19n + c.draw(11);
+      for (let i = count; i > 0n; i--) out.push(48 + Number(c.draw(9)));
+    }
+  }
+  for (let i = c.draw(2) === 0n ? c.draw(2) : 0n; i > 0n; i--) out.push(...at(TRAILING, c.draw(7)));
+  if (out.length > 0 && c.draw(7) === 0n) {
+    // Any byte but a digit, which could lengthen an exponent past the limit.
+    const b = Number(c.draw(255));
+    const i = c.draw(out.length - 1);
+    out[Number(i < 0n ? BigInt(out.length) + i : i)] = 48 <= b && b <= 57 ? 58 : b;
+  }
+  return bytesInt(out);
+}
+
+/**
+ * A signed power-of-two scale for a BigFloat: small, around a precision's width (where add's exact and
+ * far paths meet), or near MPFR's exponent range of ±(2^62 - 1).
+ */
+export function genBfexp(c: Choices): bigint {
+  const negative = c.draw(1) === 1n;
+  const k = c.draw(3);
+  let n: bigint;
+  if (k === 0n) n = c.draw(8);
+  else if (k === 1n) n = c.draw(700);
+  else if (k === 2n) n = (1n << 62n) - 400n + c.draw(800);
+  // Python's `c.draw(1 << 63 - 1)`, which is `1 << 62` (`-` binds tighter than `<<`).
+  else n = c.draw(1n << 62n);
+  return signed(negative, n);
+}
+
+/** `str`'s integer: one of genInt's, or one in eight of up to 80,000 bits, which fills a mantissa past a precision of 2^16 (#1572). */
+export function genStrInt(c: Choices): bigint {
+  if (c.draw(7) === 0n) {
+    const negative = c.draw(1) === 1n;
+    const n = c.draw((1n << c.draw(80000)) - 1n);
+    return signed(negative, n);
+  }
+  return genInt(c);
+}
+
+/** `str`'s precision: one of genPrecision's, or one in eight just past 2^16 (#1572), where `to_text` writes the digits exactly or by Ziv's strategy. */
+export function genStrPrecision(c: Choices): bigint {
+  if (c.draw(7) === 0n) return 65537n + c.draw(8191);
+  return genPrecision(c);
+}
+
+/**
+ * `str`'s scale: one of genBfexp's, or one in four up to ±300,000, past 2^17 at any precision and past
+ * twice a precision just past 2^16, where `to_text` turns from exact digits to Ziv's (#1572).
+ */
+export function genStrExp(c: Choices): bigint {
+  if (c.draw(3) === 0n) {
+    const n = c.draw(300000);
+    return c.draw(1) === 1n ? -n : n;
+  }
+  return genBfexp(c);
+}
+
+export const GENERATORS: Record<string, Generator> = {
+  bfmode: genBfmode,
+  bfexp: genBfexp,
+  f64: genF64,
+  decexp: genDecexp,
+  bigdecexp: genBigdecexp,
+  strint: genStrInt,
+  strprecision: genStrPrecision,
+  strexp: genStrExp,
+  floattext: genFloatText,
+};
+
+export const CRATE: Crate = {
+  driver: "//tests/drivers/bigfloat:bigfloat_driver_unproved",
+  binary: "bazel-bin/tests/drivers/bigfloat/bigfloat_driver_unproved",
+  ops: {
+    frombig: ["int", "precision", "bfmode"],
+    mul: ["int", "precision", "int", "precision", "precision", "bfmode"],
+    ldexp: ["int", "precision", "bfexp", "precision", "bfmode"],
+    add: ["int", "precision", "bfexp", "int", "precision", "bfexp", "precision", "bfmode"],
+    sub: ["int", "precision", "bfexp", "int", "precision", "bfexp", "precision", "bfmode"],
+    div: ["int", "precision", "bfexp", "int", "precision", "bfexp", "precision", "bfmode"],
+    sqrt: ["int", "precision", "bfexp", "precision", "bfmode"],
+    fromf64: ["f64", "precision", "bfmode"],
+    dec: ["int", "decexp", "precision", "bfmode"],
+    decz: ["int", "bigdecexp", "precision", "bfmode"],
+    parse: ["floattext", "precision", "bfmode"],
+    sci: ["int", "precision", "bfexp", "precision"],
+    str: ["strint", "strprecision", "strexp"],
+    toint: ["int", "precision", "bfexp", "bfmode"],
+    tointf: ["f64", "precision", "bfmode"],
+    cmp: ["int", "precision", "bfexp", "int", "precision", "bfexp"],
+    cmpf: ["f64", "precision", "f64", "precision"],
+    tof64: ["int", "precision", "bfexp", "bfmode"],
+    fma: ["int", "precision", "bfexp", "int", "precision", "bfexp", "int", "precision", "bfexp", "precision", "bfmode"],
+  },
+};
