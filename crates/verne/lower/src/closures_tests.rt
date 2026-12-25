@@ -103,8 +103,9 @@ fn runs_closures() -> u8
         // `var"#1#2"`, the closest candidate `(::var"#1#2")(::Any)` (defined at byte 4), and its name `#1`.
         expect_that_pure!(log, ended(b"f = x -> x\nf(1, 2)\n"), eq(Some((Run::threw(not_callable_as(b"var\"#1#2\"",
             [Value::Int(1), Value::Int(2)].to_vec(), [(b"(::var\"#1#2\")(::Any)".to_vec(), 4)].to_vec(), b"#1")), Vec::new()))));
-        // A local function's isn't supported: one of more than one method gets a type per method (#1732).
-        expect_that_pure!(log, ended(b"let\n  sq(z) = z * z\n  sq(1, 2)\nend\n"), eq(Some((Run::threw(Exception::Unsupported), Vec::new()))));
+        // A local function's: `The function `sq` exists…`, its type `var"#sq#sq##0"`.
+        expect_that_pure!(log, ended(b"let\n  sq(z) = z * z\n  sq(1, 2)\nend\n"), eq(Some((Run::threw(not_callable_as(b"var\"#sq#sq##0\"",
+            [Value::Int(1), Value::Int(2)].to_vec(), [(b"(::var\"#sq#sq##0\")(::Any)".to_vec(), 6)].to_vec(), b"sq")), Vec::new()))));
         // An instance of a struct with no methods: not callable.
         expect_that_pure!(log, ended(b"struct P end\nP()(1)\n"), eq(Some((Run::threw(not_callable_as(b"P",
             [Value::Int(1)].to_vec(), Vec::new(), b"")), Vec::new()))));
@@ -224,6 +225,32 @@ fn names_closures_as_rc1_does() -> u8
         expect_that_pure!(log, hashed(src), eq(text("#1#2 #3#4 #outer##0#outer##1 #sq#sq##0 #5#6 #7#8")));
         // A closure's body's closure, named after it: rc1 gives `#1#2`, then `#3#4`.
         expect_that_pure!(log, hashed(b"f = x -> (y -> y)\n"), eq(text("#1#2 #3#4")));
+        Ok(())
+    }).finish()
+}
+
+/// A local function of more than one method (#1732): one closure type, named once as rc1 names it
+/// (`#f#f##0`), every method on it; a closure in a later method's body named after `f` (`#f##1#f##2`).
+#[test]
+#[partial]
+fn local_functions_have_one_type() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        expect_that_pure!(log, ended(b"let\n  f(x) = 1\n  f(x, y) = 2\n  println(f(1))\n  println(f(1, 2))\n  println(typeof(f))\n  println(f)\nend\n"),
+            eq(printed(b"1\n2\nvar\"#f#f##0\"\nf\n")));
+        let src: &[u8] = b"let\n  g = y -> y\n  f(x) = 1\n  h = z -> z\n  f(x, y) = (w -> w)(2)\n  k = q -> q\n  println(typeof(g))\n  println(typeof(f))\n  println(typeof(h))\n  println(typeof(k))\n  println(f(1) + f(1, 2))\nend\n";
+        expect_that_pure!(log, ended(src), eq(printed(b"var\"#1#2\"\nvar\"#f#f##0\"\nvar\"#3#4\"\nvar\"#5#6\"\n3\n")));
+        // In a method's body, where its closures' types and methods are defined before the method.
+        let src2: &[u8] = b"function outer(n)\n  f(x) = x\n  f(x, y) = x + y\n  f(n) + f(n, n)\nend\nprintln(outer(2))\n";
+        expect_that_pure!(log, ended(src2), eq(printed(b"6\n")));
+        let progs: [&[u8]; 2] = [src, src2];
+        for p in progs {
+            expect_that_pure!(log, ended_by(Root::Machine, p), eq(ended_by(Root::Recursion, p)));
+        }
         Ok(())
     }).finish()
 }

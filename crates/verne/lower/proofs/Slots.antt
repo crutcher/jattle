@@ -243,6 +243,7 @@ slots_in n (sc.block ids body) = ids_below n ids && slots_in n body
 slots_in n (sc.r_new t ns cs) = leb (length ns) (n - 1)
 slots_in n (sc.r_method f at ns ts body) = slots_in (length ns) body && leb (lw.sat_add (length ts) 1) (length ns)
 slots_in n (sc.r_closure t at ns ts cs body) = slots_in (length ns) body && leb (lw.sat_add (length ts) 1) (length ns)
+slots_in n (sc.r_more t a at ns ts cs body) = slots_in (length ns) body && leb (lw.sat_add (length ts) 1) (length ns)
 slots_in n (sc.r_struct_decl at t s m ns ts) = leb (length ts) (length ns)
 slots_in n (sc.r_app f a) = slots_in n f && slots_in n a
 slots_in n (sc.loop l it body) = slots_in n it && slots_in n body
@@ -345,6 +346,7 @@ tuple_lit-in n v h = tuple-on n (lw.rspine v) (rspine-in n v h).1
 
 pub strip-in : (n : ℕ) (r : Res) → slots_in n r ≡ true → slots_in n (lw.strip r) ≡ true
 strip-in n (sc.r_closure t at ns ts cs body) h = cond-of (λ (x : Res). slots_in n x ≡ true) (lw.closure_ok ts cs) _ _ (grind) refl
+strip-in n (sc.r_more t a at ns ts cs body) h = cond-of (λ (x : Res). slots_in n x ≡ true) (lw.closure_ok ts cs) _ _ (grind) refl
 strip-in n (sc.r_app f a) h =
   and-both (slots_in n (lw.strip f)) (slots_in n (lw.strip a)) (strip-in n f (and-left (slots_in n f) (slots_in n a) h))
     (strip-in n a (and-right (slots_in n f) (slots_in n a) h))
@@ -1259,6 +1261,14 @@ hoist-fine S n (sc.r_closure t at ns ts cs body) h b e =
   let R : lw.Build = lw.closure_method t at ns ts body b2 in
   cond-of (Fine S b) (lw.closure_ok ts cs) _ _
     (fine-then S b b1 R f1 (fine-then S b1 b2 R f2 (closure_method-fine S t at ns ts body hb hn b2 f2.0.1))) (fine-refl S b e)
+hoist-fine S n (sc.r_more t a at ns ts cs body) h b e =
+  let hb = and-left (slots_in (length ns) body) (leb (lw.sat_add (length ts) 1) (length ns)) h in
+  let hn = and-right (slots_in (length ns) body) (leb (lw.sat_add (length ts) 1) (length ns)) h in
+  let b2 = lw.hoist body b in
+  let f2 = hoist-fine S (length ns) body hb b e in
+  let R : lw.Build = lw.closure_method t at ns ts body b2 in
+  cond-of (Fine S b) (lw.closure_ok ts cs) _ _
+    (fine-then S b b2 R f2 (closure_method-fine S t at ns ts body hb hn b2 f2.0.1)) (fine-refl S b e)
 hoist-fine S n (sc.r_app f a) h b e =
   let f1 = hoist-fine S n f (and-left (slots_in n f) (slots_in n a) h) b e in
   let R : lw.Build = lw.hoist a (lw.hoist f b) in
@@ -1294,6 +1304,19 @@ pub closure_node-ok : (S : ℕ) (t : List ℕ) (at : ℕ) (ns : List (List ℕ))
 closure_node-ok S t at ns ts cs body h b e =
   let hb = lw.hoist (sc.r_closure t at ns ts cs body) b in
   let fh = hoist-fine S S (sc.r_closure t at ns ts cs body) h b e in
+  let tr = lw.main_read t hb in
+  let htr = main_read-ok S t hb fh.0.1 in
+  let R : LOperand × lw.Build = lw.emit (l_new_struct (tr.0 ∷ [])) tr.1 in
+  cond-of (Ok S b) (lw.closure_ok ts cs) _ _
+    (ok-then S b hb R fh (ok-then S hb tr.1 R htr.1 (emit-ok S (l_new_struct (tr.0 ∷ [])) tr.1 fh.0.1 refl)))
+    (unsupported-ok S b e)
+
+-- A local function's later method (#1732): its method hoisted, then an instance of its type.
+pub more_node-ok : (S : ℕ) (t : List ℕ) (a at : ℕ) (ns : List (List ℕ)) (ts : List (Option PType)) (cs : List (List ℕ × ℕ × ℕ)) (body : Res)
+    → slots_in S (sc.r_more t a at ns ts cs body) ≡ true → Code S (lw.more_node t a at ns ts cs body)
+more_node-ok S t a at ns ts cs body h b e =
+  let hb = lw.hoist (sc.r_more t a at ns ts cs body) b in
+  let fh = hoist-fine S S (sc.r_more t a at ns ts cs body) h b e in
   let tr = lw.main_read t hb in
   let htr = main_read-ok S t hb fh.0.1 in
   let R : LOperand × lw.Build = lw.emit (l_new_struct (tr.0 ∷ [])) tr.1 in
@@ -1426,6 +1449,7 @@ cmp-slots (suc n) c cc (sc.r_struct_decl at t s m ns ts) hr b e = struct_decl-ok
 cmp-slots (suc n) c cc (sc.r_new t ns cs) hr b e = new-ok (lw.Ctx.slots c) t ns cs b e hr
 cmp-slots (suc n) c cc (sc.r_method f at ns ts body) hr b e = method_node-ok (lw.Ctx.slots c) f at ns ts body hr b e
 cmp-slots (suc n) c cc (sc.r_closure t at ns ts cs body) hr b e = closure_node-ok (lw.Ctx.slots c) t at ns ts cs body hr b e
+cmp-slots (suc n) c cc (sc.r_more t a at ns ts cs body) hr b e = more_node-ok (lw.Ctx.slots c) t a at ns ts cs body hr b e
 cmp-slots (suc n) c cc other hr b e = unsupported-ok (lw.Ctx.slots c) b e
 
 -- A top-level statement's or a method body's build, its tree's slots below its bindings'.
