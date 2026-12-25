@@ -14,11 +14,12 @@ from native.List use length, get_elem?, take, drop
 from Prim.Native.Nat use ◌-◌, ◌+◌
 from text.TextBytes use bytes
 from Rattle.base.specs use
-    Value, Values, tuple, range, function, typ, instance, symbol, ref, str, chr, vnil, vcons, of_list, to_list, bounds_error, type_error, int, float, bool, nothing, Outcome, ok, thrown, method_error, divide_error, inexact_error, unsupported, identical, string_index_error, construct_error, fixed, kind_bits, kind_signed
+    Value, Values, tuple, range, function, typ, instance, symbol, ref, str, chr, vnil, vcons, of_list, to_list, bounds_error, type_error, int, float, bool, nothing, Outcome, ok, thrown, method_error, divide_error, inexact_error, unsupported, identical, string_index_error, construct_error, fixed, kind_bits, kind_signed, typed, of_typed, inexact_to
 from Rattle.lexer.specs.Lex use same
 use Rattle.base.specs.Int64 as i
 use Rattle.base.specs.Float64 as f
 use Rattle.base.specs.IntPower as ip
+use Rattle.base.specs.Intrinsics as it
 from RattleIeee.Float use Float, is_nan
 from Rattle.core.specs.Numbers.F64 use to_bits
 from RattleIeee.Bits use of_bits
@@ -434,15 +435,43 @@ float_cmp (float x) b = elim (as_int b) [ | some w ↦ some (f.float_lt_int x w,
 float_cmp a (float y) = elim (as_int a) [ | some w ↦ some (f.int_lt_float w y, f.int_eq_float w y) | none ↦ none ]
 float_cmp a b = none
 
+abbrev pub is_fixed : Value → Bool
+is_fixed (fixed k w) = true
+is_fixed other = false
+
+-- An integer that an `Int64` holds, as its word: the value of a `typed` operand, when in range.
+abbrev pub fits64 : ℕ × Bool × ℕ → Option ℕ
+fits64 x = it.convert 64 true (it.sign x.0 x.1 x.2) (it.magnitude x.0 x.1 x.2)
+
+-- A value that an `Int64` holds, as one: with a float, an integer of another width is promoted to
+-- `Float64` as that `Int64` would be. Any other value as it is.
+abbrev pub demote : Value → Value
+demote (fixed k w) = elim (fits64 (kind_bits k, kind_signed k, w)) [ | some i ↦ int i | none ↦ fixed k w ]
+demote other = other
+
+-- `==` of an integer of another width than `Int64`'s (#1645): two integers by value; with a float, once the
+-- integer is an `Int64` (`demote`), and `wide_float` where it isn't, which `binary` refuses.
+abbrev pub wide_float : Value → Value → Bool
+wide_float a b = (is_float a || is_float b) && (is_fixed (demote a) || is_fixed (demote b))
+
+abbrev pub fixed_float_equal : Value → Value → Bool
+fixed_float_equal a b = cond (is_float a || is_float b) (elim (float_cmp (demote a) (demote b)) [ | some r ↦ r.1 | none ↦ false ]) (identical a b)
+
+abbrev pub fixed_equal : Value → Value → Bool
+fixed_equal a b = elim (typed a) [
+  | some x ↦ elim (typed b) [ | some y ↦ it.eq x.0 x.1 x.2 y.0 y.1 y.2 | none ↦ fixed_float_equal a b ]
+  | none ↦ fixed_float_equal a b
+]
+
 -- `==` of values that aren't both tuples: numbers by their value, exactly with a float, anything
 -- else as `===`.
 abbrev pub number_equal : Value → Value → Bool
-number_equal a b = cond (is_float a || is_float b)
+number_equal a b = cond (is_fixed a || is_fixed b) (fixed_equal a b) (cond (is_float a || is_float b)
   (elim (float_cmp a b) [ | some r ↦ r.1 | none ↦ identical a b ])
   (elim (as_int a) [
     | some x ↦ elim (as_int b) [ | some y ↦ eqb x y | none ↦ identical a b ]
     | none ↦ identical a b
-  ])
+  ]))
 
 -- `==`: tuples of as many elements, each `==`; ranges both empty, or of the same ends; anything else
 -- as `number_equal`.
@@ -552,16 +581,80 @@ abbrev pub numbers : ℕ → List ℕ → Value → Value → Outcome
 numbers o name (bool x) (bool y) = cond (leb 3 o && leb o 11) (bools o x y) (on_ints o name (bool x) (bool y))
 numbers o name a b = on_ints o name a b
 
--- An operation on two values.
--- ---- Ordering tuples and ranges (#419), as Julia's generic `<` and `isless` give it
-
--- Julia's `isless` has no method for the two: a `MethodError` naming it and them.
 -- Whether a value is a string or a character (#744).
 abbrev pub is_text : Value → Bool
 is_text (str b) = true
 is_text (chr c) = true
 is_text other = false
 
+-- ---- Integers of every width (#1645, layer 3): base's methods across types (`it.arith`, `it.divs`, …)
+
+-- Eval's operation as base's code: `+ - * & | ⊻` (1, 2, 3, 9, 10, 11) as 0 to 5; `÷`, `%`, `mod`, `fld` and
+-- `cld` (4 to 8) as `div` 0, `rem` 1, `mod` 4, `fld` 2, `cld` 3; `<< >> >>>` (12 to 14) as 0 to 2.
+abbrev pub arith_code : ℕ → ℕ
+arith_code o = cond (eqb o 1) 0 (cond (eqb o 2) 1 (cond (eqb o 3) 2 (cond (eqb o 9) 3 (cond (eqb o 10) 4 5))))
+
+abbrev pub divs_code : ℕ → ℕ
+divs_code o = cond (eqb o 4) 0 (cond (eqb o 5) 1 (cond (eqb o 6) 4 (cond (eqb o 7) 2 3)))
+
+-- A shifted `Bool` is an `Int64`'s 0 or 1.
+abbrev pub shifted_bits : ℕ → ℕ
+shifted_bits n = cond (eqb n 1) 64 n
+
+abbrev pub shifted_signed : ℕ → Bool → Bool
+shifted_signed n s = cond (eqb n 1) true s
+
+-- `/` of two integers at their promoted type, given as its width and signedness and their words there
+-- (`float(x) / float(y)` after `promote`, so `-1 / 0x02` is `UInt64`'s `2^64 - 1` halved): for words that an
+-- `Int64` holds, as `Int64`'s `/`; others need a conversion to `Float64` that Verne hasn't yet.
+abbrev pub quotient : ℕ → Bool → ℕ → ℕ → Outcome
+quotient w s a b = elim (fits64 (w, s, a)) [
+  | some p ↦ elim (fits64 (w, s, b)) [ | some q ↦ ok (float (f.fdiv (f.to_float p) (f.to_float q))) | none ↦ thrown unsupported ]
+  | none ↦ thrown unsupported
+]
+
+-- An operation on two integers, not both `Int64`s or `Bool`s: the result's type is the promoted one,
+-- or for a division `it.divs_signed`'s, or for a shift the shifted word's; `/` is `quotient`'s.
+abbrev pub typed_op : ℕ → List ℕ → ℕ × Bool × ℕ → ℕ × Bool × ℕ → Outcome
+typed_op o name x y =
+  cond (eqb o 1 || eqb o 2 || eqb o 3 || eqb o 9 || eqb o 10 || eqb o 11)
+    (ok (of_typed (it.wider x.0 y.0) (it.promoted x.0 x.1 y.0 y.1) (it.arith (arith_code o) x.0 x.1 x.2 y.0 y.1 y.2))) (
+  cond (leb 4 o && leb o 8)
+    (elim (it.divs (divs_code o) x.0 x.1 x.2 y.0 y.1 y.2) [
+      | some r ↦ ok (of_typed (it.wider x.0 y.0) (it.divs_signed (divs_code o) x.0 x.1 y.0 y.1) r)
+      | none ↦ thrown divide_error
+    ]) (
+  cond (leb 12 o && leb o 14)
+    (ok (of_typed (shifted_bits x.0) (shifted_signed x.0 x.1) (it.shift (o - 12) (shifted_bits x.0) (shifted_signed x.0 x.1) x.2 y.0 y.1 y.2))) (
+  cond (eqb o 17) (ok (bool (it.lt x.0 x.1 x.2 y.0 y.1 y.2))) (
+  cond (eqb o 18) (ok (bool (not (it.lt y.0 y.1 y.2 x.0 x.1 x.2)))) (
+  cond (eqb o 19) (ok (bool (it.lt y.0 y.1 y.2 x.0 x.1 x.2))) (
+  cond (eqb o 20) (ok (bool (not (it.lt x.0 x.1 x.2 y.0 y.1 y.2)))) (
+  cond (eqb o 27) (quotient (it.wider x.0 y.0) (it.promoted x.0 x.1 y.0 y.1) (it.at (it.wider x.0 y.0) x.0 x.1 x.2) (it.at (it.wider x.0 y.0) y.0 y.1 y.2))
+    (thrown (method_error name [])))))))))
+
+abbrev pub fixed_other : ℕ → List ℕ → Value → Value → Outcome
+fixed_other o name a b =
+  cond (is_float a || is_float b)
+    (cond (is_fixed (demote a) || is_fixed (demote b)) (thrown unsupported) (floats o name (demote a) (demote b)))
+    (cond (is_text a || is_text b) (thrown unsupported) (thrown (method_error name [])))
+
+-- Two values, at least one an integer of another width than `Int64`'s: two integers by `typed_op`; with a
+-- float, as `floats` has them once each integer is an `Int64` (`demote`), and not supported when one isn't;
+-- with a string or a character, not supported (`'a' + 0x01` is a `Char`); with anything else, no method.
+abbrev pub fixeds : ℕ → List ℕ → Value → Value → Outcome
+fixeds o name a b = elim (typed a) [
+  | some x ↦ elim (typed b) [
+      | some y ↦ cond (ltb 1 (it.wider x.0 y.0)) (typed_op o name x y) (numbers o name a b)
+      | none ↦ fixed_other o name a b
+    ]
+  | none ↦ fixed_other o name a b
+]
+
+-- An operation on two values.
+-- ---- Ordering tuples and ranges (#419), as Julia's generic `<` and `isless` give it
+
+-- Julia's `isless` has no method for the two: a `MethodError` naming it and them.
 -- `isless` of two values that have none: a `MethodError`; but Julia orders strings and characters, which
 -- isn't supported yet (#744).
 abbrev pub no_isless : Value → Value → Outcome
@@ -572,6 +665,7 @@ abbrev pub is_number : Value → Bool
 is_number (int w) = true
 is_number (float x) = true
 is_number (bool t) = true
+is_number (fixed k w) = true
 is_number other = false
 
 -- Ranges, as arrays are ordered: an empty one first; then by their firsts; then the shorter.
@@ -580,7 +674,8 @@ range_less a z c d = cond (i.less z a) (not (i.less d c)) (cond (i.less d c) fal
 
 -- Numbers' `<`, as `binary` compares them.
 abbrev pub binary_lt : Value → Value → Outcome
-binary_lt a b = cond (is_float a || is_float b) (floats 17 (bytes "<") a b) (numbers 17 (bytes "<") a b)
+binary_lt a b = cond (is_fixed a || is_fixed b) (fixeds 17 (bytes "<") a b)
+  (cond (is_float a || is_float b) (floats 17 (bytes "<") a b) (numbers 17 (bytes "<") a b))
 
 -- `a < b`: tuples at their first elements that aren't `==`, by those elements' `<`, else the
 -- shorter first; ranges as `range_less`; numbers as `binary` compares them (`<`, 17); anything else
@@ -624,12 +719,14 @@ power name a b = cond (is_number a && is_number b) (thrown unsupported) (thrown 
 abbrev pub binary : ℕ → List ℕ → Value → Value → Outcome
 binary o name a b =
   cond (eqb o 49) (power name a b) (
+  cond ((eqb o 15 || eqb o 16) && wide_float a b) (thrown unsupported) (
   cond (eqb o 15) (ok (bool (equal a b))) (
   cond (eqb o 16) (ok (bool (not (equal a b)))) (
   cond (eqb o 21) (ok (bool (identical a b))) (
   cond (eqb o 22) (ok (bool (not (identical a b)))) (
   cond (leb 17 o && leb o 20 && (is_seq a || is_seq b)) (ordered o a b)
-    (cond (is_float a || is_float b) (floats o name a b) (numbers o name a b)))))))
+    (cond (is_fixed a || is_fixed b) (fixeds o name a b)
+      (cond (is_float a || is_float b) (floats o name a b) (numbers o name a b)))))))))
 
 -- A conversion of one value (28 `Float64`, 29 `Int64`, 30 `Bool`): exact, or `InexactError`; `nothing`
 -- is a `MethodError`.
@@ -658,17 +755,33 @@ foreign (bool b) = false
 foreign (chr c) = false
 foreign (instance d n t) = false
 foreign (ref d c n) = false
+foreign (fixed k w) = false
 foreign other = true
 
 abbrev pub all_foreign : List Value → Bool
 all_foreign [] = true
 all_foreign (v ∷ vs) = foreign v && all_foreign vs
 
+-- `Float64(x)`, `Int64(x)` or `Bool(x)` (28 to 30) of an integer of another width (#1645): as of the `Int64`
+-- that holds it; `Int64(x)` of one out of range is `InexactError: convert(Int64, x)` from a `UInt64`, and
+-- `trunc(Int64, x)` from a 128-bit one; `Float64(x)` of one is not supported yet.
+abbrev pub fixed_convert : ℕ → List ℕ → Value → Outcome
+fixed_convert o name v = elim (typed v) [
+  | some x ↦ elim (fits64 x) [
+      | some w ↦ cond (eqb o 28) (ok (float (f.to_float w)))
+          (cond (eqb o 29) (ok (int w)) (cond (eqb w 0) (ok (bool false)) (cond (eqb w 1) (ok (bool true)) (thrown (inexact_error (bytes "Bool") v)))))
+      | none ↦ cond (eqb o 29) (thrown (inexact_to (cond (eqb x.0 64) (bytes "convert") (bytes "trunc")) (bytes "Int64") v))
+          (cond (eqb o 30) (thrown (inexact_error (bytes "Bool") v)) (thrown unsupported))
+    ]
+  | none ↦ thrown (method_error name [])
+]
+
 -- `Float64(x)`, `Int64(x)` or `Bool(x)` of one number: `convert`'s.
 abbrev pub convert_one : ℕ → List ℕ → List Value → Outcome
 convert_one o name (int w ∷ []) = convert o name (int w)
 convert_one o name (float x ∷ []) = convert o name (float x)
 convert_one o name (bool b ∷ []) = convert o name (bool b)
+convert_one o name (fixed k w ∷ []) = fixed_convert o name (fixed k w)
 convert_one o name other = thrown unsupported
 
 -- A call of `Float64` (28), `Int64` (29) or `Bool` (30), by its name. When no argument's type meets a
@@ -680,11 +793,24 @@ convert_one o name other = thrown unsupported
 abbrev pub conversion : ℕ → List ℕ → List Value → Outcome
 conversion o name vs = cond (all_foreign vs) (thrown (construct_error name vs)) (convert_one o name vs)
 
+-- An operation on one integer of another width (#1645): `+`, `*`, `&`, `|` and `⊻` give it back, `-` and `~`
+-- are `neg_int` and `not_int` at its width, and the conversions `fixed_convert`'s.
+abbrev pub fixed_unary : ℕ → List ℕ → Value → Outcome
+fixed_unary o name v = elim (typed v) [
+  | some x ↦
+      cond (eqb o 1 || eqb o 3 || eqb o 9 || eqb o 10 || eqb o 11) (ok v) (
+      cond (eqb o 2 && ltb 1 x.0) (ok (of_typed x.0 x.1 (it.unary 0 x.0 x.2))) (
+      cond (eqb o 24 && ltb 1 x.0) (ok (of_typed x.0 x.1 (it.unary 1 x.0 x.2))) (
+      cond (leb 28 o && leb o 30) (fixed_convert o name v) (
+      cond (leb 15 o && leb o 21) (thrown unsupported) (thrown (method_error name []))))))
+  | none ↦ thrown (method_error name [])
+]
+
 -- An operation on one value: `+` and `-` give an Int64; `*`, `&`, `|` and `⊻` give the number back;
 -- `!` and `~` negate. A comparison of one argument is a function, which isn't supported, and `===`
 -- of any but two is Julia's `ArgumentError`, which isn't either.
 abbrev pub unary : ℕ → List ℕ → Value → Outcome
-unary o name a =
+unary o name a = cond (is_fixed a) (fixed_unary o name a) (
   cond (eqb o 1) (elim (as_int a) [ | some x ↦ ok (int x) | none ↦ cond (is_float a) (ok a) (thrown (method_error name [])) ]) (
   cond (eqb o 2) (elim (as_int a) [ | some x ↦ ok (int (i.neg x)) | none ↦ elim a [ | float x ↦ ok (float (f.fneg x)) | other ↦ thrown (method_error name []) ] ]) (
   cond (eqb o 3) (elim (as_int a) [ | some x ↦ ok a | none ↦ cond (is_float a) (ok a) (thrown (method_error name [])) ]) (
@@ -692,7 +818,7 @@ unary o name a =
   cond (eqb o 23) (elim a [ | bool b ↦ ok (bool (not b)) | other ↦ thrown (method_error name []) ]) (
   cond (eqb o 24) (elim a [ | bool b ↦ ok (bool (not b)) | int w ↦ ok (int (i.bnot w)) | other ↦ thrown (method_error name []) ]) (
   cond (leb 28 o && leb o 30) (convert o name a) (
-  cond (leb 15 o && leb o 21) (thrown unsupported) (thrown (method_error name [])))))))))
+  cond (leb 15 o && leb o 21) (thrown unsupported) (thrown (method_error name []))))))))))
 
 -- The method Julia reports a `MethodError` from, for a call of operation `o` on `vs`: its function under
 -- the name Julia prints (`canon`, so `÷`'s is `div`), or where Julia's generic method calls another that

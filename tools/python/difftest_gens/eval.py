@@ -104,8 +104,11 @@ def gen_arity(c):
 
 
 def gen_vtag(c):
-    """A value's type: an Int64 most often, then a Float64, a Bool, and nothing."""
-    return [0, 0, 0, 3, 3, 1, 1, 2][c.draw(7)]
+    """A value's type: an Int64 most often, then a Float64, a Bool, an integer of another width (4 to 12:
+    `UInt8`, `Int8`, `UInt16`, `Int16`, `UInt32`, `Int32`, `UInt64`, `Int128`, `UInt128`, #1645), and
+    nothing."""
+    t = [0, 0, 0, 3, 3, 1, 1, 2, 4, 4][c.draw(9)]
+    return 4 + c.draw(8) if t == 4 else t
 
 
 def gen_vword(c):

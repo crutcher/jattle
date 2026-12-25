@@ -4,6 +4,7 @@
 use base::float64;
 use base::int64;
 use base::int_power;
+use base::ints;
 use base::print;
 use base::values::{self, same as identical, string, Exception, Outcome, Value};
 use syntax::messages::{repr_char, repr_invalid};
@@ -22,6 +23,7 @@ ghost { from Rattle.base.specs use method_error, unsupported, int, chr, of_list 
 
 ghost { from Rattle.facts.specs.Lemmas.State use done, stop, map_step };
 ghost { use Rattle.base.specs.Float64 as f64s };
+ghost { use Rattle.base.specs.Intrinsics as it };
 
 /// How many operations have a function value (`b.OPS`): the intrinsics after them (from 100) have none.
 pub const OPS: u64 = 57;
@@ -1089,10 +1091,84 @@ pub fn equal(a: &Value, c: &Value) -> bool
     number_equal(a, c)
 }
 
+/// Whether a value is an integer of another width than `Int64`'s (`b.is_fixed`, #1645).
+fn is_fixed(a: &Value) -> bool
+    ensures { result ≡ b.is_fixed a.now }
+{
+    match values::typed(a) {
+        Some((w, s, _)) => (1 < w) & !((w == 64) & s),
+        None => false,
+    }
+}
+
+/// An integer that an `Int64` holds, as its word (`b.fits64`).
+fn fits64(w: u32, s: bool, x: u128) -> Option<u64>
+    requires { it.operand w s x ≡ true }
+    ensures { result ≡ b.fits64 (w, s, x) }
+{
+    ints::to_int64(w, s, x)
+}
+
+/// An integer of another width as the `Int64` that holds it, or the value as it is (`b.demote`).
+fn demote(a: &Value) -> Value
+    ensures { result ≡ b.demote a.now }
+{
+    match values::typed(a) {
+        Some((w, s, x)) => {
+            if (1 < w) & !((w == 64) & s) {
+                match fits64(w, s, x) {
+                    Some(i) => Value::Int(i),
+                    None => a.clone(),
+                }
+            } else {
+                a.clone()
+            }
+        }
+        None => a.clone(),
+    }
+}
+
+/// A float and an integer that no `Int64` holds (`b.wide_float`).
+fn wide_float(a: &Value, c: &Value) -> bool
+    ensures { result ≡ b.wide_float a.now c.now }
+{
+    (is_float(a) | is_float(c)) & (is_fixed(&demote(a)) | is_fixed(&demote(c)))
+}
+
+/// `==` of an integer of another width and a value that isn't an integer (`b.fixed_float_equal`).
+fn fixed_float_equal(a: &Value, c: &Value) -> bool
+    ensures { result ≡ b.fixed_float_equal a.now c.now }
+{
+    if is_float(a) | is_float(c) {
+        match float_cmp(&demote(a), &demote(c)) {
+            Some((_, same_value)) => same_value,
+            None => false,
+        }
+    } else {
+        identical(a, c)
+    }
+}
+
+/// `==` of an integer of another width with any value (`b.fixed_equal`).
+fn fixed_equal(a: &Value, c: &Value) -> bool
+    ensures { result ≡ b.fixed_equal a.now c.now }
+{
+    match values::typed(a) {
+        Some((wa, sa, x)) => match values::typed(c) {
+            Some((wc, sc, y)) => ints::eq(wa, sa, x, wc, sc, y),
+            None => fixed_float_equal(a, c),
+        },
+        None => fixed_float_equal(a, c),
+    }
+}
+
 /// `==` of values that aren't both tuples (`b.number_equal`).
 fn number_equal(a: &Value, c: &Value) -> bool
     ensures { result ≡ b.number_equal a.now c.now }
 {
+    if is_fixed(a) | is_fixed(c) {
+        return fixed_equal(a, c);
+    }
     if is_float(a) | is_float(c) {
         return match float_cmp(a, c) {
             Some((_, same_value)) => same_value,
@@ -1184,6 +1260,147 @@ fn bools(o: u64, x: bool, y: bool) -> Outcome
         Outcome::Ok(Value::Bool(x))
     } else {
         Outcome::Thrown(Exception::DivideError)
+    }
+}
+
+/// Eval's `+ - * & | ⊻` (1, 2, 3, 9, 10, 11) as base's code, 0 to 5 (`b.arith_code`).
+fn arith_code(o: u64) -> u32
+    ensures { result ≡ b.arith_code o }
+{
+    if o == 1 {
+        0
+    } else if o == 2 {
+        1
+    } else if o == 3 {
+        2
+    } else if o == 9 {
+        3
+    } else if o == 10 {
+        4
+    } else {
+        5
+    }
+}
+
+/// Eval's `÷ % mod fld cld` (4 to 8) as base's code (`b.divs_code`).
+fn divs_code(o: u64) -> u32
+    ensures { result ≡ b.divs_code o }
+{
+    if o == 4 {
+        0
+    } else if o == 5 {
+        1
+    } else if o == 6 {
+        4
+    } else if o == 7 {
+        2
+    } else {
+        3
+    }
+}
+
+/// `/` of two integers at their promoted type, by its width and signedness and their words there
+/// (`b.quotient`): `Int64`'s `/` where an `Int64` holds both, else not supported yet.
+fn quotient(w: u32, s: bool, a: u128, c: u128) -> Outcome
+    requires { it.width w ≡ true }
+    requires { 1 < w }
+    requires { a < 2 ^ w }
+    requires { c < 2 ^ w }
+    ensures { result ≡ b.quotient w s a c }
+{
+    match fits64(w, s, a) {
+        Some(p) => match fits64(w, s, c) {
+            Some(q) => Outcome::Ok(Value::Float(float64::fdiv(float64::to_float(p), float64::to_float(q)))),
+            None => Outcome::Thrown(Exception::Unsupported),
+        },
+        None => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+/// An operation on two integers, not both `Int64`s or `Bool`s (`b.typed_op`, #1645): base's methods across
+/// types, the result of the promoted type, a division's of `divs_signed`'s, a shift's of the shifted word's.
+fn typed_op(o: u64, name: &[u8], wa: u32, sa: bool, x: u128, wc: u32, sc: bool, y: u128) -> Outcome
+    requires { it.operand wa sa x ≡ true }
+    requires { it.operand wc sc y ≡ true }
+    requires { 1 < it.wider wa wc }
+    ensures { result ≡ b.typed_op o name.now (wa, sa, x) (wc, sc, y) }
+{
+    let w = if wa < wc { wc } else { wa };
+    if (o == 1) | (o == 2) | (o == 3) | (o == 9) | (o == 10) | (o == 11) {
+        let promoted = if wc < wa { sa } else if wa < wc { sc } else { sa & sc };
+        return Outcome::Ok(values::of_typed(w, promoted, ints::arith(arith_code(o), wa, sa, x, wc, sc, y)));
+    }
+    if (4 <= o) & (o <= 8) {
+        let d = divs_code(o);
+        let mixed = (1 < wa) & (1 < wc) & (sa != sc);
+        let promoted = if wc < wa { sa } else if wa < wc { sc } else { sa & sc };
+        let signed = if mixed { if d == 4 { sc } else { sa } } else { promoted };
+        return match ints::divs(d, wa, sa, x, wc, sc, y) {
+            Some(r) => Outcome::Ok(values::of_typed(w, signed, r)),
+            None => Outcome::Thrown(Exception::DivideError),
+        };
+    }
+    if (12 <= o) & (o <= 14) {
+        let (ws, ss) = if wa == 1 { (64, true) } else { (wa, sa) };
+        return Outcome::Ok(values::of_typed(ws, ss, ints::shift((o - 12) as u32, ws, ss, x, wc, sc, y)));
+    }
+    if o == 17 {
+        return Outcome::Ok(Value::Bool(ints::lt(wa, sa, x, wc, sc, y)));
+    }
+    if o == 18 {
+        return Outcome::Ok(Value::Bool(!ints::lt(wc, sc, y, wa, sa, x)));
+    }
+    if o == 19 {
+        return Outcome::Ok(Value::Bool(ints::lt(wc, sc, y, wa, sa, x)));
+    }
+    if o == 20 {
+        return Outcome::Ok(Value::Bool(!ints::lt(wa, sa, x, wc, sc, y)));
+    }
+    if o == 27 {
+        let promoted = if wc < wa { sa } else if wa < wc { sc } else { sa & sc };
+        let (na, ma) = ints::value_of(wa, sa, x);
+        let (nc, mc) = ints::value_of(wc, sc, y);
+        return quotient(w, promoted, ints::wrap_at(w, na, ma), ints::wrap_at(w, nc, mc));
+    }
+    method_error(name)
+}
+
+/// An integer of another width with what isn't an integer (`b.fixed_other`): with a float, as `floats` has
+/// it once the integer is an `Int64`; with text, not supported; else no method.
+fn fixed_other(o: u64, name: &[u8], a: &Value, c: &Value) -> Outcome
+    ensures { result ≡ b.fixed_other o name.now a.now c.now }
+{
+    if is_float(a) | is_float(c) {
+        let da = demote(a);
+        let dc = demote(c);
+        if is_fixed(&da) | is_fixed(&dc) {
+            Outcome::Thrown(Exception::Unsupported)
+        } else {
+            floats(o, name, &da, &dc)
+        }
+    } else if is_text(a) | is_text(c) {
+        Outcome::Thrown(Exception::Unsupported)
+    } else {
+        method_error(name)
+    }
+}
+
+/// Two values, at least one an integer of another width than `Int64`'s (`b.fixeds`, #1645).
+fn fixeds(o: u64, name: &[u8], a: &Value, c: &Value) -> Outcome
+    ensures { result ≡ b.fixeds o name.now a.now c.now }
+{
+    match values::typed(a) {
+        Some((wa, sa, x)) => match values::typed(c) {
+            Some((wc, sc, y)) => {
+                if (1 < wa) | (1 < wc) {
+                    typed_op(o, name, wa, sa, x, wc, sc, y)
+                } else {
+                    numbers(o, name, a, c)
+                }
+            }
+            None => fixed_other(o, name, a, c),
+        },
+        None => fixed_other(o, name, a, c),
     }
 }
 
@@ -1664,7 +1881,7 @@ fn is_number(a: &Value) -> bool
         Value::Int(_) => true,
         Value::Float(_) => true,
         Value::Bool(_) => true,
-        _ => false,
+        _ => is_fixed(a),
     }
 }
 
@@ -1698,7 +1915,9 @@ fn range_less(a: u64, z: u64, c: u64, d: u64) -> bool
 fn binary_lt(a: &Value, c: &Value) -> Outcome
     ensures { result ≡ b.binary_lt a.now c.now }
 {
-    if is_float(a) | is_float(c) {
+    if is_fixed(a) | is_fixed(c) {
+        fixeds(17, b"<", a, c)
+    } else if is_float(a) | is_float(c) {
         floats(17, b"<", a, c)
     } else {
         numbers(17, b"<", a, c)
@@ -1792,6 +2011,8 @@ pub fn binary(o: u64, name: &[u8], a: &Value, c: &Value) -> Outcome
 {
     if o == 49 {
         power(name, a, c)
+    } else if ((o == 15) | (o == 16)) & wide_float(a, c) {
+        Outcome::Thrown(Exception::Unsupported)
     } else if o == 15 {
         Outcome::Ok(Value::Bool(equal(a, c)))
     } else if o == 16 {
@@ -1802,6 +2023,8 @@ pub fn binary(o: u64, name: &[u8], a: &Value, c: &Value) -> Outcome
         Outcome::Ok(Value::Bool(!identical(a, c)))
     } else if ((17 <= o) & (o <= 20)) & (is_seq(a) | is_seq(c)) {
         ordered(o, a, c)
+    } else if is_fixed(a) | is_fixed(c) {
+        fixeds(o, name, a, c)
     } else if is_float(a) | is_float(c) {
         floats(o, name, a, c)
     } else {
@@ -1821,7 +2044,7 @@ fn foreign(v: &Value) -> bool
         Value::Char(_) => false,
         Value::Instance(_, _, _) => false,
         Value::Ref(_, _, _) => false,
-        _ => true,
+        _ => !is_fixed(v),
     }
 }
 
@@ -1854,7 +2077,72 @@ fn conversion(o: u64, name: &[u8], vs: &[Value]) -> Outcome
         Value::Int(_) => convert(o, name, &vs[0]),
         Value::Float(_) => convert(o, name, &vs[0]),
         Value::Bool(_) => convert(o, name, &vs[0]),
-        _ => Outcome::Thrown(Exception::Unsupported),
+        _ => {
+            if is_fixed(&vs[0]) {
+                fixed_convert(o, name, &vs[0])
+            } else {
+                Outcome::Thrown(Exception::Unsupported)
+            }
+        }
+    }
+}
+
+/// `Float64(x)`, `Int64(x)` or `Bool(x)` of an integer of another width (`b.fixed_convert`, #1645): as of
+/// the `Int64` that holds it, else `InexactError`, or not supported for `Float64`.
+fn fixed_convert(o: u64, name: &[u8], a: &Value) -> Outcome
+    ensures { result ≡ b.fixed_convert o name.now a.now }
+{
+    match values::typed(a) {
+        Some((w, s, x)) => match fits64(w, s, x) {
+            Some(i) => {
+                if o == 28 {
+                    Outcome::Ok(Value::Float(float64::to_float(i)))
+                } else if o == 29 {
+                    Outcome::Ok(Value::Int(i))
+                } else if i == 0 {
+                    Outcome::Ok(Value::Bool(false))
+                } else if i == 1 {
+                    Outcome::Ok(Value::Bool(true))
+                } else {
+                    Outcome::Thrown(Exception::InexactError(b"Bool".to_vec(), a.clone()))
+                }
+            }
+            None => {
+                if o == 29 {
+                    let f: Vec<u8> = if w == 64 { b"convert".to_vec() } else { b"trunc".to_vec() };
+                    Outcome::Thrown(Exception::InexactTo(Box::new(f), Box::new(b"Int64".to_vec()), a.clone()))
+                } else if o == 30 {
+                    Outcome::Thrown(Exception::InexactError(b"Bool".to_vec(), a.clone()))
+                } else {
+                    Outcome::Thrown(Exception::Unsupported)
+                }
+            }
+        },
+        None => method_error(name),
+    }
+}
+
+/// An operation on one integer of another width (`b.fixed_unary`, #1645).
+fn fixed_unary(o: u64, name: &[u8], a: &Value) -> Outcome
+    ensures { result ≡ b.fixed_unary o name.now a.now }
+{
+    match values::typed(a) {
+        Some((w, s, x)) => {
+            if (o == 1) | (o == 3) | (o == 9) | (o == 10) | (o == 11) {
+                Outcome::Ok(a.clone())
+            } else if (o == 2) & (1 < w) {
+                Outcome::Ok(values::of_typed(w, s, ints::unary(0, w, x)))
+            } else if (o == 24) & (1 < w) {
+                Outcome::Ok(values::of_typed(w, s, ints::unary(1, w, x)))
+            } else if (28 <= o) & (o <= 30) {
+                fixed_convert(o, name, a)
+            } else if (15 <= o) & (o <= 21) {
+                Outcome::Thrown(Exception::Unsupported)
+            } else {
+                method_error(name)
+            }
+        }
+        None => method_error(name),
     }
 }
 
@@ -1900,6 +2188,9 @@ fn convert(o: u64, name: &[u8], a: &Value) -> Outcome
 fn unary(o: u64, name: &[u8], a: &Value) -> Outcome
     ensures { result ≡ b.unary o name.now a.now }
 {
+    if is_fixed(a) {
+        return fixed_unary(o, name, a);
+    }
     if o == 1 {
         match as_int(a) {
             Some(x) => Outcome::Ok(Value::Int(x)),
@@ -2071,7 +2362,7 @@ pub fn print_value(out: &mut Vec<u8>, v: &Value)
 
 /// What `show` writes of an element (`b.show_elem`): a symbol as `:x` (#740), a string and a character as
 /// Julia's `repr` (#744), an intrinsic's value as its path (#1607), any other value as `print` does.
-fn show_value(out: &mut Vec<u8>, v: &Value)
+pub fn show_value(out: &mut Vec<u8>, v: &Value)
     ensures { out.new ≡ out.old ++ b.show_elem v.now }
 {
     match v {
