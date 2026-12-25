@@ -18,13 +18,13 @@ lists them).
 
 | Module | What it holds |
 |---|---|
-| `lib` | `Rule` and `rule_of`, the head table, and `Row` and `row_of`, the argument fixups of the heads that have them (#296); `Expr` (a literal, a symbol, a head with its node's source `Span` (#360; leaves and `named` carry theirs too), `kw`, a head `Named` by its text such as `+=`, or an application `App(f, a)`), `Lit` (an integer's or a float's sign and exact magnitude, or a `Bool`), `Entry`, and `to_expr`, proved equal to `specs.to_expr`; `spine(e)` (its head and its arguments, the latest first) and `fold(f, rev)` (`f` applied to them), for the passes that read an `Expr` (#348); `copy_expr` and `copy_lit`, proved equal to what they copy (`Expr` derives no `Clone`: its literals hold `Nat`s). |
+| `lib` | `Rule` and `rule_of`, the head table, and `Row` and `row_of`, the argument fixups of the heads that have them (#296); `Expr` (a literal, a symbol, a head with its node's source `Span` (#360; leaves and `named` carry theirs too), `kw`, a head `Named` by its text such as `+=`, or an application `App(f, a)`), `Lit` (an integer's or a float's sign and exact magnitude, a `Bool`, a string's bytes (`Str`), or a character's 32 bits (`Char`, Julia's layout: its bytes left-aligned)), `Entry`, and `to_expr`, proved equal to `specs.to_expr`; `spine(e)` (its head and its arguments, the latest first) and `fold(f, rev)` (`f` applied to them), for the passes that read an `Expr` (#348); `copy_expr` and `copy_lit`, proved equal to what they copy (`Expr` derives no `Clone`: its literals hold `Nat`s). |
 
 ## Specs
 
 | File | What it defines |
 |---|---|
-| [`Lib.antt`](specs/Lib.antt) | `spine` and `is_app`; `negative` and `literal_power`, whether an expression is a power by a negative literal (`x^-1`, `x ^= -1`), which Julia lowers as `Base.literal_pow`'s (#940); `Expr` as an application spine (a node is its head applied to its arguments one at a time: AnTT's data types can't hold a `List Expr`), `size` (its nodes: a measure for recursion over it), `node`, `apply`, `leaf_expr`, the head table (#296: `Rule`, one for each branch of JuliaSyntax's `_node_to_expr` that Verne follows; `rule_of`, every head's rule; `rewrite`, and `inner_expr` by it; the rows: `Row`, `row_of`, `fix_args`, `reorder` with `gather`), the M5 rules (`op_eq`, `first_arg` with `first_rule`: `in_block`, `iterspec` (`to_eq`, `retag`) and `let_binds` (`lone`)), and the stack machine `take_args`, `step`, `entries`, `to_expr`. |
+| [`Lib.antt`](specs/Lib.antt) | `spine` and `is_app`; `negative` and `literal_power`, whether an expression is a power by a negative literal (`x^-1`, `x ^= -1`), which Julia lowers as `Base.literal_pow`'s (#940); `Expr` as an application spine (a node is its head applied to its arguments one at a time: AnTT's data types can't hold a `List Expr`), `size` (its nodes: a measure for recursion over it), `node`, `apply`, `leaf_expr`, the head table (#296: `Rule`, one for each branch of JuliaSyntax's `_node_to_expr` that Verne follows; `rule_of`, every head's rule; `rewrite`, and `inner_expr` by it; the rows: `Row`, `row_of`, `fix_args`, `reorder` with `gather`), the M5 rules (`op_eq`, `first_arg` with `first_rule`: `in_block`, `iterspec` (`to_eq`, `retag`) and `let_binds` (`lone`)), strings and characters (#70: `str_or`, `char_or`, `is_raw`, and `_string_to_Expr`'s `is_str`, `join2`, `glue`, `join_go`, `join_strs`, `string_of`), and the stack machine `take_args`, `step`, `entries`, `to_expr`. |
 
 The conversion is a stack machine over the postorder, and an inner node is built by its head's rule
 in one table (#296): `rule_of` gives each head a `Rule`, and `rewrite` applies it. The survey on #296
@@ -35,10 +35,22 @@ The stack machine: each subtree leaves an entry (its `Expr`, or
 none for trivia, and its size in green nodes), and an inner node takes the entries its `descendants`
 cover. The rules for M4: an infix call puts its operator first; parentheses give what they hold; a
 number's leaf may start with its sign, which JuliaSyntax glues on (`-1`); hex, octal and binary
-integers are literals with their base; `true` and `false` are `Bool` literals; a symbol is named as
+integers are literals with their base; `true` and `false` are `Bool` literals; a string chunk is a `Str` literal of its
+bytes and a character a `Char` literal, as `syntax`'s `string_value` and `char_value` give them (#70;
+a raw chunk, by its leaf's raw-string flag, is read raw; a bad one, which a validated parse has made
+an error leaf, is a symbol as other leaves are); a symbol is named as
 Julia names it, its text's NFC with Julia's fold (`normalize`'s `symbol_of`, #527); a `TOMBSTONE` node
 isn't in the tree, and its children belong to its parent, as in `(a; b)`; any other node is its
-green head over its arguments in order.
+green head over its arguments in order. A tombstone leaf (the parser leaves one in a triple-quoted
+string whose last line is empty) has no `Expr`, as JuliaSyntax's tree has none.
+
+The rules for strings and characters (#70), JuliaSyntax's `_string_to_Expr`: a `string` node joins
+its adjacent `Str` literals into one, over both their spans (`glue`, `join_strs`); its chunks are
+split where a triple-quoted string's indentation or a backslash before a newline is trivia, and
+the parser has marked those already. One literal left alone is the string's value, over the node's
+span (`string_of`); anything else, as with an interpolation, is `string` over its parts. A `char`
+node gives what it holds, as parentheses do. A command (`cmdstring`) stays its green head over its
+`Str`, where Julia makes it an `@cmd` macro call.
 
 The rows (#296 layer 2), JuliaSyntax's `fixup_Expr_child` and `_reorder_parameters!`: a call,
 `dotcall`, `macrocall`, `ref`, `curly`, `tuple`, `vect` and `braces` fix their arguments by their
@@ -72,7 +84,8 @@ is smaller than `e`, the measure a pass recurses by) and `spine-head-size`.
 
 - **Tests** (`src/tests.rt`, #1189): `to_expr`, through `from_source`, on a statement of each rule
   above: infix and prefix calls, parentheses, `parameters` moved second, a glued sign, hex and float
-  literals, `Bool`s, `+=` and `?:`; and the rows (#296): nested `parameters`, `kw` in `ref` and
+  literals, `Bool`s, `+=` and `?:`; strings and characters (#70: escapes, a triple-quoted string's
+  indentation, a backslash before a newline, interpolations, an overlong character); and the rows (#296): nested `parameters`, `kw` in `ref` and
   `dotcall`, and `parameters` in `curly`, `vect`, `tuple` and `macrocall`.
 - **Proofs:** `to_expr` returns exactly `specs.to_expr`, given that the leaves fit in the source
   (every parse's do, #282). Total. `proofs/Rows.antt` proves the rows' loops (`fix_args`, `reorder`'s walk back from the end, `apply_all`). `proofs/Stack.antt` relates the `Vec` stacks to the spec's lists
@@ -86,10 +99,12 @@ is smaller than `e`, the measure a pass recurses by) and `spine-head-size`.
   flag) is `=`, its body in a block unless it is one, as `node_to_expr` makes it. `lower`'s test
   `heads_carry_source_spans` checks statements', a call's and leaves'. A leaf (`lit`, `sym`) carries its own bytes' span (`leaf_span_of`); a name a rewrite makes (`op_eq`'s `+=`, `dots_name`'s) its node's.
 - **The differential test:** [`tools/python/difftest.py`](../../../tools/python/difftest.py) `ast` runs
-  [`driver`](driver) on programs (`astprog`): a quarter heads with rows (`argsprog`, #296: calls,
-  `ref`, `curly`, `tuple`, `vect` and `braces` with `=` arguments and nested `parameters`), a quarter function definitions (`defprog`, #656: long and
+  [`driver`](driver) on programs (`astprog`): heads with rows (`argsprog`, #296: calls,
+  `ref`, `curly`, `tuple`, `vect` and `braces` with `=` arguments and nested `parameters`), function definitions (`defprog`, #656: long and
   short forms, `function f end`, annotated arguments, a return type, `return`, `(+)(x)`; and type
-  definitions, #740: `abstract type`, `struct` and `mutable struct`), and the rest
+  definitions, #740: `abstract type`, `struct` and `mutable struct`), a fifth each; string and character literals another fifth (`gen_string_program`, #70: strings
+  dense with escapes, good and bad, triple-quoted ones indented, a backslash before a newline,
+  interpolations of names and calls, and characters); and the rest
   `m5prog`: half M4's (`m4expr`: numbers with and without signs,
   names, `true`, `false`, `nothing`, arithmetic, comparisons and their chains, `!`, `&&`, `||`,
   parentheses, calls, assignment, statements), half M5's statements around them (`if`, `elseif`,
@@ -99,5 +114,9 @@ is smaller than `e`, the measure a pass recurses by) and `spine-head-size`.
 
 ## Pitfalls
 
+- **An interpolated string literal is joined into the text around it** (#70, #1508): `"a$("b")c"` is the
+  literal `"abc"`, where Julia's `Expr` is `(string "a" (string "b") "c")`. Parentheses give what
+  they hold before the `string` rule sees them, so it can't tell `$("b")` from a chunk. The value is
+  the same once `string` runs; only the `Expr` differs, and the differential test doesn't generate it.
 - **A literal's text includes its sign.** The first run of the differential test found that `-1`
   read as 0, here and in `syntax`'s `float_check` (#294). Read a number past `sign_width`.
