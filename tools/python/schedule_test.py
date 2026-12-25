@@ -837,6 +837,38 @@ class ScheduleTest(unittest.TestCase):
         self.assertIn("#4: Actual (h) 2", self.run_main("actuals", "4", "--apply"))
         self.assertEqual(fake.item(4)["actual_layers"], 1)
 
+    def test_calibrate_posts_the_drift_and_the_misestimates_then_re_packs(self):
+        recent = self.closed_ago(24)
+        meta = {"closed": recent, "kind": "Meta"}
+        rows = [(1, None, "CLOSED", {**meta, "estimate": 1, "est_layers": 1, "actual_h": 6, "actual_layers": 1}),
+                (2, None, "CLOSED", {**meta, "estimate": 2, "est_layers": 8, "actual_h": 2, "actual_layers": 1}),
+                (3, None, "CLOSED", {"closed": self.closed_ago(24 * 9), "actual_h": 30}),
+                (4, 10, "OPEN"), (5, 20, "OPEN")]
+        fake, proj = self.use(rows)
+        old = {"issues": 3, "hours": 1, "layers": 1, "kinds": {"Meta": [1, 1]}}
+        fake.post(schedule.PLAN_LOG, "an older note")
+        fake.post(schedule.PLAN_LOG, "**Calibration** ...\n<!-- calibration %s -->" % schedule.json.dumps(old))
+        fake.post(schedule.PLAN_LOG, "a plan step")
+        said = self.run_main("calibrate")
+        self.assertEqual((fake.writes, fake.requests), (0, 0))
+        # The two closed in the window; #3 is too old.
+        self.assertIn("the actuals of the 2 issues closed in the last 7 days", said)
+        self.assertIn("- median hours: 1 -> 4 (+300%)", said)
+        self.assertIn("- Meta median hours: 1 -> 4 (+300%); layers: 1 -> 1 (+0%)", said)
+        self.assertIn("- #1: hours estimated 1, actual 6", said)
+        self.assertIn("- #2: layers estimated 8, actual 1", said)
+        self.assertNotIn("#2: hours", said)
+        self.assertIn("a dry run: --apply records the actuals, posts this on #1340 and re-packs", said)
+        self.run_main("calibrate", "--apply")
+        posted = [b for n, b in fake.comments if n == schedule.PLAN_LOG]
+        self.assertEqual(len(posted), 1)
+        self.assertIn("| **all** | 2 |", posted[0])
+        self.assertEqual(schedule.last_calibration([{"body": posted[0], "at": "t"}])[0]["hours"], 4)
+        self.assertEqual(set(fake.placed().values()) - {None}, {"Iteration 1"})
+        # The next run compares with this one.
+        self.assertIn("- median hours: 4 -> 4 (+0%)", self.run_main("calibrate"))
+        self.assertEqual(schedule.drift(None, {}), ["No earlier calibration to compare with."])
+
     def test_the_room_is_two_budgets_from_the_actuals_and_derive_packs_by_estimate(self):
         recent = self.closed_ago(5)
         closed = [(n, None, "CLOSED", {"closed": recent, "actual_h": 10, "actual_layers": 2}) for n in range(100, 106)]
