@@ -1,0 +1,367 @@
+//! The signature that rc1 compiles a method for, given a call's: `jl_compilation_sig` and what stands around it (gf.c). Inference asks for
+//! it, so it shows in inferred types: a `@nospecialize`d argument is seen as declared.
+
+use crate::kernel::{K, R, IS_DISPATCH_TUPLE};
+
+/// How long a method's `Vararg` is.
+#[derive(Clone, Copy, PartialEq)]
+enum Tail {
+    None,
+    Counted,
+    Bound,
+    Unbound,
+}
+
+/// What `compile_slot` says of an argument: what to put in its place (0 keeps it), and whether it may stand there itself.
+struct Slot {
+    target: u64,
+    compilable: bool,
+}
+
+fn put(target: u64, compilable: bool) -> R<Slot> {
+    Ok(Slot { target, compilable })
+}
+
+impl K {
+    /// `jl_va_tuple_kind`
+    fn tail(&self, sig: u64) -> Tail {
+        let t = self.unwrap_unionall(sig);
+        let n = self.nparams(t);
+        if n == 0 || !self.is_vararg(self.param(t, n - 1)) {
+            return Tail::None;
+        }
+        let count = self.mem.ld(self.param(t, n - 1) + 8);
+        if count == 0 {
+            Tail::Unbound
+        } else if self.tag(count) == self.known.int64 {
+            Tail::Counted
+        } else {
+            Tail::Bound
+        }
+    }
+
+    /// `jl_nth_slot_type`
+    fn slot_type(&self, sig: u64, i: u64) -> u64 {
+        let t = self.unwrap_unionall(sig);
+        let last = self.nparams(t) - 1;
+        let p = self.param(t, if i < last { i } else { last });
+        if i >= last && self.is_vararg(p) { self.vararg_type(p) } else { p }
+    }
+
+    /// `jl_nth_argument_datatypename`: the name of the type that a signature's `n`th slot (from 1) stands for, or 0.
+    fn argument_name(&self, sig: u64, n: u64) -> u64 {
+        let t = self.unwrap_unionall(sig);
+        if self.nparams(t) < n {
+            return 0;
+        }
+        let d = self.argument_datatype(self.param(t, n - 1));
+        if d == 0 { 0 } else { self.type_name(d) }
+    }
+
+    fn kwcall_name(&mut self) -> R<u64> {
+        let kwcall = self.kwcall_type()?;
+        Ok(self.type_name(kwcall))
+    }
+
+    /// `update_max_args`: a new method's part in how far its function's `Vararg`s are unrolled.
+    pub fn update_max_args(&mut self, sig: u64) -> R<()> {
+        let name = self.argument_name(sig, 1);
+        if name == 0 || name == self.kwcall_name()? {
+            return Ok(());
+        }
+        let n = self.nparams(self.unwrap_unionall(sig)) - (self.tail(sig) == Tail::Unbound) as u64;
+        if n > self.mem.ldn(name + 96, 4) {
+            self.mem.stn(name + 96, 4, n);
+        }
+        Ok(())
+    }
+
+    /// `get_max_varargs`, and whether more methods may raise it.
+    fn max_varargs(&mut self, m: u64) -> R<(u64, bool)> {
+        let set = self.mem.byte(m + 189);
+        if set != 255 {
+            return Ok((set as u64, false));
+        }
+        let sig = self.mem.ld(m + 48);
+        let kwcall = self.kwcall_name()?;
+        let first = self.argument_name(sig, 1);
+        let name = if first == kwcall { self.argument_name(sig, 3) } else { first };
+        if name == 0 || name == kwcall {
+            return Ok((1, false));
+        }
+        let most = self.mem.ldn(name + 96, 4) + 2 + if first == kwcall { 2 } else { 0 };
+        Ok((most.saturating_sub(self.mem.ldn(m + 168, 4)), true))
+    }
+
+    /// `jl_is_builtinfunc`. C also asks whether it has an `unspecialized` instance, which the image leaves out.
+    fn is_builtin_method(&self, m: u64) -> bool {
+        self.mem.ld(m + 88) == 0 && self.mem.ld(m + 112) == 0 && self.mem.byte(m + 185) == 0
+    }
+
+    /// `slot_type_value`: the type that an argument is, if its own type says so; else 0.
+    fn type_value(&self, t: u64) -> u64 {
+        if t == self.known.typeofbottom {
+            self.bottom
+        } else if self.is_type_of(t) {
+            self.mem.ld(t)
+        } else {
+            0
+        }
+    }
+
+    /// `is_nested_Type`
+    fn is_nested(&self, t: u64, closed: bool) -> bool {
+        let v = self.type_value(t);
+        let v = if v == 0 { 0 } else { self.type_value(v) };
+        v != 0 && (closed || self.type_value(v) != 0)
+    }
+
+    /// `is_nested_type_widening`
+    fn is_widening(&mut self, t: u64, declared: u64, closed: bool) -> R<bool> {
+        let any = self.known.type_;
+        let meet = self.intersect(declared, any)?;
+        if self.is_kind(meet) || !self.types_equal(meet, t)? {
+            return Ok(false);
+        }
+        let mut nested = self.type_eq(self.mem.ld(any + 8))?;
+        if !closed {
+            nested = self.type_eq(nested)?;
+        }
+        let nested = self.unionall(self.mem.ld(any), nested)?;
+        Ok(!self.has_empty_intersection(meet, nested)?)
+    }
+
+    /// `compile_slot`: the first rule that applies decides. `raw` is the slot's type as the signature has it, `declared` is it with its
+    /// variables bound.
+    fn compile_slot(&mut self, m: u64, i: u64, raw: u64, declared: u64, t: u64, in_vararg: bool) -> R<Slot> {
+        let nargs = self.mem.ldn(m + 168, 4);
+        let arg = if i < nargs - 1 { i } else { nargs - 1 };
+        let closed = !self.has_free_typevars(raw);
+        let past = i >= nargs && self.mem.byte(m + 184) != 0;
+        let marked = |word: u64, most: u64| arg > 0 && arg <= most && word >> (arg - 1) & 1 != 0;
+        let broad = marked(self.mem.ldn(m + 176, 4), 32);
+        let called = marked(self.mem.ldn(m + 172, 4), 8);
+        let uncalled = arg > 0 && arg <= 8 && !called;
+        let (any_type, function) = (self.known.type_, self.known.function);
+        let value = self.type_value(t);
+
+        if self.is_kind(declared) {
+            let may = if value != 0 {
+                value == self.bottom && self.subtype(self.known.typeofbottom, declared)?
+            } else {
+                self.is_kind(t) && self.subtype(t, declared)?
+            };
+            return put(declared, may);
+        }
+        let by_kind = value != 0 && closed && self.subtype(self.tag(value), declared)? && !self.subtype(any_type, declared)?;
+        if by_kind {
+            let exact = self.tag(t) == self.known.typeegal || value == self.bottom;
+            // `Type{A}` also admits equal values of other kinds
+            return put(if exact { self.tag(value) } else { 0 }, value == self.bottom);
+        }
+        if value == 0 && self.is_kind(t) {
+            let kept = self.subtype(t, declared)? && !self.subtype(any_type, declared)?;
+            return put(if kept { 0 } else if broad && closed && !self.is_kind(raw) { raw } else { any_type }, kept);
+        }
+        if broad && closed && !self.is_kind(raw) {
+            return put(if raw != t { raw } else { 0 }, self.egal_types(t, raw));
+        }
+        // `Type{A}` stands for all types equal to `A`, and a static parameter could tell them apart
+        let ambiguous = self.tag(t) == self.known.typeeq && value != self.bottom && !closed && !in_vararg;
+        if self.types_equal(t, any_type)? {
+            let may = !ambiguous && (past || self.subtype(any_type, declared)?);
+            return put(0, may);
+        }
+        if value == 0 && !self.is_datatype(t) && self.subtype(t, any_type)? {
+            let widening = !past && !(self.tag(raw) == self.known.typeeq && closed) && self.is_widening(t, declared, closed)?;
+            return put(if widening { 0 } else { any_type }, widening);
+        }
+        if value != 0 {
+            if closed && !called && (declared == self.known.any || self.types_equal(declared, any_type)?) {
+                return put(any_type, false);
+            }
+            if self.tag(raw) == self.known.typeeq && closed {
+                return put(0, true);
+            }
+            if self.is_nested(t, closed) {
+                let may = !ambiguous && !past && self.is_widening(t, declared, closed)?;
+                if past {
+                    return put(any_type, may);
+                }
+                let meet = self.intersect(declared, any_type)?;
+                return put(if self.is_kind(meet) { any_type } else { meet }, may);
+            }
+            return put(0, !ambiguous);
+        }
+        if uncalled && closed && self.subtype(t, function)? && self.subtype(function, declared)? {
+            return put(function, t == function);
+        }
+        put(0, self.is_concrete(t))
+    }
+
+    /// `inst_varargp_in_env`: a method's `Vararg`, with its static parameters' values.
+    fn vararg_in_env(&mut self, sig: u64, sparams: u64) -> R<u64> {
+        let body = self.unwrap_unionall(sig);
+        let mut va = self.param(body, self.nparams(body) - 1);
+        let vals = self.svec_items(sparams);
+        if vals.len() == 0 || !self.has_free_typevars(va) {
+            return Ok(va);
+        }
+        va = self.instantiate_in_env(va, sig, &vals)?;
+        let mut decl = sig;
+        let mut i = 0;
+        while self.is_unionall(decl) && i < vals.len() {
+            let v = if self.tag(vals[i]) == self.known.svec { self.svec_ref(vals[i], 0) } else { 0 };
+            if v != 0 && self.is_typevar(v) {
+                let (t, n) = (self.mem.ld(va), self.mem.ld(va + 8));
+                let counts = n != 0 && self.has_typevar(n, v);
+                let t = if t != 0 && self.has_typevar(t, v) { self.unionall(v, t)? } else { t };
+                va = self.wrap_vararg(t, if counts { 0 } else { n }, true, 0)?;
+            }
+            i += 1;
+            decl = self.mem.ld(decl + 8);
+        }
+        Ok(va)
+    }
+
+    /// `jl_compilation_sig`: the parameters that the method is compiled for, or none where the call's own stay.
+    fn compilation_sig(&mut self, call: u64, sparams: u64, m: u64) -> R<Option<Vec<u64>>> {
+        let sig = self.mem.ld(m + 48);
+        let nargs = self.mem.ldn(m + 168, 4);
+        let (most, _) = self.max_varargs(m)?;
+        let limit = most + nargs;
+        if self.mem.ld(m + 112) != 0 {
+            return Ok(None);
+        }
+        if self.is_builtin_method(m) {
+            return Ok(Some(self.svec_items(self.type_params(sig))));
+        }
+        let own = self.svec_items(self.type_params(call));
+        let np = own.len() as u64;
+        let open = self.is_va_tuple(call);
+        let tail = self.tail(sig);
+        let short = match tail {
+            Tail::None => open || np != nargs,
+            Tail::Counted | Tail::Bound => open || np < nargs - 1,
+            Tail::Unbound => np < limit && open,
+        };
+        if short {
+            return Ok(None);
+        }
+        let mut params = own.clone();
+        let mut changed = false;
+        let mut i = 0;
+        while i < np {
+            let t = own[i as usize];
+            let t = if self.is_vararg(t) { self.vararg_type(t) } else { t };
+            let raw = self.slot_type(sig, i);
+            let declared = self.rewrap_unionall(raw, sig);
+            let slot = self.compile_slot(m, i, raw, declared, t, false)?;
+            if slot.target != 0 {
+                params[i as usize] = slot.target;
+                changed = true;
+            }
+            i += 1;
+        }
+        if np >= limit && tail == Tail::Unbound {
+            changed = true;
+            // all the rest as the last one before it, if they are; else as declared
+            let mut last = if most > 0 && limit >= 2 { params[limit as usize - 2] } else { self.bottom };
+            let mut same = true;
+            let mut j = limit as usize - 1;
+            while same && j < params.len() {
+                let p = if self.is_vararg(params[j]) { self.vararg_type(params[j]) } else { params[j] };
+                same = self.subtype(p, last)?;
+                j += 1;
+            }
+            if same {
+                if self.is_nested(last, true) {
+                    last = self.known.type_;
+                }
+                last = self.wrap_vararg(last, 0, true, 0)?;
+            } else {
+                last = self.vararg_in_env(sig, sparams)?;
+            }
+            params.truncate(limit as usize - 1);
+            params.push(last);
+        }
+        Ok(if changed { Some(params) } else { None })
+    }
+
+    /// `jl_isa_compileable_sig`: whether rc1 compiles the method for exactly these types.
+    pub fn is_compilable(&mut self, call: u64, sparams: u64, m: u64) -> R<bool> {
+        let sig = self.mem.ld(m + 48);
+        if !self.is_datatype(call) || self.has_free_typevars(call) {
+            return Ok(false);
+        }
+        if self.is_builtin_method(m) {
+            return Ok(self.egal_types(call, sig));
+        }
+        let own = self.svec_items(self.type_params(call));
+        let np = own.len() as u64;
+        let nargs = self.mem.ldn(m + 168, 4);
+        if np == 0 {
+            return Ok(nargs == 0);
+        }
+        let isva = self.mem.byte(m + 184) != 0;
+        if self.mem.ld(m + 112) != 0 {
+            return Ok((if isva { np >= nargs - 1 } else { np == nargs }) && self.type_flags(call) & IS_DISPATCH_TUPLE != 0);
+        }
+        let open = self.is_vararg(own[np as usize - 1]);
+        if isva {
+            let (most, may_grow) = self.max_varargs(m)?;
+            let least = nargs + most;
+            let greatest = if may_grow { i32::MAX as u64 } else { least };
+            let unbound = self.tail(sig) == Tail::Unbound;
+            if if open { !unbound || np < least || np > greatest } else { np < nargs - 1 || unbound && np >= greatest } {
+                return Ok(false);
+            }
+        } else if np != nargs || open {
+            return Ok(false);
+        }
+        let mut i = 0;
+        while i < np {
+            let mut t = own[i as usize];
+            let in_vararg = self.is_vararg(t);
+            if in_vararg {
+                let va = self.vararg_in_env(sig, sparams)?;
+                if self.has_free_typevars(va) {
+                    return Ok(false);
+                }
+                if self.egal_types(t, va) {
+                    i += 1;
+                    continue;
+                }
+                t = self.vararg_type(t);
+                if self.is_nested(t, true) {
+                    return Ok(false);
+                }
+            }
+            let raw = self.slot_type(sig, i);
+            let declared = self.rewrap_unionall(raw, sig);
+            if !self.compile_slot(m, i, raw, declared, t, in_vararg)?.compilable {
+                return Ok(false);
+            }
+            i += 1;
+        }
+        Ok(true)
+    }
+
+    /// `jl_normalize_to_compilable_sig`; none where only a signature that rc1 compiles will do and it isn't one.
+    pub fn compilable_sig(&mut self, call: u64, sparams: u64, m: u64, only: bool) -> R<Option<u64>> {
+        let mut may = self.type_flags(call) & IS_DISPATCH_TUPLE != 0;
+        let mut sparams = sparams;
+        let mut to = call;
+        if let Some(params) = self.compilation_sig(call, sparams, m)? {
+            to = self.tuple_type(&params)?;
+            if !may {
+                let (_, env) = self.intersect_env(to, self.mem.ld(m + 48))?;
+                sparams = env;
+            }
+        }
+        if only && !may {
+            may = self.is_compilable(to, sparams, m)?;
+        }
+        Ok(if !only || may { Some(to) } else { None })
+    }
+}
