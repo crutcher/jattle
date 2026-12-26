@@ -9,9 +9,10 @@ The research of RFC 02 (crutcher/verne#921), with RFC 01 and 12. This branch, `r
 | [evaluator](evaluator) | Runs that definition as data, outside the proof checker, and says in six minutes what a change breaks or repairs (`count.ts`). Turns a program into a checked theorem about its run (`prove.ts`) | agrees with the checker on all 1,163 programs that have an answer; **nothing proved** |
 | [unknown-inputs](unknown-inputs) | Theorems about Julia functions for all inputs, straight from Julia's lowered code, and a script that writes the mechanical part | proved, for 26 functions by one command, also with new objects, arrays and throws, and for `gcd`, `lcm`, `reverse!` and `_fill!` of `Base` |
 | [stackless](stackless) | An interpreter in Rattle with every call as data, under one contract that stays as it learns more | proved; covers very little so far |
-| [extract](extract) | A script that writes the interpreter's primitives and their proofs from the definition | proved code for 121 of 310, for selected arguments; none changes the heap yet |
+| [extract](extract) | A script that writes the interpreter's primitives and their proofs from the definition | proved code for 120 of 310, for selected arguments; none changes the heap yet |
 | [jump](jump) | The stackless interpreter goes into compiled loops and comes back with whole frames, under the same contract | proved, for two loops by hand; the rule for all others is ten lines |
-| [same-state](same-state) | A program never misses an object that nothing leads to: one proof for the whole definition, written by a script | proved, for objects without an address |
+| [same-state](same-state) | A program never misses an object that nothing leads to: one proof for the whole definition, written by a script | proved; an object whose address was asked for as digits is kept for good |
+| [numbers](numbers) | When an object gets its number (`objectid`) and its address: only when a program asks, and what a program may count on then | proved: asked twice, the same answer, whatever any task does in between. That one allocation left out changes no answer is proved for one task's sequences of actions |
 | [reopen](reopen) | Open the failure of a Julia program on another machine, and walk back to the write that caused it | works on small programs; the states are the definition's, the debugger isn't proved |
 | [needs](needs) | The seven things that RFC 02 wants from frames as data, each with a program, beside `main` and Julia; and five new uses tried small | runs with one command; several are theorems |
 | [base-compiled](base-compiled) | 15 methods of `Base` on `Int64`, compiled, each with a theorem for all inputs | proved; about half of the hand-written lines are shared |
@@ -19,7 +20,7 @@ The research of RFC 02 (crutcher/verne#921), with RFC 01 and 12. This branch, `r
 | [plain-gpu](plain-gpu) | Three of these functions as a map over an array on a graphics card, compared with Julia on 100 million inputs; what a proof for the card must assume | the map is proved from stated assumptions; the card itself is tested, not proved |
 | [fast-paths](fast-paths) | `main`'s hand-written operations on `Int64` against Julia's own code, for all inputs | proved, 13 functions |
 | [choosing](choosing) | When the choice of a method may be remembered | proved for the definition's own choice |
-| [tasks](tasks) | Julia's tasks, threads and waiting: what to settle before proving an engine, and what may follow a pause | an exact replay and the facts about switching are proved; the recommendations are not |
+| [tasks](tasks) | Julia's tasks, threads and waiting: what to settle before proving an engine, and what may follow a pause | an exact replay and the facts about switching are proved, and two mistakes found here are repaired in the definition; the recommendations are not |
 | [own-lowering](own-lowering) | `Base`'s methods as Verne's own parser and lowerer make them, run in place of Julia's | counted: 47.6% of the statements taken; 1,877 of 1,897 methods that ran agree |
 | [floor](floor) | What runs while the first 29 files of Julia's `Base` load, name by name, with Julia's answers | measured on 1.14.0-rc1; not proved to be the smallest set |
 | [transcribe](transcribe) | Rattle code whose contracts are about the definition's own functions | proved, 38 functions; a trial |
