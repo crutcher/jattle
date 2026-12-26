@@ -14,6 +14,7 @@ import * as base from "./base.ts";
 import * as bigfloat from "./bigfloat.ts";
 import * as bigint from "./bigint.ts";
 import * as cli from "./cli.ts";
+import * as evalCrate from "./eval.ts";
 import * as syntax from "./syntax.ts";
 import * as types from "./types.ts";
 import * as common from "./common.ts";
@@ -33,7 +34,7 @@ export interface Crate {
 export type AnyGenerator = Generator | OperandsGenerator | ProgramGenerator;
 
 /** The ported crates, by name. */
-export const MODULES: Record<string, { GENERATORS: Record<string, AnyGenerator>; CRATE: Crate }> = { nat, unicode, bigint, bigfloat, base, cli, syntax, types };
+export const MODULES: Record<string, { GENERATORS: Record<string, AnyGenerator>; CRATE: Crate }> = { nat, unicode, bigint, bigfloat, base, cli, syntax, types, eval: evalCrate };
 
 export const CRATES: Record<string, Crate> = Object.fromEntries(Object.entries(MODULES).map(([name, m]) => [name, m.CRATE]));
 

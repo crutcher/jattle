@@ -1,0 +1,217 @@
+/**
+ * eval's difftest generators and operations (#1989; ported from `tools/python/difftest_gens/eval.py`):
+ * what only eval's operations reach, then `GENERATORS` and `CRATE`, one entry a line. What other crates
+ * use too is in `common.ts`, M4's programs (`genM4Program`) among them.
+ */
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { cratePath } from "../crate_dirs.ts";
+import { ROOT } from "../toolkit.ts";
+import { at, type Choices, edgyWord, type Generator, genF64Print, genIntNear, pyMod, W } from "./common.ts";
+import type { Crate } from "./index.ts";
+
+let evalNames: number | null = null;
+
+/** How many names eval's driver calls: builtins.tsv's rows flagged `fuzz` (#1766). Read once, when first asked. */
+export function countEvalNames(): number {
+  if (evalNames === null) {
+    const table = readFileSync(join(ROOT, cratePath("eval"), "builtins.tsv"), "utf8").split(/\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]/).slice(1);
+    evalNames = table.filter((t) => {
+      if (!t) return false;
+      const fields = t.split("\t");
+      return fields.length === 8 && (fields[7] as string).split(",").includes("fuzz");
+    }).length;
+  }
+  return evalNames;
+}
+
+/** A builtin of eval's driver, by its index in tools/julia/difftest/eval.jl's NAMES. */
+export const genBuiltin: Generator = (c) => c.draw(countEvalNames() - 1);
+
+/** A float intrinsic of eval's driver, by its index in tools/julia/difftest/eval.jl's INTRINSICS. */
+export const genIntrinsic: Generator = (c) => c.draw(22);
+
+/** How many arguments a call has: two most often. */
+export const genArity: Generator = (c) => at([0n, 1n, 1n, 2n, 2n, 2n, 3n, 3n], c.draw(7));
+
+/**
+ * A value's type: an Int64 most often, then a Float64, a Bool, an integer of another width (4 to 12:
+ * `UInt8`, `Int8`, `UInt16`, `Int16`, `UInt32`, `Int32`, `UInt64`, `Int128`, `UInt128`, #1645), nothing,
+ * and a kind that is no number (13 to 18, #2057: a symbol, a type, a tuple, a range, a struct's instance,
+ * a function).
+ */
+export function genVtag(c: Choices): bigint {
+  const t = at([0n, 0n, 0n, 3n, 3n, 1n, 1n, 2n, 4n, 4n, 13n, 13n], c.draw(11));
+  if (t === 13n) return 13n + c.draw(5);
+  return t === 4n ? 4n + c.draw(8) : t;
+}
+
+/** A small word, -70 to 70, as a word (Python's `(c.draw(140) - 70) % W`). */
+const smallWord = (c: Choices): bigint => pyMod(c.draw(140) - 70n, W);
+
+/**
+ * A value's word: small (divisors, shift counts, -1), near an edge, any, or a float's bits (read as the
+ * float when the tag says so).
+ */
+export function genVword(c: Choices): bigint {
+  if (c.draw(4) === 0n) return genF64Print(c);
+  const k = c.draw(2);
+  if (k === 0n) return smallWord(c);
+  if (k === 1n) return genIntNear(c);
+  return edgyWord(c);
+}
+
+// A division focus (#2166): one call in three is of a dividing or ordering builtin, most often of two
+// integers of other widths and opposite signedness, with small words, half of them negative. `/` of such a
+// pair was wrong for months: each field drawn on its own met one about once in 12,000 cases. The focus is
+// kept on the choices `c` (`Choices.focus`, `Choices.tags`), so a case is still a function of its stream.
+const DIVIDING = [34n, 34n, 34n, 34n, 34n, 3n, 5n, 7n, 8n, 9n, 20n];
+const SIGNED_TAGS = [5n, 7n, 9n, 11n];
+const UNSIGNED_TAGS = [4n, 6n, 8n, 10n, 12n];
+
+/**
+ * A builtin for a call: `genBuiltin`'s, or one call in three a dividing one (`/` most often, then `÷`,
+ * `%`, `mod`, `fld`, `cld` and `<`), which sets the focus.
+ */
+export function genCallBuiltin(c: Choices): bigint {
+  c.focus = c.draw(2) === 0n;
+  c.tags = [];
+  return c.focus ? at(DIVIDING, c.draw(DIVIDING.length - 1)) : genBuiltin(c);
+}
+
+/** A call's arity: `genArity`'s, or under the focus two, three times in four. */
+export function genCallArity(c: Choices): bigint {
+  if (c.focus && c.draw(3) !== 0n) return 2n;
+  return genArity(c);
+}
+
+/**
+ * A value's type in a call: `genVtag`'s, or under the focus, three times in four, an integer of another
+ * width: the first of either signedness, each later one of the signedness the one before lacks.
+ */
+export function genCallVtag(c: Choices): bigint {
+  const tags = c.tags ?? [];
+  let t: bigint;
+  if (c.focus && c.draw(3) !== 0n) {
+    const last = tags[tags.length - 1];
+    const signed = last !== undefined && last >= 4n ? UNSIGNED_TAGS.includes(last) : c.draw(1) === 0n;
+    const pool = signed ? SIGNED_TAGS : UNSIGNED_TAGS;
+    t = at(pool, c.draw(pool.length - 1));
+  } else t = genVtag(c);
+  tags.push(t);
+  c.tags = tags;
+  return t;
+}
+
+/** A value's word in a call: `genVword`'s, or under the focus, three times in four, a small one, from -70 to 70. */
+export function genCallVword(c: Choices): bigint {
+  if (c.focus && c.draw(3) !== 0n) return smallWord(c);
+  return genVword(c);
+}
+
+// The string builtins (#2120): their count in tools/julia/difftest/eval.jl's STR_NAMES, and the driver's
+// `str_name`.
+export const STR_NAMES = 41;
+
+/** A string builtin of eval's driver, by its index in eval.jl's STR_NAMES. */
+export const genStrName: Generator = (c) => c.draw(STR_NAMES - 1);
+
+/** How many arguments a string call has: one or two most often. */
+export const genStrArity: Generator = (c) => at([1n, 1n, 2n, 2n, 2n, 3n, 0n], c.draw(6));
+
+const utf8 = (s: string): number[] => [...Buffer.from(s, "utf8")];
+
+/**
+ * The pieces strings are made of. Each is one character as Julia's `iterate` groups bytes: ASCII
+ * (letters, a space, the escapes `show` writes, a zero byte), two-, three- and four-byte characters, and
+ * bad UTF-8 (a lone continuation byte, a lead cut short, an overlong form, a surrogate, past U+10FFFF,
+ * 0xff), and the letters and digits that follow a backslash in an escape (`unescape_string`); and white
+ * space for `strip` (#2199): `\r`, U+00A0, U+0085, U+2028, U+3000, U+200B (not white space) and an
+ * overlong U+0020 of three bytes (white space).
+ */
+export const STR_PIECES: number[][] = [
+  utf8("a"), utf8("b"), utf8("Z"), utf8(" "), utf8("\n"), utf8("\t"), utf8('"'), utf8("\\"), utf8("$"), [0x00], utf8("\u00e9"), utf8("\u2200"),
+  utf8("\u{1f600}"), [0x80], [0xbf], [0xc3], [0xe2, 0x88], [0xf0, 0x9f, 0x98], [0xc0, 0x80],
+  [0xed, 0xa0, 0x80], [0xf4, 0x90, 0x80, 0x80], [0xff], utf8("x"), utf8("u"), utf8("U"), utf8("7"), utf8("f"), utf8("0"),
+  utf8("\r"), utf8("\u00a0"), utf8("\u0085"), utf8("\u2028"), utf8("\u3000"), utf8("\u200b"),
+  [0xe0, 0x80, 0xa0],
+];
+
+/**
+ * A string's bytes: up to eight of `STR_PIECES`, most often two or fewer, so that searches (`occursin`,
+ * `startswith`) find a match often enough.
+ */
+export function genStrBytes(c: Choices): number[] {
+  const out: number[] = [];
+  for (let i = at([0n, 1n, 1n, 1n, 2n, 2n, 3n, 5n, 8n], c.draw(8)); i > 0n; i--) out.push(...at(STR_PIECES, c.draw(STR_PIECES.length - 1)));
+  return out;
+}
+
+const hex = (bytes: readonly number[]) => bytes.map((b) => b.toString(16).padStart(2, "0")).join("");
+/** A word as 16 hex digits, after Python's `x % 2**64`. */
+const word16 = (x: bigint) => pyMod(x, W).toString(16).padStart(16, "0");
+
+/**
+ * A string call's argument, as the driver's `str_arg` reads it: a kind digit, then its payload. A
+ * `String` most often; an `Int64` index near a string's bounds (-1 to 12, or an edge); a `Char`, one of
+ * `STR_PIECES` in Julia's word (the bytes left-aligned), as iterating a string can give it; a
+ * `UnitRange{Int64}` near a string's bounds, empty sometimes; a `SubString{String}` of a string, from `i`
+ * to `j` near its bounds (#2199).
+ */
+export function genStrArg(c: Choices): bigint {
+  const k = at([2n, 2n, 2n, 1n, 1n, 3n, 4n, 5n, 5n], c.draw(8));
+  if (k === 5n) {
+    const bs = genStrBytes(c);
+    const i = c.draw(bs.length) + 1n;
+    // `i - 1 + c.draw(len(bs) + 1 - i) if c.draw(5) else i - 2`: the condition draws first.
+    const j = c.draw(5) !== 0n ? i - 1n + c.draw(BigInt(bs.length) + 1n - i) : i - 2n;
+    return BigInt(`0x5${word16(i)}${word16(j)}${hex(bs)}`);
+  }
+  if (k === 2n) return BigInt(`0x2${hex(genStrBytes(c))}`);
+  if (k === 1n) {
+    const i = c.draw(5) !== 0n ? c.draw(13) - 1n : at([0n, (1n << 63n) - 1n, -(1n << 63n), 1n << 62n], c.draw(3));
+    return BigInt(`0x1${word16(i)}`);
+  }
+  if (k === 4n) {
+    const lo = c.draw(13) - 1n;
+    const hi = c.draw(5) !== 0n ? lo + c.draw(6) - 2n : at([-1n, (1n << 63n) - 1n], c.draw(1));
+    return BigInt(`0x4${word16(lo)}${word16(hi)}`);
+  }
+  const bs = at(STR_PIECES, c.draw(STR_PIECES.length - 1));
+  return BigInt(`0x3${hex([...bs, ...Array(Math.max(0, 4 - bs.length)).fill(0)])}`);
+}
+
+/**
+ * A function of a `seq` line (#2057), by its index in eval.jl's SEQ_NAMES: `length`, `getindex`, `first`,
+ * `last`, `iterate`, `lastindex`, `firstindex`.
+ */
+export const genSeqName: Generator = (c) => c.draw(6);
+
+export const GENERATORS: Record<string, Generator> = {
+  intrinsic: genIntrinsic,
+  callbuiltin: genCallBuiltin,
+  callarity: genCallArity,
+  calltag: genCallVtag,
+  callword: genCallVword,
+  builtin: genBuiltin,
+  arity: genArity,
+  vtag: genVtag,
+  vword: genVword,
+  seqname: genSeqName,
+  sname: genStrName,
+  sarity: genStrArity,
+  sarg: genStrArg,
+};
+
+export const CRATE: Crate = {
+  driver: `//${cratePath("eval")}/driver:eval_driver_unproved`,
+  binary: `bazel-bin/${cratePath("eval")}/driver/eval_driver_unproved`,
+  ops: {
+    call: ["callbuiltin", "callarity", "calltag", "callword", "calltag", "callword", "calltag", "callword"],
+    seq: ["seqname", "arity", "vtag", "vword", "vtag", "vword", "vtag", "vword"],
+    run: ["m4prog"],
+    floatlit: ["floatlit"],
+    intr: ["intrinsic", "f64any", "f64any", "f64any"],
+    str: ["sname", "sarity", "sarg", "sarg", "sarg"],
+  },
+};

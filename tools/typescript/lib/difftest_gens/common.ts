@@ -10,6 +10,7 @@
  *
  * Values are bigints: a choice can be up to 2^64 - 1, and an operand any size.
  */
+import { atom, COMPARISON, type Filler, Node, PREFIX, source, template, type Tree } from "../jtree.ts";
 import { PyRandom } from "../pyrandom.ts";
 
 /** The stream of choices of one case: drawn at random, or replayed from a stream given (`difftest.py`'s `Choices`). */
@@ -17,6 +18,12 @@ export class Choices {
   /** The most choices a case takes; past it every draw is 0. The same as `crates/rattle/check`'s. */
   static readonly LIMIT = 8192;
   readonly made: bigint[] = [];
+  /**
+   * A case's focus, which one generator sets and the later ones of the same case read (eval's division
+   * focus, #2166; Python keeps it as attributes on the choices): whether it is on, and the tags drawn.
+   */
+  focus = false;
+  tags: bigint[] | null = null;
 
   constructor(
     readonly given: bigint[] | null = null,
@@ -88,6 +95,21 @@ export function edgyWord(c: Choices): bigint {
 
 /** One of `choices`, drawn; the first is the simplest. */
 export const pick = <T>(c: Choices, choices: readonly T[]): T => at(choices, c.draw(choices.length - 1));
+
+// ---- Julia's operators, one table for every program generator (#605, #749)
+
+export const ARITH = ["+", "-", "*"];
+export const DIVIDE = ["÷", "%"];
+export const COMPARE = ["==", "!=", "<", "<=", ">", ">="];
+export const BITS = ["&", "|"];
+export const SHIFTS = ["<<", ">>", ">>>"];
+export const LOGIC = ["&&", "||"];
+/** What each generator's layer takes: M4's syntax, its evaluator (which has `/` with floats), M5's statements when they run (`===` for tuples). */
+export const OPERATORS: Record<string, string[]> = {
+  m4expr: [...ARITH, "/", "%", "^", ...COMPARE, ...LOGIC, "÷"],
+  m4prog: [...ARITH, ...DIVIDE, ...COMPARE, ...BITS, "⊻", ...SHIFTS, "===", "!==", ...LOGIC, "≤", "≠", "^"],
+  m5run: [...ARITH, ...DIVIDE, ...COMPARE, ...BITS, ...LOGIC, "===", "^"],
+};
 
 // ---- Operands
 
@@ -443,6 +465,183 @@ export function genSourceText(c: Choices): bigint {
   return bytesInt(out);
 }
 
+// ---- Programs as trees (#746): jtree's templates, printed with a layout drawn from the same stream
+//
+// `genM4Program` builds trees (as Python's `gen_m5_run_program` and `gen_def_run_program` do). The
+// printer brackets them, so no generator has to know what binds tighter or which operators would lex as
+// one.
+
+/** A number from 0 to `top`, as the printer and the trees take it. */
+const d = (c: Choices, top: number): number => Number(c.draw(top));
+
+/**
+ * The program of these statements, printed: each on a line of its own, or after a `;`. A docstring
+ * (#2076) always starts a line, which is where Julia reads one.
+ */
+export function program(c: Choices, statements: Tree[]): bigint {
+  const lines: Tree[][] = [];
+  for (const s of statements) {
+    const last = lines[lines.length - 1];
+    // `lines and not doc and c.draw(1)`: the draw only after a first line, and never for a docstring.
+    if (last !== undefined && !(s instanceof Node && s.head === "doc") && d(c, 1)) last.push(s);
+    else lines.push([s]);
+  }
+  const tree = new Node("toplevel", lines.map((x) => (x.length === 1 ? (x[0] as Tree) : new Node("toplevel-;", x))));
+  return bytesInt(Buffer.from(source(tree, (top) => d(c, top)), "utf8"));
+}
+
+/**
+ * Operands and the comparisons between them, `[a, "<", b]`. Julia reads `a < b == c` as one chain, so an
+ * operand that is a comparison mostly joins this one, and is now and then bracketed: chains grow as deep
+ * as the expression does. A comparison with a tuple stays apart, since in a chain the tuple would meet
+ * the next operator too.
+ */
+export function comparison(c: Choices, parts: (Tree | string)[]): Tree {
+  const row: (Tree | string)[] = [];
+  for (const x of parts) {
+    const joins = x instanceof Node && (x.head === "comparison" || (x.head === "call-i" && COMPARISON.has((x.children[1] as { text: string }).text)));
+    if (joins && !x.children.some((y) => y instanceof Node && y.head.startsWith("tuple")) && d(c, 3) !== 3) row.push(...x.children);
+    else row.push(x);
+  }
+  return template(row.length === 3 ? "(call-i ?x...)" : "(comparison ?x...)").fill(null, { x: row });
+}
+
+/**
+ * A power's right side (#940): a number, a name, or a sum. Never a negative literal, bare or in brackets:
+ * Julia gives `x^-1` a method of its own, `Base.literal_pow`, which Verne runs only for some powers yet
+ * (#940, #793).
+ */
+export function exponent(c: Choices, name: () => Tree, operand: () => Tree): Tree {
+  const k = d(c, 2);
+  return k === 0 ? atom(String(d(c, 70))) : k === 1 ? name() : template("(call-i 0 + ?a)").fill(null, { a: operand() });
+}
+
+/**
+ * `operand() op operand()`; more operands of a `+` or `*` now and then, which are one node in Julia's
+ * tree (`a + b + c`); and chains of comparisons (`comparison`). `name()` makes a name for `^`'s right side
+ * (`exponent`), so a generator with `^` gives it.
+ */
+export function infix(c: Choices, op: string, operand: () => Tree, name: (() => Tree) | null = null): Tree {
+  if (LOGIC.includes(op)) return template(`(${op} ?a:x ?b:x)`).fill(() => operand());
+  if (COMPARISON.has(op)) {
+    const a = operand();
+    return comparison(c, [a, op, operand()]);
+  }
+  if (op === "^") {
+    const a = operand();
+    return template("(call-i ?a ^ ?n)").fill(null, { a, n: exponent(c, name as () => Tree, operand) });
+  }
+  const operands = [operand(), operand()];
+  while ((op === "+" || op === "*") && d(c, 5) === 5) operands.push(operand());
+  return template("(call-i ?a ?op ?rest...)").fill(null, { a: operands[0] as Tree, op, rest: operands.slice(1) });
+}
+
+/** `f(args...)`: a prefix call when that is what Julia reads, as in `+(a)`. */
+export function call(f: string, args: Tree[]): Tree {
+  const head = PREFIX.has(f) && args.length === 1 ? "call-pre" : "call";
+  return template(`(${head} ?f ?args...)`).fill(null, { f, args });
+}
+
+/** Whether a tree is an assignment. As a call's argument it would be a keyword argument (#307). */
+export const assigns = (tree: Tree): tree is Node => tree instanceof Node && tree.head === "=";
+
+/** A leaf's text (Python's `tree.text`, on a tree known to be a leaf). */
+const leafText = (t: Tree | undefined): string => (t as { text: string }).text;
+
+/**
+ * Programs for M4's evaluator (#286): statements, as `;` or line breaks, of Int64, Bool and `nothing`
+ * expressions over the builtins `eval` has, globals `x` and `y` (and `z`, never set), comparison chains,
+ * `&&`, `||`, `begin` blocks, and `print` and `println`; half of them with floats, `/` and the
+ * conversions. No wide literals or other functions: those are Unsupported, by design (#293).
+ */
+export function genM4Program(c: Choices): bigint {
+  let ops = OPERATORS.m4prog as string[];
+  // Not `&(..)`: Julia reads it as the old `ccall` address syntax, an error.
+  let calls = ["div", "rem", "mod", "fld", "cld", "xor", "println", "print", "+", "*", "|"];
+  // Half the programs have floats, `/` and the conversions.
+  const withFloats = d(c, 1) === 1;
+  if (withFloats) {
+    ops = [...ops, "/"];
+    calls = [...calls, "Float64", "Int64", "Bool"];
+  }
+
+  const literal = (): string => {
+    const k = d(c, withFloats ? 11 : 8);
+    if (k >= 9) return pick(c, ["1.5", "0.1", "5.0e-5", "1.0e300", "-0.0", "3.0"]);
+    if (k < 7) return String(d(c, 20));
+    return ["9223372036854775807", "-9223372036854775808", "4611686018427387904"][k - 7] as string;
+  };
+
+  // Each `fill` below takes its given values first (drawn before the holes it makes), then makes the rest.
+  const expr = (depth: number): Tree => {
+    const k = depth > 0 ? d(c, 10) : d(c, 2);
+    const make = (): Filler => expr(depth - 1);
+    if (k === 0) return atom(literal());
+    if (k === 1) return atom(pick(c, ["x", "y", "x", "y", "x", "y", "true", "z"]));
+    if (k === 2) return atom(pick(c, ["true", "false", "nothing"]));
+    if (k === 3 || k === 4 || k === 5) return infix(c, pick(c, ops), () => expr(depth - 1), () => atom("x"));
+    if (k === 6) return template("(call-pre ?op ?a:expr)").fill(make, { op: pick(c, ["-", "!", "~", "+"]) });
+    if (k === 7) return template(pick(c, ["?a:expr", "(block-p ?a:expr)", "(block-p ?a:expr ?b:expr)"])).fill(make);
+    if (k === 8) {
+      const f = pick(c, calls);
+      return call(f, args(depth - 1));
+    }
+    if (k === 9) {
+      const a = expr(depth - 1);
+      const b = expr(depth - 1);
+      return comparison(c, [a, "<", b, "<=", expr(depth - 1)]);
+    }
+    return template("(= ?x ?a:expr)").fill(make, { x: pick(c, ["x", "y"]) });
+  };
+
+  /**
+   * Up to three arguments, now and then a keyword one (#307), which no builtin takes. Each name once in a
+   * call, since a repeated one is an error in Julia's lowering: an assignment that would repeat one is in
+   * a block.
+   */
+  const args = (depth: number): Tree[] => {
+    const names = ["x", "y"];
+    const out: Tree[] = [];
+    for (let i = d(c, 3); i > 0; i--) {
+      let a = expr(depth);
+      if (assigns(a)) {
+        const at = names.indexOf(leafText(a.children[0]));
+        if (at >= 0) names.splice(at, 1);
+        else a = template("(block-p ?a)").fill(null, { a });
+      } else if (names.length && d(c, 9) === 0) a = template("(= ?x ?a)").fill(null, { x: names.pop() as string, a });
+      out.push(a);
+    }
+    return out;
+  };
+
+  const statement = (): Tree => {
+    const k = d(c, 5);
+    if (k < 2) {
+      const x = pick(c, ["x", "y"]);
+      return template("(= ?x ?a)").fill(null, { x, a: expr(d(c, 3)) });
+    }
+    if (k === 2) return call("println", args(d(c, 2)));
+    if (k === 3) {
+      const body: Tree[] = [];
+      for (let i = 1 + d(c, 1); i > 0; i--) body.push(statement());
+      return template("(block ?body...)").fill(null, { body });
+    }
+    return expr(d(c, 3));
+  };
+
+  // Most programs set `x` and `y` first, so that fewer stop at an UndefVarError.
+  const first: Tree[] = [];
+  if (d(c, 3) !== 0) {
+    first.push(template("(= x ?a)").fill(null, { a: literal() }));
+    // `pick(c, ["true", "false", literal()])`: the list's literal draws before the pick.
+    const y = literal();
+    first.push(template("(= y ?a)").fill(null, { a: pick(c, ["true", "false", y]) }));
+  }
+  const statements = [...first];
+  for (let i = 1 + d(c, 4); i > 0; i--) statements.push(statement());
+  return program(c, statements);
+}
+
 /** The generators by the names operations use, of those ported (Python's `common.GENERATORS` has the rest). */
 export const GENERATORS: Record<string, Generator> = {
   int: genInt,
@@ -462,6 +661,9 @@ export const GENERATORS: Record<string, Generator> = {
   f64bits: genF64Bits,
   intnear: genIntNear,
   f64print: genF64Print,
+  // check_coverage.py and difftest_test.py's ProgramsTest use M4's programs too (in Python), so they are
+  // common's on both sides since eval.py went (#1989).
+  m4prog: genM4Program,
   base: genBase,
   precision: genPrecision,
 };

@@ -89,9 +89,9 @@ LEVELS.forEach(([ops, right], n) => {
   }
 });
 const NARY = new Set(["+", "*", "++", ":"]);
-const COMPARISON = new Set(["==", "!=", "≠", "===", "!==", "<", "<=", "≤", ">", ">=", "≥", "<:", ">:", "in", "isa"]);
+export const COMPARISON = new Set(["==", "!=", "≠", "===", "!==", "<", "<=", "≤", ">", ">=", "≥", "<:", ">:", "in", "isa"]);
 /** The operators that are prefix ones too: `+(a)` is a prefix call, and only `+(a, b)` a call by name. */
-const PREFIX = new Set(["+", "-", "!", "~", "√", "∛", "∜", "¬", "&", "::", "<:", ">:"]);
+export const PREFIX = new Set(["+", "-", "!", "~", "√", "∛", "∜", "¬", "&", "::", "<:", ">:"]);
 const prec = (op: string) => {
   const p = PREC.get(op);
   if (p === undefined) throw new Error(`KeyError: '${op}'`);
