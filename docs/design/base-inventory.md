@@ -67,7 +67,7 @@ one met in reading order. The full table is [below](#every-gap).
 | 5 | methods with `where` (static parameters) | 126 | 1836 | 1447 | 14 | #1519 |
 | 6 | splatting in calls (`f(xs...)`) | 126 | 1037 | 273 | 2 | #2084 |
 | 7 | other macro calls | 126 | 720 | 225 | 0 | #1448 |
-| 8 | indexed assignment (`a[i] = x`) | 103 | 447 | 70 | 2 | #2090 |
+| 8 | indexed assignment (`a[i] = x`) | 103 | 458 | 70 | 2 | #2090 |
 | 9 | keyword methods | 91 | 553 | 264 | 2 | #1851 |
 | 10 | `const` globals | 88 | 213 | 114 | 10 | #1867 |
 
@@ -105,7 +105,7 @@ once. "In all" counts every stopped statement that holds the gap. Lifted gaps ar
 | 9 | annotation macros (`@inline`, `@inbounds`, `@_*_meta`, …) | 88 | 1286 | #2077 |
 | 10 | macro definitions | 47 | 198 | #1448 |
 | 11 | parametric types (`struct S{T}`, `abstract type A{T}`) | 46 | 218 | #1702 |
-| 12 | indexed assignment (`a[i] = x`) | 39 | 447 | #2090 |
+| 12 | indexed assignment (`a[i] = x`) | 39 | 458 | #2090 |
 | 13 | `try` | 39 | 240 | #2091 |
 | 14 | qualified types in a signature (`x::Base.T`) | 39 | 122 | #2081 |
 | 15 | return types (`f(x)::T`) | 31 | 107 | #2085 |
@@ -123,7 +123,7 @@ once. "In all" counts every stopped statement that holds the gap. Lifted gaps ar
 | 27 | `Float32` and `Float16` literals | 8 | 82 | #1523 |
 | 28 | broadcast calls and assignments (`f.(x)`, `x .= y`) | 4 | 61 | #2093 |
 | 29 | modules | 4 | 57 | #1998 (survey) |
-| 30 | destructuring parameters (`f((a, b)) = …`) | 4 | 24 | #2079 |
+| 30 | destructuring parameters (`f((a, b)) = …`) | 4 | 32 | #2079 |
 | 31 | `@eval` (code generation) | 2 | 163 | #1447 |
 | 32 | named tuples | 2 | 63 | #2044 |
 | 33 | other method names | 0 | 84 | #1447 |
@@ -144,7 +144,7 @@ from #2076 up were filed by this inventory.
 | 5 | methods with `where` (static parameters) | 126 | 1836 | 1447 | 14 | #1519 |
 | 6 | splatting in calls (`f(xs...)`) | 126 | 1037 | 273 | 2 | #2084 |
 | 7 | other macro calls | 126 | 720 | 225 | 0 | #1448 |
-| 8 | indexed assignment (`a[i] = x`) | 103 | 447 | 70 | 2 | #2090 |
+| 8 | indexed assignment (`a[i] = x`) | 103 | 458 | 70 | 2 | #2090 |
 | 9 | keyword methods | 91 | 553 | 264 | 2 | #1851 |
 | 10 | `const` globals | 88 | 213 | 114 | 10 | #1867 |
 | 11 | closures that capture variables | 83 | 279 | 59 | 0 | #1658 |
@@ -168,7 +168,7 @@ from #2076 up were filed by this inventory.
 | 29 | broadcast calls and assignments (`f.(x)`, `x .= y`) | 25 | 61 | 9 | 0 | #2093 |
 | 30 | named tuples | 19 | 63 | 3 | 0 | #2044 |
 | 31 | unclassified | 16 | 17 | 17 | 1 | — |
-| 32 | destructuring parameters (`f((a, b)) = …`) | 10 | 24 | 6 | 0 | #2079 |
+| 32 | destructuring parameters (`f((a, b)) = …`) | 13 | 32 | 8 | 0 | #2079 |
 | 33 | `Float32` and `Float16` literals | 8 | 82 | 39 | 3 | #1523 |
 | 34 | `@generated` functions | 7 | 22 | 11 | 0 | #2092 |
 | 35 | `primitive type` | 4 | 15 | 10 | 0 | #1445 |
@@ -285,6 +285,19 @@ Lowering doesn't say why it refuses. It replaces each form it doesn't support wi
    the lifted check (`analyze.py`) prints, for each gap, the stopped statements that hold it, those
    that hold it alone, and the statements that lower holding it, and a gap is lifted (`LIFTED`) when
    the second is near none and the third is large.
+
+   Two detectors were added on 2026-12-26 (#2522), each checked by `split_test.jl`: a destructured
+   parameter with a type, `(_, len, _)::Tuple{…}`, is a destructuring parameter (#2079), and a `:ref`
+   among a tuple assignment's targets, `a[i], a[j] = a[j], a[i]`, is indexed assignment (#2090).
+   Analyzed again over #2449's measurement (main at `0bdff4f1`, lowered both as `Main` and as
+   `Base`, where both rows were as before), destructuring parameters stop 32 statements (24 before)
+   in 13 files (10), 8 of them first (6), and indexed assignment stops 458 (447); 3 of the 19 are
+   `module` statements. Neither stops a new statement alone: each holds another gap too, an
+   annotation macro in all but three. Lowering as `Base`, 7 of them had held annotation macros and
+   nothing else that a detector saw (multidimensional.jl:712–713, combinatorics.jl:104 and 115, and
+   sort.jl:1227, 2408 and 2434), so of the 10 statements that annotation macros stopped alone there (#2449), 3
+   are left: multidimensional.jl:1641, promotion.jl:202 and toml/printer.jl:266. Neither detector fires on a statement that lowers. The gap tables' rows for the two gaps
+   give these counts; the rest of the tables are as before.
 
 What this method doesn't see:
 
@@ -510,18 +523,19 @@ doesn't, and "its gap" is that statement's first gap.
 
 ## Regenerating the tables
 
-The scripts are not committed as tools (#1992's scope). They are reproduced below. Save the three
+The scripts are not committed as tools (#1992's scope). They are reproduced below. Save the four
 of them in a directory `$D`, then run, from the repository's root:
 
 ```sh
-D=/path/to/inventory          # holds split.jl, measure.py and analyze.py
+D=/path/to/inventory          # holds split.jl, split_test.jl, measure.py and analyze.py
 REF=31c5bbd047                # Julia 1.14.0-rc1, in a checkout of JuliaLang/julia at ~/git/julia
 git -C ~/git/julia archive $REF base | tar -x -C $D
 bazel build //crates/verne/lower/driver:lower_driver_unproved \
   //crates/verne/syntax/driver:syntax_driver_unproved
 cp bazel-bin/crates/verne/lower/driver/lower_driver_unproved \
   bazel-bin/crates/verne/syntax/driver/syntax_driver_unproved $D/
-# the statements and their forms, under Julia 1.14 and the memory gate
+# the detectors' cases (prints `ok N`), then the statements and their forms, under Julia 1.14 and the memory gate
+tools/shell/probe.sh --mem 1G tools/shell/julia_probe.sh $D/split_test.jl $D/split.jl
 tools/shell/probe.sh --mem 2G tools/shell/julia_probe.sh $D/split.jl $D/base > $D/stmts.tsv
 # lower each statement (about 10 minutes)
 python3 $D/measure.py $D $PWD/tools/shell/probe.sh base
@@ -600,7 +614,7 @@ function walk(x, out)
         free = setdiff(syms!(Set{Symbol}(), x.args[2]), own)
         any(sc -> !isempty(intersect(sc, free)), SCOPES) && push!(out, "closure:capture")
     end
-    if h == :(=) && x.args[1] isa Expr && x.args[1].head == :ref
+    if h == :(=) && x.args[1] isa Expr && has_ref_target(x.args[1])
         push!(out, "assign:index")
     end
     if h in (Symbol("+="), Symbol("-="), Symbol("*="), Symbol("|="), Symbol("&="), Symbol("<<="), Symbol(">>="), Symbol("/="), Symbol("^="), Symbol("%="), Symbol("⊻=")) && x.args[1] isa Expr && x.args[1].head == :ref
@@ -658,6 +672,10 @@ function walk(x, out)
     foreach(a -> walk(a, out), x.args)
 end
 
+# An assignment's target is indexed: `a[i] = …`, or a `:ref` among a tuple's targets, nested tuples
+# too: `a[i], a[j] = a[j], a[i]` (#2522).
+has_ref_target(t) = t isa Expr && (t.head == :ref || (t.head == :tuple && any(has_ref_target, t.args)))
+
 function is_sig(s)
     s isa Expr || return false
     s.head == :where && return is_sig(s.args[1])
@@ -704,6 +722,8 @@ function ptype(p, out, pre = "sig")
     end
     p.head == :(::) || (push!(out, "sig:pattern"); return)
     length(p.args) == 1 && push!(out, "sig:anon")
+    # a destructured parameter with a type, `(_, len, _)::Tuple{…}` (#2522)
+    length(p.args) == 2 && p.args[1] isa Expr && p.args[1].head == :tuple && push!(out, "sig:pattern")
     t = p.args[end]
     t isa Expr || return
     if t.head == :curly
@@ -754,6 +774,60 @@ for (dir, _, files) in walkdir(ROOT), f in sort(files)
     tree = parseall(SyntaxNode, text; filename = rel, ignore_errors = true)
     stmts(stdout, rel, "", text, tree, Ref(0))
 end
+```
+
+</details>
+
+<details><summary><code>split_test.jl</code>: the detectors' cases</summary>
+
+```julia
+# Run split.jl over one statement a case, and check the forms it marks: each case lists tokens that must
+# be marked and tokens that must not. Prints each failing case, then `ok N` or `FAILED k of N`.
+#     tools/shell/probe.sh --mem 1G tools/shell/julia_probe.sh $D/split_test.jl $D/split.jl
+const SPLIT = abspath(ARGS[1])
+
+const CASES = [
+    # destructured parameters (#2079), with a type too (#2522), also under `...` and as a default
+    ("f((a, b)) = a", ["sig:pattern"], String[]),
+    ("mid(x, (_, len, _)::Tuple{Int,Int,Int}) = len", ["sig:pattern"], String[]),
+    ("f((a, b)::Tuple{Int,Int}...) = a", ["sig:pattern"], String[]),
+    ("f((a, b)::Tuple{Int,Int} = (1, 2)) = a", ["sig:pattern"], String[]),
+    ("f(x::Tuple{Int,Int}) = x", String[], ["sig:pattern"]),
+    ("f(::Tuple{Int,Int}) = 1", ["sig:anon"], ["sig:pattern"]),
+    # indexed assignment (#2090): a target, or a `:ref` among a tuple's targets (#2522), nested too
+    ("a[i] = x", ["assign:index"], String[]),
+    ("a[i] += x", ["assign:index"], String[]),
+    ("v[i], v[j] = v[j], v[i]", ["assign:index"], String[]),
+    ("@inbounds v[i], v[j] = v[j], v[i]", ["assign:index", "macro:@inbounds"], String[]),
+    ("a, (b, c[k]) = x", ["assign:index"], String[]),
+    ("function swap!(v, i, j)\n    v[i], v[j] = v[j], v[i]\n    v\nend", ["assign:index"], String[]),
+    ("a, b = b, a", String[], ["assign:index"]),
+    ("x = a[i]", String[], ["assign:index"]),
+    ("x = (a[i], b)", String[], ["assign:index"]),
+]
+
+dir = mktempdir()
+root = joinpath(dir, "base")
+mkpath(root)
+write(joinpath(root, "cases.jl"), join(first.(CASES), "\n\n") * "\n")
+out = joinpath(dir, "stmts.tsv")
+empty!(ARGS); push!(ARGS, root)
+open(out, "w") do io
+    redirect_stdout(() -> Base.include(Module(), SPLIT), io)
+end
+lines = readlines(out)
+length(lines) == length(CASES) || error("split.jl gave $(length(lines)) statements for $(length(CASES)) cases")
+bad = 0
+for ((src, want, not), l) in zip(CASES, lines)
+    got = split(split(l, '\t')[7])
+    missing = setdiff(want, got)
+    extra = intersect(not, got)
+    isempty(missing) && isempty(extra) && continue
+    global bad += 1
+    println("FAIL ", repr(src), ": missing ", missing, ", marked ", extra, "; got ", join(got, " "))
+end
+println(bad == 0 ? "ok $(length(CASES))" : "FAILED $bad of $(length(CASES))")
+bad == 0 || exit(1)
 ```
 
 </details>
