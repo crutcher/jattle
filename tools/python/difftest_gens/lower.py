@@ -119,7 +119,8 @@ def gen_closure_run_program(c):
     """Programs with closures to run (#1578): anonymous functions (`x -> …`, `(x, y) -> …`, typed
     parameters, `function (x) … end`) assigned to globals, a closure passed to a function, a local
     function in a `let`, a closure in a method's body and in another closure's body, a tuple of closures;
-    then calls of them, printed. Each closure's type is named from Main's counter, so the order of
+    then calls of them, printed; and calls whose callee is an expression (#1659): a closure where it
+    stands, a tuple's element, a call's result, a branch's value. Each closure's type is named from Main's counter, so the order of
     statements matters to the names, which print now and then (`println(f)`, its type, in a tuple). No
     closure reads a variable of an enclosing scope (captures aren't lowered yet), and none is called with
     arguments it has no method for (verne doesn't show that `MethodError` yet): `run` doesn't take
@@ -169,6 +170,22 @@ def gen_closure_run_program(c):
             stmts.append(b"println(ap(x -> " + body([b"x"]) + b", " + small() + b"))")
     if c.draw(3) == 0:
         stmts.append(b"pair = (x -> x + 1, x -> x * 2)\nsecond = pair[2]\nprintln(second(" + small() + b"))")
+    # A callee that is an expression (#1659): a closure called where it stands, an element of a tuple, a
+    # call's result, a branch's value.
+    for _ in range(c.draw(2)):
+        k = c.draw(4)
+        if k == 0:
+            stmts.append(b"println((x -> " + body([b"x"]) + b")(" + small() + b"))")
+        elif k == 1:
+            stmts.append(b"fs = (x -> " + body([b"x"]) + b", (x, y) -> " + body([b"x", b"y"]) + b")\nprintln(fs[2](" + small() + b", " + small()
+                         + b") + fs[1](" + small() + b"))")
+        elif k == 2:
+            stmts.append(b"mk(a) = x -> " + body([b"x"]) + b"\nprintln(mk(" + small() + b")(" + small() + b"))")
+        elif k == 3:
+            stmts.append(b"println((" + pick(c, [b"true", b"false"]) + b" ? (x -> " + body([b"x"]) + b") : (y -> " + body([b"y"]) + b"))("
+                         + small() + b"))")
+        else:
+            stmts.append(b"nest() = () -> z -> " + body([b"z"]) + b"\nprintln(nest()()(" + small() + b"))")
     stmts.append(b"nothing")
     return int.from_bytes(b"\n".join(stmts) + b"\n", "big")
 
