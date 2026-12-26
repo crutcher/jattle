@@ -19,6 +19,7 @@ from Rattle.types.types use Nominal, Union, builtins-INT64, builtins-FLOAT64, bu
 use Rattle.base.specs.Print as pt
 from Rattle.lexer.specs.Lex use same
 from native.List use get_elem?, get_or, length, take, drop
+from Rattle.facts.specs.Lemmas.State use map_step
 from Rattle.eval.specs.Process use Process, Defs, printed, set_defs, set_dh, Cell, process_dh
 from Rattle.facts.specs.Lemmas.Lens use Lens, zoom
 from Rattle.facts.specs.Lemmas.Reader use magnify
@@ -35,6 +36,7 @@ use Rattle.eval.specs.Define as d
 use Rattle.eval.specs.Params as pm
 use Rattle.types.specs.Typeof as t
 use Rattle.types.specs.Atoms as sa
+from Rattle.base.specs use OutcomeP
 
 -- `TypeError: in F, expected Type, got a value of type T`, for `v`, not a type, given to `F` (#768).
 abbrev pub not_type : List ℕ → Value → Outcome
@@ -303,11 +305,47 @@ convert_target st h = elim (get_elem? st h) [
   | none ↦ h
 ]
 
+-- A tuple's element `v`, whose own type's handle is `k`, converted to element type `t` (#2344): itself if it
+-- is a `t`, else `convert_num` to `convert_target`, as a value that isn't a tuple is converted. So a tuple
+-- inside a tuple, which Julia converts in turn, is refused unless it is a `t` already.
+abbrev pub convert_elem : List Node → List Decl → ℕ → ℕ → Value → Outcome
+convert_elem st ds k t v = cond (sa.is_sub st ds k t) (ok v) (convert_num (convert_target st t) v)
+
+-- Elements `i` on, `f` of them, converted in order (`convert_elem`) and appended to `out`; the first error
+-- ends it, as Julia's `ntuple(cvt1, Val(N))` converts element 1 first.
+abbrev pub convert_from : List Node → List Decl → List ℕ → List ℕ → List Value → ℕ → ℕ → List Value → OutcomeP (List Value)
+convert_from st ds ks ts vs zero i out = ok out
+convert_from st ds ks ts vs (suc f) i out = elim (convert_elem st ds (get_or ks i 0) (get_or ts i 0) (get_or vs i nothing)) [
+  | ok y ↦ convert_from st ds ks ts vs f (suc i) (out ++ y ∷ [])
+  | thrown e ↦ thrown e
+]
+
+-- A tuple `vs` whose elements' types are `ks`, converted to the tuple type of elements `ts` (#2344): Julia's
+-- `convert(T, x::NTuple{N,Any}) where T<:Tuple`, element by element. Another number of elements is
+-- refused: Julia's `MethodError` there names Base's methods.
+abbrev pub convert_elems : List Node → List Decl → List ℕ → List ℕ → List Value → Outcome
+convert_elems st ds ks ts vs = cond (eqb (length ks) (length vs) && eqb (length ts) (length vs))
+  (map_step (λ ys. tuple (of_list ys)) (convert_from st ds ks ts vs (length vs) 0 [])) (thrown unsupported)
+
+-- A value that isn't a `t`, whose type's handle is `k`, converted to `t`: a tuple to a tuple type with no
+-- `Vararg` element by element (`convert_elems`, #2344), anything else by `convert_num`.
+abbrev pub convert_tuple : List Node → List Decl → ℕ → ℕ → Value → Outcome
+convert_tuple st ds k t (tuple xs) = elim (get_elem? st k) [
+  | some (Tuple ks) ↦ elim (get_elem? st t) [
+      | some (Tuple ts) ↦ convert_elems st ds ks ts (to_list xs)
+      | some other ↦ thrown unsupported
+      | none ↦ thrown unsupported
+    ]
+  | some other ↦ thrown unsupported
+  | none ↦ thrown unsupported
+]
+convert_tuple st ds k t v = convert_num t v
+
 -- `v` converted to the type whose handle is `h`: `v` itself if it is one (its type, interned, a
--- subtype), else `convert_num` to `convert_target`.
+-- subtype), else `convert_tuple` to `convert_target`.
 abbrev pub convert_h : ℕ → Value → Defs → Outcome × Defs
 convert_h h v ds =
-  with_type (λ st k. cond (sa.is_sub st (Defs.decls ds) k h) (ok v) (convert_num (convert_target st h) v)) (t.lookup_v (Defs.store ds) v) ds
+  with_type (λ st k. cond (sa.is_sub st (Defs.decls ds) k h) (ok v) (convert_tuple st (Defs.decls ds) k (convert_target st h) v)) (t.lookup_v (Defs.store ds) v) ds
 
 -- `convert(T, x)`: `convert_h` to `T`.
 abbrev pub convert_of : Value → Value → Defs → Outcome × Defs

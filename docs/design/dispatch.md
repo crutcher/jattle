@@ -210,7 +210,8 @@ Closest candidates are:
   the first two's); a call whose list names a standard library's file, whose place is a path in Julia's
   installation (`1 - 'a'`), prints no block, and given a string or a character is refused. A call of a type that Base may have a
   constructor for, and Verne lacks, isn't supported when dispatch finds no method (#1052), but for a
-  type under `Number` (a union of number types too) with one argument, which is `convert(T, x)` (eval's `ctor_convert`, #1104).
+  type under `Number` (a union of number types too) or a tuple type, with one argument, which is `convert(T, x)`
+  (eval's `ctor_convert`, #1104, #2344).
 - **Scoring per position:** Julia intersects the prefixes of the signature and the call's types up to
   each position. verne's signatures have no type variables and an argument's type is concrete, so
   that intersection is empty exactly when the argument's type isn't under the parameter, which is
