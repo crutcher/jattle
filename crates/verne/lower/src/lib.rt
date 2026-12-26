@@ -209,8 +209,9 @@ pub enum Core {
     CoreRef(Vec<u8>),
     /// A global of Base that no program can rebind (#2351): JuliaLowering's `top`.
     TopRef(Vec<u8>),
-    /// `Base.x`, for a name eval's Base binds (#2064): Base's binding, unless a local `Base` hides it.
-    BaseRef(Vec<u8>),
+    /// A path through the module `Core` or `Base` (#1859): the module's name, the global the path names
+    /// (`CoreRef` or `TopRef`), and its `.` nodes, read when a local of the module's name hides the module.
+    PathRef(Vec<u8>, Box<(Core, Core)>),
     /// A value bound to a name for the body alone, with no scope and no local (#1235): a curly's bound.
     SsaLet(Vec<u8>, Box<(Core, Core)>),
     /// Such a name, read.
@@ -269,7 +270,7 @@ impl Model for Core {
     ghost Quoted = { ds.quoted };
     ghost CoreRef = { ds.core_ref };
     ghost TopRef = { ds.top_ref };
-    ghost BaseRef = { ds.base_ref };
+    ghost PathRef = { λ m pair. ds.path_ref m pair.0 pair.1 };
     ghost SsaLet = { λ x pair. ds.ssa_let x pair.0 pair.1 };
     ghost SsaRef = { ds.ssa_ref };
     ghost Head = { ds.head };
@@ -2837,21 +2838,39 @@ fn call_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
     }
     let callee = dsg(n, g);
     if stands_as_callee(&callee) {
-        generic_from(n, app(Core::Head(hd), callee), rest)
+        generic_from(n, app(Core::Head(hd), standing_callee(callee)), rest)
     } else {
         Core::SsaLet(b"#callee".to_vec(), Box::new((callee, generic_from(n, app(Core::Head(hd), Core::SsaRef(b"#callee".to_vec())), rest))))
     }
 }
 
 /// Whether a desugared callee stands in its call as it is (`ds.stands_as_callee`, #1659): a name, or a
-/// name of Core's.
+/// name of Core's, also as a path's static side (#1859).
 fn stands_as_callee(c: &Core) -> bool
     ensures { result ≡ ds.stands_as_callee c.now }
 {
     match c {
         Core::Ref(_) => true,
         Core::CoreRef(_) => true,
+        Core::PathRef(_, p) => match &p.0 {
+            Core::CoreRef(_) => true,
+            _ => false,
+        },
         _ => false,
+    }
+}
+
+/// A callee that stands in its call (`ds.standing_callee`, #1859): a path, its static side, refused under a
+/// local that hides the module.
+fn standing_callee(c: Core) -> Core
+    ensures { result ≡ ds.standing_callee c }
+{
+    match c {
+        Core::PathRef(m, p) => {
+            let (s, _) = *p;
+            Core::PathRef(m, Box::new((s, Core::Bad)))
+        }
+        other => other,
     }
 }
 
@@ -3445,17 +3464,38 @@ fn base_path(m: &Core, x: &[u8]) -> bool
     }
 }
 
+/// The module a path through `Core` or `Base` starts at (`ds.path_root`, #1859): `m` in `m.x` or `m.k.x`.
+fn path_root(m: &Core) -> Vec<u8>
+    ensures { result ≡ ds.path_root m.now }
+{
+    match m {
+        Core::App(p) => match (&p.0, &p.1) {
+            (Core::App(q), Core::Quoted(_)) => match (&q.0, &q.1) {
+                (Core::Head(_), Core::Ref(c)) => c.to_vec(),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        },
+        Core::Ref(c) => c.to_vec(),
+        _ => Vec::new(),
+    }
+}
+
 /// `m.x`, with `m` desugared (`ds.dot_name`, #1595): an intrinsic's path or a Core type's (#1650), its
-/// name; a Base value's, Base's binding (#2064); else the `.` node.
+/// name; a Base value's, Base's binding (#2064); each beside its `.` node (#1859); else the `.` node.
 fn dot_name(m: Core, k: Vec<u8>) -> Core
     ensures { result ≡ ds.dot_name m k }
 {
-    if intrinsic_path(&m, &k) | core_type_path(&m, &k) {
-        Core::CoreRef(k)
-    } else if base_path(&m, &k) {
-        Core::BaseRef(k)
+    let core = intrinsic_path(&m, &k) | core_type_path(&m, &k);
+    let base = base_path(&m, &k);
+    let root = path_root(&m);
+    let dot = app(app(Core::Head(Head::Token(TokenKind::Dot)), m), Core::Quoted(k.clone()));
+    if core {
+        Core::PathRef(root, Box::new((Core::CoreRef(k), dot)))
+    } else if base {
+        Core::PathRef(root, Box::new((Core::TopRef(k), dot)))
     } else {
-        app(app(Core::Head(Head::Token(TokenKind::Dot)), m), Core::Quoted(k))
+        dot
     }
 }
 

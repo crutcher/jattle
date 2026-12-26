@@ -309,7 +309,7 @@ globals, backed by static name tables.
 - **Elsewhere:** `types/src/build_ids.rt` holds 80 sysimage modules' ids, used only for a type name's
   hash; user types are `Main`'s (`eval/src/define.rt:190,274`).
 - **Conformance.** `tests/conformance/unsupported/` holds `module_block.jl` (#30), `const_global.jl`
-  and `closure_const_name.jl` (#1867), and `intrinsic_local_module.jl` (#1859). Nothing yet covers
+  and `closure_const_name.jl` (#1867), and `module_path_local_call.jl` (#2550). Nothing yet covers
   `using`, `import`, `export`, `public`, `baremodule`, `include`, typed globals, or assigning `Core`.
 
 ## M11's design
