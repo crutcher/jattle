@@ -618,7 +618,15 @@ end
 Small things of `Base` and of the prelude that the definition may call where the toy did not: a hash table's keys collide there and not here, since the
 numbers of objects differ, and rc1's `GlobalRef` has its binding at hand. So every image has their methods.
 """
-detours() = (K.P.longest_probe(16); Int32(true); nothing)
+function detours()
+    t = Memory{Any}(undef, 32)      # a table without a free place
+    for i in 1:32
+        t[i] = i
+    end
+    K.P.table_find(t, :absent)
+    Int32(true)
+    nothing
+end
 function look_at_detours!(t::Trace)
     lent = copy(K.LOANS)
     K.run(detours, Any[], WORLD[]) do st
