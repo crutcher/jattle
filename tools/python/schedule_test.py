@@ -35,7 +35,7 @@ class FakeProject:
     NUMBERS = {"F7": "estimate", "F8": "est_layers", "F9": "actual_h", "F10": "actual_layers"}
 
     def __init__(self, rows, iterations=3, refuse_new_iterations=False, statuses=TODAY, agent_field=True, prs=(),
-                 claimable_field=False, number_fields=True, merged=()):
+                 claimable_field=False, number_fields=True, merged=(), saves_field=True):
         # rows: (number, rank, state), or (number, rank, state, {milestone, epic, blockers, iteration,
         # kind, status, agent, claimable, labels, updated, prs, type}). `epic` is the label; `type` the
         # issue type; `claimable` the Claimable field's option name.
@@ -49,13 +49,14 @@ class FakeProject:
                                "claimable": more.get("claimable"),
                                "labels": list(more.get("labels", [])), "updated": more.get("updated"),
                                "prs": more.get("prs", []), "type": more.get("type"), "closed": more.get("closed"),
-                               **{k: more.get(k) for k in self.NUMBERS.values()}})
+                               **{k: more.get(k) for k in self.NUMBERS.values()}, "saves": more.get("saves")})
         # prs: (number, author, status, labels, base, head) pull request items, kept apart from the issues.
         self.prs = [{"id": f"I{n}", "number": n, "author": a, "status": st, "agent": None, "labels": list(ls),
                      "base": b, "head": h, "state": "OPEN"} for n, a, st, ls, b, h in prs]
         self.statuses = {f"s{k}": name for k, name in enumerate(statuses)}
         # Whether the four number fields exist (`setup` makes them); when PRs were merged (mergedAt).
         self.number_fields, self.merged = number_fields, list(merged)
+        self.saves_field = saves_field and number_fields  # the optional Saves (h/day), F11
         # Each PR's commits' authored dates, each branch's first commit not in main (compare), and
         # when each issue was filed: `actuals`' first commits.
         self.pr_commits, self.branch_first, self.created = {}, {}, {}
@@ -103,6 +104,7 @@ class FakeProject:
                               else None),
                 **{alias: ({"number": float(i[key])} if i.get(key) is not None and self.number_fields else None)
                    for alias, key in zip(("est_h", "est_l", "act_h", "act_l"), self.NUMBERS.values())},
+                "saves": {"number": float(i["saves"])} if i.get("saves") is not None and self.saves_field else None,
                 "content": {"id": f"C{i['number']}", "number": i["number"], "title": f"Issue {i['number']}",
                             "state": i["state"], "url": f"u/{i['number']}", "updatedAt": i["updated"],
                             "closedAt": i.get("closed"),
@@ -150,6 +152,7 @@ class FakeProject:
                     *([{"id": "F5", "name": schedule.AGENT}] if self.agent_field else []),
                     *([{"id": f, "name": name} for f, name in zip(self.NUMBERS, schedule.NUMBER_FIELDS)]
                       if self.number_fields else []),
+                    *([{"id": "F11", "name": schedule.SAVES}] if self.saves_field else []),
                     *([{"id": "F6", "name": schedule.CLAIMABLE_FIELD,
                         "options": [{"id": f"c:{o}", "name": o} for o in self.claimable_options]}]
                       if self.claimable_options is not None else []),
@@ -207,8 +210,9 @@ class FakeProject:
                 self.writes += 1
                 item = next(i for i in self.items if i["id"] == item_id)
                 if kind == "number":
-                    assert field == "F1" or (field in self.NUMBERS and self.number_fields), field
-                    item["rank" if field == "F1" else self.NUMBERS[field]] = float(value) if "." in value else int(value)
+                    assert field == "F1" or (field in self.NUMBERS and self.number_fields) or (field == "F11" and self.saves_field), field
+                    key = "rank" if field == "F1" else "saves" if field == "F11" else self.NUMBERS[field]
+                    item[key] = float(value) if "." in value else int(value)
                 else:
                     assert field == "F2" and any(it["id"] == value.strip('"') for it in self.iterations), value
                     item["iteration"] = value.strip('"')
@@ -217,6 +221,10 @@ class FakeProject:
         if "createProjectV2Field" in query and "SINGLE_SELECT" in query:
             assert v["n"] == schedule.CLAIMABLE_FIELD and self.claimable_options is None
             self.claimable_options = re.findall(r'name: "([^"]*)", color: [A-Z]+, description: "[^"]*"', query)
+            return {}
+        if "createProjectV2Field" in query and "dataType: NUMBER" in query and v["n"] == schedule.SAVES:
+            assert not self.saves_field
+            self.saves_field = True
             return {}
         if "createProjectV2Field" in query and "dataType: NUMBER" in query:
             assert v["n"] in schedule.NUMBER_FIELDS and not self.number_fields
@@ -740,6 +748,34 @@ class ScheduleTest(unittest.TestCase):
 
     # ---- Estimates and actuals
 
+    def test_saves_is_optional_and_gives_each_meta_item_its_payback(self):
+        # Without the field, check doesn't ask for it, rows read None, and setup makes it once.
+        fake, proj = self.use([(1, 10, "OPEN", {"kind": "Meta", "estimate": 4})], saves_field=False)
+        self.assertNotIn(schedule.SAVES, proj["numbers"])
+        self.assertIsNone(schedule.scheduled(proj)[0]["saves"])
+        self.assertIn(f"field {schedule.SAVES!r}: created", schedule.setup())
+        self.assertIn(f"field {schedule.SAVES!r}: present", schedule.setup())
+        rows = [(1, 10, "OPEN", {"kind": "Meta", "estimate": 4, "saves": 2}),      # 2 days: pull forward
+                (2, 20, "OPEN", {"kind": "Meta", "estimate": 16, "saves": 1}),     # 16 days
+                (3, 30, "OPEN", {"kind": "Feature", "estimate": 8}),               # no claim of a payback
+                (4, 40, "OPEN", {"kind": "Introspection", "estimate": 2, "saves": 0.5}),  # exactly 4 days
+                (5, 50, "OPEN", {"epic": True, "kind": "Meta"})]
+        fake, proj = self.use(rows)
+        got = schedule.scheduled(proj)
+        self.assertEqual([schedule.payback(r) for r in got[:4]], [2, 16, None, 4])
+        self.assertEqual(schedule.paybacks(got), [
+            "#1 (Meta): 4 h / 2 h a day saved = 2.0 days, pays back within 4: pull forward",
+            "#4 (Introspection): 2 h / 0.5 h a day saved = 4.0 days, pays back within 4: pull forward",
+            "#2 (Meta): 16 h / 1 h a day saved = 16.0 days"])
+        listed = self.run_main("list")
+        self.assertIn("(payback 2.0 d, pull forward)", listed)
+        self.assertIn("(payback 16.0 d)", listed)
+        table = schedule.kind_budget(got)
+        self.assertIn("| Meta | 2 | 20 | 67% | 50% |", table)
+        self.assertIn("| Feature | 1 | 8 | 27% | 40% |", table)
+        self.assertIn("| Introspection | 1 | 2 | 7% | 10% |", table)
+        self.assertIn("| (none) | 0 | 0 | 0% | - |", table)
+
     def test_setup_makes_the_number_fields_once(self):
         fake, _ = self.use([(7, 10, "OPEN")], number_fields=False)
         lines = schedule.setup()
@@ -859,6 +895,8 @@ class ScheduleTest(unittest.TestCase):
         self.assertIn("- #2: layers estimated 8, actual 1", said)
         self.assertNotIn("#2: hours", said)
         self.assertIn("a dry run: --apply records the actuals, posts this on #1340 and re-packs", said)
+        self.assertIn("Open work by Kind, against the 10:50:40 budget:", said)
+        self.assertIn("No open item records `Saves (h/day)` yet.", said)
         self.run_main("calibrate", "--apply")
         posted = [b for n, b in fake.comments if n == schedule.PLAN_LOG]
         self.assertEqual(len(posted), 1)

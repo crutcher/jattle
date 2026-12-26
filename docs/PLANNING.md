@@ -32,7 +32,10 @@ never reads the Iteration field); a Day running out of room only moves the forec
 ## Who decides
 
 An agent ranks and schedules (the maintainer, 2026-12-24). At each plan step it re-ranks and
-re-schedules, and records the moves in the step's #1340 comment. A call that is the maintainer's
+re-schedules, and records the moves in the step's #1340 comment. It may pull a meta item ahead of
+the 10:50:40 order when measured evidence shows it pays back within 4 days (`Saves (h/day)`), citing
+the evidence on #1340; a small, bounded experiment toward one needs only a stated hunch
+([META_CYCLE.md](META_CYCLE.md), "Picking by kind"; the maintainer, 2026-12-25). A call that is the maintainer's
 goes to a `decision` issue, or is asked directly.
 
 ## The work queue
