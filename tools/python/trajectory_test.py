@@ -336,5 +336,46 @@ class Domains(unittest.TestCase):
         self.assertEqual((d["pending"], d["mean"]), (1, 1))
 
 
+def cov_file():
+    return {"measured": "2026-12-26", "verne": "cef8551ab", "julia": "1.14.0-rc1", "julia_commit": "31c5bbd047",
+            "roots": {"base": {"module": "Base"}, "stdlib": {"module": "Main", "not_measured": {"X": "no src/"}}},
+            "gaps": [["docstrings", "#2076", "R7"], ["modules", "#1998 (survey)"], ["unclassified", "—"]],
+            "files": [["base", "base/", "base/array.jl", 10, 4, [[0, 5], [2, 1]]],
+                      ["base", "base/compiler/", "base/compiler/ir.jl", 30, 30, []],
+                      ["base", "base/", "base/tuple.jl", 20, 10, [[1, 2]]],
+                      ["stdlib", "Dates", "stdlib/Dates/src/types.jl", 8, 2, [[0, 6]]]]}
+
+
+class Coverage(unittest.TestCase):
+    def test_roots_groups_and_files_with_totals(self):
+        v = trajectory.coverage_view(cov_file(), D(2026, 12, 28))
+        self.assertEqual((v["age_days"], v["verne"], v["julia"]), (2, "cef8551ab", "1.14.0-rc1"))
+        self.assertEqual(v["issues_url"], "https://github.com/crutcher/verne/issues/")
+        base, std = v["roots"]
+        self.assertEqual((base["name"], base["module"], base["statements"], base["lower"]), ("Base", "Base", 60, 44))
+        # groups by statements, largest first; files too
+        self.assertEqual([(g["name"], g["statements"], g["lower"]) for g in base["groups"]],
+                         [("base/", 30, 14), ("base/compiler/", 30, 30)])
+        self.assertEqual([f["name"] for f in base["groups"][0]["files"]], ["tuple.jl", "array.jl"])
+        self.assertEqual(base["groups"][0]["files"][1]["gaps"], [[0, 5], [2, 1]])
+        self.assertEqual((std["name"], std["module"], std["lower"], std["not_measured"]), ("stdlib", "Main", 2, {"X": "no src/"}))
+
+    def test_issue_numbers(self):
+        v = trajectory.coverage_view(cov_file(), D(2026, 12, 26))
+        self.assertEqual(v["gaps"], [{"name": "docstrings", "issue": 2076, "survey": False, "code": "R7"},
+                                     {"name": "modules", "issue": 1998, "survey": True, "code": None},
+                                     {"name": "unclassified", "issue": None, "survey": False, "code": None}])
+
+    def test_bad_files_are_refused(self):
+        for broken in (lambda c: c.pop("verne"),
+                       lambda c: c["files"].append(["other", "x", "x.jl", 1, 1, []]),
+                       lambda c: c["files"].append(["base", "base/", "x.jl", 1, 2, []]),
+                       lambda c: c["files"].append(["base", "base/", "x.jl", 2, 1, [[9, 1]]])):
+            c = cov_file()
+            broken(c)
+            with self.assertRaises(ValueError):
+                trajectory.coverage_view(c, D(2026, 12, 26))
+
+
 if __name__ == "__main__":
     unittest.main()

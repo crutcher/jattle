@@ -11,6 +11,9 @@ docs/design/base-inventory.md and docs/design/stdlib-inventory.md, which say wha
                                                the lower driver (Base's in `Base`; about 10 minutes)
     tools/python/inventory.py analyze ROOT     the page's tables, as Markdown, and the diagnostics
     tools/python/inventory.py all ROOT...      sources, split and measure, for each ROOT in turn
+    tools/python/inventory.py coverage ROOT... [--out FILE]
+                                               the per-file export for the trajectory console's coverage
+                                               map (default docs/design/inventory-coverage.json)
 
 ROOT is `base` or `stdlib`. Everything is written under build/inventory/ROOT/ (git-ignored): the code
 in `base/` or `stdlib/NAME/src/`, `stmts.tsv` (the split), `results.tsv` and `parse.tsv` (the
@@ -46,6 +49,7 @@ JULIA_PROBE = ROOT / "tools/shell/julia_probe.sh"
 SPLIT = ROOT / "tools/julia/inventory_split.jl"
 SPLIT_TEST = ROOT / "tools/julia/inventory_split_test.jl"
 JULIA_SRC = pathlib.Path.home() / "git/julia"
+COVERAGE = ROOT / "docs/design/inventory-coverage.json"
 ROOTS = ("base", "stdlib")
 # The module word `ir` lowers a root's statements in (#2449); none is `Main`.
 MODULE = {"base": "base", "stdlib": None}
@@ -102,6 +106,12 @@ ISSUES = {
     "supertype tests (`a >: T`)": "#2521",
     "unclassified": "—",
 }
+
+# A gap's refusal code, once lowering names its refusals (#2544's `tests/refusals/registry.tsv`, `not
+# supported by verne yet [RN]`; it covers eval's and the runtime's refusals first, lowering's later).
+# The coverage export carries a gap's code beside its issue, and the console shows it; until then
+# this is empty, and a file's blockers come from the detectors alone.
+CODES = {}
 
 # Gaps whose forms lower now: no statement the measurement stops holds one of them alone, and many
 # that lower hold one (`analyze`'s lifted check prints both counts for every gap). A lifted gap is no
@@ -394,6 +404,40 @@ def markdown(a, title="", sources=None):
     return "\n".join(out) + "\n"
 
 
+def coverage(roots):
+    """The per-file export the trajectory console's coverage map reads (`trajectory.py --coverage`,
+    #2541): each file's root, group (`package_of`), statements and statements that lower, and every gap
+    that stops its statements, as an index into `gaps` and the statements it stops there, most first;
+    with what was measured, by which Verne and Julia, and when. A gap is [name, issue], or [name, issue,
+    refusal code] when `CODES` has one."""
+    index, files, out_roots, metas = {}, [], {}, []
+    for root in roots:
+        d = BUILD / root
+        meta = json.loads((d / "meta.json").read_text())
+        metas.append(meta)
+        a = Analysis(*load(d))
+        for f in a.files:
+            rs = a.by_file[f]
+            stops = collections.Counter(g for r in rs if not r["ok"] for g in r["gaps"])
+            gaps = [[index.setdefault(g, len(index)), n] for g, n in sorted(stops.items(), key=lambda kv: (-kv[1], kv[0]))]
+            files.append([root, package_of(f), f, len(rs), a.lower(rs), gaps])
+        src = meta.get("sources", {})
+        out_roots[root] = {"module": meta.get("module"), "packages": src.get("packages"),
+                           "not_measured": src.get("not_measured") or {}}
+    one = lambda k: " / ".join(sorted({str(m.get(k)) for m in metas}))
+    return {"measured": max(m.get("measured", "") for m in metas), "verne": one("verne"), "julia": one("julia"),
+            "julia_commit": " / ".join(sorted({m.get("sources", {}).get("julia_ref", "") for m in metas})),
+            "roots": out_roots, "gaps": [[g, issue_of(g)] + ([CODES[g]] if g in CODES else []) for g in index],
+            "files": files}
+
+
+def dump_coverage(c):
+    """The export as JSON with a gap or a file a line, so that a regeneration's diff shows what moved."""
+    head = json.dumps({k: v for k, v in c.items() if k not in ("gaps", "files")}, ensure_ascii=False)
+    rows = lambda xs: ",\n ".join(json.dumps(x, ensure_ascii=False) for x in xs)
+    return f'{head[:-1]},\n"gaps": [{rows(c["gaps"])}],\n"files": [{rows(c["files"])}]}}\n'
+
+
 # --- the code -----------------------------------------------------------------------------------------
 
 
@@ -571,7 +615,7 @@ def git_head():
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("command", choices=("sources", "split", "measure", "analyze", "all"))
+    ap.add_argument("command", choices=("sources", "split", "measure", "analyze", "all", "coverage"))
     ap.add_argument("roots", nargs="+", choices=ROOTS)
     ap.add_argument("--julia-src", type=pathlib.Path, default=JULIA_SRC, help="a checkout of JuliaLang/julia")
     ap.add_argument("--ref", help="its commit to read (default: the reference Julia's)")
@@ -581,7 +625,11 @@ def main(argv=None):
     ap.add_argument("--verne", help="the Verne the drivers were built from (default: HEAD)")
     ap.add_argument("--reuse", action="store_true",
                     help="measure: keep the last outcomes of each file whose statements and drivers are unchanged")
+    ap.add_argument("--out", type=pathlib.Path, default=COVERAGE, help="where `coverage` writes")
     args = ap.parse_args(argv)
+    if args.command == "coverage":
+        args.out.write_text(dump_coverage(coverage(args.roots)))
+        return
     drivers = args.drivers
     if drivers is None and args.command in ("measure", "all"):
         drivers = BUILD / "bin"

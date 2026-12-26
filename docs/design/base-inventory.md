@@ -569,6 +569,11 @@ python3 tools/python/inventory.py all base
 python3 tools/python/inventory.py analyze base
 ```
 
+After both roots are measured, `python3 tools/python/inventory.py coverage base stdlib` writes
+`docs/design/inventory-coverage.json`, the per-file export the trajectory console's coverage map
+reads (`trajectory.py --coverage`). After a change to the detectors alone, `measure ROOT --reuse`
+keeps the outcomes and reads the forms again.
+
 `ir T base` needs #2519's lower driver; before it, the driver ignores the word and lowers as
 `Main`. `inventory.py all stdlib` measures [the stdlib packages](stdlib-inventory.md) the same way.
 The gap table's issue column is `inventory.py`'s `ISSUES`, and `LIFTED` holds the gaps whose forms

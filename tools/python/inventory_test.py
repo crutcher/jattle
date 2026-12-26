@@ -1,6 +1,7 @@
 """Tests of inventory.py: the forms' gaps, a statement's verdict, the tables' counts on a small root,
 and the reading of the drivers' answers and of stdlib's pins."""
 
+import json
 import pathlib
 import tempfile
 import unittest
@@ -136,6 +137,54 @@ class AnalysisTest(unittest.TestCase):
         for head in ("## Every gap", "## Alone", "## Greedy", "## Every package or folder", "## Every file"):
             self.assertIn(head, md)
 
+
+
+class CoverageTest(unittest.TestCase):
+    ROOTS = (("base", [("base/a.jl", 1, 1, "macro:@doc"), ("base/a.jl", 2, 2, "head:call"),
+                       ("base/x/b.jl", 1, 1, "macro:@doc sig:where")],
+              ["refused", "lowers", "refused"],
+              {"julia": "1.14.0-rc1", "verne": "abc", "measured": "2026-12-26", "module": "Base",
+               "sources": {"julia_ref": "31c5"}}),
+             ("stdlib", [("stdlib/P/src/p.jl", 1, 1, "sig:where")], ["refused-body"],
+              {"julia": "1.14.0-rc1", "verne": "abc", "measured": "2026-12-25", "module": "Main",
+               "sources": {"julia_ref": "31c5", "packages": {"P": "in-tree"},
+                           "not_measured": {"Q": "no src/ at the pin"}}}))
+
+    def export(self, codes=None):
+        with tempfile.TemporaryDirectory() as t:
+            old, inv.BUILD = inv.BUILD, pathlib.Path(t)
+            inv.CODES.update(codes or {})
+            try:
+                for root, stmts, out, meta in self.ROOTS:
+                    d = inv.BUILD / root
+                    d.mkdir()
+                    write_root(d, stmts, out)
+                    (d / "meta.json").write_text(json.dumps(meta))
+                return inv.coverage(["base", "stdlib"])
+            finally:
+                inv.BUILD = old
+                inv.CODES.clear()
+
+    def test_export(self):
+        c = self.export()
+        self.assertEqual((c["measured"], c["verne"], c["julia"], c["julia_commit"]), ("2026-12-26", "abc", "1.14.0-rc1", "31c5"))
+        self.assertEqual(c["gaps"], [["docstrings", "#2076"], ["methods with `where` (static parameters)", "#1519"]])
+        # each file's gaps: the gap's index and the statements it stops there, most first
+        self.assertEqual(c["files"], [["base", "base/", "base/a.jl", 2, 1, [[0, 1]]],
+                                      ["base", "base/x/", "base/x/b.jl", 1, 0, [[0, 1], [1, 1]]],
+                                      ["stdlib", "P", "stdlib/P/src/p.jl", 1, 0, [[1, 1]]]])
+        self.assertEqual(c["roots"]["stdlib"], {"module": "Main", "packages": {"P": "in-tree"},
+                                                "not_measured": {"Q": "no src/ at the pin"}})
+
+    def test_dump_is_a_line_a_file_and_reads_back(self):
+        c = self.export()
+        text = inv.dump_coverage(c)
+        self.assertEqual(json.loads(text), c)
+        self.assertEqual(len(text.splitlines()), 1 + len(c["gaps"]) + len(c["files"]))
+
+    def test_a_gap_with_a_refusal_code_carries_it(self):
+        c = self.export({"docstrings": "R7"})
+        self.assertEqual(c["gaps"], [["docstrings", "#2076", "R7"], ["methods with `where` (static parameters)", "#1519"]])
 
 if __name__ == "__main__":
     unittest.main()
