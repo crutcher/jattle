@@ -328,7 +328,10 @@ export function definedName(line: string, file: string): string | null {
   if (file.endsWith(".antt")) {
     // Any run of modifiers: `abbrev pub`, `unfoldable pub` (#1968 made IsOk unfoldable, and the check read
     // that as IsOk removed), `pattern abbrev pub`, `instance`, `data`, `record`.
-    const m = line.match(/^(?:(?:pub|abbrev|unfoldable|pattern|instance|data|record)\s+)*([A-Za-z_][\w'\-]*)\s*(?:\{[^}]*\}\s*)*:/);
+    const m = line.match(/^(?:(?:pub|abbrev|unfoldable|pattern|instance|data|record)\s+)*([A-Za-z_][\w'\-]*)\s*(?:\{[^}]*\}\s*)*:/)
+      // A `data` or `record` head with explicit parameters, `pub record Lens (S : Type 0) … where`, which
+      // the line above reads as no definition (B60: facts' `Functor`, `Lens`, `Step`).
+      ?? line.match(/^(?:(?:pub|abbrev|unfoldable)\s+)*(?:data|record)\s+([A-Za-z_][\w'\-]*)(?=[\s:({]|$)/);
     return m ? m[1]! : null;
   }
   return null;
@@ -403,21 +406,15 @@ export function removedButUsed(run: Runner, cwd: string, base: string): Finding[
 }
 
 /**
- * AnTT imports the batch adds of a name its module doesn't define (B59: the #646 stack imported types'
- * `all_by` and `any_by`, which B58 had already removed from main for facts' `every` and `some_by`; a
- * removal already on main is not one `removedButUsed` sees). Reads each added `from Rattle.C.M use a, b`
- * line, with its indented continuation lines, finds the module's file (`…/C/M.antt`, dots as slashes),
- * and looks for a definition of each name in it, at any indentation. A module with no such file (a
- * crate's generated `crate.needs`, Rattle's own `core` and `std`, a Rattle source module) is skipped.
+ * The `from Rattle.C.M use a, b` imports in some AnTT lines, with their indented continuation lines: each
+ * name with its module and the line it is on. Modules outside `Rattle.` (Rattle's own `core`, `std`) are
+ * left out.
  */
-export function importedButUndefined(run: Runner, cwd: string, base: string): Finding[] {
-  const diff = run(["git", "diff", "-U0", base, "HEAD", "--", "*.antt"], cwd).stdout;
-  const wanted: { mod: string; name: string; where: string }[] = [];
-  let file = "", mod: string | null = null;
-  for (const line of diff.split("\n")) {
-    if (line.startsWith("+++ ")) { file = line.slice(6); mod = null; continue; }
-    if (!line.startsWith("+")) { mod = null; continue; }
-    const text = line.slice(1).replace(/--.*$/, "");
+export function anttImports(lines: string[], file: string): { mod: string; name: string; where: string }[] {
+  const out: { mod: string; name: string; where: string }[] = [];
+  let mod: string | null = null;
+  for (const line of lines) {
+    const text = line.replace(/--.*$/, "");
     const m = text.match(/^\s*from\s+(\S+)\s+use\s+(.*)$/);
     let names: string;
     if (m) { mod = m[1]!.startsWith("Rattle.") ? m[1]! : null; names = m[2]!; }
@@ -426,16 +423,67 @@ export function importedButUndefined(run: Runner, cwd: string, base: string): Fi
     if (mod === null) continue;
     for (const raw of names.split(",")) {
       const name = raw.trim().split(/\s+as\s+/)[0]!.trim();
-      if (/^[A-Za-z_][\w'\-]*$/.test(name)) wanted.push({ mod, name, where: `${file}: ${text.trim().slice(0, 120)}` });
+      if (/^[A-Za-z_][\w'\-]*$/.test(name)) out.push({ mod, name, where: `${file}: ${text.trim().slice(0, 120)}` });
+    }
+  }
+  return out;
+}
+
+/**
+ * The checked-in files that may hold AnTT module `mod`: `Rattle.C.specs.M` is `…/C/specs/M.antt`, and
+ * `Rattle.C.specs.Lemmas.M` is `…/C/lemmas/M.antt` (a crate's `lemmas/` directory, which the build
+ * names under `specs.Lemmas`; B60: the check skipped every lemma module, and missed facts' `and-l`).
+ */
+export function moduleFiles(mod: string, files: string[]): string[] {
+  const parts = mod.split(".").slice(1);
+  const tails = ["/" + parts.join("/") + ".antt"];
+  if (parts[1] === "specs" && parts[2] === "Lemmas") tails.push("/" + [parts[0], "lemmas", ...parts.slice(3)].join("/") + ".antt");
+  return files.filter(f => tails.some(t => ("/" + f).endsWith(t)));
+}
+
+/**
+ * AnTT imports of a name their module doesn't define, or no longer exports. Two kinds are read:
+ * - the imports the batch adds (B59: the #646 stack imported types' `all_by` and `any_by`, which B58 had
+ *   already removed from main for facts' `every` and `some_by`; a removal already on main is not one
+ *   `removedButUsed` sees);
+ * - every import, anywhere in the checkout, of a module whose file the batch changed (B60: #2319 made
+ *   types' `and-l` a private import of facts', and `GSpecificSub`, already on main, still imported it
+ *   from types; a name that stays in the file, imported rather than defined, is not one
+ *   `removedButUsed` sees either).
+ * For each, it finds the module's files (`moduleFiles`) and looks for a definition of the name in them,
+ * at any indentation, or a `pub from … use` re-export. A private `from … use` doesn't export. A module
+ * with no such file (a crate's generated `crate.needs`, a Rattle source module) is skipped.
+ */
+export function importedButUndefined(run: Runner, cwd: string, base: string): Finding[] {
+  const diff = run(["git", "diff", "-U0", base, "HEAD", "--", "*.antt"], cwd).stdout;
+  const wanted: { mod: string; name: string; where: string }[] = [];
+  let file = "", added: string[] = [];
+  const flush = () => { wanted.push(...anttImports(added, file)); added = []; };
+  for (const line of diff.split("\n")) {
+    if (line.startsWith("+++ ")) { flush(); file = line.slice(6); continue; }
+    // An added line continues an added import only if the lines between them are added too.
+    if (line.startsWith("+")) added.push(line.slice(1));
+    else { flush(); }
+  }
+  flush();
+  const files = run(["git", "ls-files", "*.antt"], cwd).stdout.split("\n").filter(Boolean);
+  const changed = new Set(run(["git", "diff", "--name-only", base, "HEAD", "--", "*.antt"], cwd).stdout.split("\n").filter(Boolean));
+  if (changed.size > 0) {
+    const importers = run(["git", "grep", "-l", "-E", "^\\s*from\\s+Rattle\\.", "--", "*.antt"], cwd).stdout.split("\n").filter(Boolean);
+    const touches = new Map<string, boolean>();
+    for (const f of importers) {
+      const text = existsSync(join(cwd, f)) ? readFileSync(join(cwd, f), "utf8") : "";
+      for (const w of anttImports(text.split("\n"), f)) {
+        if (!touches.has(w.mod)) touches.set(w.mod, moduleFiles(w.mod, files).some(m => changed.has(m)));
+        if (touches.get(w.mod)) wanted.push(w);
+      }
     }
   }
   if (wanted.length === 0) return [];
-  const files = run(["git", "ls-files", "*.antt"], cwd).stdout.split("\n").filter(Boolean);
   const defs = new Map<string, Set<string> | null>();
   const defined = (mod: string): Set<string> | null => {
     if (defs.has(mod)) return defs.get(mod)!;
-    const tail = "/" + mod.split(".").slice(1).join("/") + ".antt";
-    const hits = files.filter(f => ("/" + f).endsWith(tail));
+    const hits = moduleFiles(mod, files);
     let names: Set<string> | null = null;
     if (hits.length > 0) {
       names = new Set();
@@ -463,7 +511,7 @@ export function importedButUndefined(run: Runner, cwd: string, base: string): Fi
   const seen = new Set<string>();
   for (const w of wanted) {
     const names = defined(w.mod);
-    const key = `${w.mod} ${w.name}`;
+    const key = `${w.mod} ${w.name} ${w.where.split(": ")[0]}`;  // each file that imports it
     if (names === null || names.has(w.name) || seen.has(key)) continue;
     seen.add(key);
     out.push({ check: "imported but not defined", detail: `\`${w.name}\` from ${w.mod}: ${w.where}` });
