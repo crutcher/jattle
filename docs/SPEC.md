@@ -23,7 +23,10 @@ Verne is, how it is put together, and what is proved about each part.
   [design/fidelity.md](design/fidelity.md) gives the classes and rules.
 - **Portable.** Verne runs wherever Rattle can compile to. So it has no foreign library that can't
   be replaced: `BigInt` and `BigFloat` are Rattle crates, not GMP and MPFR. A foreign library is
-  allowed only behind an interface that a Rattle version also fills.
+  allowed only behind an interface that a Rattle version also fills. Base's foreign calls (`ccall`,
+  `cglobal`) run through eval's environment binding: each entry it binds has a contract, an entry it
+  doesn't bind is refused by name, and no host library is loaded. A host, a test harness, a Wasm build
+  or an embedder supplies its own binding ([ADR 0010](../adr/0010-foreign-call-environment/README.md)).
 
 ## Horizon goals
 
@@ -42,7 +45,8 @@ These shape the design now, though no milestone delivers them yet.
 ## Not goals, for now
 
 - Native code generation. Verne interprets (but see Horizon goals).
-- `ccall` and other foreign calls, tasks and threads, precompilation, and the package manager.
+- Tasks and threads (foreign calls that ask about them get one thread's answers), precompilation, and the
+  package manager.
 - Speed that competes with Julia's compiled code.
 
 Each of these can become a later milestone. None is assumed by the design below.
