@@ -10,6 +10,8 @@
 //! total and never panics, and each one-code-point answer is the one `specs/Answer.antt` gives
 //! (`point_answer`'s contract): the named function's spec at the code point, in hex. `main` is the thin
 //! host at the system's edge (ADR 0002): it reads standard input, and writes what `respond` gives.
+//! And `respond`'s whole output is `specs/Respond.antt`'s `Respond` (#2418): the reply to each line,
+//! in order; what `runs` writes is checked against Julia (`tools/shell/unicode_check.sh`), not proved.
 
 #![targets("x86_64-linux")]
 #![total]
@@ -21,6 +23,7 @@ use nat::Nat;
 use unicode::{case, category, classes, print, width};
 
 ghost { use Rattle.unicode_driver.specs.Answer as ans };
+ghost { use Rattle.unicode_driver.specs.Respond as resp };
 
 /// The last code point of Julia's `Char`s that aren't malformed.
 const LAST: u32 = 0x1fffff;
@@ -72,11 +75,11 @@ fn answer(op: &[u8], p: u32) -> Option<u64>
     }
 }
 
-/// Every run of `name`'s answers from 0 to `LAST`, `start value` a line, then `end`; `unknown` if there is
-/// no such function.
+/// Every run of `name`'s answers from 0 to `LAST`, `start value` a line, then `end` with no `\n` after
+/// it; `unknown` if there is no such function.
 fn put_runs(out: &mut Vec<u8>, name: &[u8]) {
     let Some(first) = answer(name, 0) else {
-        out.extend_from_slice(b"unknown\n");
+        out.extend_from_slice(b"unknown");
         return
     };
     let mut value = first;
@@ -98,7 +101,7 @@ fn put_runs(out: &mut Vec<u8>, name: &[u8]) {
         }
         p += 1;
     }
-    out.extend_from_slice(b"end\n");
+    out.extend_from_slice(b"end");
 }
 
 /// The answer of the function named `op` at the code point `p`, in hex, or `unknown` (`ans.Answer`).
@@ -111,35 +114,47 @@ fn point_answer(op: &[u8], p: u32) -> Vec<u8>
     }
 }
 
-/// The driver's answer to its whole input: what `main` writes (its pure core, tested on its own).
-fn respond(src: &[u8]) -> Vec<u8> {
+/// The reply to one line (`resp.Reply`): none if it has fewer than two words; else every run of the
+/// function that the second word names, for `runs`, or the answer of the function that the first word
+/// names at the code point that the second is in hex: `malformed` if it isn't hex, `error` past `LAST`.
+fn answer_line(line: &[u8]) -> Option<Vec<u8>>
+    ensures { resp.Reply line.now result }
+{
+    let w = words(line);
+    let Some((first, rest)) = w.split_first() else {
+        return None
+    };
+    let Some((second, _)) = rest.split_first() else {
+        return None
+    };
+    let op = &line[first.0..first.1];
+    let arg = &line[second.0..second.1];
+    if is(op, b"runs") {
+        let mut text: Vec<u8> = Vec::new();
+        put_runs(&mut text, arg);
+        return Some(text);
+    }
+    let Some(n) = Nat::from_text(arg, 16) else {
+        return Some(word(b"malformed"))
+    };
+    let p = low_word(&n);
+    if p > LAST as u64 {
+        return Some(word(b"error"));
+    }
+    Some(point_answer(op, p as u32))
+}
+
+/// The driver's answer to its whole input: what `main` writes (its pure core, tested on its own). One
+/// line for each line of input that has two words (`resp.Respond`); `runs` writes many.
+fn respond(src: &[u8]) -> Vec<u8>
+    ensures { resp.Respond src.now result }
+{
     let mut out: Vec<u8> = Vec::new();
     for (start, end) in lines(src) {
-        let line = &src[start..end];
-        let w = words(line);
-        let Some((first, rest)) = w.split_first() else {
-            continue
-        };
-        let Some((second, _)) = rest.split_first() else {
-            continue
-        };
-        let op = &line[first.0..first.1];
-        let arg = &line[second.0..second.1];
-        if is(op, b"runs") {
-            put_runs(&mut out, arg);
-            continue;
+        if let Some(mut text) = answer_line(&src[start..end]) {
+            out.append(&mut text);
+            out.push(b'\n');
         }
-        let Some(n) = Nat::from_text(arg, 16) else {
-            out.extend_from_slice(b"malformed\n");
-            continue
-        };
-        let p = low_word(&n);
-        if p > LAST as u64 {
-            out.extend_from_slice(b"error\n");
-            continue;
-        }
-        out.extend_from_slice(&point_answer(op, p as u32));
-        out.push(b'\n');
     }
     out
 }
