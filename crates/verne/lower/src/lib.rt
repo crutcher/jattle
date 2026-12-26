@@ -53,6 +53,8 @@ pub enum PType {
     Va(Vec<u8>),
     /// A type only Core's path names, `x::Core.Builtin` (#1650).
     CoreType(Vec<u8>),
+    /// The type of Base's function `f`, `typeof(Base.f)` (#2064): a method's callee by Base's path.
+    Fn(Vec<u8>),
 }
 
 impl Model for PType {
@@ -62,6 +64,7 @@ impl Model for PType {
     ghost VaAny = { ds.tva_any };
     ghost Va = { ds.tva };
     ghost CoreType = { ds.tcore };
+    ghost Fn = { ds.tfn };
 }
 
 /// A curly's nodes, copied.
@@ -98,6 +101,11 @@ pub fn copy_ptype(t: &Option<PType>) -> Option<PType>
             let mut out: Vec<u8> = Vec::new();
             base::print::append(&mut out, x);
             Some(PType::CoreType(out))
+        }
+        Some(PType::Fn(x)) => {
+            let mut out: Vec<u8> = Vec::new();
+            base::print::append(&mut out, x);
+            Some(PType::Fn(out))
         }
         None => None,
     }
@@ -1499,14 +1507,71 @@ fn self_typed(sp: Span, rev: Vec<Expr>) -> Core
     }
 }
 
-/// A call method's callee as a parameter (`ds.self_param`, #1850).
+/// Whether eval's Base binds `x` to a function, a builtin's (`ds.is_base_fn`, #2064).
+fn is_base_fn(x: &[u8]) -> bool
+    ensures { result ≡ ds.is_base_fn x.now }
+{
+    match eval::eval::base_name(x) {
+        base::values::Outcome::Ok(base::values::Value::Function(_, _)) => true,
+        _ => false,
+    }
+}
+
+/// A method's callee by Base's path, its parts given the latest first (`ds.base_self`, #2064): `#self#`,
+/// of the type of Base's function.
+fn base_self(rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.base_self (reverse rev) }
+{
+    let mut rest = rev;
+    if rest.len() != 2 {
+        return Core::Bad;
+    }
+    let Some(m) = rest.pop() else {
+        return Core::Bad
+    };
+    let Some(q) = rest.pop() else {
+        return Core::Bad
+    };
+    base_self_of(m, q)
+}
+
+/// `Base.f`'s two parts, the module and the quoted name (`ds.base_self`, #2064).
+fn base_self_of(m: Expr, q: Expr) -> Core
+    ensures { result ≡ ds.base_self (m ∷ q ∷ []) }
+{
+    match m {
+        Expr::Sym(mm, _) => match q {
+            Expr::Quoted(x) => match *x {
+                Expr::Sym(f, _) => {
+                    if same(&mm, b"Base") & is_base_fn(&f) {
+                        Core::Param(b"#self#".to_vec(), Some(PType::Fn(f)))
+                    } else {
+                        Core::Bad
+                    }
+                }
+                _ => Core::Bad,
+            },
+            _ => Core::Bad,
+        },
+        _ => Core::Bad,
+    }
+}
+
+/// A call method's callee as a parameter (`ds.self_param`, #1850): `(q::Q)`, or Base's function by its
+/// path (#2064).
 fn self_param(e: Expr) -> Core
     ensures { result ≡ ds.self_param e }
 {
     let (h, rev) = spine(e);
     match h {
         Expr::Head(hd, sp) => {
-            if same_head(hd, Head::Token(TokenKind::ColonColon)) { self_typed(sp, rev) } else { Core::Bad }
+            if same_head(hd, Head::Token(TokenKind::ColonColon)) {
+                self_typed(sp, rev)
+            } else if same_head(hd, Head::Token(TokenKind::Dot)) {
+                base_self(rev)
+            } else {
+                Core::Bad
+            }
         }
         _ => Core::Bad,
     }
