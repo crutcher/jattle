@@ -124,10 +124,13 @@ once. "In all" counts every stopped statement that holds the gap. Lifted gaps ar
 | 28 | broadcast calls and assignments (`f.(x)`, `x .= y`) | 4 | 61 | #2093 |
 | 29 | modules | 4 | 57 | #1998 (survey) |
 | 30 | destructuring parameters (`f((a, b)) = …`) | 4 | 32 | #2079 |
-| 31 | `@eval` (code generation) | 2 | 163 | #1447 |
-| 32 | named tuples | 2 | 63 | #2044 |
-| 33 | other method names | 0 | 84 | #1447 |
-| 34 | `@generated` functions | 0 | 22 | #2092 |
+| 31 | a Vararg of a curly in a signature (`f(xs::Union{…}...)`) | 3 | 59 | #1048 |
+| 32 | `@eval` (code generation) | 2 | 163 | #1447 |
+| 33 | named tuples | 2 | 63 | #2044 |
+| 34 | supertype tests (`a >: T`) | 2 | 9 | #2521 |
+| 35 | other method names | 0 | 84 | #1447 |
+| 36 | bounded curlies and `where` as expressions (`Vector{<:T}`, `A{T} where T`) | 0 | 52 | #2450 |
+| 37 | `@generated` functions | 0 | 22 | #2092 |
 
 ## Every gap
 
@@ -164,14 +167,17 @@ from #2076 up were filed by this inventory.
 | 25 | qualified types in a signature (`x::Base.T`) | 35 | 122 | 80 | 1 | #2081 |
 | 26 | string macros (`r"…"`, `big"…"`, …) | 34 | 132 | 17 | 1 | #1448 |
 | 27 | other method names | 29 | 84 | 0 | 0 | #1447 |
-| 28 | return types (`f(x)::T`) | 25 | 107 | 76 | 1 | #2085 |
-| 29 | broadcast calls and assignments (`f.(x)`, `x .= y`) | 25 | 61 | 9 | 0 | #2093 |
-| 30 | named tuples | 19 | 63 | 3 | 0 | #2044 |
-| 31 | unclassified | 16 | 17 | 17 | 1 | — |
-| 32 | destructuring parameters (`f((a, b)) = …`) | 13 | 32 | 8 | 0 | #2079 |
-| 33 | `Float32` and `Float16` literals | 8 | 82 | 39 | 3 | #1523 |
-| 34 | `@generated` functions | 7 | 22 | 11 | 0 | #2092 |
-| 35 | `primitive type` | 4 | 15 | 10 | 0 | #1445 |
+| 28 | bounded curlies and `where` as expressions (`Vector{<:T}`, `A{T} where T`) | 26 | 52 | 2 | 0 | #2450 |
+| 29 | return types (`f(x)::T`) | 25 | 107 | 76 | 1 | #2085 |
+| 30 | broadcast calls and assignments (`f.(x)`, `x .= y`) | 25 | 61 | 9 | 0 | #2093 |
+| 31 | named tuples | 19 | 63 | 3 | 0 | #2044 |
+| 32 | a Vararg of a curly in a signature (`f(xs::Union{…}...)`) | 19 | 59 | 11 | 0 | #1048 |
+| 33 | destructuring parameters (`f((a, b)) = …`) | 13 | 32 | 8 | 0 | #2079 |
+| 34 | unclassified | 9 | 10 | 10 | 0 | — |
+| 35 | `Float32` and `Float16` literals | 8 | 82 | 39 | 3 | #1523 |
+| 36 | `@generated` functions | 7 | 22 | 11 | 0 | #2092 |
+| 37 | `primitive type` | 4 | 15 | 10 | 0 | #1445 |
+| 38 | supertype tests (`a >: T`) | 4 | 9 | 2 | 1 | #2521 |
 
 Notes on some rows:
 
@@ -181,14 +187,15 @@ Notes on some rows:
   path (`Base.f(x)`) are lifted.
 - **Other method names** are names written by interpolation inside `@eval` (`$f(x) = …`). The gap
   never stops a statement first: `@eval` always comes before it.
-- **Unclassified.** 17 statements are refused but hold no form a detector names, or only lifted
+- **Unclassified.** 10 statements are refused but hold no form a detector names, or only lifted
   ones: `abstract type AbstractTerminal <: Base.AbstractPipe` (a supertype through a module path);
-  two methods with a `Union{…}...` vararg parameter (`reshapedarray.jl:115`, `multidimensional.jl:89`);
-  two bodies with `>:` (`missing.jl:41`, `some.jl:27`); five whose refused part this method doesn't
-  find (`asyncmap.jl:325`, `binaryplatforms.jl:222`, `bitarray.jl:1878`, `gmp.jl:159`,
-  `pair.jl:44`); and seven that hold only lifted forms, so that something else in each is refused:
-  `boot.jl:1195` and `:1196` (callable-object methods), `docs/core.jl:7` (an inner constructor),
-  `errorshow.jl:1227`, `essentials.jl:513`, `stat.jl:208` and `tuple.jl:428`.
+  four whose refused part this method doesn't find (`asyncmap.jl:325`, `binaryplatforms.jl:222`,
+  `gmp.jl:159`, `pair.jl:44`); and five that hold only lifted forms, so that something else in each
+  is refused: `boot.jl:1195` and `:1196` (callable-object methods), `docs/core.jl:7` (an inner
+  constructor), `errorshow.jl:1227` and `stat.jl:208`. Seven more were unclassified until #2532's
+  detectors: the Vararg of a curly (`bitarray.jl:1878`, `multidimensional.jl:89`,
+  `reshapedarray.jl:115`, `tuple.jl:428`), `>:` (`missing.jl:41`, `some.jl:27`) and `where` as an
+  expression (`essentials.jl:513`).
 
 ### The greedy order in full
 
@@ -299,10 +306,31 @@ Lowering doesn't say why it refuses. It replaces each form it doesn't support wi
    are left: multidimensional.jl:1641, promotion.jl:202 and toml/printer.jl:266. Neither detector fires on a statement that lowers. The gap tables' rows for the two gaps
    give these counts; the rest of the tables are as before.
 
+   Three more were added the same day (#2532), for those 3 statements' forms, each with an issue:
+   a `...` parameter whose type is a curly, `i::Union{Integer, CartesianIndex}...`, is a Vararg of
+   a curly (#1048; `plain` took the curly, and the `...` was dropped); `a >: T` is a supertype test
+   (#2521; `split.jl` marked `head:>:` already, and `analyze.py` mapped it to no gap); and a curly
+   with a bound, `AbstractArray{<:AbstractDict}`, or a `where`, met outside a signature, is a bounded
+   curly or `where` as an expression (#2450). toml/printer.jl:266 was bisected with the driver to
+   `f() = Vector{<:Integer}`, refused in the body; its closure and `@nospecialize` lower. A
+   docstring of a bare signature, `"…" f(::Type{<:T})`, documents methods without evaluating the
+   signature, so its forms are no longer marked; that removes a false hit of the new detector on
+   float.jl:1053, which lowers, and 67 of `x::T`'s. Analyzed again over #2449's measurement, as
+   `Main` and as `Base` alike: the Vararg of a curly stops 59 statements in 19 files, 11 of them
+   first and 3 alone; supertype tests 9 in 4 files, 2 first and 2 alone; bounded curlies and `where`
+   52 in 26 files, 2 first, none alone. Unclassified statements go from 17 to 10. Lowered as
+   `Base`, no statement is now stopped with annotation macros as its only detected gap (3 before);
+   as `Main`, 78 are (81). The other changes are small: `x::T` stops 945 statements as `Main`
+   (949), splatting 629 (630) and quoted code 291 (292); of the 15 statements the new gaps stop
+   first, 7 were unclassified and 8 had another gap first (splatting 3, parametric types in a
+   signature 2, `x::T`, comprehensions and annotation macros 1 each). None of
+   the three detectors fires on a statement that lowers. The gap tables have rows for the three
+   gaps and the new unclassified count; the rest of the tables are as before.
+
 What this method doesn't see:
 
 - A statement can hold a refused form that no detector names, besides a named one. Then the greedy
-  order frees it too early. The 17 unclassified statements bound how often the detectors miss
+  order frees it too early. The 10 unclassified statements bound how often the detectors miss
   entirely, not how often they miss a second gap.
 - Some forms are refused only in some contexts. The detectors follow the probes, which test each
   form in the simplest context.
@@ -595,6 +623,9 @@ function walk(x, out)
         push!(out, "macro:" * name_of(x.args[1]))
         n = name_of(x.args[1])
         (endswith(n, "_str") || endswith(n, "_cmd")) && return
+        # a docstring of a bare signature, `"…" f(::Type{<:T})`, documents methods: the signature is
+        # not evaluated, so its forms are not marked (#2532)
+        n == "@doc" && length(x.args) == 4 && is_sig(x.args[4]) && return walk(x.args[3], out)
         foreach(a -> walk(a, out), x.args[2:end])
         return
     end
@@ -668,6 +699,9 @@ function walk(x, out)
         end
     end
     h == :tuple && any(a -> a isa Expr && (a.head == :(=) || a.head == :parameters), x.args) && push!(out, "head:named_tuple")
+    # a type expression outside a signature: a bounded curly, `Vector{<:T}`, or `where` (#2450, #2532)
+    h == :curly && any(a -> a isa Expr && a.head in (:<:, :>:) && length(a.args) == 1, x.args[2:end]) && push!(out, "expr:curly-bound")
+    h == :where && push!(out, "expr:where")
     push!(out, "head:$h")
     foreach(a -> walk(a, out), x.args)
 end
@@ -714,7 +748,12 @@ plain(t) = t isa Symbol || (t isa Expr && t.head == :curly && name_of(t.args[1])
 
 function ptype(p, out, pre = "sig")
     p isa Expr || return
-    p.head == :... && return ptype(p.args[1], out, pre)
+    if p.head == :...
+        # a Vararg of a curly, `i::Union{Integer, CartesianIndex}...` (#1048, #2532)
+        q = p.args[1]
+        q isa Expr && q.head == :(::) && q.args[end] isa Expr && q.args[end].head == :curly && push!(out, pre * ":vararg-curly")
+        return ptype(q, out, pre)
+    end
     p.head == :kw && return ptype(p.args[1], out, pre)
     if p.head == :macrocall
         push!(out, "macro:" * String(name_of(p.args[1])))
@@ -804,6 +843,30 @@ const CASES = [
     ("a, b = b, a", String[], ["assign:index"]),
     ("x = a[i]", String[], ["assign:index"]),
     ("x = (a[i], b)", String[], ["assign:index"]),
+    # a Vararg of a curly (#1048, #2532), under a macro too; a plain Vararg or a curly without `...` is not one
+    ("f(i::Union{Integer, Int}...) = 1", ["sig:vararg-curly"], String[]),
+    ("f(a, i::Tuple{Int}...) = a", ["sig:vararg-curly"], String[]),
+    ("f(@nospecialize(i::Type{Int}...)) = 1", ["sig:vararg-curly", "macro:@nospecialize"], String[]),
+    ("f(i::Int...) = 1", String[], ["sig:vararg-curly"]),
+    ("f(i::Union{Int, Bool}) = 1", String[], ["sig:vararg-curly"]),
+    # `a >: T` (#2521) is marked by its head
+    ("g(a) = a >: Int", ["head:>:"], String[]),
+    ("g(a) = a <: Int", String[], ["head:>:"]),
+    # a bounded curly or `where` as an expression (#2450, #2532), in a body, at top, nested, as `>:` too
+    ("f(v) = isa(v, AbstractArray{<:AbstractDict})", ["expr:curly-bound"], String[]),
+    ("const R = Union{Integer, Vector{<:Integer}}", ["expr:curly-bound"], String[]),
+    ("f() = Vector{>:Int}", ["expr:curly-bound"], String[]),
+    ("U = Vector{T} where T", ["expr:where"], String[]),
+    # … but not in a signature, nor a curly's own parameter bound, nor a plain curly
+    ("f(x::Vector{<:Integer}) = x", ["sig:ptype-curly"], ["expr:curly-bound"]),
+    ("f(x::T) where {T<:Integer} = x", ["sig:where"], ["expr:where", "expr:curly-bound"]),
+    ("f(x)::Vector{<:Integer} = x", ["sig:rettype"], ["expr:curly-bound"]),
+    ("abstract type A{T<:Integer} end", ["abstract:param"], ["expr:curly-bound"]),
+    ("f() = Vector{Int}", String[], ["expr:curly-bound", "expr:where"]),
+    # a docstring of a bare signature documents methods: its signature's forms are not marked (#2532);
+    # a documented definition's are
+    ("\"doc\"\nf(::Type{<:Integer}, x::T...)", ["macro:@doc"], ["expr:curly-bound", "head:::", "head:..."]),
+    ("\"doc\"\nf() = Vector{<:Integer}", ["macro:@doc", "expr:curly-bound"], String[]),
 ]
 
 dir = mktempdir()
@@ -948,6 +1011,7 @@ def gap_of(tok):
         "sig:callable": "callable objects (`(f::F)(x) = …`)",
         "sig:curly": "constructors with parameters (`T{S}(x) = …`)",
         "sig:pattern": "destructuring parameters (`f((a, b)) = …`)",
+        "sig:vararg-curly": "a Vararg of a curly in a signature (`f(xs::Union{…}...)`)",
         "sig:other": "other method names",
         "dot:path": "calls through a module path (`Base.f(x)`)",
         "dot:call": "broadcast calls and assignments (`f.(x)`, `x .= y`)",
@@ -979,6 +1043,9 @@ def gap_of(tok):
         "assign:index": "indexed assignment (`a[i] = x`)",
         "call:curly": "calls of a parametric type (`Vector{T}(…)`)",
         "call:computed": "calls of a computed callee (`typeof(x)(…)`)",
+        "head:>:": "supertype tests (`a >: T`)",
+        "expr:curly-bound": "bounded curlies and `where` as expressions (`Vector{<:T}`, `A{T} where T`)",
+        "expr:where": "bounded curlies and `where` as expressions (`Vector{<:T}`, `A{T} where T`)",
     }
     return table.get(tok)
 
