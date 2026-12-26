@@ -7,14 +7,14 @@ The research of RFC 02 (crutcher/verne#921), with RFC 01 and 12. This branch, `r
 |---|---|---|
 | [definition](definition/ARCHITECTURE.md) | Julia without `Base`: a state of plain data, one move for one statement, and a table of primitives | checks from nothing in 8 s; its programs agree with 1.14.0-rc1 as its `LOG.md` counts |
 | [evaluator](evaluator) | Runs that definition as data, outside the proof checker, and says in six minutes what a change breaks or repairs (`count.ts`). Turns a program into a checked theorem about its run (`prove.ts`) | agrees with the checker on all 1,163 programs that have an answer; **nothing proved** |
-| [unknown-inputs](unknown-inputs) | Theorems about Julia functions for all inputs, straight from Julia's lowered code, and a script that writes the mechanical part | proved, for some fifteen small functions of ours, also with new objects, arrays and throws, and for `gcd`, `lcm` and `_fill!` of `Base` |
+| [unknown-inputs](unknown-inputs) | Theorems about Julia functions for all inputs, straight from Julia's lowered code, and a script that writes the mechanical part | proved, for 26 functions by one command, also with new objects, arrays and throws, and for `gcd`, `lcm`, `reverse!` and `_fill!` of `Base` |
 | [stackless](stackless) | An interpreter in Rattle with every call as data, under one contract that stays as it learns more | proved; covers very little so far |
 | [jump](jump) | The stackless interpreter goes into compiled loops and comes back with whole frames, under the same contract | proved, for two loops by hand; the rule for all others is ten lines |
 | [same-state](same-state) | A program never misses an object that nothing leads to: one proof for the whole definition, written by a script | proved, for objects without an address |
 | [reopen](reopen) | Open the failure of a Julia program on another machine, and walk back to the write that caused it | works on small programs; the states are the definition's, the debugger isn't proved |
 | [needs](needs) | The seven things that RFC 02 wants from frames as data, each with a program, beside `main` and Julia; and five new uses tried small | runs with one command; several are theorems |
 | [base-compiled](base-compiled) | 15 methods of `Base` on `Int64`, compiled, each with a theorem for all inputs | proved; about half of the hand-written lines are shared |
-| [plain-rattle](plain-rattle) | Four Julia loops as compiled Rattle functions that return exactly what the definition's run returns; a script wrote them | proved; faster than `julia -O1` on these four |
+| [plain-rattle](plain-rattle) | Four Julia loops and two small functions as compiled Rattle functions that return exactly what the definition's run returns; a script wrote them | proved; faster than `julia -O1` on these four |
 | [plain-gpu](plain-gpu) | Three of these functions as a map over an array on a graphics card, compared with Julia on 100 million inputs; what a proof for the card must assume | the map is proved from stated assumptions; the card itself is tested, not proved |
 | [fast-paths](fast-paths) | `main`'s hand-written operations on `Int64` against Julia's own code, for all inputs | proved, 13 functions |
 | [choosing](choosing) | When the choice of a method may be remembered | proved for the definition's own choice |

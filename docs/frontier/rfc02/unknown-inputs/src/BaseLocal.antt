@@ -1,118 +1,24 @@
--- A state in which nothing is known but what the running code can see: its own frame's code, place, slots and values, and the program's
--- definitions. All else is a variable, so a theorem about such a state holds under any caller, with any heap, inside any `try`.
-from Prim.Native.Nat use ℕ, suc, zero
-from std.List use List, [], ◌∷◌
-from native.Bool use eqb
-from std.Bool use Bool, cond, false
-from std.Option use some, none
+-- The same caller type and machine as Local, specialized to the Base image.
+from Prim.Native.Nat use ℕ
+from std.List use List
 use julia.State as S
-from julia.State use Body, Caught, Cell, Event, Frame, Map, Maker, Obj, State, Task, Ty, Val, more, named, typ
-from julia.Lists use len
-from julia.Step use put_value
+from julia.State use Body, Cell, Frame, State, Val
 from unknown.BaseImage use image
+pub from unknown.Local use Rest, Cells, cells, frame_of, no_body, no_frame, no_task, rest_of, specialized, task_of, uncells, vals_of, with_heap
+from unknown.Local use body_of_in, frame_at_in, state_at_in, calls_in, got_back_in, now_in, task_at_in
 
--- the world that sees all of the program
 abbrev pub now : ℕ
-now = len image.defs.events
-
--- what the running code doesn't look at
-pub record Rest : Type 0 where
-  pub heap : Map Obj
-  pub makers : Map Maker
-  pub room : ℕ
-  pub frame : Frame  -- for the running frame's handlers, its static parameters, and what a stack trace shows
-  pub below : List Frame  -- its callers
-  pub caught : List Caught
-  pub scope : Val
-  pub others : Map Task
-
--- so many cells, of which nothing is known
-abbrev pub Cells : ℕ → Type 0
-Cells zero = Unit {0}
-Cells (suc n) = Cell × Cells n
-abbrev pub cells : (n : ℕ) → Cells n → List Cell
-cells zero c = []
-cells (suc n) c = c.0 ∷ cells n c.1
-
-abbrev pub frame_at : Rest → Body → ℕ → List Cell → List Cell → Frame
-frame_at w b pc slots vals = record w.frame { body = b; pc = pc; slots = slots; vals = vals; world = now }
-
-abbrev pub state_at : Rest → Body → ℕ → List Cell → List Cell → State
-state_at w b pc slots vals = record {
-  heap = w.heap;
-  makers = w.makers;
-  room = w.room;
-  tasks = (S.start 0, record { stack = frame_at w b pc slots vals ∷ w.below; doing = S.statement; caught = w.caught; scope = w.scope }) ∷ w.others;
-  defs = image.defs;
-  threads = record { number = 0; runs = S.start 0; next = none } ∷ [];
-  over = none;
-}
-
-abbrev pub no_body : Body
-no_body = record { name = []; code = []; slots = []; nargs = 0; isva = false; statics = []; home = 0; file = []; lines = [] }
--- The first method for this function. The generated head equality checks the choice.
-abbrev is_for : ℕ → Ty → Bool
-is_for f (S.every _ t) = is_for f t
-is_for f (named t (more (typ (named n _)) _)) = eqb n f
-is_for f _ = false
-abbrev found : ℕ → List Event → Body
-found f [] = no_body
-found f (S.adds m ∷ es) = cond (is_for f m.sig) (elim m.body [ some b ↦ b | none ↦ no_body ]) (found f es)
-found f (_ ∷ es) = found f es
-abbrev pub body_of : ℕ → Body
-body_of f = found f image.defs.events
-
--- The other way: a state that a run has reached, seen as such a one. Whether it's that state again, `refl` says.
-abbrev pub no_task : Task
-no_task = record { stack = []; doing = S.statement; caught = []; scope = S.struct S.bottom S.empty }
-abbrev pub no_frame : Frame
-no_frame = record { body = no_body; pc = 0; slots = []; vals = []; statics = []; handlers = []; world = 0; method = none; called = []; afterwards = none }
-abbrev pub task_of : State → Task
-task_of s = elim s.tasks [ [] ↦ no_task | p ∷ ps ↦ p.1 ]
-abbrev pub frame_of : State → Frame
-frame_of s = elim (task_of s).stack [ [] ↦ no_frame | f ∷ fs ↦ f ]
-abbrev pub rest_of : State → Rest
-rest_of s = record {
-  heap = s.heap;
-  makers = s.makers;
-  room = s.room;
-  frame = frame_of s;
-  below = elim (task_of s).stack [ [] ↦ [] | f ∷ fs ↦ fs ];
-  caught = (task_of s).caught;
-  scope = (task_of s).scope;
-  others = elim s.tasks [ [] ↦ [] | p ∷ ps ↦ ps ];
-}
-abbrev pub uncells : (n : ℕ) → List Cell → Cells n
-uncells zero l = tt
-uncells (suc n) [] = (none, uncells n [])
-uncells (suc n) (c ∷ l) = (c, uncells n l)
-abbrev pub vals_of : (n : ℕ) → State → Cells n
-vals_of n s = uncells n (frame_of s).vals
-
-abbrev pub with_heap : Map Obj → Rest → Rest
-with_heap h w = record w { heap = h }
-
--- ---- A call, from wherever: its caller is the frame `g`, which stands at the statement that wants the value
-
-abbrev pub task_at : Rest → List Frame → S.Doing → State
-task_at w fs d = record {
-  heap = w.heap;
-  makers = w.makers;
-  room = w.room;
-  tasks = (S.start 0, record { stack = fs; doing = d; caught = w.caught; scope = w.scope }) ∷ w.others;
-  defs = image.defs;
-  threads = record { number = 0; runs = S.start 0; next = none } ∷ [];
-  over = none;
-}
-
--- about to call `f`, in a world that sees all of the program
+now = now_in image
 abbrev pub calls : Rest → Frame → Val → List Val → State
-calls w g f vs = task_at w (g ∷ w.below) (S.calling f vs now)
-
--- the call has come back with `v`: it stands where `g`'s statement puts it, and `g` is at its next one
+calls = calls_in image
 abbrev pub got_back : Rest → Frame → Val → State
-got_back w g v = task_at w (put_value v g ∷ w.below) S.statement
+got_back = got_back_in image
+abbrev pub task_at : Rest → List Frame → S.Doing → State
+task_at = task_at_in image
 
--- At a generic method with the one static parameter T = Int64.
-abbrev pub specialized : Rest → Rest
-specialized w = record w { frame = record w.frame { statics = [ typ (named 16 S.empty) ] } }
+abbrev pub body_of : ℕ → Body
+body_of = body_of_in image
+abbrev pub frame_at : Rest → Body → ℕ → List Cell → List Cell → Frame
+frame_at = frame_at_in image
+abbrev pub state_at : Rest → Body → ℕ → List Cell → List Cell → State
+state_at = state_at_in image

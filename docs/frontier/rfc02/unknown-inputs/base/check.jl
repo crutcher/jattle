@@ -39,7 +39,7 @@ function main()
     @assert length(pairs) == 10_000 && allunique(pairs)
     throws = sum(check(a, b) for (a, b) in pairs)
     @assert throws == 3
-    println("Julia $VERSION agreed on $(length(pairs)) pairs, including $throws LazyString overflows.")
+    println("Julia $VERSION gcd matched the Julia Int128 calculation on $(length(pairs)) pairs, including $throws expected overflows.")
 end
 
 main()

@@ -47,7 +47,55 @@ function nested(p: Plain, edge: Term[]) {
     return { code, fields: fields(outer, "step") + fields(inner, "inner") };
 }
 
+function contract(p: Plain, ghost: boolean) {
+    const { args, name, module: m } = p, params = args.join(" ");
+    return paths(p, ghost) + `
+abbrev pub ${m}Returns : ${args.map(() => "ℕ → ").join("")}ℕ → Type 0
+${m}Returns ${params} v = Output ${plain(p)} v
+
+pub ${name}_iff : (${params} v : ℕ) → ${m}Returns ${params} v ↔ Ends ${call(p)} (returned (i v))
+${name}_iff ${params} v = iff ${plain(p)} ${call(p)} (i v) (tracks ${params})
+
+abbrev pub ${m}Agrees : ${args.map(() => "ℕ → ").join("")}ℕ → Type 0
+${m}Agrees ${params} r = Matches ${call(p)} (i r)
+
+pub ${name}_agrees : (${params} r : ℕ) → ${m}Returns ${params} r → ${m}Agrees ${params} r
+${name}_agrees ${params} r h = matches ${call(p)} (i r) ((${name}_iff ${params} r).0 h)
+` + (ghost ? `
+pub ${name}_ends : (${params} : ℕ) (v : Val) → Ends ${call(p)} (returned v) → (fuel : ℕ) × By fuel ${plain(p)}
+${name}_ends ${params} v (k, h) = (k, (k, omega, (v, (tracks ${params} k).1 v (h []))))
+` : "");
+}
+
+// Acyclic calls need no budget. Each return gives a word and the two
+// branches of a test are expressions of that same type.
+function direct(p: Plain) {
+    const { args, name, module: m } = p, params = args.join(" ");
+    function result(t: Term[]): string {
+        if (t[0] === "cond") return `if ${expr(t[1]!)} { ${result(group(t[2]!))} } else { ${result(group(t[3]!))} }`;
+        check(t[0] === "some" && group(t[1]!)[0] === "i", "expected a word return");
+        return expr(group(t[1]!)[1]!);
+    }
+    const rt = `pub fn ${name}(${args.map(a => a + ": u64").join(", ")}) -> u64
+    ensures plain { specs.${m}Returns ${params} result }
+    ensures machine { specs.${m}Agrees ${params} result }
+{
+    let answer = ${result(p.entry)};
+    prove! { U${m}.plain 0 ${params} ≡ some (i answer) };
+    answer
+}`;
+    const goals = new Map<string, string>();
+    for (const label of ["plain", "machine"]) {
+        const key = name + "-returns-clause-" + label;
+        const body = label === "plain" ? "(0, t.prove)" :
+            `${name}_agrees ${args.map(x => "t.args." + x).join(" ")} _ (0, t.prove)`;
+        goals.set(key + "-goal", `pub ${key} {𝓁} : ${key}-goal {𝓁}\n${key} t = ${body}`);
+    }
+    return { m, name, rt, spec: contract(p, false), inv: "", goals, ghost: false };
+}
+
 function translate(p: Plain) {
+    if (!p.heads.length) return direct(p);
     const {module: m, args, name, heads, entry} = p;
     check(heads.length <= 2, "at most two loop heads");
     const h = heads[0]!, {tree, slots, pc} = h;
@@ -82,22 +130,6 @@ ${block(block(round))}
     }
     ${result}
 }`;
-    const spec = paths(p) + `
-abbrev pub ${m}Returns : ${args.map(() => "ℕ → ").join("")}ℕ → Type 0
-${m}Returns ${params} v = Output ${plain(p)} v
-
-pub ${name}_iff : (${params} v : ℕ) → ${m}Returns ${params} v ↔ Ends ${call(p)} (returned (i v))
-${name}_iff ${params} v = iff ${plain(p)} ${call(p)} (i v) (tracks ${params})
-
-abbrev pub ${m}Agrees : ${args.map(() => "ℕ → ").join("")}ℕ → Type 0
-${m}Agrees ${params} r = Matches ${call(p)} (i r)
-
-pub ${name}_agrees : (${params} r : ℕ) → ${m}Returns ${params} r → ${m}Agrees ${params} r
-${name}_agrees ${params} r h = matches ${call(p)} (i r) ((${name}_iff ${params} r).0 h)
-` + (ghost ? `
-pub ${name}_ends : (${params} : ℕ) (v : Val) → Ends ${call(p)} (returned v) → (fuel : ℕ) × By fuel ${plain(p)}
-${name}_ends ${params} v (k, h) = (k, (k, omega, (v, (tracks ${params} k).1 v (h []))))
-` : "");
     const g = ghost ? " ghosts" : "";
     const fields = pair?.fields ?? `  step = λ t. ${ghost ? "Link ghosts.fuel" : "Pull"} ${original} ${here};
   step-measure = λ t. ${counter ? "t." + counter : "distance ghosts.fuel " + here};
@@ -122,11 +154,12 @@ ${fields}}`;
     const post = `t.step.invariant${ghost ? ".0" : ""} t.step.${result} (1, grind_qf)`;
     prove("returns-clause-plain", "= " + post);
     prove("returns-clause-machine", `= ${name}_agrees ${given} t.step.${result}\n  (${post})`);
-    return { m, name, rt, spec, inv, goals, ghost };
+    return { m, name, rt, spec: contract(p, ghost), inv, goals, ghost };
 }
 
 const names = process.argv.slice(2);
 check(names.length && names.every(s => /^[A-Z]\w*$/.test(s)), "pass flatten module names");
+check(names.every(s => !["Lib", "Fuel", "Return"].includes(s)), "choose a module name other than Lib, Fuel or Return");
 const fs = names.map(m => translate(read(m, readFileSync(resolve(root, "../unknown-inputs/src", m + ".antt"), "utf8"))));
 const files = new Map<string, string>();
 for (const f of fs) files.set(`specs/${f.m}.antt`, f.spec);
@@ -142,7 +175,8 @@ files.set("src/lib.rt", `#![targets("x86_64-linux")]
 #![never_panics]
 
 ghost { from Prim.Native.Nat use suc };
-ghost { from unknown.Common use less };
+ghost { from unknown.Common use less, i };
+ghost { from std.Option use some };
 ${lines(imports.map(s => `ghost { ${s} };`))}
 
 fn signed_lt(a: u64, b: u64) -> bool
@@ -159,10 +193,10 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 from Rattle.plain_rattle.specs.Fuel use Link, Pull, distance
 from Prim.Native.Nat use ◌-◌, ◌^◌
 from julia.Bits use lifted
-from Rattle.plain_rattle.crate.given use ${fs.map(f => f.name + "-given").join(", ")}
-${lines(imports)}
+from Rattle.plain_rattle.crate.given use ${fs.filter(f => f.inv).map(f => f.name + "-given").join(", ")}
+${lines(imports.filter((_, index) => fs[index]!.inv))}
 
-${fs.map(f => f.inv).join("\n\n")}
+${fs.map(f => f.inv).filter(Boolean).join("\n\n")}
 `);
 files.set("proofs/Lib.antt", `from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where

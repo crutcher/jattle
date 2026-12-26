@@ -1,21 +1,27 @@
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
-import { imageName, mod, specialize } from "./input";
-import { fail, parse, type T } from "./terms";
+import { fun, imageName, job, mod, specialize } from "./input";
+import { compact, fail, operators, parse, type T } from "./terms";
 
 const here = import.meta.dir, src = here + "/src/", file = src + mod + ".antt";
 const antt = process.env.ANTT ?? process.env.HOME + "/.local/share/rattle-toolchains/3237c149/antt";
-const uses = (body: string) => { const has = (n: string) => new RegExp(`(^|[\\s(\\[])${n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}($|[\\s)\\],.])`, "m").test(body);
+const uses = (code: string) => { const body = code.replace(/--.*$/gm, "");
+  const has = (n: string) => new RegExp(`(^|[\\s(\\[])${n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}($|[\\s)\\],.])`, "m").test(body);
   const all: [string, string[]][] = [
     ["Prim.Native.Nat", ["bit_and", "bit_or", "bit_xor", "suc", "zero", "ℕ"]], ["Prim.Native.Nat", ["◌%◌", "◌*◌", "◌+◌", "◌-◌", "◌/◌", "◌^◌"]], ["native.Bool", ["eqb", "leb", "ltb"]], ["std.Bool", ["Bool", "cond", "false", "true"]],
-    ["std.List", ["List", "[]", "◌∷◌"]], ["std.Option", ["Option", "none", "some"]], ["std.Path", ["ap", "refl", "◌∙◌", "◌≡◌"]], ["julia.Bits", ["lifted"]],
-    ["julia.Calls", ["Next"]], ["julia.State", ["Ref", "Obj", "Map", "more", "typ", "ref", "Cell", "Frame", "State", "Val", "bits", "empty", "named", "struct"]], ["julia.Verbs", ["Do"]], ["unknown.Common", ["add", "at_most", "fn", "i", "less", "moved", "sub"]],
-    [`unknown.${imageName}`, ["image"]], ["unknown.Flat", ["Back_in", "Back"]], ["unknown.Local", ["body_of_in", "calls_in", "got_back_in", "state_at_in", "task_of", "with_heap", "Cells", "Rest", "body_of", "calls", "cells", "got_back", "rest_of", "state_at", "vals_of"]],
+    ["std.List", ["List", "[]", "◌∷◌", "reverse"]], ["std.Option", ["Option", "none", "some"]], ["std.Path", ["ap", "refl", "sym", "◌∙◌", "◌≡◌"]], ["julia.Bits", ["lifted"]],
+    ["julia.Calls", ["Next"]], ["julia.State", ["Ref", "Obj", "Map", "more", "typ", "ref", "Cell", "Frame", "State", "Val", "bits", "empty", "named", "struct"]], ["julia.Verbs", ["Do"]], ["unknown.Common", ["add", "at_most", "fn", "i", "less", "moved", "start", "start_in", "together", ...(job.compact ? [] : ["sub"])]],
+    [`unknown.${imageName}`, ["image"]], ["unknown.Flat", ["Back_in", "Back"]], ["unknown.Local", ["method_at", "specialized", "body_of_in", "calls_in", "got_back_in", "state_at_in", "task_of", "with_heap", "Cells", "Rest", "body_of", "calls", "cells", "got_back", "rest_of", "state_at", "vals_of"]],
     ["unknown.Scan", ["Mark", "scan", "assume_name"]],
-    ["julia.Maps", ["get"]], ["julia.Lists", ["len", "set", "upto"]],
+    ["julia.Run", ["lasts"]], ["julia.Choice", ["ours"]], ["unknown.BaseErrors", ["M", "call", "checked_abs", "both"]],
+    ["unknown.BaseCalls", ["Site", "launch_in", "delivered_in", "Callee_in", "Returns_in", "through_in", "resumed_in", "launch", "main", "within", "Callee", "Returns", "delivered", "hop", "through", "resumed", "Reaches"]],
+    ["unknown.BaseNumbers", job.compact ? [...operators, "up", "below_zero"] : []],
+    ["julia.Maps", ["get"]], ["julia.Lists", ["len", "set", "upto", "join"]],
     ["unknown.Objects", ["Loc", "Holds", "Extra", "replaced", "fresh", "grown", "object", "initial", "updated", "write", "allocated", "first"]],
+    ["unknown.History", ["Change", "birth", "edit", "replay", "resources", "fields", "field_at", "born", "across_birth", "across_write", "changed", "consecutive"]],
     ["unknown.Memories", ["element_at"]], ["unknown.Vector", ["vector_at"]],
-    ["unknown.Paths", ["Throws", "Runs", "step", "finish", "choose", "empty_case"]],
-    ["unknown.Arrays", ["Vec", "Has", "Tracks", "Link", "source", "size_is", "mem_is", "tuple", "get_word", "set_word", "point", "fetch", "save", "storing", "bounds_error"]],
+    ["unknown.Paths", ["Throws", "Runs", "charge", "arrive", "fork", "empty_case"]],
+    ["unknown.Both", ["Both", "on_left", "on_right"]],
+    ["unknown.Arrays", ["Vec", "Has", "Tracks", "Link", "source", "size_is", "mem_is", "tuple", "get_word", "set_word", "point", "fetch", "save", "storing", "bounds_error", "scalar_error"]],
     ["unknown.Reads", ["after_test", "after_read", "reading", "todo", "after_value", "doing"]]];
   const m = new Map<string, string[]>();
   for (const [from, names] of all) for (const n of names) { const op = /^◌(.*)◌$/.exec(n); if (n === "[]" || n === "◌∷◌" ? body.includes("[") : op ? body.includes(` ${op[1]} `) : has(n)) m.set(from, [...(m.get(from) ?? []), n]); }
@@ -23,7 +29,7 @@ const uses = (body: string) => { const has = (n: string) => new RegExp(`(^|[\\s(
 
 function source(body: string) {
   const b = specialize(body);
-  return uses(b) + "\n\n" + b;
+  return uses(b) + (b.includes("R.Tracks") ? "\nuse unknown.Return as R" : "") + "\n\n" + b;
 }
 
 const lib = src + "Lib.antt";
@@ -35,19 +41,48 @@ if (previous && !previous.startsWith(banner)) fail("the output module is handwri
 
 function run(...command: string[]): string {
   const p = Bun.spawnSync(["nice", "-n", "19", antt, ...command], { cwd: here });
-  if (p.exitCode !== 0) fail(`${command.join(" ")}\n${p.stderr.toString().slice(0, 1450)}${p.stdout.toString().slice(0, 450)}`);
+  if (p.exitCode !== 0 && process.env.TRACE && process.env.EVAL_WORK) writeFileSync(process.env.EVAL_WORK + "/" + mod + ".antt", readFileSync(file));
+  if (p.exitCode !== 0) {
+    if (process.env.TRACE) console.error(command.join(" "), p.stderr.toString(), p.stdout.toString().slice(0, 450));
+    fail(`AnTT could not ${command[0] === "nf" ? "follow a path in" : "check the proof for"} ${fun}. Set TRACE=1 for details.`);
+  }
   return p.stdout.toString();
 }
 
 export let questions = 0;
-export function query(body: string): [number, T] {
+function normal(body: string) {
   writeFileSync(file, source(body));
-  const result = run("nf", file, "question").trim().replace(/^λ [^.]*\. /, "");
-  const pair = /^\((\d+), ([\s\S]*)\)$/.exec(result);
-  if (!pair) fail("scan stuck: " + result.slice(0, 260));
-  if (process.env.TRACE) console.error(result.slice(0, 300));
   questions++;
-  return [+pair[1]!, parse(pair[2]!)];
+  return run("nf", "--whole", "-j", "1", "--process-memory", "3GiB", file, "question")
+    .trim().replace(/^λ [^.]*\. /, "");
+}
+export const ask = (body: string) => parse(normal(body));
+const scans = new Map<string, [number, T, number]>();
+export function query(body: string): [number, T, number] {
+  const saved = scans.get(body);
+  if (saved) return saved;
+  const result = normal(body);
+  const pair = /^\((\d+), (\d+), ([\s\S]*)\)$/.exec(result);
+  if (!pair) fail("scan stuck: " + result.slice(0, 260));
+  if (process.env.TRACE) console.error(result.slice(0, 250));
+  const answer: [number, T, number] = [+pair[1]!, parse(pair[3]!), +pair[2]!];
+  scans.set(body, answer);
+  return answer;
+}
+
+// Word operations are closed to the arithmetic proofs. Open just the ones
+// in a machine lemma when replaying its moves.
+function unfold(body: string) {
+  const used = operators.filter(w => body.includes(w + " "));
+  if (body.includes("pub measured")) return body.replace(/^( *)(path[0-9]+ zero |measured f |loop[0-9]+ zero |tracks k =)/gm, (_, pad, key) => pad + "unfolding " + [...used, "up", "below_zero"].join(" ") + "\n" + pad + key);
+  return body.replace(/^ *(?:pub )?\w+ : .*$/gm, line => {
+    const open = operators.filter(w => line.includes(w + " "));
+    if (!open.length) return line;
+    const extra = [open.some(w => w === "sle" || w === "slt") ? "up" : "",
+      open.some(w => w === "flipsign" || w === "ashr") ? "below_zero" : "",
+      open.includes("flipsign") && !open.includes("neg") ? "neg" : ""].filter(Boolean);
+    return line + "\n" + line.match(/^ */)![0] + "unfolding " + [...open, ...extra].join(" ");
+  });
 }
 
 // Probe in the destination module, then check the real proof. On a refusal
@@ -56,8 +91,11 @@ export function generate(build: () => string) {
   const add = !before.includes(`pub mod ${mod}\n`);
   if (add) writeFileSync(lib, before + `pub mod ${mod}\n`);
   try {
-    const body = build();
-    writeFileSync(file, banner + " from the lowered code and the definition's own runs. No line is by hand.\n" + source(body));
+    if (job.compact) compact(ask);
+    const body = build().replace(/(?<=\S) {2,}/g, " ");
+    const note = banner + " from the lowered code of `" + fun + "` and the definition's own runs.\n";
+    const hand = job.invariant ? "\n-- The invariant supplied with the probes.\n" + job.invariant + "\n" : "";
+    writeFileSync(file, note + source((job.compact ? unfold(body) : body) + hand));
     run("check", "-j", "2", "--process-memory", "4GiB", file);
   } catch (e) {
     if (previous === undefined) rmSync(file, { force: true });

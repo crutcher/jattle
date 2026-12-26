@@ -1,77 +1,109 @@
-# Theorems for all inputs
+# From lowered Julia to a checked computation
 
-**When the program is known and its inputs aren't, the definition of Julia computes by itself until it needs an input.**
-`flatten.ts` follows both sides of an unknown test. It writes a plain function on words and lists and proves that the machine computes it.
+Start with a Julia method and input types. The values are unknown. The definition
+of Julia in [../definition](../definition) runs up to a test, a heap operation or
+a loop head. `flatten.ts` asks AnTT for these stops, follows the branches and
+writes a function on words and lists. Its proof replays the definition. A mistake
+in a jump, heap update or move count has to survive that check.
 
-| Proved here | From Julia's code for | Written |
-|---|---|---|
-| `Branch.f_is`, `Loop.s_is` | a branch and a call, and a sum up to n | by hand |
-| `Field.whole`, `Vector.total_is`, `ByHand.computes` | adding into a field, summing a vector, creating and updating a Ref | by hand |
-| `S`, `F`, `Gcds`, `Pairs`, `Power` | five functions on words, including nested loops and calls | by `flatten.ts` |
-| `Sref`, `Sfield`, `Add` | `sref`, `sfield`, `add!` on a caller's Sum | by `flatten.ts` |
-| `Total`, `FillWith`, `AddTo`, `AtIndex` | `total`, `fill_with!`, `add_to!`, `at_index`, including throws | by `flatten.ts` |
-| `LibraryFill` | Julia's `Base._fill!` from rc1 `base/array.jl` lines 373–378, specialized to a vector and a word | by `flatten.ts` |
-| `Person`, `Caller`, `WordSums`, `Plus`, `Fills`, `Examples` | clients of the generated proofs, including the updated prefix when the source runs out | by hand |
+## Run it
 
-Each generated file starts with `plain`. Fuel pays for visits to loop heads. `none` means too little fuel. For an object function,
-`computed` takes `plain f … ≡ some z` to `Runs (Post …) z (calls …)`. Read `Post` to see the exact observation.
-`Runs` supplies a finite number of quiet moves. A return passes the answer to `put_value`. A receiving statement can store it.
-An empty frame discards it and stays unchanged. For `sref` the field and the word passed to `put_value` both hold the descending sum
-modulo 2^64, zero for nonpositive inputs (`WordSums.whole`). A throw gives the stack above the caller, the exact
-`BoundsError(vector, (index,))` and the next move that starts unwinding. The caller may have a handler. The proof stops there.
-
-## What to supply
-
-Give the function, output module, image and source name. There is no loop annotation or side file of move counts.
-`input.ts` reads the method signature and specializes ordinary untyped number arguments to Int64.
-The object description is a location, its contents and a lookup equation. At each loop head the script abstracts the contents,
-keeps the locations, and carries the fact that every other lookup agrees with the original heap.
-
-- For a mutable struct with one Int64 field, the contents are one word. For a local allocation, `Scan` finds the type, bytes and initial cell.
-  `Objects.Extra` gives the exact insertion. It adds one entry if the maker's next name was free. `grown` accounts for the maker and room.
-- For a vector the contents are a list. `Arrays.Has` describes the header and a separate Memory starting at offset zero, with arbitrary spare cells.
-  `Tracks` preserves those cells and all other objects. `add_to!` returns the destination. Pass `same = true` with equal descriptors for aliasing.
-  The second list is then ignored. Otherwise `Link` requires the source header and Memory to be distinct from the destination Memory.
-  Lengths can differ. If the destination length plus one fits Int64, `Plus.whole` proves that a short source gives
-  `bounds_b j xs` at the first missing index, with the written prefix in `xs`.
-- `Scan` asks for the next relevant verb, return or jump. It abstracts names and values only while exploring.
-  Each output proof runs the real definition, including dispatch, frame changes and allocation. `Paths.step` joins the moves.
-  The script checks the result before keeping it. The checker need not trust the script.
-
-**What the theorems don't say.** These are claims about the exported image. The exporter from Julia 1.14.0-rc1 is unproved.
-One thread, no outside events, known argument types and the world at the end of the image. No claim about compiled code or nontermination.
-The generated theorem alone does not pick enough fuel. `WordSums` does for the field loops. `WordSums.total`, `Plus` and `Fills` do for the vector loops
-when length plus one fits a signed word. The script handles one local allocation before the loop or caller objects.
-Writes target the first vector. The script does not infer multiple allocations, overlapping windows, arbitrary struct layouts or other exception classes.
-
-## Reproduce
-
-For an archive without Git metadata, set `RATTLE` to the Rattle checkout and `EVAL_WORK` to an existing scratch directory.
-If the definition lacks a local project file, `antt.sh` mounts its sources in that directory.
-`S`, `F`, `Gcds`, `Pairs` and `Power` are still in the form of the script's first version, which `../plain-rattle` reads; `flatten.ts` writes them in
-another form today. `base/` has a copy of the first version that knows more about calls into Julia's library. The two are to become one.
-
-Run in this folder. `antt.sh` writes the project file that the script needs. A new function goes at the end of `programs.jl`.
-Add `tNNN()` probes to bring in the methods its paths call, including a failing probe for a throw. Keep the old function numbers stable.
+Use Bun, Julia 1.14.0-rc1, AnTT and the Bazel toolchain of this checkout.
+Set `EVAL_WORK` to an existing scratch directory. Set `RATTLE` to the Rattle
+checkout if it is outside the usual sibling directory. `ANTT` and `JULIA` can
+name the two executables. Run here, one generation at a time.
 
 ```sh
-./antt.sh check --no-cache src
-bun flatten.ts gcds Gcds
-bun flatten.ts sref Sref
-bun flatten.ts sfield Sfield
-bun flatten.ts 'add!' Add
-bun flatten.ts total Total
-bun flatten.ts 'fill_with!' FillWith
-bun flatten.ts 'add_to!' AddTo
-bun flatten.ts at_index AtIndex
-bun flatten.ts '_fill!' LibraryFill --image ProgramsImage --source array.jl
-bun show.ts FILE NAME
-bun stuck.ts FILE NAME
-"$JULIA" -O1 --startup-file=no --threads=1 ../definition/tools/export.jl --batch programs.jl src
+nice -n 19 bun flatten.ts --build s
+nice -n 19 bun flatten.ts --build 'reverse!'
+nice -n 19 bun flatten.ts --all
+nice -n 19 ./antt.sh check --no-cache -j 2 --process-memory 4GiB src
 ```
 
-For another image, put its exported module in `src`, name it in `src/Lib.antt`, and use e.g.
-`bun flatten.ts countdown Countdown --image OtherImage --source other.jl`.
-The source is the basename recorded by Julia, which may be a library file.
-The defaults are `ProgramsImage` and `programs.jl`. For loops, use one method of that function in the image. The source selects the method text, and `Local.body_of_in` takes the first matching body by function type.
-`Common.start_in` and the `Local` functions ending in `_in` take the image explicitly.
+The first command exports the image, derives the sum, checks the whole library
+and rebuilds [the Rattle crate](../plain-rattle). The second exports and checks
+a heap function. It reports why there is no compiled result. `--all` rebuilds
+every example except the explicit refusal probe `push!`. It starts in scratch
+space without the selected images or generated AnTT modules. It checks the
+library with the cache off, runs the Base comparison, installs the outputs and
+regenerates, compares and builds the Rattle sources. It restores the old files
+on a failed check. Set `TRACE=1` for diagnostics.
+
+For a quicker edit, set up the local project with `./antt.sh --version` and run
+`bun flatten.ts s` or `bun flatten.ts countdown Countdown --image OtherImage --source other.jl`.
+This uses an existing image registered in `src/Lib.antt`. Add `--line N` if the
+function has several bodies in that file. This mode checks just the output module.
+
+## Add a function
+
+Copy [base/reverse.jl](base/reverse.jl) to a new file in `base/`. Start the
+filename with a lowercase letter and use lowercase letters, digits and single
+underscores between words. Define the function there or call one in Base. Small numbered
+`t001()` probes with scalar answers collect the methods needed on each path.
+Include error paths and paths possible at an arbitrary loop head. The theorem
+starts at the selected function, with no restriction to the probes' values.
+
+In the Julia comment headed `#= flatten`, put a single JSON line giving
+`function`, `types` (`Int` or `Vector{Int}`) and a fresh capitalized `module`.
+The types specialize untyped arguments and check the selected signature.
+The module names `Lib`, `Fuel` and `Return` are reserved.
+For Base add the recorded source basename and method line. For the reverse
+wrapper, `loopLine` selects the inner method. For a supported word function set
+`"compile":true`. Finish the block with `=#` on its own line. Run
+`bun flatten.ts --build NAME`. The filename supplies the image name.
+
+An optional AnTT invariant follows the JSON line. First omit it to see the
+arguments of `fromN` at each loop head N. The generator includes it in the
+checked module. For reverse the two ends have equal length and reversing the
+middle finishes the job. [Reversal](src/Reversal.antt) proves this by induction
+with [Exchange](src/Exchange.antt), then applies the generated theorem to the
+one-argument call. The invariant alone does not prove the induction.
+
+## Which theorem to use
+
+* `plain f` spends one fuel per loop head. `none` means the fuel ran out.
+  `measured` takes a successful result to the caller's observation after exactly
+  `moves f` quiet moves. `computed` hides the count. An arbitrary receiving frame
+  gets the result through Julia's own return operation.
+* For pure words, `tracks k` relates the top-level call to `plain k` in both
+  directions. A return by move k needs at most k fuel. See [Return](src/Return.antt).
+  Heap changes and exceptions have a forward theorem with a separate `Post`.
+* For an explicit callee or statement cut, [prefix.ts](prefix.ts) writes
+  `path_*` lemmas with the required callee returns or continuation as premises.
+  They count the intervening moves. They supply no unconditional result or fuel
+  bound for the omitted code. [Caller.twice_is](src/Caller.antt) uses the
+  sum theorem twice for `0 ≤ n < 2^63`. The [Base](base/README.md) theorems
+  for `gcd` and `lcm` cover every pair of 64-bit words.
+
+The handwritten clients keep their earlier statements. Some generated
+steps have moved inside larger proofs. For example, the 24-move branch
+formerly called `S.l3_path_st` is now two steps of 7 and 17 moves inside
+[`S.path3`](src/S.antt). Use `measured` for the whole call.
+
+## What the caller sees
+
+* [programs.jl](programs.jl) has branches, loops, a Ref, a mutable field and
+  vectors. [WordSums](src/WordSums.antt), [Plus](src/Plus.antt) and
+  [Fills](src/Fills.antt) supply fuel and mathematical results under their
+  stated size bounds.
+* [extras.jl](extras.jl) uses two allocations and a two-field object. A
+  [history](src/History.antt) records births and edits, newest first. Replay
+  uses the caller's maker, room and heap. [Rounds](src/Rounds.antt) accounts
+  for every object of the descending loop, including those no longer reachable
+  from local variables. The existing single field carried around a loop keeps
+  its explicit location and lookup theorem.
+* A vector has a header, a zero-offset Memory, contents and spare cells.
+  [Both](src/Both.antt) allows either identical descriptors or separate storage.
+  Writing through either argument preserves the spare cells and all other
+  lookups. [Examples](src/Examples.antt) includes aliasing, short vectors and
+  a partially written destination. A bounds error or a thrown word stops
+  immediately before unwinding. The caller may have a handler.
+
+These statements concern quiet execution in the exported image at its final
+world. Lowering and export are outside the proof. The examples establish
+results for selected methods, with no coverage claim for Base as a whole.
+There is no general solver for fuel, dispatch, exceptions or allocation.
+Local histories handle up to two fresh objects with initialized word fields
+between loop heads. Those references cannot cross a back edge. Caller objects
+are one single-word box or up to two vectors. Overlapping windows, changing
+capacity and general object graphs are outside this representation.

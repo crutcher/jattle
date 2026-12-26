@@ -56,11 +56,10 @@ export function expr(t: Term): string {
     throw new Error("unsupported word expression " + show(t));
 }
 
-export interface Head { pc: string; slots: string[]; loose: string[]; tree: Term[] }
+export interface Head { pc: string; slots: string[]; tree: Term[] }
 export function read(module: string, source: string) {
     const name = part(source, /lowered code of .([a-z]\w*). and the definition/);
-    const id = part(source, /inside w g .+ = rest_of .*\(fn (\d+)\)/);
-    const cells = part(source, /\(c : Cells (\d+)\)/);
+    check(source.includes("abbrev pub launched : State"), "expected a word function with a top-level proof");
     const args = part(source, /^plain f (.+) =/m).split(" ").map(atom);
     const entry = terms(part(source, /^plain f .+ = (.+)$/m));
     const heads: Head[] = [];
@@ -69,13 +68,11 @@ export function read(module: string, source: string) {
         check(source.includes(m[1] + " zero " + m[3] + " = none"), "unsupported zero-fuel clause");
         const tree = terms(m[4]!);
         check(tree[0] === "cond" && tree.length === 4, "expected a loop test");
-        const signature = part(source, new RegExp(`pub at${m[2]} : (.+)`));
-        const cells = signature.match(/\(([\w ]+) : Cell\)/);
-        const loose = cells ? cells[1]!.split(" ").map(atom) : [];
-        heads.push({ pc: m[2]!, slots, loose, tree });
+        heads.push({ pc: m[2]!, slots, tree });
     }
+    if (!heads.length) return { module, name, args, entry, heads };
     check(heads.length && entry[0] === "from" + heads[0]!.pc && entry[1] === "f", "expected a direct loop entry");
     check(entry.length === heads[0]!.slots.length + 2, "wrong slot count");
-    return { module, name, id, args, entry: entry.slice(2), heads, source, cells };
+    return { module, name, args, entry: entry.slice(2), heads };
 }
 export type Plain = ReturnType<typeof read>;

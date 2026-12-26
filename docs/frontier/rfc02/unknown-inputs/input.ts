@@ -1,31 +1,52 @@
-// Both names belong to the exporter. A single image can have methods from many .jl files.
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
 import { parseArgs } from "node:util";
+import { jobs, type Job } from "./catalog";
 import { fail, parse, type T, shape } from "./terms";
 
 const { values, positionals } = parseArgs({
   args: process.argv.slice(2), allowPositionals: true,
-  options: { image: { type: "string", default: "ProgramsImage" }, source: { type: "string", default: "programs.jl" } },
+  options: { image: { type: "string" }, source: { type: "string" }, line: { type: "string" } },
 });
-export const [fun, mod] = positionals as [string, string];
-if (positionals.length !== 2 || !/^[A-Z]\w*$/.test(mod))
-  fail("bun flatten.ts FUNCTION Module [--image ImageModule] [--source FILE.jl]");
-export const imageName = basename(values.image!, ".antt");
+export const fun = positionals[0]!;
+export const job: Job = Object.hasOwn(jobs, fun) && !values.image && !values.source
+  ? jobs[fun]! : { module: positionals[1]! };
+export const mod = positionals[1] ?? job.module;
+if (!fun || positionals.length > 2 || !mod || !/^[A-Z]\w*$/.test(mod))
+  fail("use bun flatten.ts FUNCTION [Module] [--image ImageModule] [--source FILE.jl] [--line N]");
+export const imageName = basename(values.image ?? job.image ?? "ProgramsImage", ".antt");
 if (!/^[A-Z]\w*$/.test(imageName) || imageName === mod) fail("choose an image module in src distinct from the output");
 const image = readFileSync(`${import.meta.dir}/src/${imageName}.antt`, "utf8");
-const source = basename(values.source!).replaceAll(".", "·").replaceAll(" ", "_");
-const methods = image.split("\n\n").map(d => d.slice(d.indexOf("\n" + fun + "‹") + 1))
-  .filter(d => d.startsWith(`${fun}‹${source}:`));
-if (methods.length !== 1) fail(`expected one method of ${fun} in ${values.source}, found ${methods.length} in ${imageName}`);
-const text = methods[0]!;
-export const number = Number(image.split("\n").find(l => l.startsWith(`typeof⟨${fun}⟩ = named `))?.split(" ")[3]);
-if (!Number.isSafeInteger(number)) fail(`no function ${fun} in ${imageName}`);
+const file = basename(values.source ?? job.source ?? "programs.jl");
+const source = file.replaceAll(".", "·").replaceAll(" ", "_");
+function select(line?: string | number) {
+  const prefix = fun + "‹" + source + ":" + (line ? line + "›" : "");
+  const methods = image.split("\n\n").flatMap(d => {
+    const start = d.indexOf("\n" + prefix);
+    return start < 0 || !d.includes("body = some") ? [] : [d.slice(start + 1)];
+  });
+  if (methods.length !== 1) fail(`expected one body for ${fun} in ${file}, found ${methods.length} in ${imageName}. Select a method with --line`);
+  return methods[0]!;
+}
+const entry = select(values.line ?? job.line);
+const text = job.loopLine ? select(job.loopLine) : entry;
+export function id(name: string) {
+  const n = Number(image.split("\n").find(l => l.startsWith(`typeof⟨${name}⟩ = named `))?.split(" ")[3]);
+  if (!Number.isSafeInteger(n)) fail(`no function ${name} in ${imageName}`);
+  return n;
+}
+export const number = id(fun);
+const decl = text.split(" ")[0];
+const event = Number(image.split("\n").find(l => l.startsWith(`  adds ${decl},`))?.split("-- ")[1]);
+export const method = Number.isSafeInteger(event) ? `method_at image ${event}` : `body_of ${number}`;
+export const specialized = /statics = \[ [^,\]]+ \]/.test(text);
 
 // Keep the short names in the original examples. Never edit a shared import to switch images.
 export function specialize(body: string): string {
+  if (imageName !== "BaseImage" && (job.cuts || job.calls))
+    return body.replace(/\b(launch|delivered|Callee|Returns|through|resumed)\b/g, "$1_in image");
   return imageName === "ProgramsImage" ? body :
-    body.replace(/\b(calls|got_back|state_at|body_of|Back)\b/g, "$1_in image");
+    body.replace(/\b(calls|got_back|state_at|body_of|Back|start)\b/g, "$1_in image");
 }
 
 // The exported method signature, never the spelling of a slot or a function,
@@ -43,7 +64,7 @@ export const keep = [...new Set(heads.flatMap(pc => code.slice(pc - 1).flatMap(s
   [...s.matchAll(/\bssa (\d+)/g)].map(m => +m[1]!).filter(k => k < pc))))];
 
 function unbind(t: T): T { return t.op === "every" ? unbind(t.args[1]!) : t; }
-const sig = unbind(parse(/sig = ([^;]+);/.exec(text)![1]!));
+const sig = unbind(parse(/sig = ([^;]+);/.exec(entry)![1]!));
 let tail = sig.args[1]!.args[1]!;
 const names = new Set<string>();
 export const args: Argument[] = [];
@@ -52,8 +73,9 @@ while (tail.op === "more") {
   const stem = label(args.length + 1);
   const name = names.has(stem + "0") ? stem + (args.length + 1) + "0" : stem + "0";
   names.add(name);
-  if (["Int64", "Any", "var"].includes(arg.op)) args.push({ kind: "word", name });
-  else if (["Vector⟨Int64⟩", "named(Array′,more(typ(Int64),more(bits(Int64,1),empty)))",
+  if (arg.op === "Any" && job.types?.[args.length] === "Vector{Int}") args.push({ kind: "vec", name });
+  else if (["Int64", "Any", "Integer", "var"].includes(arg.op) || shape(arg) === "union(Int128,union(Int64,union(UInt128,UInt64)))") args.push({ kind: "word", name });
+  else if (["AbstractVector", "Vector⟨Int64⟩", "named(Array′,more(typ(Int64),more(bits(Int64,1),empty)))", "named(Array′,more(typ(var(T)),more(bits(Int64,1),empty)))",
             "named(AbstractArray′,more(typ(var(T)),more(typ(var(N)),empty)))"].includes(shape(arg).replace(/#\d+/g, "")))
     args.push({ kind: "vec", name });
   else {
@@ -64,4 +86,8 @@ while (tail.op === "more") {
   }
   tail = tail.args[1]!;
 }
-if (!code.length || args.length + 1 !== +/nargs = (\d+)/.exec(text)![1]!) fail("cannot read method code or signature");
+if (!code.length || args.length + 1 !== +/nargs = (\d+)/.exec(entry)![1]!) fail("cannot read method code or signature");
+if (job.types) {
+  const actual = args.map(a => a.kind === "vec" ? "Vector{Int}" : a.kind === "word" ? "Int" : a.ty);
+  if (actual.join(",") !== job.types.join(",")) fail(`the selected signature specializes to (${actual.join(", ")})`);
+}

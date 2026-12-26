@@ -1,0 +1,89 @@
+-- A plain history records every allocation, including the ones whose
+-- results go dead at a back edge. Writes count back from the last birth.
+-- Replay uses the caller's actual maker and room, including address failure.
+from Prim.Native.Nat use ℕ, suc, max, ◌+◌
+from native.Bool use leb
+from std.Bool use Bool, cond, false, true, not, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use some, none
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+from julia.Lists use each, nth, or_else, set
+from julia.Maps use get, get-put, get-put_other, put
+from julia.State use Cell, Maker, Map, Obj, Ref, Ty, made, start
+from julia.Verbs use STRETCH, TOP, fits, nobody, one_more, span, stretched
+from unknown.Common use i
+from unknown.Local use Rest, with_heap
+from unknown.Objects use Loc, fresh, grown, write
+
+pub data Change : Type 0 where
+  birth : Ty → ℕ → List ℕ → Change
+  edit : ℕ → ℕ → ℕ → Change
+
+abbrev pub fields : List ℕ → List Cell
+fields xs = each (λ n. some (i n)) xs
+
+abbrev placed : Ty → Loc → List Cell → Obj
+placed t p cs = record { type = t; at = p.at; bytes = p.bytes; cells = cs }
+
+abbrev snapshot : Rest → List Change → Rest × List Ref
+snapshot w [] = (w, [])
+snapshot w (birth t n xs ∷ past) =
+  let (old, ps) = snapshot w past in let p = fresh old n in
+  (with_heap (put p.p (placed t p (fields xs)) old.heap) (grown old n), p.p ∷ ps)
+snapshot w (edit d j x ∷ past) =
+  let (old, ps) = snapshot w past in let p = or_else (nth ps d) (start 0) in
+  (with_heap (write p j x old.heap) old, ps)
+
+abbrev pub replay : Rest → List Change → Rest
+replay w log = let s = (snapshot w log).0 in record w { heap = s.heap; makers = s.makers; room = s.room }
+
+-- Keep the active frame and use the resources after all prior rounds.
+abbrev pub resources : Rest → Rest → Rest
+resources active old = record active { heap = old.heap; makers = old.makers; room = old.room }
+
+abbrev pub Located : Ty → Loc → List Cell → Map Obj → Type 0
+Located t p cs h = get p.p h ≡ some (placed t p cs)
+
+pub born : (w : Rest) (t : Ty) (n : ℕ) (xs : List ℕ)
+    → Located t (fresh w n) (fields xs) (put (fresh w n).p (placed t (fresh w n) (fields xs)) w.heap)
+born w t n xs = get-put _ _ w.heap
+
+mod _ (t : Ty) (p : Loc) (cs : List Cell) (h : Map Obj) (here : Located t p cs h) where
+  pub field_at : (j : ℕ) → elim (get p.p h) [ none ↦ none | some o ↦ nth o.cells j ] ≡ nth cs j
+  field_at j = rw here refl
+
+  pub changed : (j x : ℕ) → Located t p (set cs j (some (i x))) (write p.p j x h)
+  changed j x = rw here (get-put _ _ h)
+
+  pub across_birth : (u : Ty) (q : Loc) (ys : List ℕ) → p.p ≢ q.p
+      → Located t p cs (put q.p (placed u q (fields ys)) h)
+  across_birth u q ys d = get-put_other p.p q.p _ h d ∙ here
+
+  pub across_write : (u : Ty) (q : Loc) (ys : List Cell) → Located u q ys h → (j x : ℕ) → p.p ≢ q.p
+      → Located t p cs (write q.p j x h)
+  across_write u q ys has j x d = rw has (get-put_other p.p q.p _ h d ∙ here)
+
+-- A new stretch can change the address, never the maker's serial number.
+serial : (m : Maker) (n room : ℕ) → (stretched m n room).0.made ≡ m.made
+serial m n room =
+  let next = room + max STRETCH (span n) in
+  go (fits m n || not (leb next TOP)) next
+  where
+    go : (b : Bool) (k : ℕ) → (cond {A = Maker × ℕ} b (m, room) (record m { low = room; high = k }, k)).0.made ≡ m.made
+    go true k = refl
+    go false k = refl
+
+index : Ref → ℕ
+index (start n) = 0
+index (made r n) = n
+
+pub consecutive : (w : Rest) (n k : ℕ) → (fresh w n).p ≢ (fresh (grown w n) k).p
+unfolding index
+consecutive w n k e =
+  let m = or_else (get (start 0) w.makers) nobody in
+  let a = one_more (stretched m n w.room).0 n in
+  let eq : m.made ≡ suc m.made = ap index e
+        ∙ ap (λ x. (or_else x nobody).made) (get-put (start 0) a w.makers)
+        ∙ ap suc (serial m n w.room) in
+  absurd omega

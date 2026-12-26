@@ -32,6 +32,7 @@ export const lit = (t: T) => /^\d+$/.test(t.op) ? BigInt(t.op) : undefined;
 export const shape = (t: T): string => t.args.length ? `${t.op}(${t.args.map(shape).join(",")})` : t.op;
 // the same term with the names that the other files give to it. Whether it's the same, the checker says in the end
 export function nice(t: T): T {
+  const shorthand = word(t); if (shorthand) return shorthand;
   t = { op: t.op, args: t.args.map(nice) };
   const [a, b] = t.args;
   if (t.op === "apply" && a!.op === "elim" && /^false\(λ (\S+) (\S+)\(\2\)\)\|true\(λ (\S+) (\S+)\(\3\)\)$/.test(a!.args.slice(1).map(shape).join("|"))) return { op: "cond", args: [a!.args[0]!, ...t.args.slice(1)] };
@@ -51,8 +52,8 @@ export function nice(t: T): T {
   if (t.op === "◌%◌" && lit(b!) === B64 && a!.op === "◌+◌") {
     const [x, y] = a!.args as [T, T];
     if (lit(y) === B63) return { op: "lifted", args: [atom("64"), x] };
-    if (lit(y) !== undefined && lit(y)! > B63) return { op: "sub", args: [x, atom(String(B64 - lit(y)!))] };
-    if (y.op === "◌-◌" && lit(y.args[0]!) === B64) return { op: "sub", args: [x, y.args[1]!] };
+    if (lit(y) !== undefined && lit(y)! > B63) return { op: "sub", args: [...width, x, atom(String(B64 - lit(y)!))] };
+    if (y.op === "◌-◌" && lit(y.args[0]!) === B64) return { op: "sub", args: [...width, x, y.args[1]!] };
     return { op: "add", args: [x, y] };
   }
   return t;
@@ -67,3 +68,39 @@ export function show(t: T, inner = false): string {
 }
 
 export function fail(why: string): never { throw Error("stops: " + why); }
+// Match the checker's own normal forms, so 64 unfolded tests can be printed
+// as low_zeros 64 x. Keep these operations closed in the arithmetic proofs.
+export const operators = ["low_zeros", "ashr", "shl", "neg", "flipsign", "sub", "sle", "slt"];
+const samples = ["low_zeros 64 arg1", "ashr 64 arg1 arg2", "shl 64 arg1 arg2", "neg 64 arg1",
+  "flipsign 64 arg1 arg2", "sub 64 arg1 arg2", "sle 64 0 arg1", "slt 64 arg1 0", "slt 64 arg1 arg2"];
+const isTest = (s: string) => /^(sle|slt) /.test(s);
+let width: T[] = [];
+let patterns: { term: T; names: string[] }[] = [];
+export function compact(ask: (s: string) => T) {
+  width = [atom("64")];
+  const forms = items(ask(`abbrev question : (arg1 arg2 : ℕ) → List ℕ
+question arg1 arg2 = [ ${samples.map(s => isTest(s) ? `cond (${s}) 1 0` : s).join(", ")} ]
+`));
+  if (forms.length !== samples.length) fail("reading normal forms of word operations");
+  patterns = forms.map((t, n) => ({ term: isTest(samples[n]!) ? t.args[0]!.args[0]! : t, names: samples[n]!.split(" ") }));
+}
+function matches(p: T, t: T, found: Map<string, T>): boolean {
+  if (p.op === "arg1" || p.op === "arg2") {
+    if (found.has(p.op)) return shape(found.get(p.op)!) === shape(t);
+    found.set(p.op, t);
+    return true;
+  }
+  return p.op === t.op && p.args.length === t.args.length && p.args.every((x, n) => matches(x, t.args[n]!, found));
+}
+function word(t: T): T | undefined {
+  for (const {term, names} of patterns) {
+    const found = new Map<string, T>();
+    if (matches(term, t, found)) return { op: names[0]!, args: names.slice(1).map(x => found.has(x) ? nice(found.get(x)!) : atom(x)) };
+  }
+}
+export function items(t: T): T[] {
+  const out: T[] = [];
+  while (t.op === "∷") { out.push(t.args[0]!); t = t.args[1]!; }
+  if (t.op !== "[]") fail("open list: " + shape(t).slice(0, 140));
+  return out;
+}
