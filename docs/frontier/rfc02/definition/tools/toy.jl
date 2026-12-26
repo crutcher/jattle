@@ -324,12 +324,12 @@ end
 function new_task(st::State, w::UInt, @nospecialize(f), size, @nospecialize(invoked...))
     isempty(invoked) || throw(Stop("the toy has no task that starts with `invoke`"))
     Threads.maxthreadid() == 1 || throw(Stop("tasks need a Julia with one thread: --threads=1,0"))
-    run, scope = st.run, st.scope
+    run = st.run
     function on_its_own_stack()
         me = current_task()
         me.code = f
         try
-            st = State([frame(code_for(P.start_task, Any[me], w), P.start_task, Any[me], w)], [], false, false, nothing, scope, run)
+            st = State([frame(code_for(P.start_task, Any[me], w), P.start_task, Any[me], w)], [], false, false, nothing, Core.getfield(me, :scope), run)
             finish!(st)
             throw(Stop(string("start_task, which never ends, ", st.threw ? "threw " : "answered ", repr(st.value))))
         catch e
@@ -344,7 +344,11 @@ function new_task(st::State, w::UInt, @nospecialize(f), size, @nospecialize(invo
             wait()
         end
     end
-    Core._task(on_its_own_stack, size)
+    # Inherit the interpreted scope. Read it back only on entry, since
+    # a pre-start setter can change which methods the exporter must see.
+    t = Core._task(on_its_own_stack, size)
+    t.scope = st.scope
+    t
 end
 
 # ---- C functions, one by one

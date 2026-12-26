@@ -1,7 +1,7 @@
 -- Making a task. Nearly all else about tasks is Julia code: `Base` keeps its queues, locks and waits in ordinary objects, and needs only to
 -- make a task, to choose the next one, and to switch to it.
 from Prim.Native.Nat use ℕ, bit_xor, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
-from native.Bool use eqb
+from native.Bool use eqb, ltb
 from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
@@ -12,9 +12,8 @@ from julia.Lists use join, len, or_else, same, upto
 from julia.Verbs use Do, cell, definitions, give, new, starts, write, ◌>>=◌, ◌>>◌
 from julia.Types use field_names, field_types, given, place_of
 from julia.Bytes use fresh
-from julia.Rows use bool, complain, not_yet, svec, unit
+from julia.Rows use bool, can't_happen, complain, not_yet, svec, unit
 from julia.Fields use vector_of_any
-from julia.Intrinsics use width
 
 -- ---- Random numbers: a task has five numbers of its own, and a child's come from its parent's
 
@@ -61,11 +60,16 @@ abbrev pub task_cells : Defs → List (Text × Cell) → List Text → List Ty �
 task_cells D l (x ∷ xs) (t ∷ ts) = or_else (found_value x l) (or_nothing (fresh D t)) ∷ task_cells D l xs ts
 task_cells D l _ _ = []
 
--- After the fields that a program sees come four that it doesn't: whether the task has begun, or 2 if it only has a thread already; the
--- exceptions that it was handling when it failed; whether the collector has it run a finalizer; and whether it runs a generator.
-abbrev pub new_cells : Defs → (begun : Bool) → Val → Val → Option Val → Dice → List Cell
-new_cells D begun f scope invoked dice =
-  join (task_cells D (first_values f scope invoked dice) (field_names D K.Task) (field_types D K.Task)) (some (bool begun) ∷ (some (svec []) ∷ (some (bool false) ∷ (some (bool false) ∷ []))))
+-- After the public fields come the stack (0 new, 1 started, 2 exited),
+-- saved exceptions, finalizer and generator flags, and the Int16 thread id.
+-- A queued task can have a thread before it starts. A suspended task can lose it.
+abbrev pub unbound : ℕ
+unbound = 65535  -- Int16(-1)
+
+abbrev pub new_cells : Defs → (begun : Bool) → Option ℕ → Val → Val → Option Val → Dice → List Cell
+new_cells D begun tid f scope invoked dice =
+  join (task_cells D (first_values f scope invoked dice) (field_names D K.Task) (field_types D K.Task))
+    [ some (bits K.UInt8 (cond begun 1 0)), some (svec []), some (bool false), some (bool false), some (bits K.Int16 (or_else tid unbound)) ]
 
 -- a number in a field of a task's object, such as `_state`: 0 while it may still run
 abbrev pub task_number : Defs → Ref → Text → Do ℕ
@@ -83,8 +87,8 @@ task_row me scope world f invoked = do
   d ← task_number D me (bytes "rngState3")
   x ← task_number D me (bytes "rngState4")
   write me (or_else (place_of (bytes "rngState4") (field_names D K.Task) 0) 0) (some (bits K.UInt64 (stepped x)))
-  r ← new K.Task 232 (new_cells D false f scope invoked (child_dice (a, b, c, d, x)))
-  starts r (record { stack = []; doing = calling K.start_task (ref K.Task r ∷ []) world; caught = []; scope = scope })
+  r ← new K.Task 232 (new_cells D false none f scope invoked (child_dice (a, b, c, d, x)))
+  starts r (record { stack = []; doing = calling K.start_task (ref K.Task r ∷ []) world; caught = [] })
   give (ref K.Task r)
 
 -- ---- What others may ask about a task
@@ -96,11 +100,14 @@ abbrev pub exceptions : List Caught → List Val
 exceptions [] = []
 exceptions (c ∷ cs) = c.value ∷ exceptions cs
 
--- the prelude's `note`: 1, it has begun; 2, what it's handling now; 3, the collector has it run a finalizer, or no longer; 4, the same for a generator
+-- The switch already marked the task started before the prelude's first note.
+-- Notes 2 to 4 record exceptions and the finalizer and generator flags.
 abbrev pub note : List Caught → Ref → ℕ → Val → Do Val
 note now r n v = do
   D ← definitions
-  write r (hidden D n) (some (cond (eqb n 2) (svec (exceptions now)) v))
+  cond (eqb n 1) (give tt) (cond (ltb 1 n && ltb n 5)
+    (write r (hidden D n) (some (cond (eqb n 2) (svec (exceptions now)) v)))
+    (can't_happen "an unknown task note"))
   give unit
 
 abbrev pub number_in : Option Cell → ℕ
@@ -108,18 +115,42 @@ number_in (some (some (bits u n))) = n
 number_in c = 0
 
 abbrev pub started : Ref → Ty → Do Val
-started r t = do D ← definitions; c ← cell r (hidden D 1); give (bits t (cond (eqb (number_in c) 1) 1 0))
+started r t = do D ← definitions; c ← cell r (hidden D 1); give (bits t (cond (eqb (number_in c) 0) 0 1))
 
--- The number of its thread: 0, the only one, or -1 while it has none. It gets one when it begins, or by `jl_set_task_tid` before that.
 abbrev pub thread_row : Ref → Ty → Do Val
-thread_row r t = do D ← definitions; c ← cell r (hidden D 1); give (bits t (cond (eqb (number_in c) 0) (2 ^ width D t - 1) 0))
+thread_row r t = do D ← definitions; c ← cell r (hidden D 5); give (bits t (number_in c))
+
+-- One move does the read and any write together, as in jl_set_task_tid.
+abbrev pub claim : Defs → Ref → ℕ → Do Bool
+claim D r tid = do
+  c ← cell r (hidden D 5)
+  elim c [
+      none ↦ can't_happen "a task without a thread cell"
+    | some v ↦ cond (eqb (number_in (some v)) unbound)
+        (do write r (hidden D 5) (some (bits K.Int16 tid)); give true)
+        (give (eqb (number_in (some v)) tid))
+    ]
 
 abbrev pub bind_row : Ref → ℕ → Ty → Do Val
 bind_row r n t = do
   D ← definitions
-  c ← cell r (hidden D 1)
-  cond (not (eqb (number_in c) 0)) (give (bits t (cond (eqb n 0) 1 0)))
-    (cond (eqb n 0) (do write r (hidden D 1) (some (bits K.UInt8 2)); give (bits t 1)) (not_yet "a thread that this run doesn't have"))
+  ok ← claim D r (n % 65536)
+  give (bits t (cond ok 1 0))
+
+-- On this profile stacks are not copied. The outgoing task releases its
+-- thread only on a real transfer, even when it has merely suspended.
+-- A task still running its completion hook has published _state but has
+-- not yet left its stack (rc1 task.c, ctx_switch).
+abbrev pub transfer : Defs → Ref → Ref → ℕ → Do (Unit {0})
+transfer D me r tid = do
+  stack ← cell r (hidden D 1)
+  cond (eqb (number_in stack) 2) (complain K.ErrorException (bytes "attempt to switch to exited task")) (give tt)
+  ok ← claim D r tid
+  cond ok (give tt) (complain K.ErrorException (bytes "cannot switch to task running on another thread"))
+  state ← task_number D me (bytes "_state")
+  cond (eqb state 0) (give tt) (write me (hidden D 1) (some (bits K.UInt8 2)))
+  sticky ← task_number D me (bytes "sticky")
+  cond (eqb sticky 0) (write me (hidden D 5) (some (bits K.Int16 unbound))) (give tt)
 
 abbrev pub finalizing : Ref → Do ℕ
 finalizing r = do D ← definitions; c ← cell r (hidden D 3); give (number_in c)

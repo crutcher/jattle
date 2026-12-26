@@ -23,11 +23,12 @@ from julia.State use
     gotoifnot, happens, impossible, interrupts, isdefined, latestworld, leave, lit, new, newvar, pop_exception, preserve, ptr, quiet, return,
     returned, skip, slot, splatnew, ssa, start, statement, static, stops, sym, the_exception, typ, uncaught, var, waiting
 from julia.Lists use at1, each, from, len, nth, or_else, set, set1
-from julia.Maps use get, put
-from julia.Verbs use Do, Got, definitions, give, got, perform, stopped, threw, throw, ◌>>=◌
+from julia.Maps use get, put, same_ref
+from julia.Verbs use Do, Got, definitions, give, got, on_end, perform, stop, stopped, threw, throw, write, ◌>>=◌, ◌>>◌
+from julia.Tasks use hidden
 from julia.Types use alike, put_ty, var_name, var_ref
 from julia.Rows use Judge, bool, can't_happen, not_yet, svec, type_error, undefined_behavior, unit
-from julia.Fields use new_row, splatnew_row
+from julia.Fields use current_scope, new_row, set_scope, splatnew_row
 from julia.Globals use is_defined, read_global, undefined_name
 from julia.Calls use Here, Next, asks, becomes, calls, chooses, ends, enters, foreign, gives, rethrows, returns, run_call, switches, value
 
@@ -133,20 +134,17 @@ branch T below fr n v = type_error "if" "" K.Bool v
 
 -- A `try` remembers the scope and the world, and its own value is how many exceptions are being handled now.
 abbrev pub entered : Task → List Frame → Frame → ℕ → Val → Next
-entered T below fr n scope = with_top (record T { scope = scope }) below (record (next_of fr) {
-    handlers = record { target = n; scope = T.scope; world = fr.world } ∷ fr.handlers;
+entered T below fr n old = with_top T below (record (next_of fr) {
+    handlers = record { target = n; scope = old; world = fr.world } ∷ fr.handlers;
     vals = set1 fr.vals fr.pc (some (bits K.UInt64 (len T.caught)));
   })
 
 -- The end of `n` of them: the scope is again what it was when the outermost of these began.
-abbrev pub scope_of : List Handler → ℕ → Val → Val
-scope_of hs zero now = now
-scope_of [] (suc n) now = now
-scope_of (k ∷ ks) (suc n) now = scope_of ks n k.scope
-
-abbrev pub left_behind : Task → List Frame → Frame → ℕ → Next
-left_behind T below fr n =
-  with_top (record T { scope = scope_of fr.handlers n T.scope }) below (record (next_of fr) { handlers = from n fr.handlers })
+abbrev pub leave_scope : Ref → List Handler → ℕ → Do (Unit {0})
+leave_scope me hs zero = give tt
+leave_scope me [] (suc n) = give tt
+leave_scope me (k ∷ ks) (suc zero) = set_scope me k.scope
+leave_scope me (k ∷ ks) (suc (suc n)) = leave_scope me ks (suc n)
 
 -- the oldest `n`
 abbrev pub oldest : ℕ → List Caught → List Caught
@@ -162,9 +160,15 @@ done h below fr (assign n r) = evaluated h fr r
 done h below fr (goto n) = give (with_top h.task below (record fr { pc = n }))
 done h below fr (gotoifnot a n) = do v ← operand fr a; branch h.task below fr n v
 done h below fr (return a) = do v ← operand fr a; give (returns v)
-done h below fr (enter n none) = give (entered h.task below fr n h.task.scope)
-done h below fr (enter n (some a)) = do v ← operand fr a; give (entered h.task below fr n v)
-done h below fr (leave n) = give (left_behind h.task below fr n)
+done h below fr (enter n none) = do old ← current_scope h.me; give (entered h.task below fr n old)
+done h below fr (enter n (some a)) = do
+  v ← operand fr a
+  old ← current_scope h.me
+  set_scope h.me v
+  give (entered h.task below fr n old)
+done h below fr (leave n) = do
+  leave_scope h.me fr.handlers n
+  give (with_top h.task below (record (next_of fr) { handlers = from n fr.handlers }))
 done h below fr (pop_exception n) = do v ← operand fr (ssa n); forgotten h.task below fr v
 done h below fr (newvar n) = give (with_top h.task below (record (next_of fr) { slots = set1 fr.slots n none }))
 done h below fr latestworld = do D ← definitions; give (with_top h.task below (record (next_of fr) { world = len D.events }))
@@ -188,20 +192,45 @@ abbrev pub in_between : Doing → Next → Do Next
 in_between d (enters fr) = give (enters (record fr { afterwards = some d }))
 in_between d n = can't_happen "an event that the prelude doesn't handle with a method"
 
+abbrev pub attempt : Judge → Thread → Task → Doing → Input → Do Next
+attempt J th T d (interrupts e) = throw e
+attempt J th T d (happens n) = do D ← definitions; next ← run_call (here J th T (len D.events) none) K.on_event (bits K.UInt64 n ∷ []); in_between d next
+attempt J th T statement i = does_statement J th T none T.stack
+attempt J th T (calling f vs w) i = run_call (here J th T w none) f vs
+attempt J th T (waiting q) quiet = give (asks q)
+attempt J th T (waiting q) (answers d) = does_statement J th T (some (q, d)) T.stack
+
+-- The handler supplies both the saved scope and the stack to run next.
+abbrev pub handler : List Frame → Option (Val × List Frame)
+handler [] = none
+handler (fr ∷ below) = elim fr.handlers [
+    [] ↦ handler below
+  | k ∷ ks ↦ some (k.scope, record fr { pc = k.target; handlers = ks; world = k.world } ∷ below)
+  ]
+
+abbrev pub restore : Ref → Task → Do (Unit {0})
+restore me T = elim (handler T.stack) [ none ↦ give tt | some p ↦ set_scope me p.0 ]
+
+-- Keep shared effects inside the verb program, even when a primitive throws.
+abbrev pub complete : Ref → Task → Got Next → Do Next
+complete me T (threw e) = restore me T >> throw e
+complete me T (got (rethrows e)) = restore me T >> give (rethrows e)
+complete me T (got (switches r)) = do
+  D ← definitions
+  write r (hidden D 1) (some (bits K.UInt8 1))
+  give (switches r)
+complete me T (got n) = give n
+complete me T (stopped w) = stop w
+
 abbrev pub does : Judge → Thread → Task → Doing → Input → Do Next
-does J th T d (interrupts e) = throw e
-does J th T d (happens n) = do D ← definitions; next ← run_call (here J th T (len D.events) none) K.on_event (bits K.UInt64 n ∷ []); in_between d next
-does J th T statement i = does_statement J th T none T.stack
-does J th T (calling f vs w) i = run_call (here J th T w none) f vs
-does J th T (waiting q) quiet = give (asks q)
-does J th T (waiting q) (answers d) = does_statement J th T (some (q, d)) T.stack
+does J th T d u = on_end (attempt J th T d u) (complete th.runs T)
 
 -- ---- And what comes of it
 
 pub data Deed : Type 0 where
   goes_on : Task → Deed
   picks : Ref → Task → Deed  -- this thread is to run that task when this one gives way
-  gives_way : Task → Deed
+  gives_way : Ref → Task → Deed
   finishes : Ending → Deed
 
 -- A value for the statement that a frame stands at.
@@ -247,15 +276,9 @@ spot_of fr = record {
 }
 
 abbrev pub unwound : Ref → Caught → Task → List Frame → Deed
-unwound me c T [] = task_ends me (uncaught c.value)
-unwound me c T (fr ∷ below) = elim fr.handlers [
-    [] ↦ unwound me c T below
-  | k ∷ ks ↦ goes_on (record T {
-      stack = record fr { pc = k.target; handlers = ks; world = k.world } ∷ below;
-      doing = statement;
-      caught = c ∷ T.caught;
-      scope = k.scope;
-    })
+unwound me c T stack = elim (handler stack) [
+    none ↦ task_ends me (uncaught c.value)
+  | some p ↦ goes_on (record T { stack = p.1; doing = statement; caught = c ∷ T.caught })
   ]
 
 -- the exception being handled is thrown again, where it stood in the list
@@ -272,7 +295,7 @@ after me T (becomes T') = goes_on T'
 after me T (asks q) = goes_on (record T { doing = waiting q })
 after me T (rethrows e) = again me T e T.caught
 after me T (chooses r) = elim (delivered me unit T T.stack) [ goes_on T' ↦ picks r T' | e ↦ e ]
-after me T switches = elim (delivered me unit T T.stack) [ goes_on T' ↦ gives_way T' | e ↦ e ]
+after me T (switches r) = elim (delivered me unit T T.stack) [ goes_on T' ↦ gives_way r T' | e ↦ e ]
 after me T (ends n) = finishes (exits n)
 
 abbrev pub outcome : Ref → Task → Got Next → Deed
@@ -288,12 +311,19 @@ with_record me T s = record s { tasks = put me T s.tasks }
 abbrev pub with_thread : ℕ → Thread → State → State
 with_thread i th s = record s { threads = set s.threads i th }
 
+-- A final check also protects states assembled by hand, where a thread
+-- number or the binding in the heap can disagree with a current slot.
+-- An ordinary rival sees the binding and gets a Julia exception in transfer.
+abbrev pub running : Ref → List Thread → Option Thread
+running r [] = none
+running r (a ∷ l) = cond (same_ref r a.runs) (some a) (running r l)
+
 abbrev pub settled : ℕ → Thread → Deed → State → State
 settled i th (goes_on T) s = with_record th.runs T s
 settled i th (picks r T) s = with_thread i (record th { next = some r }) (with_record th.runs T s)
-settled i th (gives_way T) s = elim th.next [
-    some r ↦ with_thread i (record th { runs = r; next = none }) (with_record th.runs T s)
-  | none ↦ with_record th.runs T s
+settled i th (gives_way r T) s = elim (running r s.threads) [
+    none ↦ with_thread i (record th { runs = r; next = none }) (with_record th.runs T s)
+  | some _ ↦ record s { over = some (stops (impossible (bytes "a claimed task is already running"))) }
   ]
 settled i th (finishes e) s = record s { over = some e }
 

@@ -1,0 +1,86 @@
+-- A task can be current on only one thread. This is about slots in
+-- the list, even if two slots were given the same thread number.
+from Prim.Native.Nat use ℕ, suc, zero
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from julia.State use Image, Input, State, Thread, Val
+from julia.Lists use nth, set
+from julia.Maps use get
+from julia.Rows use Judge
+from julia.Verbs use perform
+from julia.Commute use rest_stays
+from julia.Step use Deed, does, finishes, gives_way, goes_on, move, outcome, picks, running, settled
+from julia.Claims use absent
+from julia.Moves use either
+from julia.Tasks use Dice
+from julia.Run use booted_with
+from julia.Meaning use Log, run
+
+abbrev pub Unique : List Thread → Type 0
+Unique l = (i j : ℕ) (a b : Thread) → nth l i ≡ some a → nth l j ≡ some b → a.runs ≡ b.runs → i ≡ j
+
+-- A slot either kept its thread or is the one we just installed.
+source : (l : List Thread) (i j : ℕ) (x a : Thread)
+    → nth (set l i x) j ≡ some a → (i ≡ j × x ≡ a) ⊎ (nth l j ≡ some a)
+source [] i j x a e = absurd cc
+source (b ∷ l) zero zero x a e = inl (refl, cc)
+source (b ∷ l) (suc i) (suc j) x a e =
+  elim (source l i j x a e) [ inl p ↦ inl (ap suc p.0, p.1) | inr h ↦ inr h ]
+source (b ∷ l) i j x a e = inr e
+
+-- The replacement may retain its task (a nomination) or take a task
+-- absent from the list (a switch). Both satisfy the same premise.
+replace : (l : List Thread) (k : ℕ) (x : Thread) → Unique l
+    → ((i : ℕ) (a : Thread) → nth l i ≡ some a → x.runs ≡ a.runs → k ≡ i)
+    → Unique (set l k x)
+replace l k x h ok i j a b e f same =
+  elim (source l k i x a e) [
+    inl p ↦ elim (source l k j x b f) [
+        inl q ↦ sym p.0 ∙ q.0
+      | inr u ↦ sym p.0 ∙ ok j b u (ap (λ t. t.runs) p.1 ∙ same)
+      ]
+  | inr t ↦ elim (source l k j x b f) [
+        inl q ↦ sym (ok i a t (ap (λ w. w.runs) q.1 ∙ sym same)) ∙ q.0
+      | inr u ↦ h i j a b t u same
+      ]
+  ]
+
+abbrev pub Owners : State → Type 0
+Owners s = Unique s.threads
+
+installed : (i : ℕ) (a : Thread) (d : Deed) (s : State)
+    → nth s.threads i ≡ some a → Owners s → Owners (settled i a d s)
+installed i a (goes_on T) s e h = h
+installed i a (finishes x) s e h = h
+installed i a (picks r T) s e h = replace s.threads i _ h (λ j b. h i j a b e)
+installed i a (gives_way r T) s e h =
+  either Owners (running r s.threads)
+    (λ free. replace s.threads i _ h (λ j b f same. absurd (absent r s.threads j b free f same)))
+    (λ _ _. h)
+
+pub owners_after : (J : Judge) (i : ℕ) (u : Input) (s : State) → Owners s → Owners (move J i u s)
+owners_after J i u s h =
+  either Owners s.over
+    (λ _. either Owners (nth s.threads i) (λ _. h)
+      (λ a e. either Owners (get a.runs s.tasks) (λ _. h)
+        (λ T _. let p = does J a T T.doing u in let r = perform a.runs p s in
+          let kept = (rest_stays a.runs p s).0 in
+          installed i a (outcome a.runs T r.0) r.1 (rw kept e) (rw kept h))))
+    (λ _ _. h)
+
+-- All logs, from any number of distinct owners, including a hand-built
+-- two-thread start. No condition on nominations, heap or inputs.
+pub owners_run : (J : Judge) (l : Log) (s : State) → Owners s → Owners (run J l s)
+owners_run J [] s h = h
+owners_run J ((i, u) ∷ l) s h = owners_run J l (move J i u s) (owners_after J i u s h)
+
+one : (t : Thread) → Unique [ t ]
+one t zero zero a b e f same = refl
+one t (suc i) j a b e f same = absurd cc
+one t zero (suc j) a b e f same = absurd cc
+
+pub from_boot : (J : Judge) (l : Log) (dice : Dice) (im : Image) (f : Val) (vs : List Val)
+    → Owners (run J l (booted_with dice im f vs))
+from_boot J l dice im f vs = owners_run J l (booted_with dice im f vs) (one _)

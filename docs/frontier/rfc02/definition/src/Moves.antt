@@ -10,14 +10,15 @@ from julia.State use Image, Input, Map, Obj, Ref, State, Stop, Task, Thread, Val
 from julia.Lists use all_of, each, join, nth, set
 from julia.Maps use get, get-put, get-put_other, put, put-put, put-put_same, side_is, side_self
 from julia.Verbs use
-    Do, Got, any_clash, begin, define, give, got, known, load, locate, look, make, perform, stop, stopped, store, threw, throw, touches
+    Do, Got, any_clash, begin, define, give, got, known, load, locate, look, make, on_end, perform, stop, stopped, store, touches
 from julia.Rows use Judge
 from julia.Calls use Next
 from julia.Commute use
     IsMaker, IsTask, TasksAreMakers, Verb, acts, beginning, independent, invariant, is_there, making, nth_set, rest_stays, set_set, still_maker,
     tasks_are_makers, tasks_stay, unseen
 from julia.Collect use Dropped, careful, nobody_sees, sweep, swept
-from julia.Step use Deed, does, finishes, gives_way, goes_on, move, outcome, picks, settled, with_record
+from julia.Step use Deed, attempt, does, finishes, gives_way, goes_on, move, outcome, picks, running, settled, with_record
+from julia.Claims use absent, absent_set, different, target
 from julia.Tasks use Dice
 from julia.Run use booted_with
 from julia.Meaning use run
@@ -28,13 +29,27 @@ from julia.Meaning use run
 abbrev put_back : ℕ → Ref → Task → Option Thread → State → State
 put_back i r T x s = record s { tasks = put r T s.tasks; threads = elim x [ none ↦ s.threads | some h ↦ set s.threads i h ] }
 
+-- A switch needs its target to stay free. In turn it leaves every other
+-- free task free. A nomination changes no current task at all.
+abbrev Keeps : Deed → List Thread → List Thread → Type 0
+Keeps d l m = (r : Ref) → target d ≡ some r → running r l ≡ none → running r m ≡ none
+
 goes : (i : ℕ) (a : Thread) (d : Deed) (s : State)
+    → nth s.threads i ≡ some a
     → (settled i a d s).over ≡ none
-    → (T : Task) × (x : Option Thread) × ((s : State) → settled i a d s ≡ put_back i a.runs T x s)
-goes i a (goes_on T) s e = (T, none, λ _. refl)
-goes i a (picks r T) s e = (T, some (record a { next = some r }), λ _. refl)
-goes i a (gives_way T) s e = (T, elim a.next [ some r ↦ some (record a { runs = r; next = none }) | none ↦ none ], λ s. grind)
-goes i a (finishes x) s e = absurd cc
+    → (T : Task) × (x : Option Thread)
+      × ((t : State) → Keeps d s.threads t.threads → settled i a d t ≡ put_back i a.runs T x t)
+      × ((t : State) → t.threads ≡ s.threads → (r : Ref) → target d ≢ some r → running r s.threads ≡ none
+          → running r (put_back i a.runs T x t).threads ≡ none)
+goes i a (goes_on T) s h e = (T, none, λ _ _. refl, λ t f r _ k. rw f k)
+goes i a (picks q T) s h e =
+  (T, some (record a { next = some q }), λ _ _. refl,
+    λ t f r _ k. rw f (absent_set r s.threads i _ k (absent r s.threads i a k h)))
+goes i a (gives_way q T) s h e =
+  let free : running q s.threads ≡ none = grind (e) in
+  (T, some (record a { runs = q; next = none }), λ t k. rw (k q refl free),
+    λ t f r n k. rw f (absent_set r s.threads i _ k (λ p. n (ap some (sym p)))))
+goes i a (finishes x) s h e = absurd cc
 
 -- no verb sees it
 blind : (i : ℕ) (r : Ref) (T : Task) (x : Option Thread) (me : Ref) (v : Verb) (s : State)
@@ -101,17 +116,20 @@ mod _ (J : Judge) where
     let s2 : State = (perform b.runs q s).1 in
     let ma = move_is i u s a T e fa ga in
     let mb = move_is j w s b U e fb gb in
-    let (T', x, f) = goes i a (outcome a.runs T (perform a.runs p s).0) s1 (rw ma at ea) in
-    let (U', y, h) = goes j b (outcome b.runs U (perform b.runs q s).0) s2 (rw mb at eb) in
     let (yours, mine, state) = independent a.runs b.runs p q s (inr (T, ga)) (inr (U, gb)) c in
     let (threads1, over1) = rest_stays a.runs p s in
     let (threads2, over2) = rest_stays b.runs q s in
+    let (T', x, f, keep1) = goes i a (outcome a.runs T (perform a.runs p s).0) s1 (rw threads1 fa) (rw ma at ea) in
+    let (U', y, h, keep2) = goes j b (outcome b.runs U (perform b.runs q s).0) s2 (rw threads2 fb) (rw mb at eb) in
+    let apart = different a.runs b.runs T U (attempt J a T T.doing u) (attempt J b U U.doing w) s c in
     let left : move J j w (move J i u s) ≡ put_back j b.runs U' y (put_back i a.runs T' x (perform b.runs q s1).1) =
-      rw (ma, f s1, next_move i j w s1 a.runs T' x b U n m (T, tasks_stay a.runs a.runs p s (T, ga) ∙ ga) (over1 ∙ e)
-                      (rw threads1 fb) (tasks_stay a.runs b.runs p s (U, gb) ∙ gb), yours) (h _) in
+      rw (ma, f s1 (λ _ _ k. k), next_move i j w s1 a.runs T' x b U n m (T, tasks_stay a.runs a.runs p s (T, ga) ∙ ga) (over1 ∙ e)
+                      (rw threads1 fb) (tasks_stay a.runs b.runs p s (U, gb) ∙ gb), yours)
+        (h _ (λ r rb k. keep1 (perform b.runs q s1).1 (rest_stays b.runs q s1).0 r (λ ra. apart r ra rb) (rw (threads1, ← threads2) k))) in
     let right : move J i u (move J j w s) ≡ put_back i a.runs T' x (put_back j b.runs U' y (perform a.runs p s2).1) =
-      rw (mb, h s2, next_move j i u s2 b.runs U' y a T (λ o. n (sym o)) (λ o. m (sym o)) (U, tasks_stay b.runs b.runs q s (U, gb) ∙ gb)
-                      (over2 ∙ e) (rw threads2 fa) (tasks_stay b.runs a.runs q s (T, ga) ∙ ga), mine) (f _) in
+      rw (mb, h s2 (λ _ _ k. k), next_move j i u s2 b.runs U' y a T (λ o. n (sym o)) (λ o. m (sym o)) (U, tasks_stay b.runs b.runs q s (U, gb) ∙ gb)
+                      (over2 ∙ e) (rw threads2 fa) (tasks_stay b.runs a.runs q s (T, ga) ∙ ga), mine)
+        (f _ (λ r ra k. keep2 (perform a.runs p s2).1 (rest_stays a.runs p s2).0 r (apart r ra) (rw (threads2, ← threads1) k))) in
     left ∙ rw state (both_back i j a.runs b.runs T' U' x y _ n m) ∙ sym right
 
 -- ---- Every task has a maker
@@ -138,8 +156,8 @@ new_record r T s (m, i) h q (U, e) = go (get q s.tasks) refl
 makers_settled : (i : ℕ) (a : Thread) (d : Deed) (s : State) → IsMaker a.runs s → TasksAreMakers s → TasksAreMakers (settled i a d s)
 makers_settled i a (goes_on T) s m h = new_record a.runs T s m h
 makers_settled i a (picks r T) s m h = new_record a.runs T s m h
-makers_settled i a (gives_way T) s m h =
-  either TasksAreMakers a.next (λ _. new_record a.runs T s m h) (λ r _. new_record a.runs T s m h)
+makers_settled i a (gives_way r T) s m h =
+  either TasksAreMakers (running r s.threads) (λ _. new_record a.runs T s m h) (λ _ _. h)
 makers_settled i a (finishes e) s m h = h
 
 -- and after every move.
@@ -189,24 +207,11 @@ in_order_after J i u s o =
     done : (a : Thread) (d : Deed) (s : State) → InOrder s → InOrder (settled i a d s)
     done a (goes_on T) s (t, m) = (tidy_put a.runs T s.tasks t, m)
     done a (picks r T) s (t, m) = (tidy_put a.runs T s.tasks t, m)
-    done a (gives_way T) s (t, m) = either InOrder a.next (λ _. (tidy_put a.runs T s.tasks t, m)) (λ r _. (tidy_put a.runs T s.tasks t, m))
+    done a (gives_way r T) s (t, m) = either InOrder (running r s.threads) (λ _. (tidy_put a.runs T s.tasks t, m)) (λ _ _. (t, m))
     done a (finishes e) s o = o
 
 -- ---- A row of moves as one program
 
--- a program, and then what `f` says of its end, be that an answer, an exception or a stop
-abbrev pub on_end : {A B : Type 0} → Do A → (Got A → Do B) → Do B
-on_end (give a) f = f (got a)
-on_end (throw e) f = f (threw e)
-on_end (stop w) f = f (stopped w)
-on_end (load r i k) f = load r i (λ c. on_end (k c) f)
-on_end (store r i c k) f = store r i c (on_end k f)
-on_end (look r k) f = look r (λ h. on_end (k h) f)
-on_end (locate n k) f = locate n (λ x. on_end (k x) f)
-on_end (make T n h k) f = make T n h (λ r. on_end (k r) f)
-on_end (begin r T k) f = begin r T (on_end k f)
-on_end (known k) f = known (λ D. on_end (k D) f)
-on_end (define ts ms es k) f = define ts ms es (on_end k f)
 
 on_end_is : {A B : Type 0} (me : Ref) (p : Do A) (f : Got A → Do B) (s : State)
     → perform me (on_end p f) s ≡ perform me (f (perform me p s).0) (perform me p s).1
@@ -293,7 +298,7 @@ Right s none = Unit
 Right s (some t) = Dropped s t
 
 settled_dropped : (i : ℕ) (a : Thread) (d : Deed) (s t : State) → Dropped s t → Dropped (settled i a d s) (settled i a d t)
-settled_dropped i a (gives_way T) s t d = record { heap = λ x. grind (d.heap x); rest = grind (d.rest) }
+settled_dropped i a (gives_way r T) s t d = record { heap = λ x. grind (d.heap x); rest = grind (d.rest) }
 settled_dropped i a d' s t d = record { heap = d.heap; rest = grind (d.rest) }
 
 program_right : (i : ℕ) (a : Thread) (T : Task) (p : Do Next) (s t : State)

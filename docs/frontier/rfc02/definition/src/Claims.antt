@@ -1,0 +1,104 @@
+-- Why checking the current slots at handoff does not need a new conflict
+-- rule. Both switches to one task write its stack cell, even if a binding
+-- was already in place. The stack cell is located using the definitions.
+from Prim.Native.Nat use ℕ, suc, zero
+from std.Bool use false
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Option use Option, none, some
+from std.Path use refl, subst, ◌∙◌, ◌≡◌
+from julia.State use Defs, Ref, State, Task, Thread
+from julia.Lists use nth, set
+from julia.Maps use side_is, side_self
+from julia.Verbs use
+    Do, Got, Touch, any_clash, begin, define, give, got, known, knows, load, locate, look, make, on_end, perform, redefines,
+    stop, stopped, store, threw, throw, touches, with_task, writes
+from julia.Commute use clash_all
+from julia.Tasks use hidden
+from julia.Calls use Next, rethrows, switches
+from julia.Step use Deed, complete, gives_way, outcome, running
+
+abbrev pub target : Deed → Option Ref
+target (gives_way r T) = some r
+target d = none
+
+-- With an empty stack even a successful call could end the program.
+only_switch : (me : Ref) (T : Task) (g : Got Next) (r : Ref)
+    → target (outcome me T g) ≡ some r → g ≡ got (switches r)
+only_switch me T (got (switches q)) r e = grind (e)
+only_switch me T (got n) r e = absurd (grind (e))
+only_switch me T g r e = absurd (grind (e))
+
+-- Any program clear of this one is clear of this particular touch.
+record Has (l : List Touch) (a : Touch) : Type 0 where
+  clear : (bs : List Touch) → any_clash l bs ≡ false → any_clash [ a ] bs ≡ false
+
+first : (a : Touch) (l : List Touch) → Has (a ∷ l) a
+first a l = record { clear = λ bs e. grind (e) }
+
+later : (a b : Touch) (l : List Touch) → Has l b → Has (a ∷ l) b
+later a b l h = record { clear = λ bs e. h.clear bs (grind (e)) }
+
+-- If a definition intervened, it already conflicts with the other lookup.
+abbrev Mark : Defs → Ref → List Touch → Type 0
+Mark D r l = Has l knows × (Has l redefines ⊎ Has l (writes r (hidden D 1)))
+
+before : (a : Touch) (l : List Touch) (D : Defs) (r : Ref) → Mark D r l → Mark D r (a ∷ l)
+before a l D r (h, inl d) = (later a _ l h, inl (later a _ l d))
+before a l D r (h, inr w) = (later a _ l h, inr (later a _ l w))
+
+mod _ (me : Ref) (T : Task) (r : Ref) where
+  abbrev Done : Do Next → State → Type 0
+  Done p s = (perform me p s).0 ≡ got (switches r) → Mark s.defs r (touches me p s)
+
+  marked_end : (g : Got Next) (s : State) → Done (complete me T g) s
+  marked_end (got (switches q)) s e =
+    let same : q ≡ r = cc in (first _ _, inr (rw (← same) (later _ _ _ (first _ _))))
+  marked_end (got (rethrows e)) s h = absurd (grind (h))
+  marked_end (got n) s h = absurd cc
+  marked_end (threw e) s h = absurd (grind (h))
+  marked_end (stopped w) s h = absurd cc
+
+  marked : (p : Do Next) (s : State) → Done (on_end p (complete me T)) s
+  marked (give n) s e2 = marked_end (got n) s e2
+  marked (throw e) s e2 = marked_end (threw e) s e2
+  marked (stop w) s e2 = marked_end (stopped w) s e2
+  marked (load q i k) s e = before _ _ s.defs r (marked (k _) s e)
+  marked (store q i c k) s e = before _ _ s.defs r (marked k _ e)
+  marked (look q k) s e = before _ _ s.defs r (marked (k _) s e)
+  marked (locate n k) s e = before _ _ s.defs r (marked (k _) s e)
+  marked (make t n cs k) s e = before _ _ s.defs r (marked (k _) _ e)
+  marked (begin q U k) s e =
+    let keep : (with_task me q U s).defs ≡ s.defs = grind in
+    before _ _ s.defs r (subst (λ D. Mark D r (touches me (on_end k (complete me T)) (with_task me q U s))) keep (marked k _ e))
+  marked (known k) s e = before _ _ s.defs r (marked (k _) s e)
+  marked (define ts ms es k) s e = (later _ _ _ (marked k _ e).0, inl (first _ _))
+
+apart : (l m : List Touch) (a b : Touch) → Has l a → Has m b → any_clash l m ≡ false → any_clash [ a ] [ b ] ≡ false
+apart l m a b f g c = clash_all [ a ] [ b ] ∙ g.clear [ a ] (clash_all m [ a ] ∙ f.clear m c)
+
+no_pair : (D : Defs) (r : Ref) (l m : List Touch) → Mark D r l → Mark D r m → any_clash l m ≢ false
+no_pair D r l m (_, inl d) (h, _) c = absurd (grind (apart l m _ _ d h c))
+no_pair D r l m (h, inr w) (_, inl d) c = absurd (grind (apart l m _ _ h d c))
+no_pair D r l m (h, inr w) (_, inr v) c = absurd (grind (apart l m _ _ w v c, side_self r))
+
+pub different : (a b : Ref) (T U : Task) (p q : Do Next) (s : State)
+    → let x = on_end p (complete a T) in let y = on_end q (complete b U) in
+      any_clash (touches a x s) (touches b y s) ≡ false
+      → (r : Ref) → target (outcome a T (perform a x s).0) ≡ some r → target (outcome b U (perform b y s).0) ≢ some r
+different a b T U p q s c r e f = no_pair s.defs r _ _
+    (marked a T r p s (only_switch a T _ r e))
+    (marked b U r q s (only_switch b U _ r f)) c
+
+-- A task absent from the current slots is different from every current
+-- task, and stays absent when a different task replaces one of them.
+pub absent : (r : Ref) (l : List Thread) (i : ℕ) (a : Thread) → running r l ≡ none → nth l i ≡ some a → r ≢ a.runs
+absent r [] i a e f = absurd cc
+absent r (b ∷ l) zero a e f = grind (e, f, side_self)
+absent r (b ∷ l) (suc i) a e f = absent r l i a (grind (e)) f
+
+pub absent_set : (r : Ref) (l : List Thread) (i : ℕ) (a : Thread)
+    → running r l ≡ none → r ≢ a.runs → running r (set l i a) ≡ none
+absent_set r [] i a e n = refl
+absent_set r (b ∷ l) zero a e n = grind (e, n, side_is r a.runs)
+absent_set r (b ∷ l) (suc i) a e n = grind (e, absent_set r l i a)

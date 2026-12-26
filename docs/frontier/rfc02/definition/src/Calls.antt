@@ -19,7 +19,7 @@ from julia.Types use alike, decl, given, is_named, looked_up, members, open_ty, 
 from julia.Layout use layout_of
 from julia.Rows use
     Choice, Judge, bool, can't_happen, complain, new_text, no_row, not_yet, runs, settle, svec, type_error, unit, unsettled, with_count
-from julia.Fields use getfield_how, getfield_row, has_number, isdefined_row, nfields_row, setfield_row
+from julia.Fields use current_scope, getfield_how, getfield_row, has_number, isdefined_row, nfields_row, setfield_row
 from julia.Memory use
     egal, isassigned_row, memorynew_row, memoryrefget_row, memoryrefnew_row, memoryrefoffset_row, memoryrefset_row, memoryrefunset_row,
     move_bytes, named_well, one_fits, pointer_fits
@@ -38,7 +38,7 @@ from julia.Intrinsics use intrinsic, intrinsic_of
 from julia.Swaps use
     memoryrefreplace_row, memoryrefsetonce_row, memoryrefswap_row, modifiable, replacefield_row, replaceglobal_row, setfieldonce_row,
     setglobalonce_row, swapfield_row, swapglobal_row
-from julia.Tasks use bind_row, exceptions_row, finalizing, generating, note, started, task_number, task_row, thread_row
+from julia.Tasks use bind_row, exceptions_row, finalizing, generating, note, started, task_row, thread_row, transfer
 from julia.Runtime use bytes_at, text_at
 from julia.Outside use outside, says, wonders
 from julia.Orders use both, one_order, order_of
@@ -63,7 +63,7 @@ pub data Next : Type 0 where
   asks : Request → Next
   rethrows : Option Val → Next  -- the exception that is being handled, with its old trace, or this one in its place
   chooses : Ref → Next  -- the task that this thread is to go on with
-  switches : Next  -- to that one, now
+  switches : Ref → Next  -- the task claimed for this thread
   ends : ℕ → Next  -- the program, with this exit code
 
 abbrev pub value : Do Val → Do Next
@@ -168,12 +168,11 @@ foreign N.jl_switch h t [] = elim h.chosen [
     none ↦ give (gives unit)
   | some r ↦ do
       D ← definitions
-      state ← task_number D r (bytes "_state")
       busy ← finalizing h.me
       pure ← generating h.me
       cond (not (eqb busy 0)) (complain K.ErrorException (bytes "task switch not allowed from inside gc finalizer"))
         (cond (not (eqb pure 0)) (complain K.ErrorException (bytes "task switch not allowed from inside staged nor pure functions"))
-        (cond (not (eqb state 0)) (complain K.ErrorException (bytes "attempt to switch to exited task")) (give switches)))
+        (cond (same_ref r h.me) (give (gives unit)) (do transfer D h.me r h.thread; give (switches r))))
   ]
 foreign N.jl_task_get_next h t (try_pop ∷ queue ∷ (is_empty ∷ [])) = give (calls K.next_task (try_pop ∷ queue ∷ (is_empty ∷ [])) h.world)
 foreign N.jl_gensym h t [] = give (calls K.gensym [] h.world)
@@ -184,7 +183,7 @@ foreign N.jl_tagged_gensym h t (ptr u p o ∷ bits v n ∷ []) = do
   give (calls K.gensym (s ∷ []) h.world)
 foreign N.jl_process_events h t [] = give (gives (bits t 0))  -- nothing that we support happens by itself
 foreign N.jl_threadid h t [] = give (gives (bits t h.thread))
--- the thread that a task runs on: none, -1, if it hasn't begun
+-- The thread binding is independent of whether the task has begun.
 foreign N.jl_get_task_tid h t (ref u r ∷ []) = value (thread_row r t)
 foreign N.jl_set_task_tid h t (ref u r ∷ bits b n ∷ []) = value (bind_row r n t)
 foreign N.jl_finalize_th h t (_ ∷ x ∷ []) = give (calls K.finalize_object (x ∷ []) h.world)
@@ -345,7 +344,7 @@ builtin N.define_method h (def t m ∷ f ∷ (about ∷ (code ∷ []))) = cond (
 builtin N.define_method h (v ∷ vs) = cond (alike K.Module (typeof v)) (complain K.ErrorException (bytes "define_method requires 2 or 4 arguments")) (type_error "define_method" "" K.Module v)
 builtin N.throw h (e ∷ []) = throw e
 builtin N.throw_methoderror h (f ∷ vs) = method_error f vs h.world
-builtin N.current_scope h [] = give (gives h.task.scope)
+builtin N.current_scope h [] = value (current_scope h.me)
 builtin N.compilerbarrier h (sym x ∷ v ∷ []) = cond (same x (bytes "type") || same x (bytes "const") || same x (bytes "conditional") || same x (bytes "blackbox")) (give (gives v))
   (complain K.ErrorException (bytes "The first argument of `compilerbarrier` must be either of `:type`, `:const`, `:conditional` or `:blackbox`."))
 builtin N.donotdelete h vs = give (gives unit)
@@ -378,7 +377,7 @@ builtin N._task h (f ∷ size ∷ how) = elim size [
   where
     -- the size of its stack means nothing here, but rc1 has no memory for a very large one
     begun : ℕ → Option Val → Do Next
-    begun n v = cond (ltb n (2 ^ 40)) (value (task_row h.me h.task.scope h.world f v)) (throw (struct K.OutOfMemoryError empty))
+    begun n v = cond (ltb n (2 ^ 40)) (do scope ← current_scope h.me; value (task_row h.me scope h.world f v)) (throw (struct K.OutOfMemoryError empty))
     for_invoke : Val → Bool
     for_invoke (typ t) = is_named K.Tuple′ (body_of_all t)
     for_invoke (ref t r) = alike K.Method t
