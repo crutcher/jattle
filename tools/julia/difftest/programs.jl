@@ -23,12 +23,13 @@ show_value(x) = "Unsupported"
 # Whether a call is `^` of two numbers, one a float: a value in Julia that Verne doesn't support yet (#793).
 unsupported_power(f, args) = f === (^) && length(args) == 2 && all(a -> a isa Number, args) && any(a -> a isa AbstractFloat, args)
 
-# Whether a `MethodError` is one of `Float64`, `Int64` or `Bool` that Verne refuses (#1649): it gives
-# Julia's only when no argument's type meets any of the type's methods (a number, a character, or an
-# instance of the program's own types, which may be under `Number`), since only then are the closest
-# candidates the same first three of Base's; the program's module is `m`.
-meets_conversion(a, m) = a isa Union{Number, AbstractChar} || (parentmodule(typeof(a)) === m && !(a isa Function) && !(a isa Type))
-refused_conversion(e, m) = e isa MethodError && any(t -> e.f === t, (Float64, Int64, Bool)) && any(a -> meets_conversion(a, m), e.args)
+# Whether a `MethodError` is one of `Float64`, `Int64` or `Bool` that Verne refuses (#1649, #1682): eval's
+# `Candidates` lists every call of values of the kinds its tables know, but an instance of the program's
+# own types (which may be under `Number`), whose kind they don't, and a character alone, whose list names
+# a standard library's file; the program's module is `m`.
+instance_of(a, m) = parentmodule(typeof(a)) === m && !(a isa Function) && !(a isa Type)
+refused_conversion(e, m) = e isa MethodError && any(t -> e.f === t, (Float64, Int64, Bool)) &&
+    (any(a -> instance_of(a, m), e.args) || (length(e.args) == 1 && e.args[1] isa AbstractChar))
 
 # A program run in a fresh module, its `print` and `println` writing to a buffer: its outcome, then
 # what it printed. The buffer's `:module` is the program's, so that its names print as in Main, as

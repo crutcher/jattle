@@ -146,6 +146,17 @@ belongs to.
   (`!` in `reval-iter_r`) goes inside that operation's own cases instead, as `unary` has `!f`. Build
   `//crates/verne/lower` after any change to `call_full` or `refusing`.
 
+- **A test that every call of `Builtins.call` passes must compute on concrete names alone** (#1682, #1735).
+  `lower`'s specs call builtins by name (`tuple`, `iterate`, `!`) on arguments their proofs don't know, and
+  unfold `call`. A new condition there that starts with a test of the arguments (`leb (length vs) 2 && …`,
+  a value's kind) is stuck, and `reval-iter_r` and a `tuple` proof fail far from the change. Put the test
+  that the name settles first, so `&&` computes to `false` for the names `lower` uses; and make it one atom
+  for a name no proof knows (`index-end-run`'s `fname`): a bit of a number (`in_mask call_mask o`), then an
+  `unfoldable` rest. A chain of `eqb o k` tests there is a case each, and `grind` stops at its depth limit.
+  Lower's M4 checker (`Check.antt`) also computes `call` by `refl` on numbers: put a test those settle
+  (`texts_in vs`) before the rest, or its rows wait on the rest; and a row that must read an `unfoldable`
+  (`Candidates.listed`, for the constructors) names it on its `unfolding` line.
+
 ## Rattle code and contracts
 
 - **A `ghost { from … use }` takes a constructor only under its declared name.** AnTT files accept

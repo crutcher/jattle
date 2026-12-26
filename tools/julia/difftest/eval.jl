@@ -57,11 +57,13 @@ unsupported_widths(f, args) = f === codeunit || f === codepoint ||
 # `MethodError` lists Base's constructors, one of them at a path in Julia's installation.
 unsupported_char(f, args) = f === Char && !(length(args) == 1 && args[1] isa Union{Int64, Bool, Float64})
 
-# `Float64`, `Int64` or `Bool` of more than one argument, one a number (#1649): Verne refuses it, since
-# Julia's closest candidates then depend on which arguments meet which methods.
-# The same of a struct's instance, with any others: its type may be under `Number`.
+# `Float64`, `Int64` or `Bool` that Verne refuses (#1649, #1682): eval's `Candidates` lists every call of
+# values of the kinds its tables know, but not one with a struct's instance (whose type may be under
+# `Number`) or, among others, an integer of another width (#1645), nor of a character alone, whose list
+# names a standard library's file.
 unsupported_conversion(f, args) = any(t -> f === t, (Float64, Int64, Bool)) &&
-    ((length(args) != 1 && any(a -> a isa Number, args)) || any(a -> a isa DifftestS, args))
+    (any(a -> a isa DifftestS, args) || (length(args) != 1 && any(a -> a isa OTHER_WIDTH, args)) ||
+     (length(args) == 1 && args[1] isa AbstractChar))
 
 # What `firstindex`, `lastindex` and `iterate` refuse of their second argument (eval's `index_end`, `range_iter`
 # and `tuple_iter`): a dimension below 1, or a range's that is no `Int64` or `Bool` (Julia's errors there name
