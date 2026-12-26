@@ -120,6 +120,20 @@ statement (the difftest found the order). `for outer x` needs a local
 found too, and looks past the iteration's own block, so a body that assigns `x` doesn't make it
 one.
 
+**Typed locals (#2080).** `local x::T [= v]`, and `x::T = v` in a local scope, are a `typed_decl x T`
+(#2351's node) beside the assignment. As JuliaLowering does, a block collects its own locals' types
+when it is entered (`types_in`, where `direct` looks; the frame's `types`), so the type covers every
+assignment to `x` in the scope, those before the declaration too, and a closure's (`cap_types`); a
+name typed twice in one block, even with the same type, is 1.14's ``multiple type declarations found for
+`x` `` (`multi_type`). Each assignment to a typed local is `typed_set`: the value, then the type,
+read again, then `Core.typeassert(Base.convert(T, v), T)` into the slot, and the assignment's value is
+the value assigned, unconverted. (1.14 skips `convert` when `v isa T`, which changes nothing.) The
+declaration itself is `void`: a type no assignment reaches isn't read. What isn't supported yet
+(`r_bad`): a type other than names, Core's names and curlies over them (`texpr_of`); a type that reads a
+local where it is assigned (`reads_globals`), as each assignment would read the local; and a typed
+local that takes a value other than by `=`: a `for`'s element, a `let`'s own variable, a
+destructuring, `for outer`.
+
 A definition (#656) stands only in the top scope (`at_top`); anywhere else it would be a closure,
 `r_bad` for now. `function f end` is `r_fn_decl f`, `abstract type t <: s end` is `r_type_decl t s`, and a struct `r_struct_decl` (#740). A method is `r_method f names types body`: its
 body is resolved in an id space of its own (`method_open`), its parameters the first locals

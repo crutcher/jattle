@@ -1284,6 +1284,53 @@ fn resolves_definitions() -> u8
     }).finish()
 }
 
+/// Typed locals (#2080): a local's type declared twice in one block is 1.14's error, even the same type;
+/// once, or in two scopes, it isn't. An assignment converts, and the forms that aren't supported yet are
+/// refused: a type that reads a local, a `for`'s element, a destructuring, a `let`'s own variable.
+#[test]
+#[partial]
+fn resolves_typed_locals() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let known: Vec<Vec<u8>> = Vec::new();
+        let twice = |src: &[u8]| -> Option<Vec<u8>> total_if { ⊤ } {
+            if src.len() >= 0x1000000000000000 {
+                return None;
+            }
+            let (_, st) = crate::scopes::resolve(&known, crate::desugar_first(src));
+            match st.err {
+                Some(crate::scopes::Error::MultiType(x)) => Some(x),
+                _ => None,
+            }
+        };
+        expect_that_pure!(log, twice(b"function f() local x::Int = 1; local x::Int = 2; x end"), eq(Some(b"x".to_vec())));
+        expect_that_pure!(log, twice(b"function f() y::Int = 1; z = 2; local y::Float64 end"), eq(Some(b"y".to_vec())));
+        expect_that_pure!(log, twice(b"function f() local x::Int = 1; let; local x::Int = 2; end; x end"), eq(None));
+        expect_that_pure!(log, twice(b"function f() local x::Int = 1; x = 2; x end"), eq(None));
+        let bad = |src: &[u8]| -> bool total_if { ⊤ } {
+            if src.len() >= 0x1000000000000000 {
+                return false;
+            }
+            let (r, _) = crate::scopes::resolve(&known, crate::desugar_first(src));
+            has_form(&r, true)
+        };
+        // (In a `let`: `has_form` doesn't look into a method's body.)
+        expect_that_pure!(log, bad(b"let\n  local x::Int = 1\n  x = 2.0\n  x\nend"), eq(false));
+        expect_that_pure!(log, bad(b"let\n  x = 1.0\n  local x::Union{Nothing, Int}\n  x\nend"), eq(false));
+        expect_that_pure!(log, bad(b"let\n  local x::Int\n  for x in 1:2 end\n  x\nend"), eq(false));
+        expect_that_pure!(log, bad(b"let T = Int\n  local x::T = 1\n  x\nend"), eq(true));
+        expect_that_pure!(log, bad(b"let\n  local x::Int\n  for outer x in 1:2 end\n  x\nend"), eq(true));
+        expect_that_pure!(log, bad(b"let\n  local x::Int\n  p = (1, 2)\n  x, y = p\n  x\nend"), eq(true));
+        expect_that_pure!(log, bad(b"let x = 1.0\n  local x::Int\n  x\nend"), eq(true));
+        expect_that_pure!(log, bad(b"let\n  local x::Vector{Int}[1] = 1\n  x\nend"), eq(true));
+            Ok(())
+    }).finish()
+}
+
 /// How many nodes `has_form` looks at, at most: far more than any test's tree has.
 const WALK_STEPS: usize = 1 << 20;
 
