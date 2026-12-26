@@ -144,13 +144,13 @@ there its own); Julia's first pass (`prep`) evaluates, in source order, each tha
 literal, positional or keyword; then the keyword values, inline then the blocks', their tuple (Julia's
 `NamedTuple`), and `Core.kwcall(nt, f, positional...)`, the names and literals among the positional
 arguments read there. `eval_ir` throws Julia's `MethodError` for it, as no builtin takes keywords.
-`f(;)` is an ordinary call. A power by a negative literal (`x^-1`, `x ^= -1`: `ast`'s `literal_power`) isn't
-supported yet (#940): JuliaLowering expands every literal power to `Base.literal_pow(^, x, Val(p))`, which with a
-`p` that isn't negative gives the call's value, and with a negative one another (`2^-1` is `0.5`). It desugars to
-`bad` applied to its translation (`refuse_if`), so it throws `Unsupported` when it runs, and scope analysis still sees
-what it assigns; `local x ^= -1` declares `x` and assigns it `bad`. This refuses a program with a `^` of its own in
-Main too, which Julia calls: desugaring can't tell whose `^` it is. `x^-(1)`, whose exponent is no literal, calls
-`^` by value and runs. `a <: b`, a head of its own in the syntax, desugars to a call of `<:` (#740). `body where T<:U`
+`f(;)` is an ordinary call. A power by a negative literal (`x^-1`, `x ^= -1`: `ast`'s `literal_power`, #940):
+JuliaLowering expands every literal power to `Base.literal_pow(^, x, Val(p))`, which with a `p` that isn't negative
+gives the call's value, and with a negative one another (`2^-1` is `0.5`). Only the negative ones desugar to a call
+of Core's `literal_pow` (`power_of`, and `op_call` for an update), with `^` as the scope reads it, `x` and the
+literal: eval's builtin, which is Base's for Base's `^`. A `^` of Main's own isn't called yet (the builtin throws
+`Unsupported`). `x^-(1)`, whose exponent is no literal, calls `^` by value. Front's M4 proof covers the call
+(`corr-power`), and the M4 type checker refuses it (`res-power`): it doesn't model `literal_pow`'s types. `a <: b`, a head of its own in the syntax, desugars to a call of `<:` (#740). `body where T<:U`
 in an expression (#1235, M9) desugars as Julia 1.14 lowers it (`where_of`): each bound a hard `let_in` whose
 own local `T` starts as `Core.TypeVar(:T, …)`, evaluated outside it, around `Core.UnionAll(T, body)`; the
 first of `where {T, S<:T}` outermost. A bound is `T`, `T<:U`, `T>:L` (`Core.TypeVar(:T, L, Core.Any)`),
