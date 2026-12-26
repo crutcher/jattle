@@ -57,6 +57,8 @@ are written twenty values to a request (`set_values`).
                                  and why (a planning pass's): each value on the scale, else nothing
                                  is written; epics, closed issues and issues outside the project are
                                  skipped; a dry run without --apply
+  schedule.py saves N HOURS      sets open issue N's Saves (h/day), the agent-hours a day it would save
+                                 once done, as its measurements argue; prints its payback
   schedule.py calibration [--closed-days D]
                                  a Markdown table of the actuals of the issues closed in the last D
                                  days, by Kind and by milestone (quartiles), to estimate from
@@ -110,8 +112,8 @@ handed off, all of them. A claim starts at the earlier of its comment and its fi
 earliest authored commit of the PRs it handed off, which a rebase keeps, else of the branch it
 names), never before the issue was filed (#2262's calibration: claims were often posted late). An epic carries none: it sums its sub-issues. A task with no estimate counts as the median
 actuals until it has one. `calibration` tables the actuals, to estimate from. An optional fifth,
-`Saves (h/day)`, is the agent-hours a day a meta item would save once done, recorded by the
-planning pass that claims a payback: its payback is `Estimate (h)` over it, and one within
+`Saves (h/day)`, is the agent-hours a day a meta item would save once done, recorded (`saves N HOURS`)
+by the planning pass or the agent that claims a payback: its payback is `Estimate (h)` over it, and one within
 `PAYBACK_DAYS` (4) may be ranked ahead of the 10:50:40 order (docs/META_CYCLE.md, "Picking by kind");
 `list` and `calibrate` show it. The Roadmap view draws by the date field its settings name, which has to be Iteration (set in the
 web UI). An
@@ -1375,6 +1377,25 @@ def misestimated(rows, factor=CALIBRATION_FLAG):
 def payback(row):
     """A row's payback in days, `Estimate (h)` over `Saves (h/day)`; None without both."""
     return row["estimate"] / row["saves"] if row.get("estimate") and row.get("saves") else None
+
+
+def set_saves(proj, row, value):
+    """Sets an open issue's `Saves (h/day)` (#2304): the agent-hours a day that the item, a meta one
+    as a rule, would save once done, as the issue's measurements argue. Its payback is then
+    `Estimate (h)` over it (`payback`). Returns the line to print."""
+    if SAVES not in proj["numbers"]:
+        sys.exit(f"schedule.py: the project has no {SAVES!r} field (schedule.py setup)")
+    if value <= 0:
+        sys.exit(f"schedule.py: {SAVES!r} is hours a day saved, above 0: not {value:g}")
+    if row.get("pr") or row["state"] != "OPEN" or row["epic"]:
+        sys.exit(f"schedule.py: #{row['number']} is " + ("a pull request" if row.get("pr") else "closed"
+                 if row["state"] != "OPEN" else "an epic, which carries none") + f": no {SAVES!r}")
+    set_values(proj, [(row["item"], proj["numbers"][SAVES], "{number: %s}" % json.dumps(value))])
+    row["saves"] = value
+    days = payback(row)
+    return (f"#{row['number']}: {SAVES} {value:g}" + (f" (was {row['saves_was']:g})" if row.get("saves_was") is not None else "")
+            + (f"; payback {days:.1f} days" + (f", within {PAYBACK_DAYS}: pull forward" if days <= PAYBACK_DAYS else "")
+               if days is not None else f"; no payback until it has an {ESTIMATE!r}"))
 
 
 def paybacks(rows):
@@ -3131,6 +3152,10 @@ def main(argv=None):
     ac.add_argument("number", type=int, nargs="*")
     ac.add_argument("--closed-days", type=float, default=ACTUAL_DAYS, metavar="D")
     ac.add_argument("--apply", action="store_true", help="write them (a dry run without)")
+    sv = sub.add_parser("saves", help=f"set an open issue's {SAVES!r}: the agent-hours a day it would save once "
+                                      "done, which gives its payback (a meta item's, as its measurements argue)")
+    sv.add_argument("number", type=int)
+    sv.add_argument("value", type=float, metavar="HOURS_A_DAY")
     es = sub.add_parser("estimate", help="set Estimate (h) and Layers from TSV files of number, hours, layers and "
                                          "why (a planning pass's); a dry run without --apply")
     es.add_argument("--from", dest="files", action="append", required=True, metavar="FILE")
@@ -3281,6 +3306,10 @@ def main(argv=None):
     elif args.command == "kind":
         set_kind(proj, item_row(proj, args.number)["item"], args.kind)
         show_one(proj, args.number)
+    elif args.command == "saves":
+        row = item_row(proj, args.number)
+        row["saves_was"] = row.get("saves")
+        print(set_saves(proj, row, args.value))
     elif args.command == "next":
         rows, ready = scheduled(proj), "ready" in proj["statuses"]
         candidates = [r["number"] for r in rows if ready and r.get("queue") == "ready"]
