@@ -3,8 +3,8 @@
 `count.ts` answers that in minutes. It takes Julia programs, runs each on a definition of Julia (`../definition`, or a changed copy), and says for
 each whether it ends and writes as in Julia 1.14.0-rc1. Then it compares with an earlier answer, and names what changed.
 
-The definition is written for a proof checker, AnTT, and the checker can run it, but slowly: 36 s and 2.2 GB for the 76,771 moves of C001. The evaluator in this folder
-loads the same checked definition as data, and needs 1.9 s for them. **It is unproved.** It has given the checker's own answer, to the
+The definition is written for a proof checker, AnTT, and the checker can run it: for the 76,771 moves of C001 a proof of the run takes 3.9 s and
+0.9 GB, and `antt nf`, which also prints the answer, 32 s and 2.5 GB. The evaluator in this folder loads the same checked definition as data, and needs 1.9 s for them. **It is unproved.** It has given the checker's own answer, to the
 last byte and move, for all 1,163 programs of the yardstick that have one. What it says is a good reason to look. A claim still needs the checker.
 
 ## What it needs
@@ -116,6 +116,7 @@ and the results in `~/.cache/verne-evaluator/counts/` if there is no `--out`. `E
 | File | |
 |---|---|
 | `count.ts` | Collects the programs, deals them out, and compares |
+| `prove.ts`, `theorem/Claim.antt` | A theorem for each program: see below. `Claim.antt` has the judge, the host and what is claimed |
 | `programs.ts` | Lets `compare.py` and `yardstick.py` make the images |
 | `batch.ts` | Eight programs, one after another: print, pack, evaluate, judge |
 | `core.ts` | Lets AnTT check and print a batch, so that the definition is printed once for all of them |
@@ -126,6 +127,30 @@ and the results in `~/.cache/verne-evaluator/counts/` if there is no `--out`. `E
 | `definition.ts` | Copies a definition, and says which one it is |
 | `src/` | The evaluator, in Rattle |
 | `run.ts`, `prepare.ts`, `evaluate.ts`, `nf.ts`, `check.ts`, `profile.ts`, `stats.ts`, `tests/` | For work on the evaluator itself, see below |
+
+## A theorem about a run
+
+`prove.ts` turns a program into a theorem that `antt check` proves. The evaluator only guesses what to state, and a wrong guess is refused.
+
+```sh
+bun $E/prove.ts programs my-script.jl --out /tmp/mine                                     # one of your own
+bun $E/prove.ts images $Y/images --only 'C00.' --out /tmp/c00                             # --answers DIR: stored guesses
+```
+
+`--out` gets `theorems/ThmID.antt` and `table.tsv`. A theorem of C001 reads, in the words of `Driven.antt` and `theorem/Claim.antt`:
+
+```
+pub ran : shows (drive ours host 76771 ([], first))
+    ≡ (ended (fell (bytes "ErrorException")), bytes "Shape\nRound\nCount\nnothing\n2\n2\n3\n", bytes "")
+```
+
+From the program's first state, after 76,771 moves with this host, the run has ended with an uncaught `ErrorException`, and it has written these
+bytes to streams 1 and 2. **It does not say** that Julia does the same. The image was made from rc1 by an exporter that nobody has proved.
+It is one run, with fixed inputs. The judge of types stops where the image lacks a method. Of the end it says what a host sees, not the exception's
+fields; nor how the two streams interleave. It trusts AnTT, with its native numbers and strings.
+
+**Cost,** for all 705 programs that are `right` here (40.6 million moves): all are theorems, 86 minutes of CPU, 18 minutes on 16 cores. The median
+takes 3.3 s and 0.5 GB, the largest (D0441, 598 thousand moves) 99 s and 16 GB. A check is not cut in pieces, so memory grows with the moves.
 
 # Working on the evaluator itself
 
