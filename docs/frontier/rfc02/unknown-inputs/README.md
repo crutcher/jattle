@@ -47,9 +47,9 @@ Writes target the first vector. The script does not infer multiple allocations, 
 ## Reproduce
 
 For an archive without Git metadata, set `RATTLE` to the Rattle checkout and `EVAL_WORK` to an existing scratch directory.
-If the definition lacks a local project file, `antt.sh` mounts its sources in that directory. From the repository root,
-`bun desk/own/recheck.ts` compares a fresh export and regenerates all 13 proofs. Only the checkout prefix in two
-exporter comments is ignored in the image comparison. The proof files must match byte for byte.
+If the definition lacks a local project file, `antt.sh` mounts its sources in that directory.
+`S`, `F`, `Gcds`, `Pairs` and `Power` are still in the form of the script's first version, which `../plain-rattle` reads; `flatten.ts` writes them in
+another form today. `base/` has a copy of the first version that knows more about calls into Julia's library. The two are to become one.
 
 Run in this folder. `antt.sh` writes the project file that the script needs. A new function goes at the end of `programs.jl`.
 Add `tNNN()` probes to bring in the methods its paths call, including a failing probe for a throw. Keep the old function numbers stable.
