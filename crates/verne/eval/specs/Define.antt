@@ -5,14 +5,14 @@
 from Prim.Native.Nat use ℕ, suc, zero, ◌^◌, ◌-◌, ◌%◌
 from native.Bool use ltb, eqb
 from native.List use length, take, get_elem?
-from std.Bool use Bool, cond, true, false, ◌&&◌
+from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from Rattle.base.specs use Value, int, float, bool, nothing, tuple, range, function, typ, ty_a, ty_g, instance, symbol, ref, str, chr, fixed, substr, Exception, error_exception, of_list
 from text.TextBytes use bytes
 from Rattle.lexer.specs.Lex use same
 from Rattle.ir.specs use Operand, slot, ssa, global, literal
-from Rattle.types.types use Node, Any, Nominal, Decl, NO_WRAPPER, builtins-INT64, builtins-NO_SUPER, builtins-ANYTYPE, build_ids-MODULE_MAIN
+from Rattle.types.types use Node, Any, Nominal, Union, Tuple, Vararg, TypeOf, TypeEgal, Decl, NO_WRAPPER, builtins-INT64, builtins-NO_SUPER, builtins-ANYTYPE, build_ids-MODULE_MAIN
 from Rattle.types.specs use intern
 from Rattle.types.specs.Normal use tuple_of
 from Rattle.types.specs.Typeof use function_decl, egal_node_of
@@ -145,6 +145,64 @@ names_eq (a ∷ xs) (b ∷ bs) = same a b && names_eq xs bs
 abbrev pub same_decl : Decl → Decl → Bool
 same_decl x y = same (Decl.name x) (Decl.name y) && eqb (Decl.sup x) (Decl.sup y) && eqb (Decl.flags x) (Decl.flags y)
   && eqb (Decl.size x) (Decl.size y) && names_eq (Decl.fields x) (Decl.fields y) && same (Decl.ftypes x) (Decl.ftypes y)
+
+-- ---- A struct whose field types name it, redefined (#1008)
+--
+-- 1.14 keeps the old type when a struct is defined again the same (`_equiv_typedef`, which compares by
+-- type equality). A self-referential struct's new field types name its new declaration `dn` where the
+-- old ones name the old `d`: the two are the same when they are, node for node, with `dn` read as `d`
+-- (the binders renamed). That check is sound but not complete (a union whose members come in another
+-- order doesn't match), so a redefinition it can't match is refused, not rebound (`redefined`).
+
+-- Two nodes the same with `dn` read as `d`, their parts compared by `g`.
+abbrev pub pair_same : (List ℕ → List ℕ → Bool) → ℕ → ℕ → Node → Node → Bool
+pair_same g dn d (Nominal a) (Nominal b) = eqb a dn && eqb b d
+pair_same g dn d (Union xs) (Union ys) = g xs ys
+pair_same g dn d (Tuple xs) (Tuple ys) = g xs ys
+pair_same g dn d (Vararg xs v) (Vararg ys w) = g (v ∷ []) (w ∷ []) && g xs ys
+pair_same g dn d (TypeOf x) (TypeOf y) = g (x ∷ []) (y ∷ [])
+pair_same g dn d (TypeEgal x k) (TypeEgal y j) = eqb k j && g (x ∷ []) (y ∷ [])
+pair_same g dn d p q = false
+
+-- The handles `x` and `y` the same, or their nodes.
+abbrev pub node_same : (List ℕ → List ℕ → Bool) → List Node → ℕ → ℕ → ℕ → ℕ → Bool
+node_same g st dn d x y = eqb x y || elim (get_elem? st x) [
+  | some p ↦ elim (get_elem? st y) [ | some q ↦ pair_same g dn d p q | none ↦ false ]
+  | none ↦ false
+]
+
+-- The handles `xs` the same as `ys`, one by one, with `dn` read as `d`: each handle compared takes one
+-- of the fuel `f`, and none left is no match.
+abbrev pub same_upto : ℕ → List Node → ℕ → ℕ → List ℕ → List ℕ → Bool
+same_upto f st dn d [] [] = true
+same_upto zero st dn d (x ∷ xs) (y ∷ ys) = false
+same_upto (suc f) st dn d (x ∷ xs) (y ∷ ys) = node_same (same_upto f st dn d) st dn d x y && same_upto f st dn d xs ys
+same_upto f st dn d [] (y ∷ ys) = false
+same_upto f st dn d (x ∷ xs) [] = false
+
+abbrev pub SAME_FUEL : ℕ
+SAME_FUEL = 4096
+
+-- What the name of the struct filled as declaration `k`, `dc` with the field types `hs`, gets when it is
+-- bound as `b` (#1008): `some true`, the old type kept (the same struct, binders renamed); `some false`,
+-- the new type (nothing to keep, or a struct with another supertype, mutability, size or fields); `none`,
+-- refused (the same fields, but types the check can't match).
+abbrev pub redefined_as : List Node → List Decl → ℕ → Decl → List ℕ → Option BindingKind → Option Bool
+redefined_as st ds k dc hs (some (constant (typ (ty_a h) n))) = elim (get_elem? st h) [
+  | some (Nominal i) ↦ elim (get_elem? ds i) [
+      | some od ↦ cond (same (Decl.name od) (Decl.name dc) && eqb (Decl.sup od) (Decl.sup dc) && eqb (Decl.flags od) (Decl.flags dc)
+            && eqb (Decl.size od) (Decl.size dc) && names_eq (Decl.fields od) (Decl.fields dc))
+          (cond (same_upto SAME_FUEL st k i hs (Decl.ftypes od)) (some true) none)
+          (some false)
+      | none ↦ some false ]
+  | some other ↦ some false
+  | none ↦ some false
+]
+redefined_as st ds k dc hs b = some false
+
+-- The same, for declaration `k` as it stands.
+abbrev pub redefined : List Node → List Decl → ℕ → List ℕ → Option BindingKind → Option Bool
+redefined st ds k hs b = elim (get_elem? ds k) [ | some dc ↦ redefined_as st ds k dc hs b | none ↦ some false ]
 
 -- Whether the name is bound to this same declaration already: then a redefinition keeps the old type.
 abbrev pub bound_to : List Node → List Decl → Decl → Option BindingKind → Bool

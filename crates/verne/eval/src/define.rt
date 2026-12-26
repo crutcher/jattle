@@ -234,6 +234,115 @@ pub fn same_decl(x: &Decl, y: &Decl) -> bool
         & names_eq(&x.fields, &y.fields) & same_handles(&x.ftypes, &y.ftypes)
 }
 
+/// The one handle `h`.
+fn one(h: u32) -> Vec<u32>
+    ensures { result ≡ h ∷ [] }
+{
+    let mut out: Vec<u32> = Vec::new();
+    out.push(h);
+    out
+}
+
+/// Whether two nodes are the same with `dn` read as `d`, their parts by `same_upto` with fuel `f`
+/// (`d.pair_same (d.same_upto f st dn d) dn d p q`, #1008).
+fn pair_same(f: usize, st: &[Node], dn: usize, d0: usize, p: &Node, q: &Node) -> bool
+    ensures { result ≡ d.pair_same (d.same_upto f st.now dn d0) dn d0 p.now q.now }
+{
+    match p {
+        Node::Nominal(a) => match q {
+            Node::Nominal(b) => (*a as usize == dn) & (*b as usize == d0),
+            _ => false,
+        },
+        Node::Union(xs) => match q {
+            Node::Union(ys) => same_upto(f, st, dn, d0, xs, ys),
+            _ => false,
+        },
+        Node::Tuple(xs) => match q {
+            Node::Tuple(ys) => same_upto(f, st, dn, d0, xs, ys),
+            _ => false,
+        },
+        Node::Vararg(xs, v) => match q {
+            Node::Vararg(ys, w) => same_upto(f, st, dn, d0, &one(*v), &one(*w)) & same_upto(f, st, dn, d0, xs, ys),
+            _ => false,
+        },
+        Node::TypeOf(x) => match q {
+            Node::TypeOf(y) => same_upto(f, st, dn, d0, &one(*x), &one(*y)),
+            _ => false,
+        },
+        Node::TypeEgal(x, k) => match q {
+            Node::TypeEgal(y, j) => (*k == *j) & same_upto(f, st, dn, d0, &one(*x), &one(*y)),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether the handles `xs` are `ys`, one by one, with `dn` read as `d` (`d.same_upto`, #1008).
+pub fn same_upto(f: usize, st: &[Node], dn: usize, d0: usize, xs: &[u32], ys: &[u32]) -> bool
+    ensures { result ≡ d.same_upto f st.now dn d0 xs.now ys.now }
+{
+    match xs.split_first() {
+        None => ys.len() == 0,
+        Some((x, xr)) => match ys.split_first() {
+            None => false,
+            Some((y, yr)) => {
+                if f == 0 {
+                    return false;
+                }
+                let mut head = *x == *y;
+                if !head {
+                    let xi = *x as usize;
+                    let yi = *y as usize;
+                    if (xi < st.len()) & (yi < st.len()) {
+                        head = pair_same(f - 1, st, dn, d0, &st[xi], &st[yi]);
+                    }
+                }
+                head & same_upto(f - 1, st, dn, d0, xr, yr)
+            }
+        },
+    }
+}
+
+/// What a filled struct's name gets, its declaration `dc` (`d.redefined_as`, #1008): `Some(true)`, the old
+/// type kept; `Some(false)`, the new one bound; `None`, refused.
+fn redefined_as(st: &[Node], ds: &[Decl], k: usize, dc: &Decl, hs: &[u32], b: &Option<BindingKind>) -> Option<bool>
+    ensures { result ≡ d.redefined_as st.now ds.now k dc.now hs.now b.now }
+{
+    match b {
+        Some(BindingKind::Constant(Value::Type(TyRef::TyA(h), _))) => {
+            let hi = *h as usize;
+            if hi >= st.len() {
+                return Some(false);
+            }
+            match &st[hi] {
+                Node::Nominal(dl) => {
+                    let i = *dl as usize;
+                    if i >= ds.len() {
+                        return Some(false);
+                    }
+                    let od = &ds[i];
+                    if same(&od.name, &dc.name) & (od.sup == dc.sup) & (od.flags == dc.flags) & (od.size == dc.size)
+                        & names_eq(&od.fields, &dc.fields)
+                    {
+                        if same_upto(4096, st, k, i, hs, &od.ftypes) { Some(true) } else { None }
+                    } else {
+                        Some(false)
+                    }
+                }
+                _ => Some(false),
+            }
+        }
+        _ => Some(false),
+    }
+}
+
+/// The same for declaration `k` as it stands (`d.redefined`, #1008).
+pub fn redefined(st: &[Node], ds: &[Decl], k: usize, hs: &[u32], b: &Option<BindingKind>) -> Option<bool>
+    ensures { result ≡ d.redefined st.now ds.now k hs.now b.now }
+{
+    if k < ds.len() { redefined_as(st, ds, k, &ds[k], hs, b) } else { Some(false) }
+}
+
 /// Whether the name is bound to this same declaration already (`d.bound_to`, #740).
 pub fn bound_to(store: &[Node], ds: &[Decl], dc: &Decl, k: &Option<BindingKind>) -> bool
     ensures { result ≡ d.bound_to store.now ds.now dc.now k.now }
