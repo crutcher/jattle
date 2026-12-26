@@ -1,10 +1,10 @@
-// Tests of tools/typescript/src/proof_steps.ts (#2304): reports read out of a record pack's bytes, and
-// goals sorted into functions and kinds.
+// Tests of tools/typescript/src/proof_steps.ts (#2304, #2385): reports read out of a record pack's bytes,
+// goals sorted into functions and kinds, and the report across crates.
 import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { answers, functionOf, kindOf, objectEnd, reports, summary } from "./proof_steps.ts";
+import { answers, crossSummary, findStates, functionOf, kindOf, objectEnd, pattern, readCrates, reports, summary, target, wasted } from "./proof_steps.ts";
 
 // A report as AnTT writes one, between the binary parts of a pack.
 const report = (name: string, e: number, calls: unknown[][]) =>
@@ -76,4 +76,62 @@ test("the summary adds up steps by kind and by call", () => {
   expect(text).toContain("| `grind_qf`, failed | 1 | 1.5 M |");
   expect(text).toContain("| m-f | 2 | 3.0 M |");
   expect(text).toContain("| `m-f-returns` | 2.0 M | grind_qf ✗ 1.5 M, grind ✓ 0.5 M |");
+});
+
+test("a record's waste is its failed calls' steps; its pattern lists them first", () => {
+  const [r] = reports(pack(report("m-f-returns", 5, [["grind", [1], 600, true], ["grind_qf", [1], 4_000_000, false]])));
+  expect(r && wasted(r)).toBe(4_000_000);
+  expect(r && pattern(r)).toBe("grind_qf ✗, grind ✓");
+  const [none] = reports(pack(report("m-g-returns", 5, [])));
+  expect(none && pattern(none)).toBe("(no call)");
+});
+
+test("--proofs adds the packs of proofs/ and the invariants, never the generated needs", () => {
+  const state = mkdtempSync(join(tmpdir(), "proof_steps-"));
+  try {
+    const dir = join(state, "theorem.cache", "records");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "Rattle-c-crate-answers.decls.oantt"), pack(report("m-f-returns", 1, [])));
+    writeFileSync(join(dir, "Rattle-c-crate-proofs.Loops.decls.oantt"), pack(report("loop-lemma", 2, [])));
+    writeFileSync(join(dir, "Rattle-c-crate-invariants.decls.oantt"), pack(report("m-f", 3, [])));
+    writeFileSync(join(dir, "Rattle-c-crate-needs.decls.oantt"), pack(report("m-f-returns-goal", 4, [])));
+    expect(answers(state).all.map((r) => r.name)).toEqual(["m-f-returns"]);
+    expect(answers(state, true).all.map((r) => r.name).sort()).toEqual(["loop-lemma", "m-f", "m-f-returns"]);
+  } finally {
+    rmSync(state, { recursive: true });
+  }
+});
+
+test("finds the .dev states of a tree laid out like bazel-bin, and ranks crates by waste", () => {
+  const root = mkdtempSync(join(tmpdir(), "proof_steps-"));
+  try {
+    const put = (pkg: string, state: string, ...items: string[]) => {
+      const dir = join(root, pkg, state, "theorem.cache", "records");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "Rattle-x-crate-answers.decls.oantt"), pack(...items));
+    };
+    put("crates/g/a", "a.dev.state", report("m-f-returns", 5_000_000, [["grind_qf", [1], 4_000_000, false], ["grind", [1], 900_000, true]]));
+    put("crates/g/b", "b.dev.state", report("m-g-returns", 9_000_000, [["grind_qf", [1], 9_000_000, true]]));
+    put("crates/g/b", "b.tests.dev.state", report("t-returns", 1, []));
+    put("tests/drivers/d", "d_driver.dev.state", report("h-returns", 1, []));
+    mkdirSync(join(root, "crates/g/a/a.dev.runfiles/crates/g/z/z.dev.state"), { recursive: true });
+    const states = findStates(root);
+    expect(states.map((s) => `${s.pkg}:${s.crate}`)).toEqual(["crates/g/a:a", "crates/g/b:b", "tests/drivers/d:d_driver"]);
+    expect(findStates(root, true).map((s) => s.crate)).toContain("b.tests");
+    const crates = readCrates(states);
+    const text = crossSummary(crates, 5, () => ["m-f", "m-g"]).join("\n");
+    expect(text).toContain("3 crates, 3 records, 14.0 M steps, 4.0 M of them (29%) in failed tactic calls");
+    // a is first by waste, second by steps; one call ran out of its budget
+    expect(text).toMatch(/\| a \| 1 \| 5\.0 M \(2\) \| 4\.0 M \| 80% \| 1 \| 0 h \|\n\| b \|/);
+    expect(text).toContain("| grind_qf ✗, grind ✓ | returns | 1 | 5.0 M | 4.0 M | a 4.0 M |");
+    expect(text).toContain("| a | m-f | 1 | 5.0 M | 4.0 M |");
+    expect(text).toContain("| b | `m-g-returns` | 9.0 M | 0.0 M | grind_qf ✓ 9.0 M |");
+  } finally {
+    rmSync(root, { recursive: true });
+  }
+});
+
+test("a label names a package and target; a crate's name, its own", () => {
+  expect(target("//tests/drivers/nat:nat_driver")).toEqual({ pkg: "tests/drivers/nat", crate: "nat_driver" });
+  expect(target("nat")).toEqual({ pkg: "crates/math/nat", crate: "nat" });
 });
