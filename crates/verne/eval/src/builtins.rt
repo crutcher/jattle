@@ -25,6 +25,7 @@ ghost { use Rattle.eval.specs.Builtins as b };
 ghost { from Rattle.base.specs use method_error, unsupported, int, chr, of_list };
 
 ghost { from Rattle.facts.specs.Lemmas.State use done, stop, map_step };
+ghost { from Rattle.facts.specs.Lemmas.Lists use every };
 ghost { use Rattle.base.specs.Float64 as f64s };
 ghost { use Rattle.base.specs.Intrinsics as it };
 ghost { from Rattle.base.specs use kind_bits, kind_signed, kind_name, kind_of };
@@ -3186,18 +3187,19 @@ fn prev_start(t: &[u8], k: u64) -> u64
     text::thisind_in(t, k - 1)
 }
 
-/// `strip`, `lstrip`, `rstrip`, `chop` or `chomp` (85 to 89) of `v`, whose text is `t` (`b.trim`).
-fn trim(o: u64, v: &Value, t: &[u8]) -> Outcome
-    ensures { result ≡ b.trim o v.now t.now }
+/// `strip`, `lstrip`, `rstrip`, `chop` or `chomp` (85 to 89) of `v`, whose text is `t`, dropping white space
+/// when `sp`, else the characters `cs` (`b.trim`).
+fn trim(o: u64, sp: bool, cs: &Value, v: &Value, t: &[u8]) -> Outcome
+    ensures { result ≡ b.trim o sp cs.now v.now t.now }
 {
     if o == 85 {
-        return sub_cut(v, text::first_kept(t), text::last_kept(t));
+        return sub_cut(v, text::first_kept(t, sp, cs), text::last_kept(t, sp, cs));
     }
     if o == 86 {
-        return sub_cut(v, text::first_kept(t), text::last_index(t));
+        return sub_cut(v, text::first_kept(t, sp, cs), text::last_index(t));
     }
     if o == 87 {
-        return sub_cut(v, 1, text::last_kept(t));
+        return sub_cut(v, 1, text::last_kept(t, sp, cs));
     }
     if o == 88 {
         if t.len() == 0 {
@@ -3215,16 +3217,61 @@ fn strip_op(o: u64) -> bool
     (85 <= o) & (o <= 89)
 }
 
-/// Operations 85 to 89 of one `String` or `SubString` (`b.strip_call`); any other call is refused.
+/// Operation `o` of a `String` or a `SubString` `v` (`b.strip_one`).
+fn strip_one(o: u64, sp: bool, cs: &Value, v: &Value) -> Outcome
+    ensures { result ≡ b.strip_one o sp cs.now v.now }
+{
+    match v {
+        Value::Str(bs) => trim(o, sp, cs, v, bs),
+        Value::Sub(bs, p, n) => trim(o, sp, cs, v, values::sub_bytes(bs, *p, *n)),
+        _ => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+/// Whether every value is a `Char` (`every b.is_chr`).
+fn all_chr(xs: &[Value]) -> bool
+    ensures { result ≡ every b.is_chr xs.now }
+{
+    for x in xs {
+        if let Value::Char(_) = x {
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// `strip`, `lstrip` or `rstrip` of `v` and its characters `c`, a `Char` or a tuple of them
+/// (`b.strip_with`, #2199); any other `c` is refused.
+fn strip_with(o: u64, v: &Value, c: &Value) -> Outcome
+    ensures { result ≡ b.strip_with o v.now c.now }
+{
+    match c {
+        Value::Char(_) => strip_one(o, false, c, v),
+        Value::Tuple(xs) => {
+            if all_chr(xs) {
+                strip_one(o, false, c, v)
+            } else {
+                Outcome::Thrown(Exception::Unsupported)
+            }
+        }
+        _ => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+/// Operations 85 to 89 of one `String` or `SubString`, or 85 to 87 of one and its characters
+/// (`b.strip_call`); any other call is refused.
 fn strip_call(o: u64, vs: &[Value]) -> Outcome
     ensures { result ≡ b.strip_call o vs.now }
 {
     if vs.len() == 1 {
-        return match &vs[0] {
-            Value::Str(bs) => trim(o, &vs[0], bs),
-            Value::Sub(bs, p, n) => trim(o, &vs[0], values::sub_bytes(bs, *p, *n)),
-            _ => Outcome::Thrown(Exception::Unsupported),
-        };
+        return strip_one(o, true, &vs[0], &vs[0]);
+    }
+    if vs.len() == 2 {
+        if o <= 87 {
+            return strip_with(o, &vs[0], &vs[1]);
+        }
+        return Outcome::Thrown(Exception::Unsupported);
     }
     Outcome::Thrown(Exception::Unsupported)
 }
