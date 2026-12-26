@@ -344,11 +344,15 @@ export type Verdict = [string, string] | null;
  */
 export const MAY_REFUSE = new Set(["types", "str"]);
 
-/** Whether a run's answer, its outcome and what it printed in hex, is a refusal after the start of Julia's output. */
+/**
+ * Whether a run's answer, its outcome and what it printed in hex, is a refusal after the start of Julia's output.
+ * The drivers write `-` for nothing printed (`put_printed`), which is the start of any output (#2482).
+ */
 export function stopped(got: string, want: string): boolean {
   const cut = (s: string): [string, string] => {
     const at = s.indexOf(" ");
-    return at < 0 ? [s, ""] : [s.slice(0, at), s.slice(at + 1)];
+    const out = at < 0 ? "" : s.slice(at + 1);
+    return [at < 0 ? s : s.slice(0, at), out === "-" ? "" : out];
   };
   const [outcome, out] = cut(got);
   return outcome === "Unsupported" && cut(want)[1].startsWith(out);

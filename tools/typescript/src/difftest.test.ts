@@ -69,6 +69,15 @@ describe("refusals", () => {
     expect(stopped("Unsupported", "Int64")).toBe(true);
   });
 
+  test("a type program may be refused before it prints anything (#2482)", () => {
+    // `-` is the drivers' mark for nothing printed: `println(typeof((1)::typeof(1)))` refused at once.
+    expect(one("types 1", "Unsupported -", "nothing 496e7436340a")).toBeNull();
+    expect(one("types 1", "Unsupported -", "nothing -")).toBeNull();
+    expect(one("types 1", "nothing -", "nothing 496e7436340a")).not.toBeNull();
+    expect(stopped("Unsupported -", "Int64 41")).toBe(true);
+    expect(stopped("MethodError -", "Int64 41")).toBe(false);
+  });
+
   test("other operations may not", () => {
     expect(one("run 1", "Unsupported 41", "Int64 4142")).not.toBeNull();
     expect(one("run 1", "refused", "Int64 4142")).toBeNull();
