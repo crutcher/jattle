@@ -559,6 +559,27 @@ export function strayFiles(run: Runner, cwd: string, base: string): Finding[] {
 export interface Finding { check: string; detail: string }
 
 /**
+ * The top-level AnTT definitions whose brackets don't balance: each one's first line, its name and how
+ * many more `(`, `[` or `{` it opens than it closes. A definition runs from a line at column 1 to the
+ * next (a closing bracket at column 1 continues it); comments (`--`) and string literals are left out. Two layers that each add an arm to one `cond`
+ * chain and a `)` to its closing line merge cleanly, and the line merge keeps one `)` (B60: eval's `call`
+ * and `call-named`, after #2320 and #2316); only the build saw it.
+ */
+export function unbalancedAntt(text: string): { line: number; name: string; open: number }[] {
+  const out: { line: number; name: string; open: number }[] = [];
+  let start = -1, head = "", depth = 0;
+  const close = () => { if (start >= 0 && depth !== 0) out.push({ line: start + 1, name: head, open: depth }); };
+  text.split("\n").forEach((line, i) => {
+    const code = line.replace(/"(?:[^"\\]|\\.)*"/g, '""').replace(/(^|\s)--(\s.*)?$/, "$1");
+    // A closing bracket at column 1 still belongs to the definition above it, as AnTT reads it.
+    if (/^[^\s)\]}]/.test(line) && code.trim() !== "") { close(); start = i; head = code.trim().split(/\s+/).slice(0, 3).join(" "); depth = 0; }
+    for (const c of code) depth += c === "(" || c === "[" || c === "{" ? 1 : c === ")" || c === "]" || c === "}" ? -1 : 0;
+  });
+  close();
+  return out;
+}
+
+/**
  * The checks that need nothing built, on the files a batch changed against main: no conflict marker;
  * each changed Python file parses; no `.rt` or `.ts` file imports one name twice. The slower ones (`--static`,
  * which runs `generated.ts --check`; `regenerate.sh`, which runs every unsupported program under the
@@ -575,6 +596,7 @@ export function quickChecks(run: Runner, cwd: string, files: string[], read: (f:
     }
     if (f.endsWith(".rt")) for (const n of duplicateImports(text)) out.push({ check: "imported twice", detail: `${f}: \`${n}\`` });
     if (f.endsWith(".ts")) for (const n of duplicateTsImports(text)) out.push({ check: "imported twice", detail: `${f}: \`${n}\`` });
+    if (f.endsWith(".antt")) for (const u of unbalancedAntt(text)) out.push({ check: "unbalanced brackets", detail: `${f}:${u.line}: \`${u.name}\` opens ${u.open} more than it closes` });
   }
   return out;
 }
