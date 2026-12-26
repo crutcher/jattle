@@ -28,7 +28,7 @@ from Rattle.lower.specs.Desugar use is_intrinsic, core_type_name
 from Rattle.lower.specs.Desugar use core_ref as c_core_ref, ssa_let as c_ssa_let, ssa_ref as c_ssa_ref, top_ref as c_top_ref
 from Rattle.lower.specs.Desugar use lit as c_lit, ref, quoted as c_quoted, head as c_head, named as c_named, kw as c_kw,
     app as c_app, assign, decl_local, decl_global, scope, let_in, loop_for, next_elem, seq as c_seq, bad as c_bad,
-    destructure, pnames, next_outer, the_elem, kw_repeat, invalid, mem, fn_decl, method, param, type_decl, struct_decl, lambda, const_decl
+    destructure, pnames, next_outer, the_elem, kw_repeat, invalid, mem, fn_decl, method, param, type_decl, struct_decl, lambda, const_decl, typed_decl
 
 -- ---- Names (compared by `lexer`'s `same`)
 
@@ -54,6 +54,7 @@ join a b = record { assigned = a.assigned ++ b.assigned; decls = a.decls ++ b.de
 abbrev pub direct : Core → Direct
 direct (c_app f a) = join (direct f) (direct a)
 direct (assign x sp v) = join (record { assigned = x ∷ []; decls = [] }) (direct v)
+direct (typed_decl x t) = join (record { assigned = x ∷ []; decls = [] }) (direct t)
 direct (decl_local x) = record { assigned = []; decls = (x, false) ∷ [] }
 direct (decl_global x) = record { assigned = []; decls = (x, true) ∷ [] }
 direct (next_elem x) = record { assigned = x ∷ []; decls = [] }
@@ -205,6 +206,9 @@ pub data Error : Type 0 where
   const_function : Error
   -- `const x = v` where `x` is a local (#1867).
   const_local : Error
+  -- `x::T` where `x` is a global, inside a function (#2351): 1.14's "type declarations for global
+  -- variables must be at top level, not inside a function".
+  global_type_fn : Error
 
 -- The resolution so far: each binding id's name (so the next id is their count), the warnings (a
 -- name each), and the first error.
@@ -256,6 +260,7 @@ first_of none b = b
 abbrev pub first_assign : List ℕ → Core → Option Span
 first_assign x (c_app f a) = first_of (first_assign x f) (first_assign x a)
 first_assign x (assign y sp v) = cond (same x y) (some sp) (first_assign x v)
+first_assign x (typed_decl y t) = first_assign x t
 first_assign x (destructure p sp v) = cond (mem x (pnames p)) (some sp) (first_assign x v)
 first_assign x (c_seq a b) = first_of (first_assign x a) (first_assign x b)
 first_assign x (c_ssa_let y a b) = first_of (first_assign x a) (first_assign x b)
@@ -343,6 +348,7 @@ short p v = elim (tuple_count v) [
 abbrev pub outers : Core → List (List ℕ)
 outers (c_app f a) = outers f ++ outers a
 outers (assign x sp v) = outers v
+outers (typed_decl x t) = outers t
 outers (c_seq a b) = outers a ++ outers b
 outers (c_ssa_let x a b) = outers a ++ outers b
 outers (let_in k x v body) = outers v
@@ -376,6 +382,7 @@ or_else none b = b
 abbrev pub jl_first : Core → Option Error
 jl_first (c_app f a) = or_else (jl_first f) (jl_first a)
 jl_first (assign x sp v) = jl_first v
+jl_first (typed_decl x t) = jl_first t
 jl_first (scope k b) = jl_first b
 jl_first (let_in k x v b) = or_else (jl_first v) (jl_first b)
 jl_first (loop_for l it b) = or_else (jl_first it) (jl_first b)
@@ -391,6 +398,7 @@ jl_first other = none
 abbrev pub has_invalid : Core → Bool
 has_invalid (c_app f a) = has_invalid f || has_invalid a
 has_invalid (assign x sp v) = has_invalid v
+has_invalid (typed_decl x t) = has_invalid t
 has_invalid (scope k b) = has_invalid b
 has_invalid (let_in k x v b) = has_invalid v || has_invalid b
 has_invalid (loop_for l it b) = has_invalid it || has_invalid b
@@ -406,6 +414,7 @@ has_invalid other = false
 abbrev pub has_const : Core → Bool
 has_const (c_app f a) = has_const f || has_const a
 has_const (assign x sp v) = has_const v
+has_const (typed_decl x t) = has_const t
 has_const (scope k b) = has_const b
 has_const (let_in k x v b) = has_const v || has_const b
 has_const (loop_for l it b) = has_const it || has_const b
@@ -421,6 +430,7 @@ has_const other = false
 abbrev pub fn_const : Core → Bool
 fn_const (c_app f a) = fn_const f || fn_const a
 fn_const (assign x sp v) = fn_const v
+fn_const (typed_decl x t) = fn_const t
 fn_const (scope k b) = fn_const b
 fn_const (let_in k x v b) = fn_const v || fn_const b
 fn_const (loop_for l it b) = fn_const it || fn_const b
@@ -441,6 +451,11 @@ first_err c = cond (has_invalid c) (some invalid_syntax) (cond (fn_const c) (som
 -- ---- Definitions (#656)
 
 -- Whether every enclosing scope is the top one: a definition anywhere else is a closure (unsupported).
+-- Whether a scope is inside a method's (#2351): a method's frame binds `#self#` (#745), which no program
+-- can write.
+abbrev pub in_method : List Frame → Bool
+in_method env = elim (lookup env (bytes "#self#")) [ | some b ↦ true | none ↦ false ]
+
 abbrev pub at_top : List Frame → Bool
 at_top [] = true
 at_top (f ∷ fs) = f.top && at_top fs
@@ -651,6 +666,10 @@ res known env h (fn_decl f) st = cond (at_top env) (r_fn_decl f, st) (r_bad, st)
 res known env h (type_decl t s) st = cond (at_top env) (r_type_decl t s, st) (r_bad, st)
 -- `const x = v` (#1867): of a global, its declaration; of a local, 1.14's error.
 res known env h (const_decl x) st = cond (is_local env x) (r_bad, fail st const_local) (r_const x, st)
+-- `x::T` (#2351, #2080): a typed local isn't supported yet (#2080); a global's, in a method, is 1.14's
+-- error; at the top, not supported yet.
+res known env h (typed_decl x t) st = cond (is_local env x) (r_bad, st)
+  (cond (in_method env) (r_bad, fail st global_type_fn) (r_bad, st))
 res known env h (struct_decl at t s m ns ts dc) st = cond (at_top env) (r_struct_decl at t s m ns ts dc, st) (r_bad, st)
 res known env h (param x t) st = (r_bad, st)
 res known env h (method f at ps body) st = cond (at_top env) (elim (cond (eqb (length f) 0) (call_open known env ps body st) (method_open known env ps body st)) [

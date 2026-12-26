@@ -65,6 +65,8 @@ pub enum BindingKind {
     Constant(Value),
     Declared,
     Imported,
+    /// A global with a declared type (#2351): the type's handle, and its value if it has one.
+    Typed(u32, Option<Value>),
 }
 
 impl Model for BindingKind {
@@ -73,6 +75,7 @@ impl Model for BindingKind {
     ghost Constant = { pr.constant };
     ghost Declared = { pr.declared };
     ghost Imported = { pr.imported };
+    ghost Typed = { pr.typed };
 }
 
 /// A global of Main: its name and its binding.
@@ -224,6 +227,7 @@ pub fn held(k: BindingKind) -> Option<Value>
         BindingKind::Constant(v) => Some(v),
         BindingKind::Declared => None,
         BindingKind::Imported => None,
+        BindingKind::Typed(_, ov) => ov,
     }
 }
 
@@ -243,6 +247,7 @@ pub fn assign_error(n: &[u8], k: &Option<BindingKind>) -> Exception
         Some(BindingKind::Assigned(_)) => Exception::Unsupported,
         Some(BindingKind::Declared) => Exception::Unsupported,
         Some(BindingKind::Imported) => Exception::Unsupported,
+        Some(BindingKind::Typed(_, _)) => Exception::Unsupported,
         None => Exception::Unsupported,
     }
 }
@@ -257,6 +262,7 @@ pub fn assignable(k: Option<BindingKind>) -> bool
         Some(BindingKind::Declared) => true,
         Some(BindingKind::Constant(_)) => false,
         Some(BindingKind::Imported) => false,
+        Some(BindingKind::Typed(_, _)) => false,
     }
 }
 
@@ -270,6 +276,7 @@ pub fn constable(k: &Option<BindingKind>) -> bool
         Some(BindingKind::Declared) => true,
         Some(BindingKind::Constant(_)) => true,
         Some(BindingKind::Imported) => false,
+        Some(BindingKind::Typed(_, _)) => false,
     }
 }
 
@@ -280,6 +287,13 @@ pub fn const_error(n: &[u8], k: &Option<BindingKind>) -> Exception
 {
     match k {
         Some(BindingKind::Assigned(_)) => {
+            let mut msg: Vec<u8> = Vec::new();
+            base::print::append(&mut msg, b"cannot declare Main.");
+            base::print::append(&mut msg, n);
+            base::print::append(&mut msg, b" constant; it was already declared global");
+            Exception::ErrorException(msg)
+        }
+        Some(BindingKind::Typed(_, _)) => {
             let mut msg: Vec<u8> = Vec::new();
             base::print::append(&mut msg, b"cannot declare Main.");
             base::print::append(&mut msg, n);
@@ -329,6 +343,71 @@ pub fn define_const(globals: &mut Vec<Global>, n: &[u8], v: Value)
         k += 1;
     }
     globals.push(Global { name: copy(n), kind: BindingKind::Constant(v) });
+}
+
+/// `n`'s binding made `k` (`pr.set_kind`, #2351), in its place if it was bound.
+pub fn set_kind(globals: &mut Vec<Global>, n: &[u8], k: BindingKind)
+    ensures { globals.new ≡ pr.set_kind n.now k globals.old }
+{
+    let mut i: usize = 0;
+    while i < globals.len() {
+        if same(&globals[i].name, n) {
+            globals[i].kind = k;
+            return;
+        }
+        i += 1;
+    }
+    globals.push(Global { name: copy(n), kind: k });
+}
+
+/// What `global n::T` does to `n`'s binding (`pr.type_case`, #2351): 0, it takes the type; 1, nothing
+/// changes; 2, Julia's error.
+pub fn type_case(same_t: bool, any: bool, k: &Option<BindingKind>) -> u64
+    ensures { result ≡ pr.type_case same_t any k.now }
+{
+    match k {
+        None => 0,
+        Some(BindingKind::Declared) => 0,
+        Some(BindingKind::Assigned(_)) => if any { 1 } else { 2 },
+        Some(BindingKind::Typed(_, _)) => if same_t { 1 } else { 2 },
+        Some(BindingKind::Constant(_)) => 2,
+        Some(BindingKind::Imported) => 2,
+    }
+}
+
+/// Julia's error for a type `global n::T` can't set (`pr.type_error_of`, #2351).
+pub fn type_error_of(n: &[u8], k: &Option<BindingKind>) -> Exception
+    ensures { result ≡ pr.type_error_of n.now k.now }
+{
+    let mut msg: Vec<u8> = Vec::new();
+    match k {
+        Some(BindingKind::Constant(_)) => {
+            base::print::append(&mut msg, b"cannot set type for constant Main.");
+            base::print::append(&mut msg, n);
+            base::print::append(&mut msg, b".");
+        }
+        Some(BindingKind::Imported) => {
+            base::print::append(&mut msg, b"cannot set type for imported binding Main.");
+            base::print::append(&mut msg, n);
+            base::print::append(&mut msg, b".");
+        }
+        _ => {
+            base::print::append(&mut msg, b"cannot set type for global Main.");
+            base::print::append(&mut msg, n);
+            base::print::append(&mut msg, b". It already has a value or is already set to a different type.");
+        }
+    }
+    Exception::ErrorException(msg)
+}
+
+/// The handle of the type a binding has, if it is typed (`pr.type_held`, #2351).
+pub fn type_held(k: &Option<BindingKind>) -> Option<u32>
+    ensures { result ≡ pr.type_held k.now }
+{
+    match k {
+        Some(BindingKind::Typed(h, _)) => Some(*h),
+        _ => None,
+    }
 }
 
 /// One more event (`pr.emit`).
@@ -443,6 +522,17 @@ impl Show for BindingKind {
             }
             BindingKind::Declared => out.push(b"declared"),
             BindingKind::Imported => out.push(b"imported"),
+            BindingKind::Typed(h, ov) => {
+                out.push(b"typed ");
+                out.push_decimal(*h as u64);
+                match ov {
+                    Some(v) => {
+                        out.push(b" ");
+                        v.show(out);
+                    }
+                    None => out.push(b" unassigned"),
+                }
+            }
         }
     }
 }
