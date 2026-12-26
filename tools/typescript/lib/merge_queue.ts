@@ -701,6 +701,31 @@ export function liftedWarnings(log: string): string[] {
   return log.split("\n").map(l => l.replace(/\x1b\[[0-9;]*m/g, "")).filter(l => l.startsWith("warning: mutant sample: "));
 }
 
+/**
+ * A lane's last passing fresh presubmit (`PRESUBMIT_FRESH=1`: no reused pass), from the ledger
+ * `presubmit wait` appends to, a line each, `TIME\tLANE\tNAME\tSHA` (#2253: one fresh run per merge lane
+ * per day, the maintainer's answer). Null when the lane has none.
+ */
+export function lastFresh(ledger: string, lane: string, now: Date): { at: string; name: string; hours: number } | null {
+  let last: { at: string; name: string; hours: number } | null = null;
+  for (const line of ledger.split("\n")) {
+    const [at, l, name] = line.split("\t");
+    if (l !== lane || !at || !name) continue;
+    const hours = (now.getTime() - Date.parse(at)) / 3_600_000;
+    if (last === null || hours < last.hours) last = { at, name, hours };
+  }
+  return last;
+}
+
+/** What `presubmit start` says of the lane's fresh runs: when the last was, and whether one is due. */
+export function freshNote(ledger: string, lane: string, now: Date, fresh: boolean): string {
+  const last = lastFresh(ledger, lane, now);
+  const when = last === null ? "none recorded" : `${last.name}, ${last.hours.toFixed(1)} h ago (${last.at})`;
+  if (fresh) return `lane ${lane}: a fresh run (PRESUBMIT_FRESH=1); its pass is recorded by \`presubmit wait\`. The last: ${when}`;
+  if (last !== null && last.hours < 24) return `lane ${lane}: last fresh pass ${when}`;
+  return `lane ${lane}: no fresh pass in 24 h (${when}): run this batch's presubmit with PRESUBMIT_FRESH=1 (#2253; META_CYCLE.md)`;
+}
+
 // ---- Landing
 
 /** One step of landing: a linked stack's bottom layers merged at once, or one PR over REST. */

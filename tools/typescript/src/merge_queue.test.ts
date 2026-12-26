@@ -4,7 +4,7 @@ import { afterAll, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { commitKey, definedName, fillPlan, deletedButImported, stalePorts, strayFiles, duplicateImports, duplicateTsImports, git, importedButUndefined, liftedWarnings, moduleFiles, unbalancedAntt, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Runner, type Stack } from "../lib/merge_queue.ts";
+import { commitKey, definedName, fillPlan, freshNote, lastFresh, deletedButImported, stalePorts, strayFiles, duplicateImports, duplicateTsImports, git, importedButUndefined, liftedWarnings, moduleFiles, unbalancedAntt, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Runner, type Stack } from "../lib/merge_queue.ts";
 import { otherCheckout } from "./merge_queue.ts";
 
 const run = spawnRunner;
@@ -640,4 +640,20 @@ test("land PR=TOP fills in the PR's lower commits and the batch's fixup on them,
   const env = { run, worktree: wt, hub, sleep: () => {}, log: (l: string) => lines.push(l), recorded, currentPicks: (n: number) => n === 1 ? [a1, a2] : [b1], own: () => true };
   expect(land(env, tested, f.plan)).toBe(true);
   expect(lines.at(-1)).toContain("MERGE OK");
+});
+
+test("a lane's last fresh presubmit, and whether one is due (#2253)", () => {
+  const ledger = [
+    "2026-12-25T08:00:00.000Z\t1\tb50\taaaa",
+    "2026-12-26T02:00:00.000Z\t2\tl2-b7\tbbbb",
+    "2026-12-26T04:00:00.000Z\t1\tb62\tcccc",
+    "",
+  ].join("\n");
+  const now = new Date("2026-12-26T10:00:00Z");
+  expect(lastFresh(ledger, "1", now)).toEqual({ at: "2026-12-26T04:00:00.000Z", name: "b62", hours: 6 });
+  expect(lastFresh(ledger, "3", now)).toBeNull();
+  expect(freshNote(ledger, "1", now, false)).toBe("lane 1: last fresh pass b62, 6.0 h ago (2026-12-26T04:00:00.000Z)");
+  expect(freshNote(ledger, "1", new Date("2026-12-27T05:00:00Z"), false)).toContain("lane 1: no fresh pass in 24 h (b62, 25.0 h ago");
+  expect(freshNote("", "2", now, false)).toBe("lane 2: no fresh pass in 24 h (none recorded): run this batch's presubmit with PRESUBMIT_FRESH=1 (#2253; META_CYCLE.md)");
+  expect(freshNote(ledger, "2", now, true)).toContain("lane 2: a fresh run (PRESUBMIT_FRESH=1)");
 });
