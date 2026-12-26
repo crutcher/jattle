@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { definedName, deletedButImported, strayFiles, duplicateImports, duplicateTsImports, git, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Stack } from "../lib/merge_queue.ts";
+import { otherCheckout } from "./merge_queue.ts";
 
 const run = spawnRunner;
 
@@ -381,4 +382,12 @@ test("two layers that each add a builtin: the table merges by rows, and its outp
   expect(readFileSync(join(work, "out.txt"), "utf8")).toBe("a\nb\nc\ncount 3\n");
   expect(r.notes.join("\n")).toContain("regenerated 1 output(s)");
   expect(git(run, work, "status", "--porcelain")).toBe("");
+});
+
+test("the tool refuses a shell in another checkout than its own (B58)", () => {
+  const { work } = fixture();
+  expect(otherCheckout(work, work)).toBeNull();
+  expect(otherCheckout(join(work, "."), work)).toBeNull();
+  const other = fixture().work;
+  expect(otherCheckout(other, work)).not.toBeNull();
 });
