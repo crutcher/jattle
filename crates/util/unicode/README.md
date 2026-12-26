@@ -130,10 +130,10 @@ bidirectional formatting balances as Julia's lexer counts it (`bidi`, #43). Or w
 - **Against Julia:** the generated table *is* the spec, so only a test ties it to Unicode.
   `is_print` is the categories Lu to Zs, Julia's definition; the generator stops if Julia's `isprint`
   is ever not that on a code point from 0 to 0x1fffff. `unicode_test` checks known values. **Every code point:**
-  `tools/shell/unicode_check.sh` (#1452) runs the built `is_print`, `category::code`, `classes`' five
-  and `textwidth` on every code point from 0 to 0x1fffff (Julia's `Char`s that aren't malformed),
+  `tools/shell/unicode_check.sh` (#1452) runs the built `is_print`, `category::code`, `classes`' five,
+  `textwidth` and case's five (#2000: each mapping as what it adds to the code point) on every code point from 0 to 0x1fffff (Julia's `Char`s that aren't malformed),
   through `tests/drivers/unicode`, and compares their runs with the reference Julia's, byte for byte;
-  none differ (10,228 runs and ends, on 2026-12-25). The full presubmit runs it, a few seconds, and
+  none differ (17,049 runs and ends, on 2026-12-26). The full presubmit runs it, a few seconds, and
   `tools/typescript/src/difftest.ts unicode` runs generated code points one at a time.
   The case table is Julia's `uppercase`, `lowercase`, `titlecase`, `isuppercase` and `islowercase` of
   each `Char` from 0 to 0x1fffff.

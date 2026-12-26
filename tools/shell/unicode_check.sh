@@ -11,7 +11,8 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$root"
 # Every function both sides answer. A table that joins the crate joins this list.
-names=(isprint category isspace isletter isnumeric ispunct isassigned textwidth)
+# The case mappings by what they add to each code point (`uppershift`), whose runs are few (#2000).
+names=(isprint category isspace isletter isnumeric ispunct isassigned textwidth uppershift lowershift titleshift isuppercase islowercase)
 target=//tests/drivers/unicode:unicode_driver
 driver=bazel-bin/tests/drivers/unicode/unicode_driver
 if [ "${1:-}" != "--no-build" ]; then
