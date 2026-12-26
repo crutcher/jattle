@@ -6,24 +6,32 @@ statements lower, and what stops the rest. It feeds the horizon goal of loading 
 the feature order review (#2019). It is a measurement, not a plan: it ranks the gaps by how much of
 Base each one stops, and names the issue that would lift each.
 
-Measured on 2026-12-25 with Verne at `40a7b86f`. The numbers change as lowering grows; the
-[commands below](#regenerating-the-tables) regenerate every table.
+Measured on 2026-12-26 with Verne at `4c4a8de4` (regenerated for #2089; first measured on
+2026-12-25 at `40a7b86f`, when 3,332 statements lowered). The numbers change as lowering grows; the
+[commands below](#regenerating-the-tables) regenerate every table, and
+[what changed](#since-the-first-measurement) compares the two.
 
 ## Summary
 
 - **Parse.** All 200 files parse with no error, through Verne's syntax driver (`validate` of the
   whole file). No parse bug to file.
-- **Lower.** Of the 13,273 top-level statements, 3,332 (25%) lower with no refused part. The other
-  9,941 stop in lowering. No file lowers in full; 37 files lower nothing, and 15 lower half or more.
-  190 of the statements that lower are `include("…")` calls, which lower as calls but load nothing
-  here.
+- **Lower.** Of the 13,273 top-level statements, 6,318 (48%) lower with no refused part, up from
+  3,332 (25%) a day earlier. The other 6,955 stop in lowering. 4 files lower in full (`ctypes.jl`,
+  `docs/intrinsicsdocs.jl`, `download.jl`, `special/rem_pio2.jl`); 22 files lower nothing, and 78
+  lower half or more. 191 of the statements that lower are `include("…")` calls, which lower as
+  calls but load nothing here. 331 more lower but hold a `ccall` (see the notes below the gap
+  table), and count as stopped.
 - **Run.** Not measured: running Base is outside #1992's scope. Each file's statements do run in
   order inside the driver, so that later statements see the globals earlier ones define, but their
-  results aren't checked. Since every file stops in lowering first, no file gets as far as running
-  in full.
+  results aren't checked.
 - **Where files stop.** A file's first stop is its first statement, in source order, that doesn't
-  lower. Docstrings are the first stop of 74 files; `const`, `using`/`import` and modules are the
-  first stop of 86 more.
+  lower. Docstrings are the first stop of 59 files; `using`/`import`, modules and `const` are the
+  first stop of 75 more.
+- **Lifted.** Seven gaps of the first measurement now lower: calls of a parametric type and of a
+  computed callee (#1659), unnamed parameters, calls through a module path, callable objects, inner
+  constructors and `do` blocks. No statement stops on one of them alone, and hundreds that lower
+  hold one ([since the first measurement](#since-the-first-measurement)). They are no longer charged
+  to the statements that hold them.
 
 ### The ten gaps that stop the most files
 
@@ -33,33 +41,74 @@ one met in reading order. The full table is [below](#every-gap).
 
 | # | Gap | Files it stops | Statements it stops | Statements it stops first | Files it stops first | Issue |
 |---:|---|---:|---:|---:|---:|---|
-| 1 | docstrings | 176 | 2079 | 2034 | 74 | #2076 |
-| 2 | parametric types in a signature (`x::Vector{T}`) | 158 | 2192 | 616 | 6 | #2088 |
-| 3 | type assertions and typed declarations (`x::T`) | 155 | 1381 | 260 | 0 | #2080 |
-| 4 | unnamed parameters (`::Type{T}`) | 142 | 1903 | 1020 | 4 | #2078 |
-| 5 | annotation macros (`@inline`, `@inbounds`, `@_*_meta`, …) | 140 | 1856 | 1191 | 4 | #2077 |
-| 6 | calls through a module path (`Base.f(x)`) | 136 | 869 | 233 | 2 | #2081 |
-| 7 | calls of a parametric type (`Vector{T}(…)`) | 135 | 873 | 128 | 0 | #2089 |
-| 8 | `const` globals | 132 | 863 | 699 | 27 | #1867 |
-| 9 | methods with `where` (static parameters) | 126 | 1836 | 1447 | 9 | #1519 |
-| 10 | splatting in calls (`f(xs...)`) | 126 | 1044 | 215 | 2 | #2084 |
-
-### The five gaps that free the most statements
+| 1 | parametric types in a signature (`x::Vector{T}`) | 158 | 2192 | 863 | 14 | #2088 |
+| 2 | docstrings | 155 | 1077 | 1033 | 59 | #2076 |
+| 3 | type assertions and typed declarations (`x::T`) | 153 | 1312 | 283 | 1 | #2080 |
+| 4 | annotation macros (`@inline`, `@inbounds`, `@_*_meta`, …) | 135 | 1286 | 736 | 5 | #2077 |
+| 5 | methods with `where` (static parameters) | 126 | 1836 | 1447 | 14 | #1519 |
+| 6 | splatting in calls (`f(xs...)`) | 126 | 1037 | 273 | 2 | #2084 |
+| 7 | other macro calls | 126 | 720 | 225 | 0 | #1448 |
+| 8 | indexed assignment (`a[i] = x`) | 103 | 447 | 70 | 2 | #2090 |
+| 9 | keyword methods | 91 | 553 | 264 | 2 | #1851 |
+| 10 | `const` globals | 88 | 213 | 114 | 10 | #1867 |
 
 Lifting gaps greedily, each step taking the gap that makes the most statements lower in full
 (every gap they hold lifted):
 
 | Step | Gap lifted | Statements it frees | Statements that lower, of 13,273 | Files that lower in full, of 200 |
 |---:|---|---:|---:|---:|
-| 1 | docstrings | 803 | 4,135 | 2 |
-| 2 | annotation macros (`@inline`, `@inbounds`, `@_*_meta`, …) | 581 | 4,716 | 2 |
-| 3 | unnamed parameters (`::Type{T}`) | 591 | 5,307 | 2 |
-| 4 | parametric types in a signature (`x::Vector{T}`) | 649 | 5,956 | 2 |
-| 5 | methods with `where` (static parameters) | 790 | 6,746 | 2 |
+| 1 | parametric types in a signature (`x::Vector{T}`) | 546 | 6,864 | 5 |
+| 2 | methods with `where` (static parameters) | 824 | 7,688 | 5 |
+| 3 | splatting in calls (`f(xs...)`) | 347 | 8,035 | 6 |
+| 4 | annotation macros (`@inline`, `@inbounds`, `@_*_meta`, …) | 493 | 8,528 | 7 |
+| 5 | type assertions and typed declarations (`x::T`) | 429 | 8,957 | 7 |
 
-Five gaps take lowering from 25% to 51% of Base's statements, but whole files come much later:
-only 8 files load in full after ten gaps, and 190 after all 41. Most files hold a long tail of rarer
+Five gaps take lowering from 48% to 67% of Base's statements, but whole files come much later:
+only 19 files load in full after ten gaps, and 184 after all 34. Most files hold a long tail of rarer
 forms.
+
+### The gaps that stop the most statements alone
+
+A statement that holds one gap and no other stops on that gap alone: lifting the gap frees it at
+once. "In all" counts every stopped statement that holds the gap. Lifted gaps aren't listed
+([since the first measurement](#since-the-first-measurement)).
+
+| # | Gap | Statements it stops alone | Statements it stops in all | Issue |
+|---:|---|---:|---:|---|
+| 1 | parametric types in a signature (`x::Vector{T}`) | 304 | 2192 | #2088 |
+| 2 | splatting in calls (`f(xs...)`) | 199 | 1037 | #2084 |
+| 3 | `using`, `import`, `export`, `public` | 196 | 249 | #1998 (survey) |
+| 4 | type assertions and typed declarations (`x::T`) | 194 | 1312 | #2080 |
+| 5 | foreign calls (`ccall`, `@ccall`, `cglobal`, `llvmcall`) | 185 | 688 | #2083 |
+| 6 | methods with `where` (static parameters) | 171 | 1836 | #1519 |
+| 7 | methods of another module's function (`Base.f(x) = …`) | 103 | 316 | #2082 |
+| 8 | other macro calls | 94 | 720 | #1448 |
+| 9 | annotation macros (`@inline`, `@inbounds`, `@_*_meta`, …) | 88 | 1286 | #2077 |
+| 10 | macro definitions | 47 | 198 | #1448 |
+| 11 | parametric types (`struct S{T}`, `abstract type A{T}`) | 46 | 218 | #1702 |
+| 12 | indexed assignment (`a[i] = x`) | 39 | 447 | #2090 |
+| 13 | `try` | 39 | 240 | #2091 |
+| 14 | qualified types in a signature (`x::Base.T`) | 39 | 122 | #2081 |
+| 15 | return types (`f(x)::T`) | 31 | 107 | #2085 |
+| 16 | docstrings | 24 | 1077 | #2076 |
+| 17 | keyword methods | 16 | 553 | #1851 |
+| 18 | `const` globals | 15 | 213 | #1867 |
+| 19 | computed types in a signature (`x::typeof(f)`) | 12 | 193 | #2088 |
+| 20 | comprehensions and generators | 11 | 163 | #1996 (survey) |
+| 21 | closures that capture variables | 10 | 279 | #1658 |
+| 22 | array literals | 10 | 103 | #1996 (survey) |
+| 23 | `primitive type` | 10 | 15 | #1445 |
+| 24 | quoted code (`:(…)`, `quote`) | 8 | 292 | #1447 |
+| 25 | constructors with parameters (`T{S}(x) = …`) | 8 | 201 | #1237 |
+| 26 | string macros (`r"…"`, `big"…"`, …) | 8 | 132 | #1448 |
+| 27 | `Float32` and `Float16` literals | 8 | 82 | #1523 |
+| 28 | broadcast calls and assignments (`f.(x)`, `x .= y`) | 4 | 61 | #2093 |
+| 29 | modules | 4 | 57 | #1998 (survey) |
+| 30 | destructuring parameters (`f((a, b)) = …`) | 4 | 24 | #2079 |
+| 31 | `@eval` (code generation) | 2 | 163 | #1447 |
+| 32 | named tuples | 2 | 63 | #2044 |
+| 33 | other method names | 0 | 84 | #1447 |
+| 34 | `@generated` functions | 0 | 22 | #2092 |
 
 ## Every gap
 
@@ -69,109 +118,132 @@ from #2076 up were filed by this inventory.
 
 | # | Gap | Files it stops | Statements it stops | Statements it stops first | Files it stops first | Issue |
 |---:|---|---:|---:|---:|---:|---|
-| 1 | docstrings | 176 | 2079 | 2034 | 74 | #2076 |
-| 2 | parametric types in a signature (`x::Vector{T}`) | 158 | 2192 | 616 | 6 | #2088 |
-| 3 | type assertions and typed declarations (`x::T`) | 155 | 1381 | 260 | 0 | #2080 |
-| 4 | unnamed parameters (`::Type{T}`) | 142 | 1903 | 1020 | 4 | #2078 |
-| 5 | annotation macros (`@inline`, `@inbounds`, `@_*_meta`, …) | 140 | 1856 | 1191 | 4 | #2077 |
-| 6 | calls through a module path (`Base.f(x)`) | 136 | 869 | 233 | 2 | #2081 |
-| 7 | calls of a parametric type (`Vector{T}(…)`) | 135 | 873 | 128 | 0 | #2089 |
-| 8 | `const` globals | 132 | 863 | 699 | 27 | #1867 |
-| 9 | methods with `where` (static parameters) | 126 | 1836 | 1447 | 9 | #1519 |
-| 10 | splatting in calls (`f(xs...)`) | 126 | 1044 | 215 | 2 | #2084 |
-| 11 | other macro calls | 126 | 720 | 196 | 0 | #1448 |
-| 12 | indexed assignment (`a[i] = x`) | 103 | 447 | 51 | 1 | #2090 |
-| 13 | keyword methods | 91 | 553 | 258 | 0 | #1851 |
-| 14 | calls of a computed callee (`typeof(x)(…)`) | 89 | 290 | 44 | 0 | #2086 |
-| 15 | closures that capture variables | 83 | 279 | 22 | 0 | #1658 |
-| 16 | `using`, `import`, `export`, `public` | 83 | 249 | 197 | 27 | #1998 (survey) |
-| 17 | foreign calls (`ccall`, `@ccall`, `cglobal`, `llvmcall`) | 81 | 688 | 247 | 2 | #2083 |
-| 18 | quoted code (`:(…)`, `quote`) | 81 | 292 | 41 | 0 | #1447 |
-| 19 | parametric types (`struct S{T}`, `abstract type A{T}`) | 73 | 218 | 71 | 4 | #1702 |
-| 20 | inner constructors | 70 | 173 | 77 | 3 | #1700 |
-| 21 | comprehensions and generators | 61 | 163 | 22 | 0 | #1996 (survey) |
-| 22 | macro definitions | 55 | 198 | 79 | 0 | #1448 |
-| 23 | methods of another module's function (`Base.f(x) = …`) | 54 | 316 | 207 | 2 | #2082 |
-| 24 | `try` | 51 | 240 | 68 | 0 | #2091 |
-| 25 | constructors with parameters (`T{S}(x) = …`) | 51 | 201 | 16 | 0 | #1237 |
-| 26 | modules | 51 | 57 | 43 | 32 | #1998 (survey) |
-| 27 | `do` blocks | 49 | 146 | 34 | 0 | #1660 |
-| 28 | computed types in a signature (`x::typeof(f)`) | 48 | 193 | 22 | 0 | #2088 |
-| 29 | `@eval` (code generation) | 48 | 163 | 134 | 0 | #1447 |
-| 30 | array literals | 46 | 103 | 22 | 0 | #1996 (survey) |
-| 31 | qualified types in a signature (`x::Base.T`) | 35 | 123 | 71 | 0 | #2081 |
-| 32 | string macros (`r"…"`, `big"…"`, …) | 34 | 132 | 9 | 0 | #1448 |
-| 33 | callable objects (`(f::F)(x) = …`) | 29 | 102 | 38 | 1 | #2086 |
-| 34 | other method names | 29 | 84 | 0 | 0 | #1447 |
-| 35 | return types (`f(x)::T`) | 25 | 107 | 75 | 0 | #2085 |
-| 36 | broadcast calls and assignments (`f.(x)`, `x .= y`) | 25 | 61 | 6 | 0 | #2093 |
-| 37 | named tuples | 19 | 63 | 3 | 0 | #2044 |
-| 38 | destructuring parameters (`f((a, b)) = …`) | 11 | 26 | 6 | 0 | #2079 |
-| 39 | unclassified | 10 | 10 | 10 | 0 | — |
-| 40 | `Float32` and `Float16` literals | 8 | 82 | 8 | 0 | #1523 |
-| 41 | `@generated` functions | 7 | 22 | 11 | 0 | #2092 |
-| 42 | `primitive type` | 4 | 15 | 10 | 0 | #1445 |
+| 1 | parametric types in a signature (`x::Vector{T}`) | 158 | 2192 | 863 | 14 | #2088 |
+| 2 | docstrings | 155 | 1077 | 1033 | 59 | #2076 |
+| 3 | type assertions and typed declarations (`x::T`) | 153 | 1312 | 283 | 1 | #2080 |
+| 4 | annotation macros (`@inline`, `@inbounds`, `@_*_meta`, …) | 135 | 1286 | 736 | 5 | #2077 |
+| 5 | methods with `where` (static parameters) | 126 | 1836 | 1447 | 14 | #1519 |
+| 6 | splatting in calls (`f(xs...)`) | 126 | 1037 | 273 | 2 | #2084 |
+| 7 | other macro calls | 126 | 720 | 225 | 0 | #1448 |
+| 8 | indexed assignment (`a[i] = x`) | 103 | 447 | 70 | 2 | #2090 |
+| 9 | keyword methods | 91 | 553 | 264 | 2 | #1851 |
+| 10 | `const` globals | 88 | 213 | 114 | 10 | #1867 |
+| 11 | closures that capture variables | 83 | 279 | 59 | 0 | #1658 |
+| 12 | `using`, `import`, `export`, `public` | 83 | 249 | 200 | 33 | #1998 (survey) |
+| 13 | foreign calls (`ccall`, `@ccall`, `cglobal`, `llvmcall`) | 81 | 688 | 292 | 4 | #2083 |
+| 14 | quoted code (`:(…)`, `quote`) | 81 | 292 | 46 | 0 | #1447 |
+| 15 | parametric types (`struct S{T}`, `abstract type A{T}`) | 73 | 218 | 71 | 5 | #1702 |
+| 16 | comprehensions and generators | 61 | 163 | 26 | 0 | #1996 (survey) |
+| 17 | macro definitions | 55 | 198 | 79 | 0 | #1448 |
+| 18 | methods of another module's function (`Base.f(x) = …`) | 54 | 316 | 207 | 2 | #2082 |
+| 19 | `try` | 51 | 240 | 81 | 2 | #2091 |
+| 20 | constructors with parameters (`T{S}(x) = …`) | 51 | 201 | 16 | 0 | #1237 |
+| 21 | modules | 51 | 57 | 43 | 32 | #1998 (survey) |
+| 22 | computed types in a signature (`x::typeof(f)`) | 48 | 193 | 100 | 0 | #2088 |
+| 23 | `@eval` (code generation) | 48 | 163 | 134 | 2 | #1447 |
+| 24 | array literals | 46 | 103 | 25 | 0 | #1996 (survey) |
+| 25 | qualified types in a signature (`x::Base.T`) | 35 | 122 | 80 | 1 | #2081 |
+| 26 | string macros (`r"…"`, `big"…"`, …) | 34 | 132 | 17 | 1 | #1448 |
+| 27 | other method names | 29 | 84 | 0 | 0 | #1447 |
+| 28 | return types (`f(x)::T`) | 25 | 107 | 76 | 1 | #2085 |
+| 29 | broadcast calls and assignments (`f.(x)`, `x .= y`) | 25 | 61 | 9 | 0 | #2093 |
+| 30 | named tuples | 19 | 63 | 3 | 0 | #2044 |
+| 31 | unclassified | 16 | 17 | 17 | 1 | — |
+| 32 | destructuring parameters (`f((a, b)) = …`) | 10 | 24 | 6 | 0 | #2079 |
+| 33 | `Float32` and `Float16` literals | 8 | 82 | 39 | 3 | #1523 |
+| 34 | `@generated` functions | 7 | 22 | 11 | 0 | #2092 |
+| 35 | `primitive type` | 4 | 15 | 10 | 0 | #1445 |
 
 Notes on some rows:
 
 - **Foreign calls.** `ccall(…)` lowers today, but as a call of a global named `ccall` (#2083), not
-  as Julia's `foreigncall`. Such statements count as stopped: 186 of them would lower otherwise.
-- **Calls through a module path.** Reading `Sys.ARCH` lowers (to `Base.getproperty`); calling
-  `Base.f(x)` doesn't. Only calls count.
+  as Julia's `foreigncall`. Such statements count as stopped: 331 of them would lower otherwise.
+- **Qualified types in a signature** (`x::Base.T`) are still #2081's, though calls through a module
+  path (`Base.f(x)`) are lifted.
 - **Other method names** are names written by interpolation inside `@eval` (`$f(x) = …`). The gap
   never stops a statement first: `@eval` always comes before it.
-- **Unclassified.** 10 statements are refused but hold no form a detector names:
-  `abstract type AbstractTerminal <: Base.AbstractPipe` (a supertype through a module path); two
-  methods with a `Union{…}...` vararg parameter (`reshapedarray.jl:115`, `multidimensional.jl:89`);
-  two bodies with `>:` (`missing.jl:41`, `some.jl:27`); and five whose refused part this method
-  doesn't find (`asyncmap.jl:325`, `binaryplatforms.jl:222`, `bitarray.jl:1878`, `gmp.jl:159`,
-  `pair.jl:44`).
+- **Unclassified.** 17 statements are refused but hold no form a detector names, or only lifted
+  ones: `abstract type AbstractTerminal <: Base.AbstractPipe` (a supertype through a module path);
+  two methods with a `Union{…}...` vararg parameter (`reshapedarray.jl:115`, `multidimensional.jl:89`);
+  two bodies with `>:` (`missing.jl:41`, `some.jl:27`); five whose refused part this method doesn't
+  find (`asyncmap.jl:325`, `binaryplatforms.jl:222`, `bitarray.jl:1878`, `gmp.jl:159`,
+  `pair.jl:44`); and seven that hold only lifted forms, so that something else in each is refused:
+  `boot.jl:1195` and `:1196` (callable-object methods), `docs/core.jl:7` (an inner constructor),
+  `errorshow.jl:1227`, `essentials.jl:513`, `stat.jl:208` and `tuple.jl:428`.
 
 ### The greedy order in full
 
 | Step | Gap lifted | Statements it frees | Statements that lower, of 13,273 | Files that lower in full, of 200 |
 |---:|---|---:|---:|---:|
-| 1 | docstrings | 803 | 4,135 | 2 |
-| 2 | annotation macros (`@inline`, `@inbounds`, `@_*_meta`, …) | 581 | 4,716 | 2 |
-| 3 | unnamed parameters (`::Type{T}`) | 591 | 5,307 | 2 |
-| 4 | parametric types in a signature (`x::Vector{T}`) | 649 | 5,956 | 2 |
-| 5 | methods with `where` (static parameters) | 790 | 6,746 | 2 |
-| 6 | `const` globals | 565 | 7,311 | 4 |
-| 7 | splatting in calls (`f(xs...)`) | 518 | 7,829 | 5 |
-| 8 | type assertions and typed declarations (`x::T`) | 494 | 8,323 | 5 |
-| 9 | calls of a parametric type (`Vector{T}(…)`) | 383 | 8,706 | 5 |
-| 10 | foreign calls (`ccall`, `@ccall`, `cglobal`, `llvmcall`) | 406 | 9,112 | 8 |
-| 11 | calls through a module path (`Base.f(x)`) | 382 | 9,494 | 9 |
-| 12 | keyword methods | 352 | 9,846 | 11 |
-| 13 | other macro calls | 361 | 10,207 | 13 |
-| 14 | indexed assignment (`a[i] = x`) | 263 | 10,470 | 18 |
-| 15 | methods of another module's function (`Base.f(x) = …`) | 228 | 10,698 | 18 |
-| 16 | `using`, `import`, `export`, `public` | 200 | 10,898 | 21 |
-| 17 | `try` | 167 | 11,065 | 21 |
-| 18 | computed types in a signature (`x::typeof(f)`) | 145 | 11,210 | 21 |
-| 19 | parametric types (`struct S{T}`, `abstract type A{T}`) | 142 | 11,352 | 21 |
-| 20 | constructors with parameters (`T{S}(x) = …`) | 140 | 11,492 | 23 |
-| 21 | inner constructors | 149 | 11,641 | 27 |
-| 22 | calls of a computed callee (`typeof(x)(…)`) | 133 | 11,774 | 34 |
-| 23 | closures that capture variables | 121 | 11,895 | 40 |
-| 24 | string macros (`r"…"`, `big"…"`, …) | 113 | 12,008 | 41 |
-| 25 | `do` blocks | 111 | 12,119 | 42 |
-| 26 | macro definitions | 110 | 12,229 | 44 |
-| 27 | qualified types in a signature (`x::Base.T`) | 109 | 12,338 | 46 |
-| 28 | comprehensions and generators | 105 | 12,443 | 54 |
-| 29 | return types (`f(x)::T`) | 103 | 12,546 | 61 |
-| 30 | quoted code (`:(…)`, `quote`) | 100 | 12,646 | 68 |
-| 31 | callable objects (`(f::F)(x) = …`) | 88 | 12,734 | 74 |
-| 32 | `Float32` and `Float16` literals | 79 | 12,813 | 78 |
-| 33 | array literals | 78 | 12,891 | 90 |
-| 34 | `@eval` (code generation) | 77 | 12,968 | 99 |
-| 35 | other method names | 71 | 13,039 | 111 |
-| 36 | named tuples | 55 | 13,094 | 118 |
-| 37 | broadcast calls and assignments (`f.(x)`, `x .= y`) | 54 | 13,148 | 129 |
-| 38 | modules | 52 | 13,200 | 170 |
-| 39 | destructuring parameters (`f((a, b)) = …`) | 26 | 13,226 | 180 |
-| 40 | `@generated` functions | 22 | 13,248 | 186 |
-| 41 | `primitive type` | 15 | 13,263 | 190 |
+| 1 | parametric types in a signature (`x::Vector{T}`) | 546 | 6,864 | 5 |
+| 2 | methods with `where` (static parameters) | 824 | 7,688 | 5 |
+| 3 | splatting in calls (`f(xs...)`) | 347 | 8,035 | 6 |
+| 4 | annotation macros (`@inline`, `@inbounds`, `@_*_meta`, …) | 493 | 8,528 | 7 |
+| 5 | type assertions and typed declarations (`x::T`) | 429 | 8,957 | 7 |
+| 6 | foreign calls (`ccall`, `@ccall`, `cglobal`, `llvmcall`) | 351 | 9,308 | 9 |
+| 7 | docstrings | 374 | 9,682 | 11 |
+| 8 | keyword methods | 368 | 10,050 | 13 |
+| 9 | other macro calls | 380 | 10,430 | 15 |
+| 10 | indexed assignment (`a[i] = x`) | 274 | 10,704 | 19 |
+| 11 | methods of another module's function (`Base.f(x) = …`) | 234 | 10,938 | 19 |
+| 12 | `using`, `import`, `export`, `public` | 199 | 11,137 | 23 |
+| 13 | closures that capture variables | 190 | 11,327 | 23 |
+| 14 | `try` | 188 | 11,515 | 24 |
+| 15 | computed types in a signature (`x::typeof(f)`) | 149 | 11,664 | 25 |
+| 16 | constructors with parameters (`T{S}(x) = …`) | 141 | 11,805 | 26 |
+| 17 | parametric types (`struct S{T}`, `abstract type A{T}`) | 151 | 11,956 | 38 |
+| 18 | `const` globals | 118 | 12,074 | 45 |
+| 19 | string macros (`r"…"`, `big"…"`, …) | 117 | 12,191 | 46 |
+| 20 | qualified types in a signature (`x::Base.T`) | 113 | 12,304 | 50 |
+| 21 | macro definitions | 110 | 12,414 | 52 |
+| 22 | comprehensions and generators | 105 | 12,519 | 60 |
+| 23 | quoted code (`:(…)`, `quote`) | 107 | 12,626 | 67 |
+| 24 | return types (`f(x)::T`) | 103 | 12,729 | 74 |
+| 25 | `Float32` and `Float16` literals | 79 | 12,808 | 78 |
+| 26 | array literals | 78 | 12,886 | 91 |
+| 27 | `@eval` (code generation) | 77 | 12,963 | 98 |
+| 28 | other method names | 71 | 13,034 | 109 |
+| 29 | named tuples | 55 | 13,089 | 116 |
+| 30 | broadcast calls and assignments (`f.(x)`, `x .= y`) | 54 | 13,143 | 126 |
+| 31 | modules | 52 | 13,195 | 166 |
+| 32 | destructuring parameters (`f((a, b)) = …`) | 24 | 13,219 | 175 |
+| 33 | `@generated` functions | 22 | 13,241 | 181 |
+| 34 | `primitive type` | 15 | 13,256 | 184 |
+
+### Since the first measurement
+
+Between `40a7b86f` (2026-12-25) and `4c4a8de4` (2026-12-26) the statements that lower went from
+3,332 to 6,318, and the files that lower in full from none to 4. Seven gaps are now lifted, each
+decided by `analyze.py`'s lifted check: no stopped statement holds the gap alone (at most 2, each read
+and listed as unclassified above), and many statements that lower hold it. A lifted gap is in
+`LIFTED`, and is no longer charged to a statement that holds it.
+
+| Gap lifted | Issue | Stopped statements holding it | ... holding nothing else | Statements that lower holding it |
+|---|---|---:|---:|---:|
+| unnamed parameters (`::Type{T}`) | #2078 | 1293 | 2 | 610 |
+| calls of a parametric type (`Vector{T}(…)`) | #2089 | 686 | 0 | 187 |
+| calls through a module path (`Base.f(x)`) | #2081 | 627 | 1 | 242 |
+| calls of a computed callee (`typeof(x)(…)`) | #2086 | 237 | 0 | 53 |
+| `do` blocks | #1660 | 138 | 0 | 8 |
+| inner constructors | #1700 | 115 | 1 | 58 |
+| callable objects (`(f::F)(x) = …`) | #2086 | 80 | 2 | 22 |
+
+#1659 lowers any callee that isn't a name, a curly included, which lifts both kinds of call. #2081
+and #2086 stay open for their other parts: signature types through a module path, and callable
+objects' remaining forms. The first measurement's ten largest gaps by statements stopped:
+
+| Gap | 2026-12-25 | 2026-12-26 |
+|---|---:|---:|
+| parametric types in a signature (`x::Vector{T}`) | 2,192 | 2,192 |
+| docstrings | 2,079 | 1,077 |
+| unnamed parameters (`::Type{T}`) | 1,903 | lifted |
+| annotation macros (`@inline`, `@inbounds`, `@_*_meta`, …) | 1,856 | 1,286 |
+| methods with `where` (static parameters) | 1,836 | 1,836 |
+| type assertions and typed declarations (`x::T`) | 1,381 | 1,312 |
+| splatting in calls (`f(xs...)`) | 1,044 | 1,037 |
+| calls of a parametric type (`Vector{T}(…)`) | 873 | lifted |
+| calls through a module path (`Base.f(x)`) | 869 | lifted |
+| `const` globals | 863 | 213 |
 
 ## How it was measured
 
@@ -189,13 +261,16 @@ Lowering doesn't say why it refuses. It replaces each form it doesn't support wi
    showed are refused. `split.jl` lists the forms in reading order, and `analyze.py` maps each to
    its gap. A stopped statement's gaps are the gaps of its forms; its *first* gap is the first one
    met. The detectors were refined until every refused statement but 10 has one. As a check from
-   the other side, no detector fires on a statement that lowers, except `ccall` (counted on
-   purpose, above) and three statements.
+   the other side, no detector fired on a statement that lowered, except `ccall` (counted on
+   purpose, above) and three statements. A gap lowering has since lifted fires on many that lower:
+   the lifted check (`analyze.py`) prints, for each gap, the stopped statements that hold it, those
+   that hold it alone, and the statements that lower holding it, and a gap is lifted (`LIFTED`) when
+   the second is near none and the third is large.
 
 What this method doesn't see:
 
 - A statement can hold a refused form that no detector names, besides a named one. Then the greedy
-  order frees it too early. The 10 unclassified statements bound how often the detectors miss
+  order frees it too early. The 17 unclassified statements bound how often the detectors miss
   entirely, not how often they miss a second gap.
 - Some forms are refused only in some contexts. The detectors follow the probes, which test each
   form in the simplest context.
@@ -213,206 +288,206 @@ doesn't, and "its gap" is that statement's first gap.
 
 | File | Statements | Lower | First stop (line) | Its gap |
 |---|---:|---:|---:|---|
-| `Base.jl` | 180 | 119 | 3 | `const` globals |
-| `Base_compiler.jl` | 144 | 73 | 3 | modules |
-| `Enums.jl` | 23 | 1 | 3 | modules |
-| `Terminals.jl` | 65 | 37 | 3 | modules |
-| `abstractarray.jl` | 492 | 123 | 5 | docstrings |
-| `abstractarraymath.jl` | 55 | 18 | 7 | parametric types in a signature (`x::Vector{T}`) |
-| `abstractdict.jl` | 78 | 28 | 5 | docstrings |
-| `abstractset.jl` | 75 | 35 | 3 | methods with `where` (static parameters) |
-| `accumulate.jl` | 27 | 5 | 7 | methods with `where` (static parameters) |
-| `anyall.jl` | 14 | 0 | 5 | docstrings |
-| `array.jl` | 277 | 39 | 5 | docstrings |
-| `arraymath.jl` | 23 | 6 | 12 | methods with `where` (static parameters) |
-| `arrayshow.jl` | 35 | 9 | 36 | docstrings |
-| `asyncevent.jl` | 27 | 4 | 5 | docstrings |
-| `asyncmap.jl` | 28 | 9 | 3 | `using`, `import`, `export`, `public` |
-| `atomics.jl` | 41 | 4 | 3 | `using`, `import`, `export`, `public` |
-| `baseext.jl` | 18 | 0 | 5 | docstrings |
-| `binaryplatforms.jl` | 88 | 13 | 3 | modules |
-| `bitarray.jl` | 194 | 53 | 7 | docstrings |
-| `bitset.jl` | 58 | 27 | 3 | `const` globals |
-| `bool.jl` | 42 | 33 | 3 | `using`, `import`, `export`, `public` |
-| `boot.jl` | 389 | 176 | 217 | `using`, `import`, `export`, `public` |
+| `Base.jl` | 180 | 138 | 10 | `@eval` (code generation) |
+| `Base_compiler.jl` | 144 | 108 | 3 | modules |
+| `Enums.jl` | 23 | 3 | 3 | modules |
+| `Terminals.jl` | 65 | 44 | 3 | modules |
+| `abstractarray.jl` | 492 | 220 | 16 | methods with `where` (static parameters) |
+| `abstractarraymath.jl` | 55 | 31 | 7 | parametric types in a signature (`x::Vector{T}`) |
+| `abstractdict.jl` | 78 | 40 | 48 | parametric types (`struct S{T}`, `abstract type A{T}`) |
+| `abstractset.jl` | 75 | 57 | 3 | methods with `where` (static parameters) |
+| `accumulate.jl` | 27 | 8 | 7 | methods with `where` (static parameters) |
+| `anyall.jl` | 14 | 6 | 117 | `@eval` (code generation) |
+| `array.jl` | 277 | 101 | 17 | docstrings |
+| `arraymath.jl` | 23 | 9 | 12 | methods with `where` (static parameters) |
+| `arrayshow.jl` | 35 | 15 | 36 | docstrings |
+| `asyncevent.jl` | 27 | 8 | 5 | docstrings |
+| `asyncmap.jl` | 28 | 14 | 3 | `using`, `import`, `export`, `public` |
+| `atomics.jl` | 41 | 21 | 3 | `using`, `import`, `export`, `public` |
+| `baseext.jl` | 18 | 4 | 17 | methods with `where` (static parameters) |
+| `binaryplatforms.jl` | 88 | 42 | 3 | modules |
+| `bitarray.jl` | 194 | 92 | 7 | docstrings |
+| `bitset.jl` | 58 | 46 | 13 | `const` globals |
+| `bool.jl` | 42 | 36 | 3 | `using`, `import`, `export`, `public` |
+| `boot.jl` | 389 | 256 | 217 | `using`, `import`, `export`, `public` |
 | `broadcast.jl` | 1 | 0 | 3 | docstrings |
-| `c.jl` | 27 | 1 | 5 | docstrings |
-| `cartesian.jl` | 35 | 10 | 3 | modules |
-| `channels.jl` | 45 | 12 | 3 | docstrings |
-| `char.jl` | 77 | 25 | 3 | `using`, `import`, `export`, `public` |
+| `c.jl` | 27 | 7 | 5 | docstrings |
+| `cartesian.jl` | 35 | 14 | 3 | modules |
+| `channels.jl` | 45 | 18 | 3 | docstrings |
+| `char.jl` | 77 | 43 | 3 | `using`, `import`, `export`, `public` |
 | `checked.jl` | 1 | 0 | 5 | docstrings |
-| `client.jl` | 74 | 26 | 8 | `const` globals |
-| `cmd.jl` | 96 | 38 | 6 | `const` globals |
+| `client.jl` | 74 | 47 | 34 | `try` |
+| `cmd.jl` | 96 | 67 | 13 | parametric types in a signature (`x::Vector{T}`) |
 | `cmem.jl` | 4 | 0 | 3 | docstrings |
-| `combinatorics.jl` | 31 | 10 | 5 | `const` globals |
-| `complex.jl` | 169 | 74 | 3 | docstrings |
-| `condition.jl` | 36 | 18 | 5 | annotation macros (`@inline`, `@inbounds`, `@_*_meta`, …) |
-| `coreio.jl` | 23 | 10 | 11 | splatting in calls (`f(xs...)`) |
-| `coreir.jl` | 10 | 1 | 3 | methods of another module's function (`Base.f(x) = …`) |
-| `cpuid.jl` | 25 | 4 | 3 | modules |
-| `ctypes.jl` | 14 | 0 | 6 | docstrings |
+| `combinatorics.jl` | 31 | 11 | 5 | `const` globals |
+| `complex.jl` | 169 | 96 | 3 | docstrings |
+| `condition.jl` | 36 | 29 | 57 | docstrings |
+| `coreio.jl` | 23 | 16 | 11 | splatting in calls (`f(xs...)`) |
+| `coreir.jl` | 10 | 5 | 3 | methods of another module's function (`Base.f(x) = …`) |
+| `cpuid.jl` | 25 | 7 | 3 | modules |
+| `ctypes.jl` | 14 | 14 | - | — (lowers in full) |
 | `deepcopy.jl` | 14 | 1 | 8 | docstrings |
-| `deprecated.jl` | 76 | 6 | 22 | `const` globals |
-| `dict.jl` | 109 | 21 | 3 | methods with `where` (static parameters) |
-| `div.jl` | 52 | 7 | 5 | docstrings |
+| `deprecated.jl` | 76 | 24 | 22 | `const` globals |
+| `dict.jl` | 109 | 40 | 3 | methods with `where` (static parameters) |
+| `div.jl` | 52 | 14 | 127 | parametric types in a signature (`x::Vector{T}`) |
 | `docs/Docs.jl` | 1 | 0 | 3 | docstrings |
-| `docs/basedocs.jl` | 198 | 1 | 4 | modules |
-| `docs/bindings.jl` | 14 | 10 | 3 | inner constructors |
-| `docs/core.jl` | 10 | 5 | 3 | modules |
-| `docs/intrinsicsdocs.jl` | 29 | 0 | 3 | docstrings |
+| `docs/basedocs.jl` | 198 | 130 | 4 | modules |
+| `docs/bindings.jl` | 14 | 10 | 3 | type assertions and typed declarations (`x::T`) |
+| `docs/core.jl` | 10 | 6 | 3 | modules |
+| `docs/intrinsicsdocs.jl` | 29 | 29 | - | — (lowers in full) |
 | `docs/utils.jl` | 18 | 2 | 5 | `using`, `import`, `export`, `public` |
-| `download.jl` | 4 | 3 | 8 | docstrings |
-| `env.jl` | 23 | 1 | 3 | calls through a module path (`Base.f(x)`) |
-| `error.jl` | 27 | 3 | 19 | docstrings |
-| `errorshow.jl` | 111 | 26 | 3 | docstrings |
-| `essentials.jl` | 156 | 30 | 3 | `using`, `import`, `export`, `public` |
+| `download.jl` | 4 | 4 | - | — (lowers in full) |
+| `env.jl` | 23 | 12 | 3 | `const` globals |
+| `error.jl` | 27 | 10 | 42 | docstrings |
+| `errorshow.jl` | 111 | 58 | 38 | qualified types in a signature (`x::Base.T`) |
+| `essentials.jl` | 156 | 71 | 3 | `using`, `import`, `export`, `public` |
 | `experimental.jl` | 1 | 0 | 3 | docstrings |
 | `exports.jl` | 2 | 0 | 4 | `using`, `import`, `export`, `public` |
-| `expr.jl` | 93 | 15 | 3 | annotation macros (`@inline`, `@inbounds`, `@_*_meta`, …) |
-| `fastmath.jl` | 64 | 13 | 26 | modules |
-| `file.jl` | 113 | 18 | 5 | `using`, `import`, `export`, `public` |
-| `filesystem.jl` | 81 | 13 | 7 | docstrings |
+| `expr.jl` | 93 | 33 | 9 | docstrings |
+| `fastmath.jl` | 64 | 21 | 26 | modules |
+| `file.jl` | 113 | 43 | 5 | `using`, `import`, `export`, `public` |
+| `filesystem.jl` | 81 | 50 | 103 | `using`, `import`, `export`, `public` |
 | `flfrontend.jl` | 4 | 1 | 5 | parametric types in a signature (`x::Vector{T}`) |
-| `float.jl` | 185 | 31 | 3 | `const` globals |
-| `floatfuncs.jl` | 66 | 32 | 19 | docstrings |
-| `gcutils.jl` | 9 | 3 | 4 | docstrings |
-| `generator.jl` | 34 | 14 | 3 | docstrings |
-| `genericmemory.jl` | 53 | 7 | 5 | docstrings |
-| `gmp.jl` | 241 | 84 | 3 | modules |
-| `hamt.jl` | 39 | 8 | 1 | modules |
-| `hashing.jl` | 56 | 28 | 3 | `const` globals |
-| `iddict.jl` | 27 | 5 | 3 | docstrings |
-| `idset.jl` | 21 | 5 | 3 | docstrings |
-| `indices.jl` | 116 | 42 | 3 | docstrings |
-| `initdefs.jl` | 53 | 12 | 5 | docstrings |
-| `int.jl` | 199 | 54 | 10 | `const` globals |
-| `intfuncs.jl` | 116 | 30 | 5 | docstrings |
-| `io.jl` | 155 | 33 | 5 | docstrings |
-| `iobuffer.jl` | 78 | 34 | 33 | parametric types (`struct S{T}`, `abstract type A{T}`) |
-| `iostream.jl` | 49 | 6 | 5 | `const` globals |
-| `irrationals.jl` | 83 | 31 | 5 | docstrings |
+| `float.jl` | 185 | 116 | 5 | `using`, `import`, `export`, `public` |
+| `floatfuncs.jl` | 66 | 42 | 36 | `Float32` and `Float16` literals |
+| `gcutils.jl` | 9 | 6 | 93 | methods with `where` (static parameters) |
+| `generator.jl` | 34 | 23 | 3 | docstrings |
+| `genericmemory.jl` | 53 | 16 | 62 | `using`, `import`, `export`, `public` |
+| `gmp.jl` | 241 | 139 | 3 | modules |
+| `hamt.jl` | 39 | 16 | 1 | modules |
+| `hashing.jl` | 56 | 41 | 44 | annotation macros (`@inline`, `@inbounds`, `@_*_meta`, …) |
+| `iddict.jl` | 27 | 8 | 3 | docstrings |
+| `idset.jl` | 21 | 12 | 3 | docstrings |
+| `indices.jl` | 116 | 68 | 3 | docstrings |
+| `initdefs.jl` | 53 | 31 | 5 | docstrings |
+| `int.jl` | 199 | 124 | 12 | `const` globals |
+| `intfuncs.jl` | 116 | 42 | 5 | docstrings |
+| `io.jl` | 155 | 72 | 263 | keyword methods |
+| `iobuffer.jl` | 78 | 44 | 33 | parametric types (`struct S{T}`, `abstract type A{T}`) |
+| `iostream.jl` | 49 | 7 | 5 | `const` globals |
+| `irrationals.jl` | 83 | 39 | 21 | docstrings |
 | `iterators.jl` | 1 | 0 | 3 | docstrings |
-| `libc.jl` | 71 | 14 | 3 | modules |
-| `libdl.jl` | 53 | 3 | 3 | modules |
-| `libuv.jl` | 47 | 18 | 8 | foreign calls (`ccall`, `@ccall`, `cglobal`, `llvmcall`) |
+| `libc.jl` | 71 | 24 | 3 | modules |
+| `libdl.jl` | 53 | 26 | 3 | modules |
+| `libuv.jl` | 47 | 24 | 8 | foreign calls (`ccall`, `@ccall`, `cglobal`, `llvmcall`) |
 | `linked_list.jl` | 22 | 6 | 3 | parametric types (`struct S{T}`, `abstract type A{T}`) |
-| `linking.jl` | 38 | 7 | 2 | modules |
-| `loading.jl` | 355 | 79 | 4 | `const` globals |
-| `loading_cache.jl` | 18 | 5 | 9 | `const` globals |
-| `lock.jl` | 63 | 6 | 3 | `const` globals |
-| `locks-mt.jl` | 12 | 0 | 3 | `using`, `import`, `export`, `public` |
-| `logging/ConsoleLogger.jl` | 12 | 3 | 3 | docstrings |
-| `logging/logging.jl` | 80 | 18 | 3 | modules |
-| `math.jl` | 117 | 23 | 3 | modules |
+| `linking.jl` | 38 | 23 | 2 | modules |
+| `loading.jl` | 355 | 143 | 8 | foreign calls (`ccall`, `@ccall`, `cglobal`, `llvmcall`) |
+| `loading_cache.jl` | 18 | 8 | 30 | `try` |
+| `lock.jl` | 63 | 21 | 5 | docstrings |
+| `locks-mt.jl` | 12 | 2 | 3 | `using`, `import`, `export`, `public` |
+| `logging/ConsoleLogger.jl` | 12 | 5 | 3 | docstrings |
+| `logging/logging.jl` | 80 | 46 | 3 | modules |
+| `math.jl` | 117 | 71 | 3 | modules |
 | `mathconstants.jl` | 1 | 0 | 3 | docstrings |
 | `meta.jl` | 1 | 0 | 3 | docstrings |
-| `methodshow.jl` | 32 | 7 | 5 | `const` globals |
-| `missing.jl` | 91 | 16 | 7 | docstrings |
-| `module.jl` | 7 | 4 | 16 | indexed assignment (`a[i] = x`) |
-| `mpfr.jl` | 249 | 61 | 3 | modules |
-| `multidimensional.jl` | 329 | 50 | 4 | modules |
-| `multimedia.jl` | 51 | 12 | 3 | modules |
-| `multinverses.jl` | 24 | 2 | 3 | modules |
-| `namedtuple.jl` | 85 | 18 | 3 | `using`, `import`, `export`, `public` |
+| `methodshow.jl` | 32 | 13 | 6 | string macros (`r"…"`, `big"…"`, …) |
+| `missing.jl` | 91 | 52 | 41 | unclassified |
+| `module.jl` | 7 | 5 | 16 | indexed assignment (`a[i] = x`) |
+| `mpfr.jl` | 249 | 94 | 3 | modules |
+| `multidimensional.jl` | 329 | 97 | 4 | modules |
+| `multimedia.jl` | 51 | 28 | 3 | modules |
+| `multinverses.jl` | 24 | 10 | 3 | modules |
+| `namedtuple.jl` | 85 | 29 | 3 | `using`, `import`, `export`, `public` |
 | `ntuple.jl` | 7 | 0 | 5 | docstrings |
-| `number.jl` | 63 | 28 | 6 | methods with `where` (static parameters) |
+| `number.jl` | 63 | 51 | 6 | methods with `where` (static parameters) |
 | `opaque_closure.jl` | 5 | 0 | 3 | docstrings |
-| `operators.jl` | 146 | 42 | 5 | docstrings |
+| `operators.jl` | 146 | 104 | 61 | `using`, `import`, `export`, `public` |
 | `optimized_generics.jl` | 3 | 0 | 3 | modules |
-| `options.jl` | 11 | 2 | 4 | parametric types in a signature (`x::Vector{T}`) |
-| `ordering.jl` | 37 | 11 | 3 | modules |
-| `osinfo.jl` | 14 | 0 | 4 | `using`, `import`, `export`, `public` |
+| `options.jl` | 11 | 6 | 4 | parametric types in a signature (`x::Vector{T}`) |
+| `ordering.jl` | 37 | 20 | 3 | modules |
+| `osinfo.jl` | 14 | 11 | 4 | `using`, `import`, `export`, `public` |
 | `osutils.jl` | 1 | 0 | 3 | docstrings |
-| `pair.jl` | 20 | 11 | 3 | `const` globals |
-| `parse.jl` | 33 | 1 | 5 | docstrings |
+| `pair.jl` | 20 | 13 | 40 | methods with `where` (static parameters) |
+| `parse.jl` | 33 | 8 | 37 | keyword methods |
 | `parsers/Parsers.jl` | 1 | 0 | 3 | docstrings |
-| `parsers/floats.jl` | 36 | 1 | 15 | parametric types in a signature (`x::Vector{T}`) |
-| `parsers/ints.jl` | 16 | 0 | 10 | annotation macros (`@inline`, `@inbounds`, `@_*_meta`, …) |
-| `partr.jl` | 18 | 0 | 3 | modules |
-| `path.jl` | 40 | 3 | 5 | `using`, `import`, `export`, `public` |
-| `pcre.jl` | 38 | 6 | 5 | modules |
-| `permuteddimsarray.jl` | 35 | 1 | 3 | modules |
-| `pkgid.jl` | 8 | 4 | 3 | inner constructors |
-| `pointer.jl` | 50 | 13 | 3 | docstrings |
-| `precompilation.jl` | 144 | 30 | 1 | modules |
-| `process.jl` | 93 | 28 | 3 | inner constructors |
-| `promotion.jl` | 94 | 12 | 5 | docstrings |
+| `parsers/floats.jl` | 36 | 15 | 15 | parametric types in a signature (`x::Vector{T}`) |
+| `parsers/ints.jl` | 16 | 8 | 10 | annotation macros (`@inline`, `@inbounds`, `@_*_meta`, …) |
+| `partr.jl` | 18 | 4 | 3 | modules |
+| `path.jl` | 40 | 14 | 5 | `using`, `import`, `export`, `public` |
+| `pcre.jl` | 38 | 13 | 5 | modules |
+| `permuteddimsarray.jl` | 35 | 5 | 3 | modules |
+| `pkgid.jl` | 8 | 5 | 12 | foreign calls (`ccall`, `@ccall`, `cglobal`, `llvmcall`) |
+| `pointer.jl` | 50 | 18 | 23 | methods with `where` (static parameters) |
+| `precompilation.jl` | 144 | 57 | 1 | modules |
+| `process.jl` | 93 | 49 | 3 | parametric types in a signature (`x::Vector{T}`) |
+| `promotion.jl` | 94 | 28 | 21 | annotation macros (`@inline`, `@inbounds`, `@_*_meta`, …) |
 | `public.jl` | 1 | 0 | 3 | `using`, `import`, `export`, `public` |
-| `range.jl` | 278 | 104 | 3 | splatting in calls (`f(xs...)`) |
-| `rational.jl` | 134 | 50 | 3 | docstrings |
-| `rawbigfloats.jl` | 22 | 3 | 5 | unnamed parameters (`::Type{T}`) |
-| `reduce.jl` | 137 | 21 | 8 | `const` globals |
-| `reducedim.jl` | 103 | 20 | 6 | methods with `where` (static parameters) |
-| `reflection.jl` | 60 | 0 | 3 | docstrings |
-| `refpointer.jl` | 38 | 8 | 3 | `using`, `import`, `export`, `public` |
-| `refvalue.jl` | 7 | 2 | 5 | parametric types (`struct S{T}`, `abstract type A{T}`) |
-| `regex.jl` | 81 | 30 | 7 | `const` globals |
-| `reinterpretarray.jl` | 110 | 13 | 3 | docstrings |
-| `reshapedarray.jl` | 125 | 31 | 3 | `using`, `import`, `export`, `public` |
-| `rounding.jl` | 74 | 7 | 3 | modules |
-| `runtime_internals.jl` | 232 | 42 | 5 | docstrings |
-| `ryu/Ryu.jl` | 19 | 4 | 1 | modules |
+| `range.jl` | 278 | 130 | 3 | splatting in calls (`f(xs...)`) |
+| `rational.jl` | 134 | 56 | 3 | docstrings |
+| `rawbigfloats.jl` | 22 | 3 | 5 | parametric types in a signature (`x::Vector{T}`) |
+| `reduce.jl` | 137 | 52 | 19 | return types (`f(x)::T`) |
+| `reducedim.jl` | 103 | 42 | 6 | methods with `where` (static parameters) |
+| `reflection.jl` | 60 | 16 | 3 | docstrings |
+| `refpointer.jl` | 38 | 10 | 3 | `using`, `import`, `export`, `public` |
+| `refvalue.jl` | 7 | 3 | 5 | parametric types (`struct S{T}`, `abstract type A{T}`) |
+| `regex.jl` | 81 | 49 | 10 | docstrings |
+| `reinterpretarray.jl` | 110 | 16 | 3 | docstrings |
+| `reshapedarray.jl` | 125 | 57 | 3 | `using`, `import`, `export`, `public` |
+| `rounding.jl` | 74 | 21 | 3 | modules |
+| `runtime_internals.jl` | 232 | 105 | 5 | docstrings |
+| `ryu/Ryu.jl` | 19 | 10 | 1 | modules |
 | `ryu/exp.jl` | 1 | 0 | 1 | methods with `where` (static parameters) |
 | `ryu/fixed.jl` | 1 | 0 | 1 | methods with `where` (static parameters) |
 | `ryu/shortest.jl` | 2 | 0 | 1 | docstrings |
-| `ryu/utils.jl` | 47 | 6 | 1 | `const` globals |
-| `scopedvalues.jl` | 30 | 5 | 3 | modules |
-| `secretbuffer.jl` | 30 | 15 | 3 | docstrings |
-| `set.jl` | 101 | 28 | 3 | docstrings |
-| `shell.jl` | 17 | 3 | 5 | `const` globals |
-| `show.jl` | 299 | 110 | 3 | `using`, `import`, `export`, `public` |
-| `simdloop.jl` | 13 | 6 | 5 | modules |
-| `slicearray.jl` | 23 | 7 | 1 | docstrings |
-| `some.jl` | 24 | 7 | 3 | docstrings |
-| `sort.jl` | 182 | 36 | 3 | modules |
-| `special/cbrt.jl` | 6 | 1 | 17 | docstrings |
-| `special/exp.jl` | 80 | 1 | 6 | unnamed parameters (`::Type{T}`) |
-| `special/hyperbolic.jl` | 35 | 5 | 20 | unnamed parameters (`::Type{T}`) |
-| `special/log.jl` | 30 | 1 | 11 | `using`, `import`, `export`, `public` |
-| `special/pow.jl` | 11 | 0 | 1 | annotation macros (`@inline`, `@inbounds`, `@_*_meta`, …) |
-| `special/rem2pi.jl` | 16 | 4 | 2 | `const` globals |
-| `special/rem_pio2.jl` | 7 | 0 | 27 | `const` globals |
-| `special/trig.jl` | 173 | 41 | 28 | methods with `where` (static parameters) |
+| `ryu/utils.jl` | 47 | 34 | 44 | docstrings |
+| `scopedvalues.jl` | 30 | 10 | 3 | modules |
+| `secretbuffer.jl` | 30 | 21 | 3 | docstrings |
+| `set.jl` | 101 | 41 | 3 | docstrings |
+| `shell.jl` | 17 | 4 | 7 | docstrings |
+| `show.jl` | 299 | 170 | 3 | `using`, `import`, `export`, `public` |
+| `simdloop.jl` | 13 | 8 | 5 | modules |
+| `slicearray.jl` | 23 | 12 | 1 | docstrings |
+| `some.jl` | 24 | 13 | 3 | docstrings |
+| `sort.jl` | 182 | 74 | 3 | modules |
+| `special/cbrt.jl` | 6 | 3 | 38 | docstrings |
+| `special/exp.jl` | 80 | 23 | 7 | `Float32` and `Float16` literals |
+| `special/hyperbolic.jl` | 35 | 15 | 23 | `Float32` and `Float16` literals |
+| `special/log.jl` | 30 | 13 | 11 | `using`, `import`, `export`, `public` |
+| `special/pow.jl` | 11 | 4 | 7 | annotation macros (`@inline`, `@inbounds`, `@_*_meta`, …) |
+| `special/rem2pi.jl` | 16 | 12 | 14 | parametric types in a signature (`x::Vector{T}`) |
+| `special/rem_pio2.jl` | 7 | 7 | - | — (lowers in full) |
+| `special/trig.jl` | 173 | 106 | 28 | methods with `where` (static parameters) |
 | `stacktraces.jl` | 1 | 0 | 3 | docstrings |
-| `stat.jl` | 51 | 6 | 5 | `using`, `import`, `export`, `public` |
-| `stream.jl` | 148 | 45 | 3 | `using`, `import`, `export`, `public` |
-| `strings/annotated.jl` | 81 | 20 | 3 | `const` globals |
-| `strings/annotated_io.jl` | 58 | 13 | 5 | parametric types in a signature (`x::Vector{T}`) |
-| `strings/basic.jl` | 92 | 21 | 3 | `using`, `import`, `export`, `public` |
-| `strings/cstring.jl` | 46 | 8 | 3 | `using`, `import`, `export`, `public` |
-| `strings/io.jl` | 43 | 14 | 5 | docstrings |
+| `stat.jl` | 51 | 32 | 5 | `using`, `import`, `export`, `public` |
+| `stream.jl` | 148 | 77 | 3 | `using`, `import`, `export`, `public` |
+| `strings/annotated.jl` | 81 | 29 | 6 | docstrings |
+| `strings/annotated_io.jl` | 58 | 19 | 5 | parametric types in a signature (`x::Vector{T}`) |
+| `strings/basic.jl` | 92 | 36 | 3 | `using`, `import`, `export`, `public` |
+| `strings/cstring.jl` | 46 | 23 | 3 | `using`, `import`, `export`, `public` |
+| `strings/io.jl` | 43 | 17 | 5 | docstrings |
 | `strings/lazy.jl` | 14 | 11 | 1 | docstrings |
-| `strings/search.jl` | 62 | 11 | 3 | docstrings |
-| `strings/string.jl` | 71 | 9 | 3 | docstrings |
+| `strings/search.jl` | 62 | 27 | 17 | `const` globals |
+| `strings/string.jl` | 71 | 28 | 3 | docstrings |
 | `strings/strings.jl` | 8 | 6 | 7 | `using`, `import`, `export`, `public` |
-| `strings/stringview.jl` | 47 | 12 | 1 | `const` globals |
-| `strings/substring.jl` | 54 | 6 | 3 | docstrings |
-| `strings/unicode.jl` | 122 | 14 | 4 | modules |
-| `strings/util.jl` | 105 | 19 | 3 | docstrings |
-| `subarray.jl` | 158 | 24 | 3 | parametric types (`struct S{T}`, `abstract type A{T}`) |
-| `summarysize.jl` | 16 | 0 | 3 | parametric types in a signature (`x::Vector{T}`) |
-| `syntax.jl` | 91 | 30 | 3 | `const` globals |
-| `sysimg.jl` | 10 | 0 | 3 | calls through a module path (`Base.f(x)`) |
-| `sysinfo.jl` | 47 | 3 | 5 | docstrings |
-| `task.jl` | 93 | 21 | 5 | methods of another module's function (`Base.f(x) = …`) |
-| `terminfo.jl` | 28 | 7 | 8 | docstrings |
-| `terminfo_data.jl` | 6 | 0 | 13 | docstrings |
-| `threadcall.jl` | 6 | 0 | 3 | `const` globals |
-| `threadingconstructs.jl` | 42 | 8 | 3 | `using`, `import`, `export`, `public` |
+| `strings/stringview.jl` | 47 | 17 | 1 | `const` globals |
+| `strings/substring.jl` | 54 | 9 | 49 | docstrings |
+| `strings/unicode.jl` | 122 | 79 | 4 | modules |
+| `strings/util.jl` | 105 | 41 | 3 | docstrings |
+| `subarray.jl` | 158 | 48 | 3 | parametric types (`struct S{T}`, `abstract type A{T}`) |
+| `summarysize.jl` | 16 | 4 | 3 | parametric types in a signature (`x::Vector{T}`) |
+| `syntax.jl` | 91 | 51 | 3 | `const` globals |
+| `sysimg.jl` | 10 | 5 | 6 | `using`, `import`, `export`, `public` |
+| `sysinfo.jl` | 47 | 12 | 9 | `using`, `import`, `export`, `public` |
+| `task.jl` | 93 | 38 | 5 | methods of another module's function (`Base.f(x) = …`) |
+| `terminfo.jl` | 28 | 13 | 8 | docstrings |
+| `terminfo_data.jl` | 6 | 2 | 164 | `const` globals |
+| `threadcall.jl` | 6 | 2 | 6 | docstrings |
+| `threadingconstructs.jl` | 42 | 14 | 3 | `using`, `import`, `export`, `public` |
 | `threads.jl` | 1 | 0 | 3 | docstrings |
 | `threads_overloads.jl` | 3 | 0 | 3 | docstrings |
-| `timing.jl` | 44 | 9 | 82 | foreign calls (`ccall`, `@ccall`, `cglobal`, `llvmcall`) |
-| `toml/parser.jl` | 96 | 20 | 3 | `using`, `import`, `export`, `public` |
-| `toml/printer.jl` | 35 | 4 | 3 | `using`, `import`, `export`, `public` |
+| `timing.jl` | 44 | 11 | 82 | foreign calls (`ccall`, `@ccall`, `cglobal`, `llvmcall`) |
+| `toml/parser.jl` | 96 | 35 | 3 | `using`, `import`, `export`, `public` |
+| `toml/printer.jl` | 35 | 13 | 3 | `using`, `import`, `export`, `public` |
 | `toml/toml.jl` | 1 | 0 | 3 | docstrings |
-| `traits.jl` | 27 | 12 | 10 | unnamed parameters (`::Type{T}`) |
-| `tuple.jl` | 153 | 45 | 3 | `using`, `import`, `export`, `public` |
-| `twiceprecision.jl` | 115 | 24 | 9 | docstrings |
-| `util.jl` | 45 | 3 | 5 | `const` globals |
-| `uuid.jl` | 20 | 7 | 3 | docstrings |
-| `version.jl` | 102 | 46 | 5 | `const` globals |
-| `views.jl` | 11 | 1 | 3 | docstrings |
-| `weakdict.jl` | 78 | 21 | 10 | callable objects (`(f::F)(x) = …`) |
+| `traits.jl` | 27 | 17 | 10 | parametric types in a signature (`x::Vector{T}`) |
+| `tuple.jl` | 153 | 89 | 3 | `using`, `import`, `export`, `public` |
+| `twiceprecision.jl` | 115 | 31 | 9 | docstrings |
+| `util.jl` | 45 | 9 | 33 | indexed assignment (`a[i] = x`) |
+| `uuid.jl` | 20 | 10 | 12 | parametric types in a signature (`x::Vector{T}`) |
+| `version.jl` | 102 | 61 | 94 | parametric types in a signature (`x::Vector{T}`) |
+| `views.jl` | 11 | 2 | 20 | annotation macros (`@inline`, `@inbounds`, `@_*_meta`, …) |
+| `weakdict.jl` | 78 | 26 | 13 | docstrings |
 
 ## Regenerating the tables
 
@@ -436,7 +511,8 @@ python3 $D/analyze.py $D
 ```
 
 `analyze.py` prints the summary counts, the gap table, the greedy order, the file table, the
-unclassified statements, the detector check and the shortest examples of each gap. To fill the
+unclassified statements, the detector check, the shortest examples of each gap, and the lifted check
+(each gap's stopped statements, those it alone stops, and the statements that lower holding it). To fill the
 issue column, put the gap table's gap and issue columns in `$D/gap_issues.tsv`, a tab between
 them.
 
@@ -813,6 +889,20 @@ def gap_of(tok):
     return table.get(tok)
 
 
+# Gaps whose forms lower now: no statement the measurement stops holds one of them alone, and many
+# that lower hold one (the "lifted check" section prints both counts for every gap). A lifted gap is no
+# longer charged to the statements that hold it; what else stops them is. Decided on 2026-12-26 (#2089):
+LIFTED = {
+    "calls of a parametric type (`Vector{T}(…)`)",   # #1659's computed callees (#2089)
+    "calls of a computed callee (`typeof(x)(…)`)",   # #1659
+    "unnamed parameters (`::Type{T}`)",              # #2078
+    "calls through a module path (`Base.f(x)`)",     # #2351's `Base.f(args…)`
+    "callable objects (`(f::F)(x) = …`)",            # #1850
+    "inner constructors",                            # #1700
+    "`do` blocks",                                   # #1660
+}
+
+
 feats = {}
 for l in open(D / "stmts.tsv"):
     f, mod, i, line, start, n, fs = l.rstrip("\n").split("\t")
@@ -826,7 +916,7 @@ for l in open(D / "results.tsv"):
     gaps = []
     for t in toks:
         g = gap_of(t)
-        if g and g not in gaps:
+        if g and g not in gaps and g not in LIFTED:
             gaps.append(g)
     foreign = any(t in ("call:ccall", "call:cglobal", "call:llvmcall") for t in toks)
     if out == "module":
@@ -840,6 +930,12 @@ for l in open(D / "results.tsv"):
     if not ok and out in ("error", "timeout", "none", "bad-output"):
         gaps = gaps or [f"lowering {out}"]
     rows.append(dict(f=f, mod=mod, i=int(i), line=int(line), out=out, ok=ok, gaps=gaps if not ok else [], toks=toks))
+    raw = []
+    for t in toks:
+        g = gap_of(t)
+        if g and g not in raw:
+            raw.append(g)
+    rows[-1]["raw"] = raw
 
 parse = collections.defaultdict(lambda: (0, "-"))
 for l in open(D / "parse.tsv"):
@@ -940,6 +1036,13 @@ for g, rs in ex.items():
         text = open(D / r["f"], "rb").read()[s:s + n].decode(errors="replace").replace("\n", " ⏎ ")
         out.append(f"{r['f']}:{r['line']} `` {text[:80]} ``")
     print(g, "||", " ;; ".join(out))
+
+print("\n## lifted check: gap | statements it stops | statements it alone stops | statements that lower holding it | lifted")
+stops = collections.Counter(g for r in rows if not r["ok"] for g in r["raw"])
+alone = collections.Counter(r["raw"][0] for r in rows if not r["ok"] and len(r["raw"]) == 1)
+held = collections.Counter(g for r in rows if r["ok"] for g in r["raw"])
+for g, n in stops.most_common():
+    print(f"| {g} | {n} | {alone[g]} | {held[g]} | {'yes' if g in LIFTED else ''} |")
 ```
 
 </details>
