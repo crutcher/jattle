@@ -10,7 +10,9 @@ your crate defines the value's type.
 
 **Not for** a language's own printing, whose output is a feature with its own spec, or for parsing.
 The one exception is the digit alphabet (`digits`), GMP's for bases 2 to 62, which numbers' text in a
-base shares: `Nat` and `BigInt` write and read their digits through it.
+base shares: `Nat` and `BigInt` write and read their digits through it. And like `report`, `args` serves a
+program's edge: `arguments()` reads the program's arguments, here because every host already depends on
+this crate.
 
 The testing libraries re-export it, so tests keep writing `testkit::Text` and `expect::Show`.
 
@@ -18,6 +20,7 @@ The testing libraries re-export it, so tests keep writing `testkit::Text` and `e
 
 | Module | What it holds |
 |---|---|
+| `args` | The program's arguments as byte strings, once for every host at the system's edge (#1468): `arguments()` is std's `env::args` list, the program's name first, each argument its bytes (proved: `result ≡ specs.env.arguments this-call.ends`). It reads memory, with no system call. bench, fuzz and the command line read their arguments through it; they write through std's `io::write_all`. |
 | `bytes` | Byte strings and ASCII bytes, once for every crate (#1769), proved: `same(a, b)` (facts' `same_bytes`, the one equality of byte strings, #811), and the ASCII classes `is_digit`, `is_letter` and `is_word` (a letter, a digit or `_`), each `specs.Bytes`'. For the rest of what crates wrote for themselves, use what exists: std's `Vec::extend_from_bytes` appends (`old ++ bytes`), `to_vec()` copies, and `digit_char(d, 16)` and `digit_value(c, 16)` are the hexadecimal digits. |
 | `digits` | GMP's digit alphabet for bases 2 to 62 (`mpz_get_str`, `mpz_set_str`), proved: `digit_char(d, base)` writes a digit (`specs.digit_char`), and `digit_value(c, base)` reads one, or gives `None` (`specs.digit_value`). Up to base 36 a letter reads in either case. `specs/Lib.antt` proves that reading a written digit gives it back (`digit_value-char`). |
 | `text` | `Text`: `new`, `bytes`, `push`, `push_text`, `push_byte`, `push_decimal` and `push_hex` (for `u64`), and `report`. The free function `report(bytes)` writes bytes to standard error. |
