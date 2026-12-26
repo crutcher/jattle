@@ -10,6 +10,7 @@
  * driver, and the common generators against their Python copies while those still exist.
  */
 import type { PyRandom } from "../pyrandom.ts";
+import * as ast from "./ast.ts";
 import * as base from "./base.ts";
 import * as bigfloat from "./bigfloat.ts";
 import * as bigint from "./bigint.ts";
@@ -34,7 +35,7 @@ export interface Crate {
 export type AnyGenerator = Generator | OperandsGenerator | ProgramGenerator;
 
 /** The ported crates, by name. */
-export const MODULES: Record<string, { GENERATORS: Record<string, AnyGenerator>; CRATE: Crate }> = { nat, unicode, bigint, bigfloat, base, cli, syntax, types, eval: evalCrate };
+export const MODULES: Record<string, { GENERATORS: Record<string, AnyGenerator>; CRATE: Crate }> = { nat, unicode, bigint, bigfloat, base, cli, syntax, types, eval: evalCrate, ast };
 
 export const CRATES: Record<string, Crate> = Object.fromEntries(Object.entries(MODULES).map(([name, m]) => [name, m.CRATE]));
 
