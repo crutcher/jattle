@@ -183,6 +183,7 @@ export class State {
     if (tag === "typ") return name;
     if (tag === "item") return "MemoryRef@" + g.ref(g.get(v, 1)) + "+" + g.num(g.get(v, 2));
     if (tag === "ptr") return name + "(offset " + g.nat(g.get(v, 2)) + ")";
+    if (tag === "placed") return name + "(address, offset " + g.nat(g.get(v, 2)) + ")";
     if (tag === "def") return name + "#" + g.num(g.get(v, 1));
     if (kind === Nothing) return "nothing";
     const id = tag === "ref" ? "@" + g.ref(g.get(v, 1)) : "";

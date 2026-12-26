@@ -113,7 +113,7 @@ export class Graph {
       if (!visited.has(makers)) visited.set(makers, new Set());
       const seen = visited.get(makers)!;
       const counts = this.map(makers);
-      for (const field of ["makers", "tasks", "heap"]) {
+      for (const field of ["makers", "numbers", "tasks", "heap"]) {
         const map = this.get(state, field);
         if (seen.has(map)) continue;
         seen.add(map);
