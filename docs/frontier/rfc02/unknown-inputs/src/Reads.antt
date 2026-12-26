@@ -4,26 +4,29 @@ from Prim.Native.Nat use ℕ
 from std.Bool use Bool
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
-from std.Path use ap, refl, ◌≡◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 use julia.State as S
 from julia.State use Cell, Defs, State, Val, impossible, quiet
 from julia.Calls use Next, gives
 from julia.Choice use ours
 from julia.Lists use each, nth
 from julia.Maps use get
+from julia.Moves use on_end_is
 from julia.Rows use bool
-from julia.Step use does, outcome, settled
-from julia.Verbs use Do, Got, find_cell, give, got, known, load, perform, stop, store, stored
+from julia.Step use attempt, complete, outcome, settled
+from julia.Verbs use Do, find_cell, give, got, known, load, on_end, perform, stop, store, stored
 
--- the program that the first thread's next move does
+-- What the first thread's next move attempts. The move then completes it: a throw restores the scope, a switch claims its task.
 abbrev pub todo : State → Do Next
 todo s = elim (nth s.threads 0) [ none ↦ stop (impossible []) | some th ↦
-  elim (get th.runs s.tasks) [ none ↦ stop (impossible []) | some T ↦ does ours th T T.doing quiet ] ]
+  elim (get th.runs s.tasks) [ none ↦ stop (impossible []) | some T ↦ attempt ours th T T.doing quiet ] ]
 
--- the state after that move, had its program been `d`
+-- the state after that move, had it attempted `d`
+abbrev pub ended : S.Thread → S.Task → Do Next → State → State
+ended th T d s = let (g, s') = perform th.runs (on_end d (complete th.runs T)) s in settled 0 th (outcome th.runs T g) s'
 abbrev pub doing : State → Do Next → State
 doing s d = elim (nth s.threads 0) [ none ↦ s | some th ↦
-  elim (get th.runs s.tasks) [ none ↦ s | some T ↦ let (g, s') = perform th.runs d s in settled 0 th (outcome th.runs T g) s' ] ]
+  elim (get th.runs s.tasks) [ none ↦ s | some T ↦ ended th T d s ] ]
 
 -- What is left of a program once its first `load` got `x`; `D` answers what comes before, questions about definitions.
 abbrev pub fed : {A : Type 0} → Defs → Option Cell → Do A → Do A
@@ -45,18 +48,23 @@ finds me s (store r i c k) x e = finds me (stored r i c s) k x e
 finds me s (load r i k) x e = ap (λ c. perform me (k c) s) e
 finds me s d x e = refl
 
+-- Two attempts that come to the same end give the same move.
+alike : (th : S.Thread) (T : S.Task) (d u : Do Next) (s : State) → perform th.runs d s ≡ perform th.runs u s → ended th T d s ≡ ended th T u s
+alike th T d u s e =
+  let f = complete th.runs T in
+  ap (λ p. settled 0 th (outcome th.runs T p.0) p.1)
+    (on_end_is th.runs d f s ∙ ap (λ p. perform th.runs (f p.0) p.1) e ∙ sym (on_end_is th.runs u f s))
+
 pub reading : (s : State) (d : Do Next) (x : Option Cell) → Finds s d x → doing s d ≡ doing s (fed s.defs x d)
 reading s d x e = go (nth s.threads 0)
   where
-    settle : S.Thread → S.Task → Got Next × State → State
-    settle th T p = settled 0 th (outcome th.runs T p.0) p.1
     inner : (th : S.Thread) (o : Option S.Task)
-        → elim o [ none ↦ s | some T ↦ settle th T (perform th.runs d s) ] ≡ elim o [ none ↦ s | some T ↦ settle th T (perform th.runs (fed s.defs x d) s) ]
+        → elim o [ none ↦ s | some T ↦ ended th T d s ] ≡ elim o [ none ↦ s | some T ↦ ended th T (fed s.defs x d) s ]
     inner th none = refl
-    inner th (some T) = ap (settle th T) (finds th.runs s d x e)
+    inner th (some T) = alike th T d (fed s.defs x d) s (finds th.runs s d x e)
     go : (t : Option S.Thread)
-        → elim t [ none ↦ s | some th ↦ elim (get th.runs s.tasks) [ none ↦ s | some T ↦ settle th T (perform th.runs d s) ] ]
-        ≡ elim t [ none ↦ s | some th ↦ elim (get th.runs s.tasks) [ none ↦ s | some T ↦ settle th T (perform th.runs (fed s.defs x d) s) ] ]
+        → elim t [ none ↦ s | some th ↦ elim (get th.runs s.tasks) [ none ↦ s | some T ↦ ended th T d s ] ]
+        ≡ elim t [ none ↦ s | some th ↦ elim (get th.runs s.tasks) [ none ↦ s | some T ↦ ended th T (fed s.defs x d) s ] ]
     go none = refl
     go (some th) = inner th (get th.runs s.tasks)
 
@@ -78,17 +86,16 @@ Gives s d v = perform (me s) d s ≡ (got (gives v), s)
 pub acting : (s : State) (d u : Do Next) → perform (me s) d s ≡ perform (me s) u s → doing s d ≡ doing s u
 acting s d u e = go (nth s.threads 0) e
   where
-    settle : S.Thread → S.Task → Got Next × State → State
-    settle th T p = settled 0 th (outcome th.runs T p.0) p.1
     inner : (th : S.Thread) (o : Option S.Task) → perform th.runs d s ≡ perform th.runs u s
-        → elim o [ none ↦ s | some T ↦ settle th T (perform th.runs d s) ] ≡ elim o [ none ↦ s | some T ↦ settle th T (perform th.runs u s) ]
+        → elim o [ none ↦ s | some T ↦ ended th T d s ] ≡ elim o [ none ↦ s | some T ↦ ended th T u s ]
     inner th none e = refl
-    inner th (some T) e = ap (settle th T) e
+    inner th (some T) e = alike th T d u s e
     go : (t : Option S.Thread) → perform (elim t [ none ↦ S.start 0 | some th ↦ th.runs ]) d s ≡ perform (elim t [ none ↦ S.start 0 | some th ↦ th.runs ]) u s
-        → elim t [ none ↦ s | some th ↦ elim (get th.runs s.tasks) [ none ↦ s | some T ↦ settle th T (perform th.runs d s) ] ]
-        ≡ elim t [ none ↦ s | some th ↦ elim (get th.runs s.tasks) [ none ↦ s | some T ↦ settle th T (perform th.runs u s) ] ]
+        → elim t [ none ↦ s | some th ↦ elim (get th.runs s.tasks) [ none ↦ s | some T ↦ ended th T d s ] ]
+        ≡ elim t [ none ↦ s | some th ↦ elim (get th.runs s.tasks) [ none ↦ s | some T ↦ ended th T u s ] ]
     go none e = refl
     go (some th) e = inner th (get th.runs s.tasks) e
+
 pub giving : (s : State) (d : Do Next) (v : Val) → Gives s d v → doing s d ≡ after_value s v
 giving s d v e = acting s d (give (gives v)) e
 

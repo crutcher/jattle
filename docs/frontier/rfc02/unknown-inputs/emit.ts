@@ -50,7 +50,7 @@ const evars = () => terms("w g", (vec ? names.slice(0, vectors.length) : boxes.l
 const proofEnv = () => terms(env(), pre());
 const proofArgs = () => terms(evars(), pre() ? "initial_a" : "", two && !dual ? "link" : "");
 const inside = () => apply("inside", evars());
-const caller = () => local() ? apply("grown", "w", box!.size!) : "w";
+const caller = () => local() ? apply("grown", "w") : "w";
 
 // Replace just the numeric payloads of slots and live SSA cells by variables.
 // A tuple (including the iterator's state) may contain several such payloads.
@@ -376,7 +376,7 @@ const heapArg = (heap: string) => mutates() ? heap : "w.heap";
 function at(h: Head, mem: Memory, vars: string) {
   let w = inside();
   if (history) w = apply("resources", w, apply("replay", "w", mem.value));
-  if (local()) w = apply("grown", w, box!.size!);
+  if (local()) w = apply("grown", w);
   if (mutates()) w = apply("with_heap", mem.heap, w);
   return apply(`at${h.pc}`, w, ...refs(), vars);
 }

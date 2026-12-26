@@ -88,7 +88,7 @@ formerly called `S.l3_path_st` is now two steps of 7 and 17 moves inside
   stated size bounds.
 * [extras.jl](extras.jl) uses two allocations and a two-field object. A
   [history](src/History.antt) records births and edits, newest first. Replay
-  uses the caller's maker, room and heap. [Rounds](src/Rounds.antt) accounts
+  uses the caller's maker and heap; a new object has a name and no address. [Rounds](src/Rounds.antt) accounts
   for every object of the descending loop, including those no longer reachable
   from local variables. The existing single field carried around a loop keeps
   its explicit location and lookup theorem.
