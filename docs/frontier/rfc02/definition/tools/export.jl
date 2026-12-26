@@ -229,14 +229,17 @@ byte(b) = get!(() -> Named(free_name(string("byte", Int(b))), "Cell", app("some"
 same_hash(@nospecialize(k)) = k isa Union{Symbol,String,SubString{String},Char,Bool,Base.BitInteger,Float16,Float32,Float64} ||
     k isa Union{Tuple,Pair} && all(i -> same_hash(getfield(k, i)), 1:nfields(k))
 
+"Has this the same identity here as in rc1? An `IdDict` looks by that, and not by `hash`. A number's isn't the same: `objectid(1)` is made with its type's, which is our own."
+same_identity(@nospecialize(k)) = k isa Union{Symbol,String}
+
 pairs_in(ht) = [i for i in 1:2:length(ht)-1 if isassigned(ht, i) && isassigned(ht, i + 1)]
 const FEW = 16      # so many pairs a search goes through, wherever it begins (Prelude.jl, `longest_probe`), if it meets no gap
-fits_any_hash(ht) = all(i -> same_hash(ht[i]), pairs_in(ht)) || length(pairs_in(ht)) <= FEW
+fits_any_hash(ht) = all(i -> same_identity(ht[i]), pairs_in(ht)) || length(pairs_in(ht)) <= FEW
 
 "The table of an `IdDict` as it's written: if the numbers differ, a small one without a gap. What isn't used looks like something deleted."
 function without_gaps(ht)
     places = pairs_in(ht)
-    all(i -> same_hash(ht[i]), places) && return ht
+    all(i -> same_identity(ht[i]), places) && return ht
     t = Memory{Any}(undef, 2FEW)
     for k in 1:FEW
         k > length(places) ? (t[2k-1] = nothing) : (t[2k-1] = ht[places[k]]; t[2k] = ht[places[k]+1])
