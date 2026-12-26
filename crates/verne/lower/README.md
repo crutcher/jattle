@@ -498,7 +498,9 @@ counter is the process's (`src/symbol.c:129`), compared up to renaming (M12, #14
 ## Closures (`specs/Closures.antt`, #1578)
 
 `x -> …` and `function (x) … end` desugar to `lambda` (its name `#->#` or `#anon#`, where it starts, its
-parameters as a method's, its body); a method below the top scope is a local function, which its name
+parameters as a method's, its body). A `do` block's call, which `ast` gives as `do` over the call and the
+block's `->`, is the call with that closure passed first (`do_of`, #1660: `f(a) do x … end` is
+`f(x -> …, a)`, as JuliaLowering's `expand_do` makes it), so it is named in order with the rest. A method below the top scope is a local function, which its name
 takes as a local's value. Resolution makes either a closure (`r_closure`): its body is a method's scope,
 inside the enclosing scopes with a frame between them that binds each local visible there to an id of
 the closure's own (after its parameters), so its body reads such a variable as its own; it keeps the
