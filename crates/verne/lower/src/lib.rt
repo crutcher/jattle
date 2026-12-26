@@ -1317,13 +1317,13 @@ fn def_args(n: u64, at: usize, rev: Vec<Expr>, body: Core) -> Core
     match rest.pop() {
         Some(Expr::Sym(f, _)) => {
             if has_default(&rest) {
-                defaults_def(n, f, at, rest, body)
+                defaults_with(n, f, at, Vec::new(), rest, body)
             } else {
                 Core::Method(f, at, Box::new((params_from(Core::Head(Head::Tuple), rest), body)))
             }
         }
         // A call method (#1850): `(q::Q)(params…)`.
-        Some(c) => call_def(at, c, rest, body),
+        Some(c) => call_def(n, at, c, rest, body),
         None => Core::Bad,
     }
 }
@@ -1359,12 +1359,20 @@ fn self_param(e: Expr) -> Core
     }
 }
 
-/// A method on a type's objects (`ds.call_def`, #1850): no name, its callee the first parameter.
-fn call_def(at: usize, c: Expr, rev: Vec<Expr>, body: Core) -> Core
-    ensures { result ≡ ds.call_def at c (reverse rev) body }
+/// A method on a type's objects (`ds.call_def`, #1850): no name, its callee the first parameter; with
+/// defaults, its methods, the callee required first.
+fn call_def(n: u64, at: usize, c: Expr, rev: Vec<Expr>, body: Core) -> Core
+    ensures { result ≡ ds.call_def (ds.dsg n) at c (reverse rev) body }
 {
     if has_default(&rev) {
-        return Core::Bad;
+        return match self_param(c) {
+            Core::Param(x, t) => {
+                let mut req: Vec<(Vec<u8>, Option<PType>)> = Vec::new();
+                req.push((x, t));
+                defaults_with(n, Vec::new(), at, req, rev, body)
+            }
+            _ => Core::Bad,
+        };
     }
     Core::Method(Vec::new(), at, Box::new((params_from(app(Core::Head(Head::Tuple), self_param(c)), rev), body)))
 }
@@ -1461,6 +1469,28 @@ fn self_call(req: &[(Vec<u8>, Option<PType>)], opt: &[(Vec<u8>, Option<PType>, E
     g
 }
 
+/// A call method's call of its own object, the callee first (`ds.callee_call`, #1850).
+fn callee_call(req: &[(Vec<u8>, Option<PType>)], opt: &[(Vec<u8>, Option<PType>, Expr)]) -> Core
+    ensures { result ≡ ds.callee_call req.now opt.now }
+{
+    let mut g = Core::Head(Head::Call);
+    for r in req {
+        g = app(g, Core::Ref(r.0.clone()));
+    }
+    for o in opt {
+        g = app(g, Core::Ref(o.0.clone()));
+    }
+    g
+}
+
+/// The call a method with fewer arguments makes (`ds.split_call`): through `#self#`, or for a call
+/// method (#1850) through its object.
+fn split_call(f: &[u8], req: &[(Vec<u8>, Option<PType>)], opt: &[(Vec<u8>, Option<PType>, Expr)]) -> Core
+    ensures { result ≡ ds.split_call f.now req.now opt.now }
+{
+    if f.len() == 0 { callee_call(req, opt) } else { self_call(req, opt) }
+}
+
 /// A name, copied.
 fn name_of(f: &[u8]) -> Vec<u8>
     ensures { result ≡ f.now }
@@ -1501,18 +1531,18 @@ fn methods_split(n: u64, f: &[u8], at: usize, req: &[(Vec<u8>, Option<PType>)], 
     let first = &opt[k];
     let _ = first.0.len();
     let (pre, post) = opt.split_at(k);
-    let call = self_call(req, pre);
+    let call = split_call(f, req, pre);
     let short = Core::Method(name_of(f), at, Box::new((signature(req, pre), fill(n, call, post))));
     let rest = methods_split(n, f, at, req, opt, k + 1, body);
     Core::Seq(Box::new((short, rest)))
 }
 
-/// A definition with defaults, its parameters given the latest first (`ds.defaults_def`): its methods,
-/// or unsupported.
-fn defaults_def(n: u64, f: Vec<u8>, at: usize, rev: Vec<Expr>, body: Core) -> Core
-    ensures { result ≡ ds.defaults_def (ds.dsg n) f at (reverse rev) body }
+/// A definition with defaults, given the parameters required before those written, and those given the
+/// latest first (`ds.defaults_with`): its methods, or unsupported.
+fn defaults_with(n: u64, f: Vec<u8>, at: usize, req0: Vec<(Vec<u8>, Option<PType>)>, rev: Vec<Expr>, body: Core) -> Core
+    ensures { result ≡ ds.defaults_with (ds.dsg n) f at req0 (reverse rev) body }
 {
-    let mut req: Vec<(Vec<u8>, Option<PType>)> = Vec::new();
+    let mut req = req0;
     let mut opt: Vec<(Vec<u8>, Option<PType>, Expr)> = Vec::new();
     let mut ok = true;
     let mut rest = rev;

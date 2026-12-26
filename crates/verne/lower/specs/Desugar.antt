@@ -461,6 +461,16 @@ signature req pre = capply (head Tuple) (map req_param req ++ map opt_param pre)
 abbrev pub self_call : List (List ℕ × Option PType) → List (List ℕ × Option PType × Expr) → Core
 self_call req opt = capply (head Call) (ref (bytes "#self#") ∷ (map (λ x. ref x.0) req ++ map (λ x. ref x.0) opt))
 
+-- A call method's call of its own object (#1850), its parameters given, the callee first: `(q)(x, 2)`,
+-- as 1.14 calls it for a default.
+abbrev pub callee_call : List (List ℕ × Option PType) → List (List ℕ × Option PType × Expr) → Core
+callee_call req opt = capply (head Call) (map (λ x. ref x.0) req ++ map (λ x. ref x.0) opt)
+
+-- The call a method with fewer arguments makes: the function's own, through `#self#`; or for a call
+-- method (no name, #1850), its object's, the first parameter.
+abbrev pub split_call : List ℕ → List (List ℕ × Option PType) → List (List ℕ × Option PType × Expr) → Core
+split_call f req opt = cond (eqb (length f) 0) (callee_call req opt) (self_call req opt)
+
 -- The call `g`, given the defaults a method doesn't take, as 1.14's `optional_positional_defs` gives them:
 -- each but the last is a `let`'s variable around the rest, so a later default sees it, and its own value
 -- doesn't (`f(a, b = b)` reads the `b` outside); the last is the call's last argument, so the ones before
@@ -476,14 +486,18 @@ abbrev pub methods_split : (Expr → Core) → List ℕ → ℕ → List (List �
   → List (List ℕ × Option PType × Expr) → List (List ℕ × Option PType × Expr) → List (List ℕ × Option PType × Expr) → Core → Core
 methods_split d f at req opt pre [] body = method f at (signature req pre) body
 methods_split d f at req opt pre (x ∷ post) body =
-  seq (method f at (signature req pre) (fill d (self_call req pre) (x ∷ post)))
+  seq (method f at (signature req pre) (fill d (split_call f req pre) (x ∷ post)))
     (methods_split d f at req opt (pre ++ (x ∷ [])) post body)
 
--- A definition with defaults: its methods, or unsupported if a parameter isn't a name or a typed name
--- or a required one follows a default (Julia's error).
+-- A definition with defaults, given its parameters required before those written (a call method's
+-- callee, #1850): its methods, or unsupported if a parameter isn't a name or a typed name or a required
+-- one follows a default (Julia's error).
+abbrev pub defaults_with : (Expr → Core) → List ℕ → ℕ → List (List ℕ × Option PType) → List Expr → Core → Core
+defaults_with d f at req ps body =
+  let s = scan (req, [], true) ps in cond s.2 (methods_split d f at s.0 s.1 [] s.1 body) bad
+
 abbrev pub defaults_def : (Expr → Core) → List ℕ → ℕ → List Expr → Core → Core
-defaults_def d f at ps body =
-  let s = scan ([], [], true) ps in cond s.2 (methods_split d f at s.0 s.1 [] s.1 body) bad
+defaults_def d f at ps body = defaults_with d f at [] ps body
 
 -- A call method's callee (#1850), `(q::Q)` or `(::Q)`, as a parameter: `q`, or `#self#` for one with
 -- no name, of type `Q`; `bad` for anything else.
@@ -499,9 +513,12 @@ abbrev pub self_param : Expr → Core
 self_param e = let (h, args) = spine e in self_shape h args
 
 -- A method on a type's objects (#1850), `(q::Q)(params…) = body`: as JuliaLowering's, it has no name
--- (Julia's `nothing`), and its first parameter is the callee. Defaults aren't supported yet.
-abbrev pub call_def : ℕ → Expr → List Expr → Core → Core
-call_def at c ps body = cond (has_default ps) bad (method [] at (capply (head Tuple) (self_param c ∷ map param_of ps)) body)
+-- (Julia's `nothing`), and its first parameter is the callee. With defaults, its methods split as a
+-- named function's, the callee required first, each with fewer arguments calling the object.
+abbrev pub call_def : (Expr → Core) → ℕ → Expr → List Expr → Core → Core
+call_def d at c ps body = cond (has_default ps)
+  (elim (pair_of (self_param c)) [ | some sx ↦ defaults_with d [] at (sx ∷ []) ps body | none ↦ bad ])
+  (method [] at (capply (head Tuple) (self_param c ∷ map param_of ps)) body)
 
 -- A signature `f(params…)`, with `f` a name, and the body: the method, or with defaults its methods
 -- (#739); with `(q::Q)` for `f`, a call method (`call_def`). Any other signature (`where`, a return
@@ -509,7 +526,7 @@ call_def at c ps body = cond (has_default ps) bad (method [] at (capply (head Tu
 abbrev pub def_args : (Expr → Core) → ℕ → List Expr → Core → Core
 def_args d at (e_sym f _ ∷ ps) body =
   cond (has_default ps) (defaults_def d f at ps body) (method f at (capply (head Tuple) (map param_of ps)) body)
-def_args d at (c ∷ ps) body = call_def at c ps body
+def_args d at (c ∷ ps) body = call_def d at c ps body
 def_args d at [] body = bad
 
 -- An anonymous function's parameters, a tuple's elements (#1578): each a parameter, as a method's. One
