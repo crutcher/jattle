@@ -45,3 +45,17 @@ than it needs. `gb_held` is the most that it held, `gb_to_give` a fifth more, or
 - Printing a type looks through all names of `Base` (`jl_module_names`) and stops: counted apart.
 - F38 of the register on `rfc02/trunk`: the definition makes up a layout for types that have none (`Vector{T}` with a free `T`, `Real`, `Tuple{Real}`), where rc1 has a null
   pointer. Programs that differ through it count as *differs*, with this cause; it isn't repaired while the count runs.
+
+## The first count: no repair, and written down before any cause was looked at
+
+The definition as given (commit 5d2c9b0e; sha256 of its `src/*.antt` as measured, without its examples: `78fee701bdd0`…). Each program may make a million moves; `table.tsv` has each one.
+
+| | tried | right | stops | no answer in 10 GB | differs | wrapping | chance | not wrapped | **right of those that ended or stopped** |
+|---|---|---|---|---|---|---|---|---|---|
+| `run` | 189 | 145 | 8 | 14 | 15 | 1 | 0 | 6 | 86.3% |
+| `unsupported` | 44 | 37 | 3 | 0 | 2 | 0 | 0 | 2 | 88.1% |
+| documentation | 1008 | 462 | 444 | 26 | 4 | 1 | 5 | 66 | 50.8% |
+| **all** | 1241 | 644 | 455 | 40 | 21 | 2 | 5 | 74 | **57.5%** |
+
+*Wrapping*: right as the wrapped program, but the untouched file writes something else, so it's my wrapping that differs. *Chance*: rc1 itself writes something else
+each time. Of the 40 without an answer 8 were over a million steps in the exporter. The deliberate differences aren't sorted out here yet: they're among *differs*.
