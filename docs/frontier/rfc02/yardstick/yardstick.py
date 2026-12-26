@@ -439,7 +439,10 @@ def reach():
     todo = [i for i in ids_all("said", ".json") if wanted(i) and not (out / f"{i}.json").exists()]
     for i in todo: (W / "project/src" / f"Reach{i}.antt").write_text(noting(i))
     lib.write_text("".join(f"pub mod {i}\n" for i in images + [f"Reach{i}" for i in todo]))
+    if "FROM_THE_END" in os.environ: todo.reverse()
     def one(i):
+        while "KEEP_FREE" in os.environ and free() < float(os.environ["KEEP_FREE"]): time.sleep(5)
+        if (out / f"{i}.json").exists(): return         # another machine may have done it
         code, o, err, took = run([antt, "nf", "--whole", "--memory-limit", f"{room}GiB", "--step-limit", "200000000000", f"src/Reach{i}.antt", "notes"], W / "project", limit, {"ANTT_CACHE_DIR": str(W / "cache")})
         (out / f"{i}.need").write_text(json.dumps(dict(gb=PEAK.gb, took=round(took, 1), on=sys.platform)))
         if code == 0 and o.strip(): (out / f"{i}.json").write_text(json.dumps(Counter(map(int, re.findall(rb"\d+", o)))))
