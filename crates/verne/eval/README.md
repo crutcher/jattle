@@ -65,16 +65,17 @@ the conformance run (#292) will use it.
     `rem`), and a generic method's callee where Julia's calls one: `a > b` is `isless(b, a)`,
     `first(x)` is `iterate(x)`, `last(x)` is `lastindex(x)`, `a, b = x` is `iterate(x)`. Not yet:
     `div`'s `RoundingMode` argument, and a keyword call's keywords (both empty for now).
-  - A comparison of one argument (a function in Julia) is `Unsupported`, as is `===` of any but two (an `ArgumentError` in Julia).
+  - A comparison of one argument (a function in Julia) is `Unsupported`. `===` of any but two is Julia's `ArgumentError` (`b.egal_arity`, #2341: `===: too few arguments (expected 2)`).
   - So is a name outside the table.
   - `length`, `getindex`, `first`, `last`, `iterate`, `lastindex`, `firstindex` and destructuring take
     a number (its own one element), a tuple, a range, a string or a character. Of a struct's instance,
     a symbol, a type or a function they are Julia's `MethodError` (`b.no_scalar`, #2057), not the
-    number's answer.
+    number's answer; but `first(x, n)` and `last(x, n)` of a negative `n` are Julia's `ArgumentError` for
+    any `x` (`b.take_negative`, #2341).
   - Calls Julia has a method for and the table lacks are `Unsupported` (`b.kind_refusing`, #2057,
     #2144), not a `MethodError`: `T[…]` (a `Vector{T}`, #2061); `+`, `-`, `*`, `/` and `mod` with a
     range; `x % T`; `!f`; two symbols in order; an index, a count or a state of another width than
-    `Int64`'s; `first(x, n)` of a negative `n` (an `ArgumentError`).
+    `Int64`'s.
 
 ## Specs
 
@@ -230,7 +231,7 @@ The roots over `XCode`: `Rattle.eval.specs.Lemmas.AgreeX`. So `lower-refines` ch
   `Base`'s, so lowering's `Core.tuple` is the `tuple` builtin.
 - **Ranges and `iterate`** (#338): `a:b` (an empty range's last made `a - 1`; two `Bool`s, a float
   end or a step aren't supported yet), `first`, `last`, `length` (wrapping, as Julia's), `getindex`
-  (an `Int64` position only: a `Bool` or a float one is Julia's `ArgumentError`), `==` (every empty
+  (an `Int64` position only: another kind is Julia's `ArgumentError`, `invalid index: 2.0 of type Float64`, `b.not_index`, #2341), `==` (every empty
   range equal), printing (`1:3`), and `iterate` of a range (the state ends it only at its last, as
   Julia's), a tuple (by position) and a number (once). `indexed_iterate` of anything but a tuple goes
   through `iterate`, its end a `BoundsError`. Proved equal to the spec; seven planted bugs refused;
