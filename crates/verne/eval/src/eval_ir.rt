@@ -817,6 +817,97 @@ fn define_stmt(ci: &CodeInfo, f: &[u8], ts: &[Operand], b: usize, va: bool, m: &
     }
 }
 
+/// Whether a program may add methods to Base's function `n` (`spec.opens`, #2064).
+fn opens(n: &[u8]) -> bool
+    ensures { result ≡ spec.opens n.now }
+{
+    same(n, b"iterate") | same(n, b"getindex") | same(n, b"length") | same(n, b"firstindex") | same(n, b"lastindex")
+}
+
+/// Whether declaration `d` is one the program made (`spec.program_decl`, #2064): a test by name, as
+/// `is_intrinsic_decl` is, so that no goal holds a number that moves with `OPS`.
+fn program_decl(d: u64) -> bool
+    ensures { result ≡ spec.program_decl d }
+{
+    crate::builtins::INTRINSIC_DECL < d
+}
+
+/// Whether a value is an instance of a type the program declared (`spec.program_value`, #2064).
+fn program_value(v: &Value) -> bool
+    ensures { result ≡ spec.program_value v.now }
+{
+    match v {
+        Value::Instance(d, _, _) => program_decl(*d as u64),
+        Value::Ref(d, _, _) => program_decl(*d as u64),
+        _ => false,
+    }
+}
+
+/// Whether a call of Base's `g` on `xs` may meet a program's method (`spec.may_take`, #2064).
+fn may_take(g: &[u8], xs: &[Value]) -> bool
+    ensures { result ≡ spec.may_take g.now xs.now }
+{
+    match xs.split_first() {
+        Some((x, _)) => program_value(x) && opens(g),
+        None => false,
+    }
+}
+
+/// Whether declaration `t` is the program's under its own abstract types, `f` steps to go
+/// (`spec.owned_from`, #2064).
+fn owned_from(f: usize, ds: &[Decl], t: u64) -> bool
+    ensures { result ≡ spec.owned_from f ds.now t }
+{
+    let mut k = f;
+    let mut d = t;
+    while k > 0 {
+        if !program_decl(d) {
+            return false;
+        }
+        if d >= ds.len() as u64 {
+            return false;
+        }
+        let i = d as usize;
+        let sup = ds[i].sup;
+        if sup == types::builtins::NO_SUPER {
+            return true;
+        }
+        d = sup as u64;
+        k -= 1;
+    }
+    false
+}
+
+/// Whether a method's first argument's type is the program's own (`spec.owned_arg`, #2064).
+fn owned_arg(store: &[Node], ds: &[Decl], vs: &[Value]) -> bool
+    ensures { result ≡ spec.owned_arg store.now ds.now vs.now }
+{
+    let Some((first, _)) = vs.split_first() else {
+        return false
+    };
+    let h = match first {
+        Value::Type(TyRef::TyA(h), _) => *h as usize,
+        _ => return false,
+    };
+    if h >= store.len() {
+        return false;
+    }
+    match &store[h] {
+        Node::Nominal(t) => owned_from(ds.len(), ds, *t as u64),
+        _ => false,
+    }
+}
+
+/// Whether a builtin's function, by its declaration, is one `opens` names (`spec.opens_decl`, #2064).
+fn opens_decl(dl: u32) -> bool
+    ensures { result ≡ spec.opens_decl dl }
+{
+    match crate::builtins::builtin_of(&Value::Function(dl, Vec::new())) {
+        Some(n) => opens(&n),
+        None => false,
+    }
+}
+
 /// A method whose callee's type is the first value (`spec.define_typed`, #1578): a closure's.
 fn define_typed(vs: &[Value], b: usize, va: bool, m: &mut Machine) -> Stepped
     ensures { result ≡ (spec.define_typed vs.now b va m.old).0 }
@@ -833,10 +924,12 @@ fn define_typed(vs: &[Value], b: usize, va: bool, m: &mut Machine) -> Stepped
         return Stepped::Fail(Exception::Unsupported);
     }
     let c = match &m.process.defs.store[h] {
-        // A method on a builtin's function (#2064) isn't supported yet: its calls don't dispatch.
+        // A method on a builtin's function (#2064): one `opens` names, on the program's own type first.
         Node::Nominal(dl) => {
             if crate::builtins::op_decl(*dl) {
-                return Stepped::Fail(Exception::Unsupported);
+                if !(opens_decl(*dl) & owned_arg(&m.process.defs.store, &m.process.defs.decls, rest)) {
+                    return Stepped::Fail(Exception::Unsupported);
+                }
             }
             Node::Nominal(*dl)
         }
@@ -1521,6 +1614,102 @@ fn bare(fv: &Value, vs: Vec<Value>, m: &mut Machine) -> Valued
     Valued::Fail(base::values::not_callable(fv, vs))
 }
 
+/// What dispatch finds for a call of `fv` on `xs` (`spec.probe`, #2064), its type interned as `s_apply`
+/// interns it; none where the type can't be had.
+fn probe(fv: &Value, xs: &[Value], m: &mut Machine) -> Option<Dispatched>
+    ensures { result ≡ (spec.probe fv.now xs.now m.old).0 }
+    ensures { m.new ≡ (spec.probe fv.now xs.now m.old).1 }
+{
+    let Some(ct) = call_type_d(&mut m.process.defs, fv, xs) else {
+        return None
+    };
+    if (ct >= 4294967296) | (m.process.defs.store.len() > 4294967296) {
+        return None;
+    }
+    dispatch_through(&mut m.process.defs, m.world, ct as u32)
+}
+
+/// A builtin's error, refused where it went past a method of the program's (`spec.hidden`, #2064).
+fn hidden(e: Exception, m: &mut Machine) -> SValued
+    ensures { result ≡ (spec.hidden e m.old).0 }
+    ensures { m.new ≡ (spec.hidden e m.old).1 }
+{
+    let (g, xs) = match e {
+        Exception::MethodError(g, xs) => (g, xs),
+        other => return SValued::Fail(other),
+    };
+    if !may_take(&g, &xs) {
+        return SValued::Fail(Exception::MethodError(g, xs));
+    }
+    let Some(fv) = crate::builtins::fn_of_op(crate::ops::op_of(&g)) else {
+        return SValued::Fail(Exception::MethodError(g, xs))
+    };
+    match probe(&fv, &xs, m) {
+        Some(Dispatched::NoMethod) => SValued::Fail(Exception::MethodError(g, xs)),
+        Some(_) => SValued::Fail(Exception::Unsupported),
+        None => SValued::Fail(Exception::MethodError(g, xs)),
+    }
+}
+
+/// A builtin's call with the program's methods in mind (`spec.guarded`, #2064).
+fn guarded(n: &[u8], vs: &[Value], m: &mut Machine) -> SValued
+    ensures { result ≡ (spec.guarded n.now vs.now m.old).0 }
+    ensures { m.new ≡ (spec.guarded n.now vs.now m.old).1 }
+{
+    match invoke(n, vs, m) {
+        Valued::Done(v) => SValued::Done(Called::Ready(v)),
+        Valued::Fail(e) => hidden(e, m),
+    }
+}
+
+/// A call of Base's function `n` on values, with the program's methods (`spec.s_builtin`, #2064): the
+/// program's method where one applies, else the builtin.
+fn s_builtin(n: &[u8], vs: &[Value], m: &mut Machine, bodies: &Option<Vec<CodeInfo>>) -> SValued
+    ensures { result ≡ (spec.s_builtin bodies.now n.now vs.now m.old).0 }
+    ensures { m.new ≡ (spec.s_builtin bodies.now n.now vs.now m.old).1 }
+{
+    if !may_take(n, vs) {
+        return guarded(n, vs, m);
+    }
+    let Some(fv) = crate::builtins::fn_of_op(crate::ops::op_of(n)) else {
+        return guarded(n, vs, m)
+    };
+    let dl = match &fv {
+        Value::Function(d, _) => *d,
+        _ => 0,
+    };
+    match probe(&fv, vs, m) {
+        Some(Dispatched::NoMethod) => guarded(n, vs, m),
+        Some(Dispatched::Runs(_)) => s_apply(dl, &fv, vs, m, bodies),
+        Some(Dispatched::Ambiguous(_)) => s_apply(dl, &fv, vs, m, bodies),
+        // A `where` signature's question dispatch can't decide (#1234): refused, never the builtin.
+        Some(Dispatched::GaveUp) => SValued::Fail(Exception::Unsupported),
+        None => guarded(n, vs, m),
+    }
+}
+
+/// `builtin_call` with the program's methods (`spec.s_named`, #2064).
+fn s_named(ci: &CodeInfo, f: &Operand, args: &[Operand], m: &mut Machine, bodies: &Option<Vec<CodeInfo>>) -> SValued
+    ensures { result ≡ (spec.s_named bodies.now ci.now f.now args.now m.old).0 }
+    ensures { m.new ≡ (spec.s_named bodies.now ci.now f.now args.now m.old).1 }
+{
+    let n = match callee(ci, f, m) {
+        Named::Done(n) => n,
+        Named::Fail(e) => return SValued::Fail(e),
+    };
+    let vs = match reads(ci, args, m) {
+        Values::Done(vs) => vs,
+        Values::Fail(e) => return SValued::Fail(e),
+    };
+    if is_apply_type(f) {
+        return ready(apply_type(&vs, m));
+    }
+    if is_type_var(f) {
+        return ready(type_var(&vs, m));
+    }
+    s_builtin(&n, &vs, m, bodies)
+}
+
 /// `user_call`, a body's run left to the machine (`spec.s_user_call`).
 fn s_user_call(ci: &CodeInfo, g: &Operand, args: &[Operand], m: &mut Machine, bodies: &Option<Vec<CodeInfo>>) -> SValued
     ensures { result ≡ (spec.s_user_call bodies.now ci.now g.now args.now m.old).0 }
@@ -1535,6 +1724,10 @@ fn s_user_call(ci: &CodeInfo, g: &Operand, args: &[Operand], m: &mut Machine, bo
             Values::Done(vs) => vs,
             Values::Fail(e) => return SValued::Fail(e),
         };
+        if bodies.is_some() {
+            // The program's methods of Base's function (#2064).
+            return s_builtin(&n, &vs, m, bodies);
+        }
         return ready(invoke(&n, &vs, m));
     }
     let vs = match reads(ci, args, m) {
@@ -1638,6 +1831,10 @@ fn s_value_call(fv: &Value, vs: Vec<Value>, m: &mut Machine, bodies: &Option<Vec
     ensures { m.new ≡ (spec.s_value_call bodies.now fv.now vs m.old).1 }
 {
     if let Some(n) = crate::builtins::builtin_of(fv) {
+        if bodies.is_some() {
+            // The program's methods of Base's function (#2064), as `s_user_call`.
+            return s_builtin(&n, &vs, m, bodies);
+        }
         return ready(invoke(&n, &vs, m));
     }
     if bodies.is_none() {
@@ -1694,6 +1891,9 @@ fn s_call(ci: &CodeInfo, xs: &[Operand], m: &mut Machine, bodies: &Option<Vec<Co
         return s_splat(ci, args, m, bodies);
     }
     if by_name(&f[0]) {
+        if bodies.is_some() {
+            return s_named(ci, &f[0], args, m, bodies);
+        }
         return ready(builtin_call(ci, &f[0], args, m));
     }
     s_user_call(ci, &f[0], args, m, bodies)
