@@ -1,0 +1,163 @@
+-- The integer correction of isqrt, given an estimate s satisfying Root.
+-- The bounds and step follow prove-base/antt/src/IsqrtNum.antt.
+from Prim.Native.Nat use ℕ, suc, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from native.Bool use leb, ltb
+from native.Nat use div-le_self, mod-eq_of_lt, mod-lt, mul-le-mul, mul-le-mul_right
+from std.Bool use Bool, cond, false, true
+from std.Path use ap, refl, sym, ◌≡◌
+from std.Logic use inl, inr, ◌⊎◌
+use julia.Bits as B
+from julia.Names use sdiv_int
+from unknown.BaseNumbers use ashr, ashr_small, slt, slt_small, sub
+
+abbrev pub Sq : ℕ → ℕ → Type 0
+Sq r n = (r * r ≤ n) × (n < suc r * suc r)
+
+pub sq_le : (a b : ℕ) → a ≤ b → a * a ≤ b * b
+sq_le a b h = mul-le-mul h h
+
+abbrev pub M : ℕ
+M = 2 ^ 49
+
+abbrev pub Root : ℕ → ℕ → ℕ → Type 0
+Root x r s = (0 < s) × (s ≤ r + 1) × (r ≤ s + 1) × (s + 1 ≡ r → (x - r * r) * M < x)
+
+pub small_r : (x r : ℕ) → x < 2 ^ 63 → r * r ≤ x → r < 3037000500
+small_r x r hx a = go (ltb r 3037000500) refl
+  where
+    go : (c : Bool) → ltb r 3037000500 ≡ c → r < 3037000500
+    go true e = grind (e)
+    go false e =
+      let l : 3037000500 ≤ r = grind (e) in
+      absurd (omega (sq_le 3037000500 r l, a, hx))
+
+pub square : (a s r : ℕ) → a + s ≡ 2 * r → (c : Bool) → ltb s r ≡ c → a * s ≤ r * r
+square a s r e true f =
+  let l : s ≤ r = grind (f) in
+  let d = r - s in
+  let ea : a ≡ r + d = omega (e, l) in
+  let es : r ≡ s + d = omega (l) in
+  omega (ap (λ v. v * s) ea, ap (λ v. v * v) es, ap (λ v. v * s) es)
+square a s r e false f =
+  let l : r ≤ s = grind (f) in
+  let d = s - r in
+  let es : s ≡ r + d = omega (l) in
+  let er : r ≡ a + d = omega (e, l) in
+  omega (ap (λ v. a * v) es, ap (λ v. v * v) er, ap (λ v. a * v) er)
+
+pub far : (x r s : ℕ) → x < 2 ^ 63 → 0 < s → Sq r x → r < 3037000500 → (d : Bool) → leb r 1 ≡ d → 4 * s ≤ x - r * r + 1 → (x - r * r) * M < x → r ≡ s + 1 → ⊥
+far x r s hx ps sq hr true d ee g er =
+  let l : r ≤ 1 = grind (d) in
+  omega (l, er, ps)
+far x r s hx ps sq hr false d ee g er =
+  let l : 2 ≤ r = grind (d) in
+  let e4 : 4 * s - 1 ≤ x - r * r = omega (ee) in
+  let m = mul-le-mul_right (M) e4 in
+  let e2 : suc r * suc r ≡ r * r + 2 * r + 1 = omega in
+  let rn : r ≤ 3037000500 = omega (hr) in
+  let rr = mul-le-mul_right r rn in
+  omega (m, g, sq.1, e2, rr, er, l, hr)
+
+-- ---- Average the estimate with the quotient
+pub average : (x r s : ℕ) → x < 2 ^ 63 → 0 < x → Sq r x → r < 3037000500 → Root x r s
+  → let t = (s + x / s) / 2 in
+    (r ≤ t) × (t ≤ r + 1) × (t ≡ r + 1 → (r + 1) * (r + 1) < 2 ^ 63) × (s + x / s < 2 ^ 63)
+average x r s hx px sq hr w =
+  let (ps, a, b, c) = w in
+  let q = x / s in
+  let xs : x < (q + 1) * s = omega (mod-lt x ps) in
+  let which : (s + 1 ≡ r) ⊎ (s ≡ r) ⊎ (s ≡ r + 1) = three (ltb s r) refl (ltb r s) refl in
+  let lo : 2 * r ≤ s + q = am (leb (2 * r) (s + q)) refl xs in
+  let hi : s + q ≤ 2 * r + 3 = top (leb (2 * r + 4) (s + q)) refl which in
+  let of : (s + x / s) / 2 ≡ r + 1 → (r + 1) * (r + 1) < 2 ^ 63 = λ e. let big : 2 * r + 2 ≤ s + q = omega (e) in over (ltb r 3037000499) refl big which in
+  (omega (lo), omega (hi), of, omega (hi, hr))
+  where
+    three : (l : Bool) → ltb s r ≡ l → (g : Bool) → ltb r s ≡ g → (s + 1 ≡ r) ⊎ (s ≡ r) ⊎ (s ≡ r + 1)
+    three true e g f = inl (grind (e, w.2))
+    three false e true f = inr (inr (grind (f, w.1)))
+    three false e false f = inr (inl (grind (e, f)))
+    am : (d : Bool) → leb (2 * r) (s + x / s) ≡ d → x < (x / s + 1) * s → 2 * r ≤ s + x / s
+    am true e xs = grind (e)
+    am false e xs =
+      let l : x / s + 1 + s ≤ 2 * r = grind (e) in
+      let l' : x / s + 1 ≤ 2 * r - s = omega (l) in
+      let m = mul-le-mul_right (s) l' in
+      let sqr : (2 * r - s) * s ≤ r * r = square (2 * r - s) s r (omega (l)) (ltb s r) refl in
+      absurd (omega (m, sqr, xs, sq.0))
+    prod : (v : ℕ) → v ≤ x / s → v * s ≤ x
+    prod v l =
+      let m = mul-le-mul_right (s) l in
+      omega (m)
+    top : (d : Bool) → leb (2 * r + 4) (s + x / s) ≡ d → (s + 1 ≡ r) ⊎ (s ≡ r) ⊎ (s ≡ r + 1) → s + x / s ≤ 2 * r + 3
+    top false e v = grind (e)
+    top true e0 (inr (inl e)) =
+      let l : 2 * r + 4 ≤ s + x / s = grind (e0) in
+      let m = prod (r + 4) (omega (l, e)) in
+      absurd (omega (m, ap (λ v. (r + 4) * v) e, sq.1))
+    top true e0 (inr (inr e)) =
+      let l : 2 * r + 4 ≤ s + x / s = grind (e0) in
+      let m = prod (r + 3) (omega (l, e)) in
+      absurd (omega (m, ap (λ v. (r + 3) * v) e, sq.1))
+    top true e0 (inl e) =
+      let l : 2 * r + 4 ≤ s + x / s = grind (e0) in
+      let m = prod (r + 5) (omega (l, e)) in
+      let g : (x - r * r) * M < x = w.3 e in
+      let er : r ≡ s + 1 = sym e in
+      let m2 : (s + 6) * s ≤ x = omega (m, ap (λ v. (v + 5) * s) er) in
+      let rr : r * r ≡ s * s + 2 * s + 1 = omega (ap (λ v. v * v) er) in
+      let ee : 4 * s ≤ x - r * r + 1 = omega (m2, rr) in
+      absurd (far x r s hx w.0 sq hr (leb r 1) refl ee g er)
+    over : (d : Bool) → ltb r 3037000499 ≡ d → 2 * r + 2 ≤ s + x / s → (s + 1 ≡ r) ⊎ (s ≡ r) ⊎ (s ≡ r + 1) → (r + 1) * (r + 1) < 2 ^ 63
+    over true d l v =
+      let a : r + 1 ≤ 3037000499 = grind (d) in
+      omega (sq_le (r + 1) 3037000499 a)
+    over false d l (inr (inl e)) =
+      let a : r ≡ 3037000499 = grind (d, hr) in
+      let m = prod 3037000501 (omega (l, e, a)) in
+      absurd (omega (m, e, a, hx))
+    over false d l (inr (inr e)) =
+      let a : r ≡ 3037000499 = grind (d, hr) in
+      let m = prod 3037000500 (omega (l, e, a)) in
+      absurd (omega (m, e, a, hx))
+    over false d l (inl e) =
+      let a : r ≡ 3037000499 = grind (d, hr) in
+      let m = prod 3037000502 (omega (l, e, a)) in
+      absurd (omega (m, e, a, hx))
+
+-- The average is r or r+1. Its square still fits even at the top of the range.
+-- Compare once and, in the second case only, subtract one.
+choose : (x r t : ℕ) → x < 2 ^ 63 → Sq r x → r < 3037000500 → r ≤ t → t ≤ r + 1
+  → (t ≡ r + 1 → (r + 1) * (r + 1) < 2 ^ 63)
+  → cond (slt 64 x (t * t % 2 ^ 64)) (sub 64 t 1) t ≡ r
+unfolding sub
+choose x r t hx sq hr lo hi over = go (leb t r) refl
+  where
+    go : (b : Bool) → leb t r ≡ b → cond (slt 64 x (t * t % 2 ^ 64)) (sub 64 t 1) t ≡ r
+    go true e =
+      let a : t ≡ r = grind (e, lo) in
+      let m : r * r < 2 ^ 63 = omega (sq.0, hx) in
+      let l : ltb x (r * r) ≡ false = grind (sq.0) in
+      rw (a, mod-eq_of_lt {n = r * r} {m = 2 ^ 64} omega, slt_small x (r * r) hx m, l) refl
+    go false e =
+      let a : t ≡ r + 1 = grind (e, hi) in
+      let m = over a in
+      let l : ltb x ((r + 1) * (r + 1)) ≡ true = grind (sq.1) in
+      rw (a, mod-eq_of_lt {n = (r + 1) * (r + 1)} {m = 2 ^ 64} omega, slt_small x ((r + 1) * (r + 1)) hx m, l) omega
+
+quotient : (x s : ℕ) → x < 2 ^ 63 → s < 2 ^ 63 → B.sdiv 64 x s ≡ x / s
+quotient x s hx hs =
+  let a : B.negative 64 x ≡ false = grind in
+  let b : B.negative 64 s ≡ false = grind in
+  rw (a, b) (mod-eq_of_lt (omega (div-le_self x s)))
+
+pub correct : (x r s : ℕ) → 0 < x → x < 2 ^ 63 → Sq r x → Root x r s
+  → let t = ashr 64 ((s + B.sdiv 64 x s) % 2 ^ 64) 1 in
+    (B.fits_checked sdiv_int 64 x s ≡ true) × (cond (slt 64 x (t * t % 2 ^ 64)) (sub 64 t 1) t ≡ r)
+correct x r s px hx sq rt =
+  let hr = small_r x r hx sq.0 in
+  let hs : s < 2 ^ 63 = omega (rt.1, hr) in
+  let (lo, hi, over, sum) = average x r s hx px sq hr rt in
+  let shifted : ashr 64 ((s + B.sdiv 64 x s) % 2 ^ 64) 1 ≡ (s + x / s) / 2 =
+    rw (quotient x s hx hs, mod-eq_of_lt {n = s + x / s} {m = 2 ^ 64} (omega (sum)))
+      (ashr_small (s + x / s) 1 sum omega) in
+  (grind (rt.0, hs), rw shifted (choose x r ((s + x / s) / 2) hx sq hr lo hi over))

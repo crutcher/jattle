@@ -1,0 +1,100 @@
+-- Arithmetic for checked_abs(checked_mul(a, div(b, gcd(b,a)))).
+-- The least multiple argument comes from prove-base/antt/src/Lcm.antt.
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌/◌, ◌<◌, ◌^◌, ◌∣◌, ◌≤◌
+from native.Bool use leb, ltb
+from native.Gcd use dvd-gcd, gcd, gcd-dvd_left, gcd-dvd_right
+from native.Nat use
+    div-le_self, div-mul_cancel, dvd-mul_right, dvd-zero, dvd_of_mul-dvd-mul_right,
+    mul-dvd-mul_left, mul-dvd-mul_right, mul-pos, mul_assoc, mul_comm, pos_of_dvd_of_pos, zero-div, zero-mul
+from std.Bool use Bool, cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+use julia.Bits as B
+from julia.Names use sdiv_int
+from unknown.BaseNumbers use gcd_scale, mag, mag_pos, mag_top
+
+abbrev pub least_multiple : ℕ → ℕ → ℕ
+least_multiple a b = a * (b / gcd a b)
+
+-- The two projections of Bits.lossy checked_smul_int at width 64.
+unfoldable pub mul : ℕ → ℕ → ℕ
+mul a q = B.with_sign 64 (B.xor (B.negative 64 a) (B.negative 64 q)) (B.size_of 64 a * B.size_of 64 q)
+unfoldable pub large : ℕ → ℕ → Bool
+large a q =
+  let m = B.size_of 64 a * B.size_of 64 q in
+  cond (B.xor (B.negative 64 a) (B.negative 64 q)) (ltb (2 ^ 63) m) (leb (2 ^ 63) m)
+
+-- A product with magnitude 2^63 may still fit. Its absolute value will overflow.
+abbrev pub Result : ℕ → ℕ → ℕ → Type 0
+Result a q L = ((large a q ≡ true) × (2 ^ 63 ≤ L))
+  ⊎ ((large a q ≡ false) × (mul a q < 2 ^ 64) × (mag 64 (mul a q) ≡ L))
+
+signed : (s : Bool) (m : ℕ) → m ≤ 2 ^ 63
+  → (B.with_sign 64 s m < 2 ^ 64) × (mag 64 (B.with_sign 64 s m) ≡ m)
+unfolding mag
+signed false m h = (omega, grind)
+signed true m h = (omega, grind)
+
+divided : (b g : ℕ) → b < 2 ^ 64 → g < 2 ^ 63 → mag 64 (B.sdiv 64 b g) ≡ mag 64 b / g
+unfolding mag
+divided b g h u =
+  let d : B.size_of 64 g ≡ g = grind in
+  rw d (signed (B.xor (B.negative 64 b) (B.negative 64 g)) (mag 64 b / g) (omega (div-le_self (mag 64 b) g, mag_top b h))).1
+
+limit : (s : Bool) (m : ℕ) → cond s (ltb (2 ^ 63) m) (leb (2 ^ 63) m) ≡ true → 2 ^ 63 ≤ m
+limit false m e = grind
+limit true m e = grind
+fits : (s : Bool) (m : ℕ) → cond s (ltb (2 ^ 63) m) (leb (2 ^ 63) m) ≡ false → m ≤ 2 ^ 63
+fits false m e = grind
+fits true m e = grind
+
+product : (a q : ℕ) → Result a q (mag 64 a * mag 64 q)
+unfolding mul large mag
+product a q = go (large a q) refl
+  where
+    s : Bool
+    s = B.xor (B.negative 64 a) (B.negative 64 q)
+    m : ℕ
+    m = mag 64 a * mag 64 q
+    go : (t : Bool) → large a q ≡ t → Result a q m
+    go true e = inl (e, limit s m e)
+    go false e = let (h, p) = signed s m (fits s m e) in inr (e, h, p)
+
+pub products : (a b g : ℕ) → 0 < a → a < 2 ^ 64 → 0 < b → b < 2 ^ 64
+  → g ≡ gcd (mag 64 a) (mag 64 b) → g < 2 ^ 63
+  → (B.fits_checked sdiv_int 64 b g ≡ true) × Result a (B.sdiv 64 b g) (least_multiple (mag 64 a) (mag 64 b))
+products a b g p h r k e u =
+  let pg : 0 < g = rw e (pos_of_dvd_of_pos (gcd-dvd_left (mag 64 a) (mag 64 b)) (mag_pos a p h)) in
+  let eq = divided b g k u ∙ ap (λ z. mag 64 b / z) e in
+  (grind (pg), subst (Result a (B.sdiv 64 b g)) (ap (λ z. mag 64 a * z) eq) (product a (B.sdiv 64 b g)))
+
+pub none_first : (B : ℕ) → least_multiple 0 B ≡ 0
+none_first b = zero-mul (b / gcd 0 b)
+pub none_second : (A : ℕ) → least_multiple A 0 ≡ 0
+none_second a = rw (zero-div (gcd a 0)) omega
+
+-- For positive inputs the answer is a positive common multiple that divides every other one.
+pub least_divides : (a b Q : ℕ) → 0 < gcd a b → b ≡ Q * gcd a b → (m : ℕ) → a ∣ m → b ∣ m → a * Q ∣ m
+least_divides a b Q p e zero _ _ = dvd-zero (a * Q)
+least_divides a b Q p e (suc n) h k =
+  let m = suc n in
+  let both : a * b ∣ gcd (a * m) (b * m) =
+    dvd-gcd (a * b) (a * m) (b * m) (mul-dvd-mul_left b {c = m} a k) (subst (λ z. z ∣ b * m) (mul_comm b a) (mul-dvd-mul_left a {c = m} b h)) in
+  let scaled : gcd (a * m) (b * m) ≡ m * gcd a b = gcd_scale a b m omega ∙ mul_comm (gcd a b) m in
+  let parts : a * b ≡ a * Q * gcd a b = ap (λ z. a * z) e ∙ sym (mul_assoc a Q (gcd a b)) in
+  dvd_of_mul-dvd-mul_right {k = gcd a b} (a * Q) {n = m} p (subst (λ z. z ∣ m * gcd a b) parts (subst (λ z. a * b ∣ z) scaled both))
+
+pub least_multiple_is : (a b : ℕ) → 0 < a → 0 < b
+  → (0 < least_multiple a b) × (a ∣ least_multiple a b) × (b ∣ least_multiple a b) × ((m : ℕ) → a ∣ m → b ∣ m → least_multiple a b ∣ m)
+least_multiple_is a b p q =
+  let g = gcd a b in
+  let Q = b / g in
+  let pg = pos_of_dvd_of_pos (gcd-dvd_left a b) p in
+  let e : b ≡ Q * g = sym (div-mul_cancel g (gcd-dvd_right a b)) in
+  let plus : 0 < Q = factor Q g (subst (λ z. 0 < z) e q) in
+  (mul-pos p plus, dvd-mul_right a Q, subst (λ z. z ∣ a * Q) (sym (e ∙ mul_comm Q g)) (mul-dvd-mul_right g (gcd-dvd_left a b) Q),
+    least_divides a b Q pg e)
+  where
+    factor : (x y : ℕ) → 0 < x * y → 0 < x
+    factor zero y h = absurd omega
+    factor (suc n) y h = omega
