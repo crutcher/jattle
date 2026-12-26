@@ -4,17 +4,20 @@
  * it so that `main`'s tree ends equal to the tested head (#1741; FLOW.md's "Merging"). Run from the
  * repository's root, on a local branch that is not `main`.
  *
- *     bun tools/typescript/src/merge_queue.ts range [--record] PR...       # each PR's own commits, PICK lines
+ *     bun tools/typescript/src/merge_queue.ts range [--record [--lane L]] PR...  # each PR's own commits, PICK lines
  *     bun tools/typescript/src/merge_queue.ts pick SHA...                  # onto HEAD, diff3 blocks resolved
  *     bun tools/typescript/src/merge_queue.ts precheck [--quick]           # before the full presubmit
  *     bun tools/typescript/src/merge_queue.ts presubmit start REV NAME     # full presubmit, in the background
  *     bun tools/typescript/src/merge_queue.ts presubmit wait NAME          # PASS SHA, or FAIL and why
  *     bun tools/typescript/src/merge_queue.ts land TESTED PR=SHA[,SHA]...  # in tested order
+ *     bun tools/typescript/src/merge_queue.ts unhold PR...                 # out of the batch: the label off
  *
  * - **range** lists a PR's commits from its base (main's merge base, or its base branch) and marks each:
  *   `pick`, `merge` (skipped), `in main` (git cherry), or `in main? (subject)` (main has a commit of that
  *   subject: a squash title, a squash body's `* subject`, or the ledger of commits this tool landed). The
- *   last line per PR is `PICK PR SHA…`. `--record` keeps the picks' patch ids for `land`'s check.
+ *   last line per PR is `PICK PR SHA…`. `--record` keeps the picks' patch ids for `land`'s check, and holds each PR in the
+ *   batch (#2330): the `in-batch` label, and a comment naming the lane (`--lane L`, or `$MERGE_LANE`), so
+ *   that `push.ts` refuses a force-push to its branch until `land` merges it or `unhold` takes it out.
  * - **pick** cherry-picks the commits; on a conflict it resolves each file's diff3 blocks line by line
  *   (`lib/merge3.ts`: one side's change taken, two edits to one line merged when they don't overlap, rows
  *   both sides added kept) and goes on, or stops with the conflict in place and says which blocks are left.
@@ -37,7 +40,9 @@
  *   and merges: the bottom layers of a stack on main by `gh stack merge`, any other PR by REST (readied if
  *   a draft, retargeted to main, unstacked if GitHub refuses a stacked PR; re-linked after). It ends with
  *   `MERGE OK` when `origin/main`'s tree equals TESTED, and appends the landed commits' subjects to the
- *   ledger.
+ *   ledger. It takes the `in-batch` label off each PR it merged; its own force-pushes set
+ *   `MERGE_QUEUE_PUSH=1`, which the pre-push hook's check (`push.ts --hook`) lets through.
+ * - **unhold** takes the `in-batch` label off PRs that leave a batch unmerged (a bounce, a split).
  *   Another author's branch (outside `crutcher/a469d9/`) is never rewritten: its PR lands alone, as it
  *   stands, its batch fixups pushed onto its head as a fast-forward, the squash pinned to that head, and
  *   main's tree checked against its last tested commit. Put such PRs last in the batch.
@@ -48,7 +53,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, appendF
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { ghHub, git, knownSubjects, land, ownCommits, patchId, pickAll, quickChecks, removedButUsed, deletedButImported, strayFiles, spawnRunner } from "../lib/merge_queue.ts";
+import { ensureBatchLabel, ghHub, git, hold, knownSubjects, land, ownCommits, patchId, pickAll, quickChecks, removedButUsed, deletedButImported, strayFiles, spawnRunner } from "../lib/merge_queue.ts";
 import { ROOT, referenceJulia } from "../lib/toolkit.ts";
 
 const REPO = "crutcher/verne";
@@ -97,17 +102,29 @@ function main(argv: string[]): number {
   git(run, ROOT, "fetch", "-q", "origin");
   if (cmd === "range") {
     const record = args[0] === "--record";
-    const prs = args.filter(a => a !== "--record").map(Number);
+    const laneAt = args.indexOf("--lane");
+    const lane = laneAt >= 0 ? args[laneAt + 1]! : process.env.MERGE_LANE ?? "the coordinator's";
+    const prs = args.filter((a, i) => a !== "--record" && i !== laneAt && i !== laneAt + 1).map(Number);
     const known = knownSubjects(run, ROOT, LEDGER);
+    if (record) ensureBatchLabel(run, ROOT, REPO);
+    let failed = false;
     for (const pr of prs) {
       const picks = picksFor(pr, known, undefined, true);
       out(`PICK ${pr} ${picks.join(" ")}`);
       if (record) {
         mkdirSync(join(STATE, "picks"), { recursive: true });
         writeFileSync(join(STATE, "picks", String(pr)), picks.map(c => patchId(run, ROOT, c)).join("\n") + "\n");
+        const err = hold(run, ROOT, REPO, pr, true, lane);
+        if (err !== null) { out(`  not held: ${err}`); failed = true; }
       }
     }
-    return 0;
+    return failed ? 1 : 0;
+  }
+  if (cmd === "unhold" && args.length > 0) {
+    const errs = args.map(Number).map(pr => hold(run, ROOT, REPO, pr, false)).filter((e): e is string => e !== null);
+    for (const e of errs) out(`  ${e}`);
+    out(errs.length === 0 ? `UNHELD ${args.join(" ")}` : "UNHOLD FAIL");
+    return errs.length === 0 ? 0 : 1;
   }
   if (cmd === "pick") {
     if (git(run, ROOT, "config", "merge.conflictstyle") !== "diff3") { out("set `git config merge.conflictstyle diff3` first"); return 1; }
@@ -194,15 +211,18 @@ function main(argv: string[]): number {
     }
     const hub = ghHub(run, ROOT, REPO);
     const known = knownSubjects(run, ROOT, LEDGER);
+    process.env.MERGE_QUEUE_PUSH = "1";  // its rebuilds force-push held branches, by design
     const ok = land({
       run, worktree, hub, log: out, sleep: ms => Bun.sleepSync(ms),
       recorded: pr => { const f = join(STATE, "picks", String(pr)); return existsSync(f) ? readFileSync(f, "utf8").split("\n").filter(Boolean) : null; },
       currentPicks: pr => picksFor(pr, known, hub),
     }, git(run, ROOT, "rev-parse", tested!), plan);
     if (ok) for (const [, shas] of plan) for (const c of shas) appendFileSync(LEDGER, git(run, ROOT, "log", "-1", "--format=%s", c) + "\n");
+    // Each merged PR's hold ends; one left open stays held until the lane says otherwise (`unhold`).
+    for (const [n] of plan) if (hub.pr(n).merged) { const e = hold(run, ROOT, REPO, n, false); if (e !== null) out(`  ${e}`); }
     return ok ? 0 : 1;
   }
-  out(readFileSync(import.meta.path, "utf8").split("\n").slice(2, 12).join("\n"));
+  out(readFileSync(import.meta.path, "utf8").split("\n").slice(2, 13).join("\n"));
   return 2;
 }
 

@@ -701,3 +701,97 @@ export function land(env: LandEnv, tested: string, plan: [number, string[]][]): 
   log(`MERGE FAIL: ${ok ? "" : "a merge failed; "}diff against the tested head:\n${diff}`);
   return false;
 }
+
+// ---- Batch holds (#2330)
+
+/**
+ * The label on a PR that a merge lane holds in a batch, from `range --record` until `land` merges it or
+ * `unhold` bounces it. Its commits are the tested ones, landed as they are: a force-push to its branch
+ * puts the tested tree at risk (twice on 2026-12-26: #2314, then #2306 and #2317, in B59), and
+ * `push.ts` refuses one.
+ */
+export const IN_BATCH = "in-batch";
+
+/** The comment `hold` posts on a PR, naming the lane to ask. */
+export const holdComment = (lane: string) =>
+  `**In batch** of merge lane \`${lane}\`: its commits are tested as they are, and land as they are. ` +
+  `Don't push to its branch until it lands or the lane takes it out (the \`${IN_BATCH}\` label goes); ask the lane.`;
+
+/** Make sure the repository has the `in-batch` label, with its description. */
+export function ensureBatchLabel(run: Runner, cwd: string, repo: string): void {
+  if (run(["gh", "api", `repos/${repo}/labels/${IN_BATCH}`], cwd).status === 0) return;
+  run(["gh", "api", "-X", "POST", `repos/${repo}/labels`, "-f", `name=${IN_BATCH}`, "-f", "color=b60205",
+    "-f", "description=A merge lane holds it in a batch: don't push to its branch (tools/typescript/src/push.ts refuses a force-push)"], cwd);
+}
+
+/**
+ * Put the `in-batch` label on a PR and say which lane holds it (`on`), or take the label off. Taking off
+ * a label the PR doesn't carry is no error. Returns what failed, or null.
+ */
+export function hold(run: Runner, cwd: string, repo: string, pr: number, on: boolean, lane = "the coordinator's"): string | null {
+  if (!on) {
+    const r = run(["gh", "api", "-X", "DELETE", `repos/${repo}/issues/${pr}/labels/${IN_BATCH}`], cwd);
+    return r.status === 0 || /Label does not exist|404/.test(r.stderr + r.stdout) ? null : `#${pr}: ${(r.stderr + r.stdout).trim()}`;
+  }
+  const r = run(["gh", "api", "-X", "POST", `repos/${repo}/issues/${pr}/labels`, "-f", `labels[]=${IN_BATCH}`], cwd);
+  if (r.status !== 0) return `#${pr}: ${(r.stderr + r.stdout).trim()}`;
+  const c = run(["gh", "api", "-X", "POST", `repos/${repo}/issues/${pr}/comments`, "-f", `body=${holdComment(lane)}`], cwd);
+  return c.status === 0 ? null : `#${pr}: labelled, but the comment failed: ${(c.stderr + c.stdout).trim()}`;
+}
+
+/** Whether `git push ARGS` may rewrite a branch: a force flag (`-f`, in a cluster too, `--force`,
+ * `--force-with-lease`, `--mirror`, `--delete`/`-d`), or a refspec with a leading `+` or an empty source. */
+export function isForcePush(args: string[]): boolean {
+  return args.some(a => a === "--force" || a.startsWith("--force-with-lease") || a === "--mirror" || a === "--delete"
+    || /^-[a-zA-Z]*[fd][a-zA-Z]*$/.test(a))
+    || pushPositionals(args).slice(1).some(s => s.startsWith("+") || s.startsWith(":"));
+}
+
+/** The options of `git push` that take their value as the next word. */
+const VALUE_OPTIONS = new Set(["-o", "--push-option", "--repo", "--receive-pack", "--exec"]);
+
+function pushPositionals(args: string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    if (VALUE_OPTIONS.has(args[i]!)) { i++; continue; }
+    if (!args[i]!.startsWith("-")) out.push(args[i]!);
+  }
+  return out;
+}
+
+/** The branches `git push ARGS` updates: each refspec's destination (`refs/heads/` dropped; `HEAD` is the
+ * current branch), or with no refspec, the current branch. */
+export function pushedBranches(args: string[], current: string | null): string[] {
+  const specs = pushPositionals(args).slice(1);
+  if (specs.length === 0) return current ? [current] : [];
+  const out = specs.map(s => {
+    const spec = s.replace(/^\+/, "");
+    const dst = (spec.includes(":") ? spec.slice(spec.indexOf(":") + 1) : spec).replace(/^refs\/heads\//, "");
+    return dst === "HEAD" ? current : dst;
+  });
+  return [...new Set(out.filter((b): b is string => !!b))];
+}
+
+/** The branches a pre-push hook's input rewrites: a deletion, or an update whose old remote commit isn't
+ * an ancestor of the new one. Each line is `<local ref> <local sha> <remote ref> <remote sha>`. */
+export function hookRewrites(input: string, isAncestor: (older: string, newer: string) => boolean): string[] {
+  const zero = /^0+$/;
+  const out: string[] = [];
+  for (const line of input.split("\n")) {
+    const [, local, ref, remote] = line.trim().split(/\s+/);
+    if (!ref || !local || !remote || !ref.startsWith("refs/heads/") || zero.test(remote)) continue;
+    if (zero.test(local) || !isAncestor(remote, local)) out.push(ref.slice("refs/heads/".length));
+  }
+  return out;
+}
+
+/** An open PR, as the push guard reads it. */
+export interface OpenPr { number: number; url: string; labels: string[] }
+
+/** Why a rewrite of `branches` is refused (`prsOf` gives each branch's open PRs), one line a held PR; empty
+ * if none is held. */
+export function heldBranches(branches: string[], prsOf: (branch: string) => OpenPr[]): string[] {
+  return branches.flatMap(b => prsOf(b).filter(p => p.labels.includes(IN_BATCH)).map(p =>
+    `${b}: #${p.number} (${p.url}) is in a merge batch (label \`${IN_BATCH}\`): a lane has tested its commits and lands them as they are. ` +
+    `Ask the lane its last **In batch** comment names, or wait until it lands or leaves the batch.`));
+}

@@ -173,6 +173,13 @@ coordinator.**
    **Handed off** #A, #B by `<login>/<ref>`
    ```
 
+   **After the hand-off, force-push only through `bun tools/typescript/src/push.ts`** (it takes
+   `git push`'s arguments: `push.ts --force-with-lease`). A merge lane may already have your PR in a
+   batch, labelled `in-batch` with a comment naming the lane. Its commits are tested, and they land as
+   they are, so `push.ts` refuses to rewrite that branch (#2330). Ask the lane, or wait until the PR
+   lands or leaves the batch. Where `tools/shell/presubmit.sh --install-hook` has been run, the
+   pre-push hook makes the same check on a bare `git push`.
+
 4. Say what cost you time. A **spill** is time lost because something wasn't written where you
    looked: a tool that surprised you, a wrong assumption, a missing note, a repair of the tooling, a
    feature whose absence forced a workaround ([META_CYCLE.md](META_CYCLE.md#hooks-done-every-time-their-event-happens)). End your
