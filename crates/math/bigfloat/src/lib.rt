@@ -965,27 +965,127 @@ impl BigFloat {
         if a.is_zero() {
             return None;
         }
-        let ((lp, ln, hp, hn, den), _i, _j, _n, _m) = atan_brackets(&a, &d, w);
-        if lp.less(&ln) | hp.less(&hn) {
-            return None;
-        }
-        let num = lp.sub(&ln);
-        let top = hp.sub(&hn);
-        let wt = top.bit_length();
-        let wden = den.bit_length();
-        if top.less(&num) | num.is_zero() | (wden >= (1u128 << 40)) | (wt >= (1u128 << 40)) {
-            return None;
-        }
-        let sh: u64 = if wden > wt + 1 { (wden - wt - 1) as u64 } else { 0 };
-        let num_s = num.shl(sh);
-        let top_s = top.shl(sh);
-        if den.mul_small_add(2, 0).less(&top_s) | den.is_zero() {
-            return None;
-        }
-        let (lo, hi) = ratio_bounds(&num_s, &top_s, &den, w);
-        let qx = w as u128 + sh as u128;
-        match exp_decide(&lo, 0, qx, &hi, 0, qx, precision) {
+        let (b, _i, _j, _n, _m) = atan_brackets(&a, &d, w);
+        match br_decide(b, precision, w) {
             Some((n, ee)) => Some(BigFloat::from_exact(precision, mode, negative, &n.mul_small_add(2, 1), ee - 1)),
+            None => None,
+        }
+    }
+
+    /// sin x rounded to `precision` bits by `mode`, as MPFR's `mpfr_sin` (#1449), or `None` when `fuel`
+    /// rounds of Ziv's strategy don't decide it. NaN for NaN and ±∞, ±0 for ±0. A finite `x = ±a/d` is
+    /// reduced by a quadrant, `r = a/d - k·π/2` with π's brackets (`trig_round`), and the series of sin or
+    /// cos at the ends of |r|'s interval bracket the value. `None` for now for an x of exponent above
+    /// 2^12 or below -2^14 (the oracle says `none` there too).
+    pub fn sin(&self, precision: u64, mode: Mode, fuel: u64) -> Option<BigFloat>
+        requires { (1 ≤ precision) × (precision < 2 ^ 62) }
+        ensures sound {
+            (v : specs.Mp) → result ≡ Some v
+              → (specs.precision_of v ≡ precision) × specs.SinValue mode precision (specs.precision_of self.now) (specs.value_of self.now) (specs.value_of v)
+        }
+    {
+        match self.class {
+            Class::Nan => Some(BigFloat::nan(precision)),
+            Class::Inf => Some(BigFloat::nan(precision)),
+            Class::Zero => Some(BigFloat::zero(precision, self.negative)),
+            Class::Finite => self.trig_ziv(0, precision, mode, fuel),
+        }
+    }
+
+    /// cos x rounded to `precision` bits by `mode`, as MPFR's `mpfr_cos` (#1449), or `None` as for `sin`:
+    /// NaN for NaN and ±∞, 1 for ±0, and for a finite x the same reduction a quadrant on.
+    pub fn cos(&self, precision: u64, mode: Mode, fuel: u64) -> Option<BigFloat>
+        requires { (1 ≤ precision) × (precision < 2 ^ 62) }
+        ensures sound {
+            (v : specs.Mp) → result ≡ Some v
+              → (specs.precision_of v ≡ precision) × specs.CosValue mode precision (specs.precision_of self.now) (specs.value_of self.now) (specs.value_of v)
+        }
+    {
+        match self.class {
+            Class::Nan => Some(BigFloat::nan(precision)),
+            Class::Inf => Some(BigFloat::nan(precision)),
+            Class::Zero => Some(BigFloat::from_exact(precision, mode, false, &Nat::from_u64(1), 0)),
+            Class::Finite => self.trig_ziv(1, precision, mode, fuel),
+        }
+    }
+
+    /// Ziv's rounds for sin (g = 0) or cos (g = 1) of a finite x, the working precision doubling each
+    /// round (#1449).
+    fn trig_ziv(&self, g: u64, precision: u64, mode: Mode, fuel: u64) -> Option<BigFloat>
+        requires { (1 ≤ precision) × (precision < 2 ^ 62) × (g < 2) }
+        ensures {
+            (v : specs.Mp) → result ≡ Some v
+              → (specs.precision_of v ≡ precision)
+                × specs.TrigOut g mode precision (specs.precision_of self.now) (specs.value_of self.now) (specs.value_of v)
+        }
+    {
+        if (precision >= (1u64 << 30)) | (self.exponent > (1i64 << 12)) | (self.exponent < -(1i64 << 14)) {
+            return None;
+        }
+        let mut w = precision + 32;
+        let mut left = fuel;
+        while left > 0 {
+            left -= 1;
+            let r = match self.class {
+                Class::Finite => BigFloat::trig_round(g, self.negative, &self.mantissa, self.exponent, self.precision, precision, mode, w),
+                _ => None,
+            };
+            match r {
+                Some(x) => {
+                    return Some(x);
+                }
+                None => {}
+            }
+            if w >= (1u64 << 30) {
+                return None;
+            }
+            w = 2 * w;
+        }
+        None
+    }
+
+    /// One round of Ziv's strategy for sin (g = 0) or cos (g = 1) of `x = ± m × 2^(e - q)` (#1449). With
+    /// `|x| = a/d`, π's brackets at about `w` bits past x's exponent give k, the nearest multiple of π/2,
+    /// and the bracket of `r = a/d - k·π/2` (`specs.red_br`; below 1/2, k is 0 and π's first brackets do); |r|'s bracket is bounded outward by
+    /// `c1/2^w'` and `c2/2^w'` (`ratio_bounds`), and the series of sin or cos at those ends, as the
+    /// quadrant says, bracket the magnitude (`specs.quad_br`). When the bracket puts it strictly inside one
+    /// interval (`br_decide`), the value is the rounding of its midpoint with the quadrant's sign (and x's,
+    /// for sin).
+    fn trig_round(g: u64, negative: bool, m: &Nat, e: i64, q: u64, precision: u64, mode: Mode, w: u64) -> Option<BigFloat>
+        requires { (1 ≤ precision) × (precision < 2 ^ 62) × (g < 2) }
+        requires sizes { (1 ≤ w) × (w < 2 ^ 31) }
+        ensures {
+            (v : specs.Mp) → result ≡ Some v
+              → (specs.precision_of v ≡ precision) × specs.TrigOut g mode precision q (specs.big_fin negative m.now e) (specs.value_of v)
+        }
+    {
+        let k = e as i128 - q as i128;
+        if (k > (1i128 << 40)) | (k < -(1i128 << 40)) | (e > (1i64 << 20)) {
+            return None;
+        }
+        let one = Nat::from_u64(1);
+        let a = if k > 0 { m.shl(k as u64) } else { m.clone() };
+        let d = if k < 0 { one.shl((-k) as u64) } else { one.clone() };
+        let wp = w + (if e > 0 { e as u64 } else { 0 }) + 8;
+        let near = d.less(&a.mul_small_add(2, 0));
+        let i = if near { wp / 9 + 1 } else { 0 };
+        let j = if near { wp / 31 + 1 } else { 0 };
+        let (b, kq, sigma) = trig_reduce(&a, &d, i, j);
+        let wr = w + 8;
+        let Some((c1, c2, ee)) = red_bounds(b, wr) else {
+            return None
+        };
+        let t = kq.add(&Nat::from_u64(g)).divrem_small(4).1;
+        let n = trig_levels(wr, ee.bit_length(), c2.bit_length());
+        let mag = quad_bracket(t, &c1, &c2, &ee, n);
+        let neg = quad_sign(t, sigma);
+        let sign = if g == 0 {
+            if negative { !neg } else { neg }
+        } else {
+            neg
+        };
+        match br_decide(mag, precision, w) {
+            Some((nn, xe)) => Some(BigFloat::from_exact(precision, mode, sign, &nn.mul_small_add(2, 1), xe - 1)),
             None => None,
         }
     }
@@ -1536,6 +1636,210 @@ fn atan_brackets(a: &Nat, d: &Nat, w: u64) -> ((Nat, Nat, Nat, Nat, Nat), u64, u
     let k = atan_levels(w, wd, wa);
     let (tl, tn, th, thn, td) = atan_bracket(d, a, k);
     (br_sum(half, (thn, th, tn, tl, td)), i, j, k, 0)
+}
+
+/// The interval (n, n+1)·2^E with n of `precision + 1` bits that a bracket puts its value strictly inside
+/// (#1449), or `None` when it doesn't decide one: the bounds are scaled so that the upper one is between
+/// 1/4 and 1, bounded at `w` bits from the denominator's top bits (`ratio_bounds`), and `exp_decide` picks
+/// the interval.
+fn br_decide(b: (Nat, Nat, Nat, Nat, Nat), precision: u64, w: u64) -> Option<(Nat, i128)>
+    requires { (1 ≤ w) × (w < 2 ^ 31) }
+    ensures above {
+        (n : ℕ) (E : ℤ) → result ≡ Some (n, E) → specs.BrAbove (specs.br b.0 b.1 b.2 b.3 b.4) (specs.dy_num n E) (specs.dy_den E)
+    }
+    ensures below {
+        (n : ℕ) (E : ℤ) → result ≡ Some (n, E) → specs.BrBelow (specs.br b.0 b.1 b.2 b.3 b.4) (specs.dy_num (n + 1) E) (specs.dy_den E)
+    }
+    ensures wide { (n : ℕ) (E : ℤ) → result ≡ Some (n, E) → precision + 1 ≤ width n }
+    ensures bounded {
+        (n : ℕ) (E : ℤ) → result ≡ Some (n, E)
+          → (ltb_ℤ (E -ℤ pos 1) (neg_ℤ (pos (2 ^ 100))) ≡ false) × (ltb_ℤ (pos (2 ^ 100)) (E -ℤ pos 1) ≡ false)
+    }
+{
+    let (lp, ln, hp, hn, den) = b;
+    if lp.less(&ln) | hp.less(&hn) {
+        return None;
+    }
+    let num = lp.sub(&ln);
+    let top = hp.sub(&hn);
+    let wt = top.bit_length();
+    let wden = den.bit_length();
+    if top.less(&num) | num.is_zero() | (wden >= (1u128 << 40)) | (wt >= (1u128 << 40)) {
+        return None;
+    }
+    let sh: u64 = if wden > wt + 1 { (wden - wt - 1) as u64 } else { 0 };
+    let num_s = num.shl(sh);
+    let top_s = top.shl(sh);
+    if den.mul_small_add(2, 0).less(&top_s) | den.is_zero() {
+        return None;
+    }
+    let (lo, hi) = ratio_bounds(&num_s, &top_s, &den, w);
+    let qx = w as u128 + sh as u128;
+    exp_decide(&lo, 0, qx, &hi, 0, qx, precision)
+}
+
+/// sin(c/e)'s (s = 1) or cos(c/e)'s (s = 0) level-n brackets, summed exactly (#1449): the added terms,
+/// the subtracted ones and the denominator (`specs.trig_pos`, `trig_neg`, `trig_den`), and the last term.
+fn trig_series(s: u64, c: &Nat, e: &Nat, n: u64) -> (Nat, Nat, Nat, Nat)
+    requires { (s < 2) × (n < 2 ^ 40) }
+    ensures {
+        (result.0 ≡ specs.trig_pos s c.now e.now n) × (result.1 ≡ specs.trig_neg s c.now e.now n) × (result.2 ≡ specs.trig_den s e.now n)
+          × (result.3 ≡ c.now ^ (4 * n + 2 + s))
+    }
+{
+    let one = Nat::from_u64(1);
+    let c2 = c.mul(c);
+    let e2 = e.mul(e);
+    let e4 = e2.mul(&e2);
+    let cs = if s == 1 { c.clone() } else { one.clone() };
+    let es = if s == 1 { e.clone() } else { one.clone() };
+    let f0 = (s + 1) * (s + 2);
+    let mut pos = cs.mul(&e2).mul_small_add(f0, 0);
+    let mut den = e2.mul(&es).mul_small_add(f0, 0);
+    let mut pw = cs.mul(&c2);
+    let mut neg = pw.clone();
+    let mut k: u64 = 0;
+    while k < n {
+        let b = 4 * k + 3 + s;
+        let f = e4.mul_small_add(b, 0).mul_small_add(b + 1, 0).mul_small_add(b + 2, 0).mul_small_add(b + 3, 0);
+        let p4 = pw.mul(&c2);
+        let p6 = p4.mul(&c2);
+        pos = pos.mul(&f).add(&p4.mul(&e2).mul_small_add(b + 2, 0).mul_small_add(b + 3, 0));
+        neg = neg.mul(&f).add(&p6);
+        den = den.mul(&f);
+        pw = p6;
+        k += 1;
+    }
+    (pos, neg, den, pw)
+}
+
+/// sin(c/e)'s or cos(c/e)'s bracket at level n (`specs.trig_br`), from its series.
+fn trig_bracket(s: u64, c: &Nat, e: &Nat, n: u64) -> (Nat, Nat, Nat, Nat, Nat)
+    requires { (s < 2) × (n < 2 ^ 40) }
+    ensures { specs.br result.0 result.1 result.2 result.3 result.4 ≡ specs.trig_br s c.now e.now n }
+{
+    let (p, ng, dn, t) = trig_series(s, c, e, n);
+    let hp = p.add(&t);
+    let hn = ng.clone();
+    (p, ng, hp, hn, dn)
+}
+
+/// One bracket's lower bound with another's upper one (`specs.br_join`).
+fn br_join(x: (Nat, Nat, Nat, Nat, Nat), y: (Nat, Nat, Nat, Nat, Nat)) -> (Nat, Nat, Nat, Nat, Nat)
+    ensures {
+        specs.br result.0 result.1 result.2 result.3 result.4 ≡ specs.br_join (specs.br x.0 x.1 x.2 x.3 x.4) (specs.br y.0 y.1 y.2 y.3 y.4)
+    }
+{
+    let (a, b, _c, _d, e) = x;
+    let (_a2, _b2, c2, d2, e2) = y;
+    (a.mul(&e2), b.mul(&e2), c2.mul(&e), d2.mul(&e), e.mul(&e2))
+}
+
+/// The quadrant reduction's bracket (`specs.red_br`) at π's levels i and j (#1449): k is the nearest
+/// multiple of π/2 to a/d by π's lower bracket, and σ says whether r = a/d - k·π/2 is below zero by its
+/// lower bound, as far as the brackets tell. Only speed rests on the choice of k; `red_bounds` checks
+/// that |r|'s bracket is of one sign.
+fn trig_reduce(a: &Nat, d: &Nat, i: u64, j: u64) -> ((Nat, Nat, Nat, Nat, Nat), Nat, bool)
+    requires { (i < 2 ^ 40) × (j < 2 ^ 40) }
+    ensures { specs.br result.0.0 result.0.1 result.0.2 result.0.3 result.0.4 ≡ specs.red_br a.now d.now result.1 i j result.2 }
+{
+    let (pl, pn, ph, phn, pd) = pi_brackets(i, j);
+    let dpi = if pn.less(&pl) { d.mul(&pl.sub(&pn)) } else { Nat::zero() };
+    let kq = if dpi.is_zero() {
+        Nat::zero()
+    } else {
+        a.mul(&pd).mul_small_add(4, 0).add(&dpi).divrem(&dpi.mul_small_add(2, 0)).0
+    };
+    let (rl, rn, rh, rhn, rd) = br_sum((a.clone(), Nat::zero(), a.clone(), Nat::zero(), d.clone()),
+        (kq.mul(&phn), kq.mul(&ph), kq.mul(&pn), kq.mul(&pl), pd.mul_small_add(2, 0)));
+    let sigma = !rn.less(&rl);
+    if sigma {
+        ((rhn, rh, rn, rl, rd), kq, sigma)
+    } else {
+        ((rl, rn, rh, rhn, rd), kq, sigma)
+    }
+}
+
+/// Bounds `c1/e` and `c2/e` outside |r|'s bracket, with 0 < c1 and c2 ≤ e (`specs.RedIn`), or `None`
+/// when the bracket isn't above zero or reaches past 1 (#1449). An exact bracket (k = 0, where r is x)
+/// is its own bounds; any other is bounded at `e = 2^w` from the denominator's top bits
+/// (`ratio_bounds`). Rounding an exact r outward would put the upper bound past x, and x is a point of
+/// every grid that rounds it, so sin x near 0 would never be decided.
+fn red_bounds(b: (Nat, Nat, Nat, Nat, Nat), w: u64) -> Option<(Nat, Nat, Nat)>
+    requires { w < 2 ^ 32 }
+    ensures { (c1 c2 e : ℕ) → result ≡ Some (c1, c2, e) → specs.RedIn (specs.br b.0 b.1 b.2 b.3 b.4) c1 c2 e }
+{
+    let (bl, bn, bh, bhn, bd) = b;
+    if !bn.less(&bl) | bh.less(&bhn) | bd.is_zero() {
+        return None;
+    }
+    let num1 = bl.sub(&bn);
+    let num2 = bh.sub(&bhn);
+    if num2.less(&num1) | bd.mul_small_add(2, 0).less(&num2) {
+        return None;
+    }
+    if num1.equal(&num2) {
+        if bd.less(&num2) {
+            return None;
+        }
+        return Some((num1.clone(), num2, bd));
+    }
+    let (c1, c2) = ratio_bounds(&num1, &num2, &bd, w);
+    let e = Nat::from_u64(1).shl(w);
+    if c1.is_zero() | e.less(&c2) {
+        return None;
+    }
+    Some((c1, c2, e))
+}
+
+/// The magnitude's bracket for quadrant t (`specs.quad_br`) at level n of both series (#1449).
+fn quad_bracket(t: u64, c1: &Nat, c2: &Nat, e: &Nat, n: u64) -> (Nat, Nat, Nat, Nat, Nat)
+    requires { n < 2 ^ 40 }
+    ensures { specs.br result.0 result.1 result.2 result.3 result.4 ≡ specs.quad_br t c1.now c2.now e.now n n }
+{
+    if t % 2 == 0 {
+        br_join(trig_bracket(1, c1, e, n), trig_bracket(1, c2, e, n))
+    } else {
+        br_join(trig_bracket(0, c2, e, n), trig_bracket(0, c1, e, n))
+    }
+}
+
+/// The magnitude's sign for quadrant t (`specs.quad_neg`) (#1449).
+fn quad_sign(t: u64, sigma: bool) -> bool
+    ensures { result ≡ specs.quad_neg t sigma }
+{
+    if t == 0 {
+        sigma
+    } else if t == 1 {
+        false
+    } else if t == 2 {
+        !sigma
+    } else {
+        true
+    }
+}
+
+/// The level of sin's and cos's series for about `w` bits at z = c/e ≤ 1, for c of `wc` bits and e of
+/// `we` (#1449): the last term is at most z^(4n+2)/(4n+2)!. log2((4n)!) is about 4n·log2(4n/e), so
+/// n = w/(4g) + 2 with g a little below log2(w / log2 w) does at any z; and z is below 2^-(we - wc - 1),
+/// so each level gains 4(we - wc - 1) bits besides, and n = w/(4(we - wc - 1)) + 2 does too. The smaller.
+/// Only speed rests on it.
+fn trig_levels(w: u64, we: u128, wc: u128) -> u64
+    requires { w < 2 ^ 32 }
+    ensures { result < 2 ^ 40 }
+{
+    let ww = w + 16;
+    let bits = Nat::from_u64(ww).bit_length();
+    let g: u64 = if (bits > 8) & (bits < 64) { (bits - 7) as u64 } else { 1 };
+    let gap: u64 = if (wc < we) & (we < (1u128 << 32)) {
+        let dw = (we - wc) as u64;
+        if dw > 2 { dw - 1 } else { 1 }
+    } else {
+        1
+    };
+    let n1 = ww / (4 * g) + 2;
+    let n2 = ww / (4 * gap) + 2;
+    if n2 < n1 { n2 } else { n1 }
 }
 
 /// How many terms of the series to sum at `w` bits, for z = a/dd with `dd` of `wdd` bits and `a` of `wa`
