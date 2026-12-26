@@ -1312,7 +1312,7 @@ export const GENERATORS: Record<string, Generator> = {
   // check_coverage.py and difftest_test.py's ProgramsTest use M4's programs too (in Python), so they are
   // common's on both sides since eval.py went (#1989).
   m4prog: genM4Program,
-  // ast's programs (#1990): Python registers them in common's table, so the `gen` check holds each to its copy.
+  // ast's programs (#1990), registered in common's table on both sides, so the `gen` check holds each to its Python copy.
   m4expr: genM4Expr,
   m5prog: genM5Program,
   defprog: genDefProgram,
