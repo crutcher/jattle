@@ -5,7 +5,7 @@ use Rattle.semantics.specs as lim
 from Rattle.semantics.types use Limits
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌
 from native.List use length, take
-from native.Bool use eqb
+from native.Bool use eqb, ltb
 from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌
 from std.Option use Option, some, none
 from std.List use List, [], ◌∷◌, ◌++◌, map, reverse
@@ -1456,31 +1456,113 @@ const_ssa = bytes "#const"
 abbrev pub gtype_ssa : List ℕ
 gtype_ssa = bytes "#gtype"
 
--- `const x = v` (#1867): `v` bound to `const_ssa`, then `x` declared constant to it, as 1.14's
--- `Core.declare_const` takes the value. `const x::T = v` (#2351): the value is `Base.convert(T, v)`, `T`
--- first, as 1.14 converts it (its `isa` test first, and its `typeassert` after, change nothing that
--- `convert` gives).
+-- A tuple literal's elements counted: none for anything else.
+abbrev pub tuple_count : Core → Option ℕ
+tuple_count (head h) = cond (same_head h Tuple) (some 0) none
+tuple_count (app f a) = elim (tuple_count f) [ | some k ↦ some (min (k + 1) 18446744073709551615) | none ↦ none ]
+tuple_count other = none
+
+-- A destructuring from a tuple literal of fewer elements than its pattern: Julia's syntax error. (A
+-- nested pattern's is a `BoundsError` when it runs: its value is built before it is taken apart.)
+abbrev pub short : Core → Core → Bool
+short p v = elim (tuple_count v) [
+  | some m ↦ elim (tuple_count p) [ | some n ↦ ltb m n | none ↦ false ]
+  | none ↦ false
+]
+
+-- A pattern of names, desugared: a `tuple` head over names, one or more (`const a, b = v`, #2373).
+abbrev mutual
+  pub flat_tup : Core → Bool
+  flat_tup (app f (ref x)) = flat_more f
+  flat_tup other = false
+  pub flat_more : Core → Bool
+  flat_more (head h) = same_head h Tuple
+  flat_more (app f (ref x)) = flat_more f
+  flat_more other = false
+
+-- The names `const a, b = v` binds the elements to (#2373), each its constant's: no program writes them.
+abbrev pub const_name : List ℕ → List ℕ
+const_name x = bytes "#c#" ++ x
+
+abbrev pub const_whole : List ℕ
+const_whole = bytes "#cv"
+
+abbrev pub const_pair : List ℕ
+const_pair = bytes "#cp"
+
+abbrev pub const_state : List ℕ
+const_state = bytes "#cs"
+
+abbrev pub int_lit : ℕ → Core
+int_lit i = lit (l_int false (record { value = i; base = 10; digits = 1 }))
+
+-- `Base.indexed_iterate(#cv, i)`, and the state `#cs` after when there is one.
+abbrev pub iterate_at : ℕ → Bool → Core
+iterate_at i st = capply (head Call) (top_ref (bytes "indexed_iterate") ∷ ssa_ref const_whole ∷ int_lit i ∷ cond st (ssa_ref const_state ∷ []) [])
+
+-- `Core.getfield(#cp, k)`.
+abbrev pub pair_field : ℕ → Core
+pair_field k = capply (head Call) (core_ref (bytes "getfield") ∷ ssa_ref const_pair ∷ int_lit k ∷ [])
+
+-- The names take the value's elements from position `i` on, as 1.14 destructures (`indexed_iterate`,
+-- then `getfield` of its pair; the state taken only when another name follows), each element bound to
+-- its name's `const_name`; then `body`.
+abbrev pub const_iter : List (List ℕ) → ℕ → Bool → Core → Core
+const_iter [] i st body = body
+const_iter (x ∷ []) i st body = ssa_let const_pair (iterate_at i st) (ssa_let (const_name x) (pair_field 1) body)
+const_iter (x ∷ xs) i st body = ssa_let const_pair (iterate_at i st) (ssa_let (const_name x) (pair_field 1)
+  (ssa_let const_state (pair_field 2) (const_iter xs (min (i + 1) 18446744073709551615) true body)))
+
+-- Each name declared constant to its element, in order; then `fin`, the statement's value.
+abbrev pub const_decls : List (List ℕ) → Core → Core
+const_decls [] fin = fin
+const_decls (x ∷ xs) fin = seq (ssa_let const_ssa (ssa_ref (const_name x)) (const_decl x)) (const_decls xs fin)
+
+-- `const a, b = v` (#2373), as 1.14 lowers it: `v` evaluated once, its elements taken, all of them, and
+-- then each name declared constant in turn; the statement's value is `v`'s. (So `const a, b = 1, a`
+-- reads `a` before it is declared.) From a tuple literal short of the names it is Julia's syntax error,
+-- as a destructuring's (`short`); a nested pattern isn't supported yet.
+abbrev pub const_tuple : (Expr → Core) → Span → Expr → Expr → Core
+const_tuple d sp l v =
+  cond (flat_tup (d l))
+    (cond (short (d l) (d v)) (destructure (d l) sp (d v))
+      (ssa_let const_whole (d v) (const_iter (pnames (d l)) 1 false (const_decls (pnames (d l)) (ssa_ref const_whole)))))
+    bad
+
+-- `x::T` of a typed name: `T`.
+abbrev pub typed_type : Expr → Expr
+typed_type (e_app (e_app (e_head c csp) (e_sym x _)) t) = t
+typed_type other = other
+
+-- A `const`'s left side and value: `const x = v` (#1867), `v` bound to `const_ssa`, then `x` declared
+-- constant to it, as 1.14's `Core.declare_const` takes the value; `const x::T = v` (#2351), the value
+-- `Base.convert(T, v)`, `T` first, as 1.14 converts it (its `isa` test first, and its `typeassert`
+-- after, change nothing that `convert` gives); otherwise a tuple of names (`const_tuple`, #2373).
+abbrev pub const_lhs : (Expr → Core) → Span → Expr → Expr → Core
+const_lhs d sp (e_sym x _) v = ssa_let const_ssa (d v) (const_decl x)
+const_lhs d sp l v = cond (is_typed_name l)
+  (ssa_let const_ssa (capply (head Call) (top_ref (bytes "convert") ∷ d (typed_type l) ∷ d v ∷ [])) (const_decl (typed_var l)))
+  (const_tuple d sp l v)
+
+-- One `const` statement's assignment (`const_lhs`).
 abbrev pub const1 : (Expr → Core) → Expr → Core
-const1 d (e_app (e_app (e_head g sp) (e_sym x _)) v) = cond (same_head g (HeadToken Eq)) (ssa_let const_ssa (d v) (const_decl x)) bad
-const1 d (e_app (e_app (e_head g sp) (e_app (e_app (e_head c csp) (e_sym x _)) t)) v) =
-  cond (same_head g (HeadToken Eq) && same_head c (HeadToken ColonColon))
-    (ssa_let const_ssa (capply (head Call) (top_ref (bytes "convert") ∷ d t ∷ d v ∷ [])) (const_decl x)) bad
+const1 d (e_app (e_app (e_head g sp) l) v) = cond (same_head g (HeadToken Eq)) (const_lhs d sp l v) bad
 const1 d other = bad
 
--- The name a `const` declares: `x` of `x = v` or of `x::T = v`; none for any other.
-abbrev pub const_names : Expr → List (List ℕ)
-const_names (e_app (e_app (e_head g sp) (e_sym x _)) v) = x ∷ []
-const_names (e_app (e_app (e_head g sp) l) v) = cond (is_typed_name l) (typed_var l ∷ []) []
-const_names other = []
+-- The names a `const` declares: `x` of `x = v` or of `x::T = v`, the names of `a, b = v`; none for any other.
+abbrev pub const_names : (Expr → Core) → Expr → List (List ℕ)
+const_names d (e_app (e_app (e_head g sp) (e_sym x _)) v) = x ∷ []
+const_names d (e_app (e_app (e_head g sp) l) v) = cond (is_typed_name l) (typed_var l ∷ []) (cond (flat_tup (d l)) (pnames (d l)) [])
+const_names d other = []
 
 -- `global const x = v` and `const global x = v` (#2373): `x` declared global, then constant, as 1.14
 -- lowers both (`Core.declare_global`, then `Core.declare_const`); in a `let` too, where `global` makes
 -- `x` the module's. In a function, it is 1.14's `const` error, as any `const` there is.
 abbrev pub global_const : (Expr → Core) → Expr → Core
-global_const d e = seq (decl_all decl_global (const_names e)) (const1 d e)
+global_const d e = seq (decl_all decl_global (const_names d e)) (const1 d e)
 
--- A `const` statement (`const1`), or `const global` (`global_const`). Any other `const` (a tuple, a
--- curly's alias, `const local`) isn't supported yet (#2373).
+-- A `const` statement (`const1`), or `const global` (`global_const`). Any other `const` (a curly's alias,
+-- `const local`, a nested pattern) isn't supported yet (#2373).
 abbrev pub const_of : (Expr → Core) → List Expr → Core
 const_of d (e_app (e_head g sp) e ∷ []) = cond (same_head g (HeadToken KwGlobal)) (global_const d e) bad
 const_of d (e ∷ []) = const1 d e
