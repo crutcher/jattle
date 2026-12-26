@@ -601,6 +601,15 @@ export function quickChecks(run: Runner, cwd: string, files: string[], read: (f:
   return out;
 }
 
+/**
+ * The lines of a presubmit log that `presubmit wait` repeats under a PASS, for the lane to post with the
+ * batch (#2366): the mutant sample's warnings, a changed crate the budget skipped or a sample that built
+ * no mutant, which pass the stage but leave the batch's crates unsampled. Colour codes are stripped.
+ */
+export function liftedWarnings(log: string): string[] {
+  return log.split("\n").map(l => l.replace(/\x1b\[[0-9;]*m/g, "")).filter(l => l.startsWith("warning: mutant sample: "));
+}
+
 // ---- Landing
 
 /** One step of landing: a linked stack's bottom layers merged at once, or one PR over REST. */

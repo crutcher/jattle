@@ -341,6 +341,10 @@ if [ $build = yes ]; then
   # PRESUBMIT_MUTANTS_RATE mutants (default 2) of the whole crate, within PRESUBMIT_MUTANTS_RATE_BUDGET
   # seconds of their own (default 180), failing only on a survivor in a file whose current record
   # doesn't list it. The rates go to build/mutants/rates.tsv; `mutants.py --rates` sums them.
+  # Before either budget starts, the crates to sample are built and tested as they are, warm, with
+  # Bazel's output shown (#2366: cold and charged to the budget, B60's baseline builds spent all of it).
+  # A crate the budget skips, or a sample that builds none, prints `warning: mutant sample: …`, which
+  # `merge_queue.ts presubmit wait` repeats under a PASS.
   if [ "${PRESUBMIT_MUTANTS:-4}" -gt 0 ] && git rev-parse --verify -q origin/main > /dev/null; then
     tools/python/mutants.py --changed origin/main --count "${PRESUBMIT_MUTANTS:-4}" --budget "${PRESUBMIT_MUTANTS_BUDGET:-900}" \
       --rate-count "${PRESUBMIT_MUTANTS_RATE:-2}" --rate-budget "${PRESUBMIT_MUTANTS_RATE_BUDGET:-180}" ||
