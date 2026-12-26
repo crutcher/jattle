@@ -286,6 +286,27 @@ fn sexp_step<'a>(c: &'a Core, out: &mut Text, todo: &mut Vec<Work<'a>>) {
                 None => {}
             }
         }
+        Core::Foreign(f) => match f {
+            // A foreign call (#2083): `foreigncall:ENTRY:CONV:NREQ`, `*` for a computed pointer.
+            crate::FCallee::Call(fc) => {
+                out.push(b"foreigncall:");
+                match &fc.entry {
+                    Some(e) => out.push(e),
+                    None => out.push_byte(b'*'),
+                }
+                out.push_byte(b':');
+                out.push(&fc.conv);
+                out.push_byte(b':');
+                (fc.nreq as u64).show(out);
+            }
+            crate::FCallee::Global(e) => {
+                out.push(b"foreignglobal:");
+                match e {
+                    Some(x) => out.push(x),
+                    None => out.push_byte(b'*'),
+                }
+            }
+        },
         Core::Bad => out.push(b"bad"),
     }
 }
@@ -823,6 +844,42 @@ fn base_paths_read_base() -> u8
         expect_that_pure!(log, core_of(b"Base.no_such_name"), eq(text("(Dot Base :no_such_name)")));
         expect_that_pure!(log, core_of(b"Main.length"), eq(text("(Dot Main :length)")));
         expect_that_pure!(log, core_of(b"Base.Iterators.length"), eq(text("(Dot (Dot Base :Iterators) :length)")));
+        Ok(())
+    }).finish()
+}
+
+#[test]
+#[partial]
+fn desugars_foreign_calls_as_julia_lowering() -> u8
+    always io { ⊤ }
+{
+    Env::new().check_partial(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+    {
+        // `ccall` (#2083), as rc1's `expand_ccall`: the return type bound first, then each argument's type, then
+        // each conversion (`Base.cconvert`, none under `Any`), then the foreign call on the library's operand
+        // (`nothing`), the return type, the types, the arguments (`Base.unsafe_convert`) and the GC roots.
+        expect_that_pure!(log, core_of(b"ccall(:jl_getpid, Cint, ())"), eq(text("(ssa #ccrt Cint (call foreigncall:jl_getpid:ccall:0 nothing #ccrt))")));
+        expect_that_pure!(log, core_of(b"ccall(:f, Cvoid, (Ptr{Cvoid}, Any), p, x)"),
+            eq(text("(ssa #ccrt Cvoid (ssa #ccty1 (curly Ptr Cvoid) (ssa #ccty2 Core.Any (ssa #cccv1 (call Base.cconvert #ccty1 p) (call foreigncall:f:ccall:0 nothing #ccrt #ccty1 #ccty2 (call Base.unsafe_convert #ccty1 #cccv1) x #cccv1)))))")));
+        // A C vararg: its type for each argument it covers, and `nreq` the arguments before it.
+        expect_that_pure!(log, core_of(b"ccall(:printf, Cint, (Ptr{UInt8}, Cint...), s, 1)"),
+            eq(text("(ssa #ccrt Cint (ssa #ccty1 (curly Ptr UInt8) (ssa #ccty2 Cint (ssa #cccv1 (call Base.cconvert #ccty1 s) (ssa #cccv2 (call Base.cconvert #ccty2 1) (call foreigncall:printf:ccall:1 nothing #ccrt #ccty1 #ccty2 (call Base.unsafe_convert #ccty1 #cccv1) (call Base.unsafe_convert #ccty2 #cccv2) #cccv1 #cccv2))))))")));
+        // A library, a calling convention, a computed pointer.
+        expect_that_pure!(log, core_of(b"ccall((:f, \"libc\"), Cint, ())"), eq(text("(ssa #ccrt Cint (call foreigncall:f:ccall:0 string #ccrt))")));
+        expect_that_pure!(log, core_of(b"ccall(\"f\", stdcall, Cint, ())"), eq(text("(ssa #ccrt Cint (call foreigncall:f:stdcall:0 nothing #ccrt))")));
+        expect_that_pure!(log, core_of(b"ccall(fp, Cint, ())"), eq(text("(ssa #ccrt Cint (call foreigncall:*:ccall:0 fp #ccrt))")));
+        // Julia's syntax errors aren't supported yet: too few arguments or types, a type list that isn't a
+        // tuple, a vararg with no type before it or not last.
+        expect_that_pure!(log, core_of(b"ccall(:f, Cint, (Cint,))"), eq(text("bad")));
+        expect_that_pure!(log, core_of(b"ccall(:f, Cint, (), 1)"), eq(text("bad")));
+        expect_that_pure!(log, core_of(b"ccall(:f, Cint, Cint, 1)"), eq(text("bad")));
+        expect_that_pure!(log, core_of(b"ccall(:f, Cint, (Cint...,), 1)"), eq(text("bad")));
+        expect_that_pure!(log, core_of(b"ccall(:f, Cint, (Cint..., Cint), 1, 2)"), eq(text("bad")));
+        expect_that_pure!(log, core_of(b"ccall(:f)"), eq(text("bad")));
+        // `cglobal`, as `expand_cglobal`: the address, cast to `Ptr{T}` with a type.
+        expect_that_pure!(log, core_of(b"cglobal(:jl_options)"), eq(text("(call foreignglobal:jl_options nothing)")));
+        expect_that_pure!(log, core_of(b"cglobal((:x, lib), Int)"), eq(text("(call Base.bitcast (call Core.apply_type Base.Ptr Int) (call foreignglobal:x lib))")));
+        expect_that_pure!(log, core_of(b"cglobal(:x, Int, 1)"), eq(text("bad")));
         Ok(())
     }).finish()
 }

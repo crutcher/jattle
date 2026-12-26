@@ -173,6 +173,30 @@ pub fn copy_ptype(t: &Option<PType>) -> Option<PType>
 }
 
 
+/// A foreign callee (`ds.FCallee`, #2083): a foreign call's static parts, or a foreign global's entry.
+#[derive(Drop)]
+#[total]
+pub enum FCallee {
+    Call(ir::Foreign),
+    Global(Option<Vec<u8>>),
+}
+
+impl Model for FCallee {
+    ghost Value = { ds.FCallee };
+    ghost Call = { ds.f_call };
+    ghost Global = { ds.f_global };
+}
+
+/// A foreign callee, copied.
+pub fn copy_callee(f: &FCallee) -> FCallee
+    ensures { result ≡ f.now }
+{
+    match f {
+        FCallee::Call(x) => FCallee::Call(x.clone()),
+        FCallee::Global(e) => FCallee::Global(e.clone()),
+    }
+}
+
 /// The core tree (`ds.Core`): what scope resolution sees. See `specs/Desugar.antt` for each form.
 #[derive(Drop)]
 #[total]
@@ -231,6 +255,8 @@ pub enum Core {
     ConstDecl(Vec<u8>),
     /// `x::T` declared (#2351, #2080): the name and its type's expression, unevaluated.
     TypedDecl(Vec<u8>, Box<Core>),
+    /// A foreign callee (#2083), called on its operands: `ccall`'s or `cglobal`'s.
+    Foreign(FCallee),
     Bad,
 }
 
@@ -269,6 +295,7 @@ impl Model for Core {
     ghost StructDecl = { ds.struct_decl };
     ghost ConstDecl = { ds.const_decl };
     ghost TypedDecl = { ds.typed_decl };
+    ghost Foreign = { ds.foreign };
     ghost Bad = { ds.bad };
 }
 
@@ -1557,8 +1584,354 @@ fn lambda_params(rev: Vec<Expr>) -> Core
     if has_default(&rev) { Core::Bad } else { params_from(Core::Head(Head::Tuple), rev) }
 }
 
-/// A call, its callee and arguments given the latest first (`ds.call_of`, #1659): a name called, as its
-/// spine; any other callee evaluated first and bound to `#callee`, which the call reads.
+// ---- Foreign calls (#2083)
+
+/// Whether a callee is the name `n` (`ds.named_form`, #2083): `ccall` and `cglobal` are forms, whatever
+/// binds the name.
+fn named_form(n: &[u8], e: &Expr) -> bool
+    ensures { result ≡ ds.named_form n.now e.now }
+{
+    match e {
+        Expr::Sym(x, _) => same(x, n),
+        _ => false,
+    }
+}
+
+/// A calling convention `ccall` names before its return type (`ds.conv_name`).
+fn conv_name(e: &Expr) -> Option<Vec<u8>>
+    ensures { result ≡ ds.conv_name e.now }
+{
+    match e {
+        Expr::Sym(x, _) => {
+            if same(x, b"cdecl") | same(x, b"stdcall") | same(x, b"fastcall") | same(x, b"thiscall") | same(x, b"llvmcall") {
+                Some(x.clone())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// An entry's name, `:f` or `"f"` (`ds.entry_of`).
+fn entry_of(e: &Expr) -> Option<Vec<u8>>
+    ensures { result ≡ ds.entry_of e.now }
+{
+    match e {
+        Expr::Quoted(q) => match &**q {
+            Expr::Sym(x, _) => Some(x.clone()),
+            _ => None,
+        },
+        Expr::Lit(Lit::Str(s), _) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+/// A tuple target's spine, `e` whole (`ds.ctuple`): `(:f, lib)` or `(:f,)`; else a computed pointer's.
+fn ctuple(n: u64, h: Expr, rev: Vec<Expr>, e: Expr) -> (Option<Vec<u8>>, Core)
+    ensures { result ≡ ds.ctuple (ds.dsg n) h (reverse rev) e }
+{
+    let mut rest = rev;
+    let two = rest.len() == 2;
+    match h {
+        Expr::Head(hd, _) => {
+            if (rest.len() == 1) | two {
+                if !same_head(hd, Head::Tuple) {
+                    return (None, dsg(n, e));
+                }
+                let Some(x) = rest.pop() else {
+                    return (None, Core::Bad)
+                };
+                match entry_of(&x) {
+                    Some(f) => {
+                        if two {
+                            match rest.pop() {
+                                Some(l) => (Some(f), dsg(n, l)),
+                                None => (None, Core::Bad),
+                            }
+                        } else {
+                            (Some(f), Core::Lit(Lit::Nothing))
+                        }
+                    }
+                    None => (None, Core::Bad),
+                }
+            } else {
+                (None, dsg(n, e))
+            }
+        }
+        _ => (None, dsg(n, e)),
+    }
+}
+
+/// A foreign call's or global's target (`ds.ctarget`): its entry's name and its library's expression, or
+/// none and a computed pointer's.
+fn ctarget(n: u64, e: Expr) -> (Option<Vec<u8>>, Core)
+    ensures { result ≡ ds.ctarget (ds.dsg n) e }
+{
+    match entry_of(&e) {
+        Some(f) => (Some(f), Core::Lit(Lit::Nothing)),
+        None => {
+            let whole = ast::copy_expr(&e);
+            let (h, rev) = spine(e);
+            ctuple(n, h, rev, whole)
+        }
+    }
+}
+
+/// `Any` as an argument's type (`ds.is_any`): Core's, with no conversion.
+fn is_any(e: &Expr) -> bool
+    ensures { result ≡ ds.is_any e.now }
+{
+    match e {
+        Expr::Sym(x, _) => same(x, b"Any"),
+        _ => false,
+    }
+}
+
+/// The name a `ccall`'s return type is bound to (`ds.rt_name`).
+fn rt_name() -> Vec<u8>
+    ensures { result ≡ ds.rt_name }
+{
+    b"#ccrt".to_vec()
+}
+
+/// The name the `k`th argument's type is bound to (`ds.ty_name`).
+fn ty_name(k: u64) -> Vec<u8>
+    ensures { result ≡ ds.ty_name k }
+{
+    let mut out = b"#ccty".to_vec();
+    push_decimal(&mut out, k);
+    out
+}
+
+/// The name the `k`th argument's conversion is bound to (`ds.cv_name`).
+fn cv_name(k: u64) -> Vec<u8>
+    ensures { result ≡ ds.cv_name k }
+{
+    let mut out = b"#cccv".to_vec();
+    push_decimal(&mut out, k);
+    out
+}
+
+/// The `k`th argument `x`, of type `t`, after the parts so far (`ds.one_arg`): its type's binding and
+/// operand, and unless it is `Any`, its `Base.cconvert`'s binding, its `Base.unsafe_convert` and its root.
+fn one_arg(n: u64, k: u64, t: Expr, x: Expr, p: &mut (Vec<(Vec<u8>, Core)>, Vec<(Vec<u8>, Core)>, Vec<Core>, Vec<Core>, Vec<Core>))
+    ensures { p.new ≡ ds.one_arg (ds.dsg n) k t x p.old }
+{
+    if is_any(&t) {
+        p.0.push((ty_name(k), Core::CoreRef(b"Any".to_vec())));
+        p.2.push(Core::SsaRef(ty_name(k)));
+        p.3.push(dsg(n, x));
+    } else {
+        p.0.push((ty_name(k), dsg(n, t)));
+        p.1.push((cv_name(k), capply_all(Core::Head(Head::Call), vec![Core::TopRef(b"cconvert".to_vec()), Core::SsaRef(ty_name(k)), dsg(n, x)])));
+        p.2.push(Core::SsaRef(ty_name(k)));
+        p.3.push(capply_all(Core::Head(Head::Call), vec![Core::TopRef(b"unsafe_convert".to_vec()), Core::SsaRef(ty_name(k)), Core::SsaRef(cv_name(k))]));
+        p.4.push(Core::SsaRef(cv_name(k)));
+    }
+}
+
+/// A `ccall`'s arguments' parts (`ds.args_from`) from the `k`th, the declared types and the arguments given
+/// the latest first, `nf` of the types left before the vararg's type `va`, after the parts so far `p`: none
+/// when the counts don't match or a splatted type isn't last.
+fn args_from(n: u64, k: u64, nf: usize, trev: Vec<Expr>, va: &Option<Expr>, xrev: Vec<Expr>,
+    p: (Vec<(Vec<u8>, Core)>, Vec<(Vec<u8>, Core)>, Vec<Core>, Vec<Core>, Vec<Core>))
+    -> Option<(Vec<(Vec<u8>, Core)>, Vec<(Vec<u8>, Core)>, Vec<Core>, Vec<Core>, Vec<Core>)>
+    requires { k + length xrev < 2 ^ 64 }
+    ensures { result ≡ ds.args_from (ds.dsg n) k nf (reverse trev) va.now (reverse xrev) p }
+{
+    let mut xs = xrev;
+    let Some(x) = xs.pop() else {
+        return if nf == 0 { Some(p) } else { None }
+    };
+    let mut q = p;
+    if nf == 0 {
+        match va {
+            Some(v) => {
+                one_arg(n, k, ast::copy_expr(v), x, &mut q);
+                args_from(n, k + 1, 0, trev, va, xs, q)
+            }
+            None => None,
+        }
+    } else {
+        let mut ts = trev;
+        match ts.pop() {
+            Some(t) => {
+                if is_splat(&t) {
+                    return None;
+                }
+                one_arg(n, k, t, x, &mut q);
+                args_from(n, k + 1, nf - 1, ts, va, xs, q)
+            }
+            None => None,
+        }
+    }
+}
+
+/// The vararg's type: the last argument type, splatted, given the types latest first (`ds.va_of`).
+fn va_of(trev: &[Expr]) -> Option<Expr>
+    ensures { result ≡ ds.va_of trev.now }
+{
+    match trev.split_first() {
+        Some((t, _)) => {
+            if is_splat(t) { Some(splatted(ast::copy_expr(t))) } else { None }
+        }
+        None => None,
+    }
+}
+
+/// Bindings around a body, the first outermost (`ds.ssa_lets`): the last bound innermost.
+fn ssa_lets(bs: Vec<(Vec<u8>, Core)>, body: Core) -> Core
+    ensures { result ≡ ds.ssa_lets bs body }
+{
+    let mut rest = bs;
+    match rest.pop() {
+        Some((x, v)) => ssa_lets(rest, Core::SsaLet(x, Box::new((v, body)))),
+        None => body,
+    }
+}
+
+/// The call, its parts given (`ds.ffi_call`): the return type bound, then the types, then the conversions,
+/// around the foreign callee's call.
+fn ffi_call(f: ir::Foreign, tgt: Core, rt: Core, p: (Vec<(Vec<u8>, Core)>, Vec<(Vec<u8>, Core)>, Vec<Core>, Vec<Core>, Vec<Core>)) -> Core
+    ensures { result ≡ ds.ffi_call f tgt rt p }
+{
+    let (tys, cvs, mut trefs, mut args, mut roots) = p;
+    let mut ops: Vec<Core> = Vec::new();
+    ops.push(tgt);
+    ops.push(Core::SsaRef(rt_name()));
+    ops.append(&mut trefs);
+    ops.append(&mut args);
+    ops.append(&mut roots);
+    let call = capply_all(app(Core::Head(Head::Call), Core::Foreign(FCallee::Call(f))), ops);
+    Core::SsaLet(rt_name(), Box::new((rt, ssa_lets(tys, ssa_lets(cvs, call)))))
+}
+
+/// A `ccall` (`ds.ccall_parts`), its argument types and arguments given the latest first: `bad` when the
+/// counts don't match, a splatted type isn't last, or a vararg has no declared type before it.
+fn ccall_parts(n: u64, nm: Expr, cv: Vec<u8>, rt: Expr, trev: Vec<Expr>, xrev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.ccall_parts (ds.dsg n) nm cv rt (reverse trev) (ds.va_of trev) (reverse xrev) }
+{
+    let va = va_of(&trev);
+    let nf = match &va {
+        Some(_) => trev.len().saturating_sub(1),
+        None => trev.len(),
+    };
+    let nargs = xrev.len();
+    let has_va = va.is_some();
+    let empty: (Vec<(Vec<u8>, Core)>, Vec<(Vec<u8>, Core)>, Vec<Core>, Vec<Core>, Vec<Core>) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    match args_from(n, 1, nf, trev, &va, xrev, empty) {
+        Some(p) => {
+            if has_va & (nf == 0) {
+                return Core::Bad;
+            }
+            let nreq = if has_va { nf } else { 0 };
+            let (entry, tgt) = ctarget(n, nm);
+            let f = ir::Foreign { entry, conv: cv, effects: 0, gc_safe: false, nreq, nargs };
+            ffi_call(f, tgt, dsg(n, rt), p)
+        }
+        None => Core::Bad,
+    }
+}
+
+/// The argument types' tuple, its spine's head `h` and the types given the latest first (`ds.ccall_ats`).
+fn ccall_ats(n: u64, nm: Expr, cv: Vec<u8>, rt: Expr, h: Expr, trev: Vec<Expr>, xrev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.ccall_ats (ds.dsg n) nm cv rt h (reverse trev) (reverse xrev) }
+{
+    match h {
+        Expr::Head(hd, _) => {
+            if same_head(hd, Head::Tuple) {
+                ccall_parts(n, nm, cv, rt, trev, xrev)
+            } else {
+                Core::Bad
+            }
+        }
+        _ => Core::Bad,
+    }
+}
+
+/// After the convention (`ds.ccall_rt`): the return type, the argument types' tuple and the arguments,
+/// given the latest first.
+fn ccall_rt(n: u64, nm: Expr, cv: Vec<u8>, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.ccall_rt (ds.dsg n) nm cv (reverse rev) }
+{
+    let mut rest = rev;
+    if rest.len() < 2 {
+        return Core::Bad;
+    }
+    let Some(rt) = rest.pop() else {
+        return Core::Bad
+    };
+    let Some(ats) = rest.pop() else {
+        return Core::Bad
+    };
+    let (h, trev) = spine(ats);
+    ccall_ats(n, nm, cv, rt, h, trev, rest)
+}
+
+/// `ccall`'s arguments after `ccall`, given the latest first (`ds.ccall_of`, #2083).
+fn ccall_of(n: u64, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.ccall_of (ds.dsg n) (reverse rev) }
+{
+    let mut rest = rev;
+    if rest.len() < 2 {
+        return Core::Bad;
+    }
+    let Some(nm) = rest.pop() else {
+        return Core::Bad
+    };
+    let Some(c) = rest.pop() else {
+        return Core::Bad
+    };
+    match conv_name(&c) {
+        Some(cv) => ccall_rt(n, nm, cv, rest),
+        None => {
+            rest.push(c);
+            ccall_rt(n, nm, b"ccall".to_vec(), rest)
+        }
+    }
+}
+
+/// A foreign global's address (`ds.global_addr`): `foreignglobal` of its entry, on its target's operand.
+fn global_addr(e: Option<Vec<u8>>, tgt: Core) -> Core
+    ensures { result ≡ ds.global_addr e tgt }
+{
+    app(app(Core::Head(Head::Call), Core::Foreign(FCallee::Global(e))), tgt)
+}
+
+/// An address as a `Ptr{T}` (`ds.ptr_cast`): `Base.bitcast(Core.apply_type(Base.Ptr, T), a)`.
+fn ptr_cast(t: Core, a: Core) -> Core
+    ensures { result ≡ ds.ptr_cast t a }
+{
+    let ptr = capply_all(Core::Head(Head::Call), vec![Core::CoreRef(b"apply_type".to_vec()), Core::TopRef(b"Ptr".to_vec()), t]);
+    capply_all(Core::Head(Head::Call), vec![Core::TopRef(b"bitcast".to_vec()), ptr, a])
+}
+
+/// `cglobal`'s arguments after `cglobal`, given the latest first (`ds.cglobal_of`, #2083): the foreign
+/// global's address, and with a type `Base.bitcast(Core.apply_type(Base.Ptr, T), …)` of it.
+fn cglobal_of(n: u64, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.cglobal_of (ds.dsg n) (reverse rev) }
+{
+    let mut rest = rev;
+    let Some(nm) = rest.pop() else {
+        return Core::Bad
+    };
+    let (entry, tgt) = ctarget(n, nm);
+    let addr = global_addr(entry, tgt);
+    match rest.pop() {
+        Some(t) => {
+            if rest.len() != 0 {
+                return Core::Bad;
+            }
+            ptr_cast(dsg(n, t), addr)
+        }
+        None => addr,
+    }
+}
+
+/// A call, its callee and arguments given the latest first (`ds.call_of`, #1659): `ccall` and `cglobal`
+/// as forms (#2083); a name called, as its spine; any other callee evaluated first and bound to `#callee`,
+/// which the call reads.
 fn call_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
     ensures { result ≡ ds.call_of (ds.dsg n) hd (reverse rev) }
 {
@@ -1566,6 +1939,13 @@ fn call_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
     let Some(g) = rest.pop() else {
         return Core::Head(hd)
     };
+    // A foreign call or global (#2083): forms, whatever binds `ccall` and `cglobal`.
+    if named_form(b"ccall", &g) {
+        return ccall_of(n, rest);
+    }
+    if named_form(b"cglobal", &g) {
+        return cglobal_of(n, rest);
+    }
     // A splatted argument (#2084): `Core._apply_iterate`.
     if any_splat_from(&rest, rest.len()) {
         let f = dsg(n, g);
