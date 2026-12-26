@@ -1119,6 +1119,137 @@ fn declares_self_referential_structs() -> u8
     }).finish()
 }
 
+/// What a run returned, if a type: `A` and its text for a Stage A type, `G` and its text for an open one.
+fn type_shown(r: &Run) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    match r {
+        Run::Finished(Outcome::Ok(Value::Type(base::values::TyRef::TyA(_), n))) => {
+            out.push(b'A');
+            out.extend_from_slice(n);
+        }
+        Run::Finished(Outcome::Ok(Value::Type(base::values::TyRef::TyG(_), n))) => {
+            out.push(b'G');
+            out.extend_from_slice(n);
+        }
+        _ => out.extend_from_slice(b"?"),
+    }
+    out
+}
+
+/// Open types as values (#1236, layer 3), as 1.14's JuliaLowering writes `where` and `<:`: `Core.TypeVar`
+/// (with a lower bound too), `Core.apply_type` of `Tuple`, `Union` and `Type` over a variable, and
+/// `Core.UnionAll`, each printed as rc1 prints it; what settles closed (`UnionAll(T, Int)`, `T where
+/// T<:Integer`, a tuple's parameter `Tuple{T} where T<:Integer`, which `normalize_unionalls` makes
+/// `Tuple{Integer}`) is a Stage A type; the same type built twice is `===`; `typeof` of each kind.
+#[test]
+#[partial]
+fn makes_open_type_values() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let main = |n: &[u8]| -> Operand total_if { ⊤ } { Operand::Global(Module::Main, n.to_vec()) };
+        let core = |n: &[u8]| -> Operand total_if { ⊤ } { Operand::Global(Module::Core, n.to_vec()) };
+        let sym = |n: &[u8]| -> Operand total_if { ⊤ } { Operand::Literal(Value::Symbol(Box::new(n.to_vec()))) };
+        // Runs the statements, returning the last one's value.
+        let ran = |s: Vec<Stmt>| -> Run total_if { ⊤ } {
+            let mut s2 = s;
+            let k = s2.len();
+            s2.push(Stmt::Ret(Operand::Ssa(k)));
+            let (r, _) = run_ir(1000, &code(s2, &[]));
+            r
+        };
+        // `Tuple{T} where T`.
+        let mut a = Vec::new();
+        a.push(call(core(b"TypeVar"), vec![sym(b"T")]));
+        a.push(call(core(b"apply_type"), vec![main(b"Tuple"), Operand::Ssa(1)]));
+        a.push(call(core(b"UnionAll"), vec![Operand::Ssa(1), Operand::Ssa(2)]));
+        expect_that_pure!(log, type_shown(&ran(a)), eq(b"GTuple{T} where T".to_vec()));
+        // `Tuple{T, Int} where T<:Integer`.
+        let mut b = Vec::new();
+        b.push(call(core(b"TypeVar"), vec![sym(b"T"), main(b"Integer")]));
+        b.push(call(core(b"apply_type"), vec![main(b"Tuple"), Operand::Ssa(1), main(b"Int")]));
+        b.push(call(core(b"UnionAll"), vec![Operand::Ssa(1), Operand::Ssa(2)]));
+        expect_that_pure!(log, type_shown(&ran(b)), eq(b"GTuple{T, Int64} where T<:Integer".to_vec()));
+        // `Tuple{T} where Int<:T<:Real`, and `Type{>:Int}`, a variable's lower bound.
+        let mut c = Vec::new();
+        c.push(call(core(b"TypeVar"), vec![sym(b"T"), main(b"Int"), main(b"Real")]));
+        c.push(call(core(b"apply_type"), vec![main(b"Tuple"), Operand::Ssa(1)]));
+        c.push(call(core(b"UnionAll"), vec![Operand::Ssa(1), Operand::Ssa(2)]));
+        expect_that_pure!(log, type_shown(&ran(c)), eq(b"GTuple{T} where Int64<:T<:Real".to_vec()));
+        let mut d = Vec::new();
+        d.push(call(core(b"TypeVar"), vec![sym(b"#T1"), main(b"Int"), core(b"Any")]));
+        d.push(call(core(b"apply_type"), vec![main(b"Type"), Operand::Ssa(1)]));
+        d.push(call(core(b"UnionAll"), vec![Operand::Ssa(1), Operand::Ssa(2)]));
+        expect_that_pure!(log, type_shown(&ran(d)), eq(b"GType{>:Int64}".to_vec()));
+        // `Union{T, Int} where T`.
+        let mut e = Vec::new();
+        e.push(call(core(b"TypeVar"), vec![sym(b"T")]));
+        e.push(call(core(b"apply_type"), vec![main(b"Union"), Operand::Ssa(1), main(b"Int")]));
+        e.push(call(core(b"UnionAll"), vec![Operand::Ssa(1), Operand::Ssa(2)]));
+        expect_that_pure!(log, type_shown(&ran(e)), eq(b"GUnion{Int64, T} where T".to_vec()));
+        // `UnionAll(T, Int)` is `Int64`; `T where T<:Integer` is `Integer`: Stage A types.
+        let mut f = Vec::new();
+        f.push(call(core(b"TypeVar"), vec![sym(b"T")]));
+        f.push(call(core(b"UnionAll"), vec![Operand::Ssa(1), main(b"Int")]));
+        let ints = match types::type_of::type_value(b"Int") {
+            Some((h, n)) => base::values::stage_type(h, n),
+            None => Value::Nothing,
+        };
+        expect_that_pure!(log, ran(f), eq(Run::returned(ints)));
+        let mut g = Vec::new();
+        g.push(call(core(b"TypeVar"), vec![sym(b"T"), main(b"Integer")]));
+        g.push(call(core(b"UnionAll"), vec![Operand::Ssa(1), Operand::Ssa(1)]));
+        expect_that_pure!(log, type_shown(&ran(g)), eq(b"AInteger".to_vec()));
+        // `Tuple{Tuple{T} where T<:Integer, Int}`: the parameter normalized, `Tuple{Tuple{Integer}, Int64}`.
+        let mut h = Vec::new();
+        h.push(call(core(b"TypeVar"), vec![sym(b"T"), main(b"Integer")]));
+        h.push(call(core(b"apply_type"), vec![main(b"Tuple"), Operand::Ssa(1)]));
+        h.push(call(core(b"UnionAll"), vec![Operand::Ssa(1), Operand::Ssa(2)]));
+        h.push(call(core(b"apply_type"), vec![main(b"Tuple"), Operand::Ssa(3), main(b"Int")]));
+        expect_that_pure!(log, type_shown(&ran(h)), eq(b"ATuple{Tuple{Integer}, Int64}".to_vec()));
+        // `Tuple{T} where T`, built twice from two variables: `===`.
+        let mut i = Vec::new();
+        i.push(call(core(b"TypeVar"), vec![sym(b"T")]));
+        i.push(call(core(b"apply_type"), vec![main(b"Tuple"), Operand::Ssa(1)]));
+        i.push(call(core(b"UnionAll"), vec![Operand::Ssa(1), Operand::Ssa(2)]));
+        i.push(call(core(b"TypeVar"), vec![sym(b"T")]));
+        i.push(call(core(b"apply_type"), vec![main(b"Tuple"), Operand::Ssa(4)]));
+        i.push(call(core(b"UnionAll"), vec![Operand::Ssa(4), Operand::Ssa(5)]));
+        i.push(call(core(b"==="), vec![Operand::Ssa(3), Operand::Ssa(6)]));
+        expect_that_pure!(log, ran(i), eq(Run::returned(Value::Bool(true))));
+        // `typeof`: `UnionAll`, `DataType` for `Tuple{T}`, `Union` for `Union{T, Int}`.
+        let mut j = Vec::new();
+        j.push(call(core(b"TypeVar"), vec![sym(b"T")]));
+        j.push(call(core(b"apply_type"), vec![main(b"Tuple"), Operand::Ssa(1)]));
+        j.push(call(core(b"typeof"), vec![Operand::Ssa(2)]));
+        expect_that_pure!(log, type_shown(&ran(j)), eq(b"ADataType".to_vec()));
+        let mut k = Vec::new();
+        k.push(call(core(b"TypeVar"), vec![sym(b"T")]));
+        k.push(call(core(b"apply_type"), vec![main(b"Union"), Operand::Ssa(1), main(b"Int")]));
+        k.push(call(core(b"typeof"), vec![Operand::Ssa(2)]));
+        expect_that_pure!(log, type_shown(&ran(k)), eq(b"AUnion".to_vec()));
+        let mut l = Vec::new();
+        l.push(call(core(b"TypeVar"), vec![sym(b"T")]));
+        l.push(call(core(b"apply_type"), vec![main(b"Tuple"), Operand::Ssa(1)]));
+        l.push(call(core(b"UnionAll"), vec![Operand::Ssa(1), Operand::Ssa(2)]));
+        l.push(call(core(b"typeof"), vec![Operand::Ssa(3)]));
+        expect_that_pure!(log, type_shown(&ran(l)), eq(b"AUnionAll".to_vec()));
+        // Not yet: `UnionAll` of a value that isn't a variable, and `Type{X}` of an open `X` Julia may normalize.
+        let mut m = Vec::new();
+        m.push(call(core(b"UnionAll"), vec![main(b"Int"), main(b"Int")]));
+        expect_that_pure!(log, ran(m), eq(Run::threw(Exception::Unsupported)));
+        let mut n = Vec::new();
+        n.push(call(core(b"TypeVar"), vec![sym(b"T")]));
+        n.push(call(core(b"apply_type"), vec![main(b"Tuple"), Operand::Ssa(1)]));
+        n.push(call(core(b"apply_type"), vec![main(b"Type"), Operand::Ssa(2)]));
+        expect_that_pure!(log, ran(n), eq(Run::threw(Exception::Unsupported)));
+        Ok(())
+    }).finish()
+}
+
 /// A struct with parameters (#1236, layer 2), as 1.14 lowers `struct P{T<:Number}; x::T; y::Int; end`:
 /// `Core.TypeVar(:T, Number)`, then the declaration over it, binding `P` to its wrapper, whose type is
 /// `UnionAll`; `P{Int}` is the declaration `P{Int64}`, made once and found again; `P{String}` is Julia's

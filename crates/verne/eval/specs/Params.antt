@@ -11,14 +11,21 @@ from std.Bool use Bool, cond, true, false, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from text.TextBytes use bytes
+from Rattle.lexer.specs.Lex use same
 from Rattle.base.specs use Value, Outcome, ok, thrown, unsupported, typ, ty_a, ty_g, symbol, type_error_in, Exception
 from Rattle.types.types use Node, Decl, Bottom, Nominal, Param, Ty, gstore-GNode, Closed, Free, All, structs-TypeName, templates-Instance, Found, Misfit,
-    Unmade, builtins-COUNT, builtins-UNIONALL
+    Unmade, builtins-COUNT, builtins-UNIONALL, builtins-UNION, builtins-ANYTYPE, builtins-DATATYPE, gsettle-Settle,
+    GUnion, GTuple, GVararg, App, GTypeOf
 from Rattle.types.specs use intern
 from Rattle.types.specs.Show use show_type
 from Rattle.types.specs.GStore use put_g
+use Rattle.types.specs.GStore as sg
+use Rattle.types.specs.GNodes as gn
+use Rattle.types.specs.GShow as sh
+use Rattle.types.specs.GSettle as sgs
+use Rattle.types.specs.GUnion as gu
 use Rattle.types.specs.Structs as st
-from Rattle.facts.specs.Lemmas.State use Step, step_value
+from Rattle.facts.specs.Lemmas.State use Step, step_value, done, stop
 from Rattle.eval.specs.Process use Defs, BindingKind, declared
 use Rattle.eval.specs.Define as d
 
@@ -49,27 +56,127 @@ tv_ub x lb (r, g) ds = elim (step_value r) [
       (thrown unsupported, with_g g ds)
   | none ↦ (thrown unsupported, with_g g ds) ]
 
--- The upper bound's handle: the value's, or `Any`'s.
+-- The upper bound's handle: the last bound given, or `Any`'s.
 abbrev pub ub_handle : List Value → List gstore-GNode → Step ⊤ ℕ × List gstore-GNode
-ub_handle (u ∷ us) g = st.g_handle u g
-ub_handle [] g = put_g (Closed builtins-COUNT) g
+ub_handle (l ∷ u ∷ []) g = st.g_handle u g
+ub_handle (u ∷ []) g = st.g_handle u g
+ub_handle rest g = put_g (Closed builtins-COUNT) g
 
-abbrev pub tv_lb : List ℕ → List Value → Step ⊤ ℕ × List gstore-GNode → Defs → Outcome × Defs
-tv_lb x rest (r, g) ds = elim (step_value r) [
-  | some lb ↦ tv_ub x lb (ub_handle rest g) ds
-  | none ↦ (thrown unsupported, with_g g ds) ]
-
--- `Union{}` interned, then its `Closed` node, the lower bound.
-abbrev pub tv_bottom : List ℕ → List Value → Defs → Outcome × Defs
-tv_bottom x rest ds =
+-- `Union{}` interned, then its `Closed` node.
+abbrev pub lb_bottom : Defs → Step ⊤ ℕ × Defs
+lb_bottom ds =
   let ds1 = with_open (intern (Defs.store ds) Bottom).0 (Defs.g ds) (Defs.tvars ds) (Defs.names ds) (Defs.wrappers ds) ds in
   cond (ltb (intern (Defs.store ds) Bottom).1 (2 ^ 32))
-    (tv_lb x rest (put_g (Closed (intern (Defs.store ds) Bottom).1) (Defs.g ds1)) ds1)
-    (thrown unsupported, ds1)
+    ((put_g (Closed (intern (Defs.store ds) Bottom).1) (Defs.g ds1)).0,
+      with_g (put_g (Closed (intern (Defs.store ds) Bottom).1) (Defs.g ds1)).1 ds1)
+    (stop tt, ds1)
+
+-- The lower bound's handle: the first of two bounds given, or `Union{}`'s.
+abbrev pub lb_handle : List Value → Defs → Step ⊤ ℕ × Defs
+lb_handle (l ∷ u ∷ []) ds = ((st.g_handle l (Defs.g ds)).0, with_g (st.g_handle l (Defs.g ds)).1 ds)
+lb_handle rest ds = lb_bottom ds
+
+abbrev pub tv_lb : List ℕ → List Value → Step ⊤ ℕ × Defs → Outcome × Defs
+tv_lb x rest (r, ds) = elim (step_value r) [
+  | some lb ↦ tv_ub x lb (ub_handle rest (Defs.g ds)) ds
+  | none ↦ (thrown unsupported, ds) ]
 
 abbrev pub type_var : List Value → Defs → Outcome × Defs
-type_var (symbol x ∷ rest) ds = cond (ltb 1 (length rest)) (thrown unsupported, ds) (tv_bottom x rest ds)
+type_var (symbol x ∷ rest) ds = cond (ltb 2 (length rest)) (thrown unsupported, ds) (tv_lb x rest (lb_handle rest ds))
 type_var vs ds = (thrown unsupported, ds)
+
+-- ---- Open types as values (#1236, layer 3)
+
+-- The type value at open store handle `h`: a closed one at Stage A, so a type has one value.
+abbrev pub open_value : ℕ → Defs → Outcome
+open_value h ds = cond (ltb (length (Defs.g ds)) (2 ^ 32))
+  (elim (gn.closed_id (Defs.g ds) h) [
+    | some a ↦ ok (typ (ty_a a) (show_type (Defs.store ds) (Defs.decls ds) a))
+    | none ↦ ok (typ (ty_g h) (sh.show_open (Defs.store ds) (Defs.decls ds) (Defs.g ds) (Defs.tvars ds) h)) ])
+  (thrown unsupported)
+
+-- The `TypeVar` a value is: its identity, name and bounds.
+abbrev pub var_of : Value → Defs → Option (ℕ × List ℕ × ℕ × ℕ)
+var_of (typ (ty_g h) n) ds = elim (gn.free_id (Defs.g ds) h) [
+  | some id ↦ elim (get_elem? (Defs.tvars ds) id) [ | some v ↦ some (id, v.0, v.1, v.2) | none ↦ none ]
+  | none ↦ none ]
+var_of v ds = none
+
+-- `UnionAll` made, as a value.
+abbrev pub ua_made : Step ⊤ ℕ × List gstore-GNode → Defs → Outcome × Defs
+ua_made (r, g) ds = elim (step_value r) [
+  | some h ↦ (open_value h (with_g g ds), with_g g ds)
+  | none ↦ (thrown unsupported, with_g g ds) ]
+
+abbrev pub ua_body : ℕ × List ℕ × ℕ × ℕ → Step ⊤ ℕ × List gstore-GNode → Defs → Outcome × Defs
+ua_body v (r, g) ds = elim (step_value r) [
+  | some b ↦ cond (ltb (length g) (2 ^ 32)) (ua_made (sg.union_all g v.1 v.2 v.3 v.0 b) ds) (thrown unsupported, with_g g ds)
+  | none ↦ (thrown unsupported, with_g g ds) ]
+
+-- `Core.UnionAll(tv, body)`, Julia's `jl_type_unionall` (jltypes.c:1065).
+abbrev pub union_all_v : List Value → Defs → Outcome × Defs
+union_all_v (t ∷ b ∷ []) ds = elim (var_of t ds) [
+  | some v ↦ ua_body v (st.g_handle b (Defs.g ds)) ds
+  | none ↦ (thrown unsupported, ds) ]
+union_all_v vs ds = (thrown unsupported, ds)
+
+-- `Core.TypeVar(…)` or `Core.UnionAll(…)`, by the callee's name.
+abbrev pub where_op : List ℕ → List Value → Defs → Outcome × Defs
+where_op n vs ds = cond (same n (bytes "UnionAll")) (union_all_v vs ds) (type_var vs ds)
+
+-- Each value's open store handle, after `acc`.
+abbrev pub g_handles : List Value → List ℕ → List gstore-GNode → Step ⊤ (List ℕ) × List gstore-GNode
+g_handles [] acc g = (done acc, g)
+g_handles (v ∷ vs) acc g = elim (step_value (st.g_handle v g).0) [
+  | some h ↦ g_handles vs (acc ++ (h ∷ [])) (st.g_handle v g).1
+  | none ↦ (stop tt, (st.g_handle v g).1) ]
+
+-- `Type{x}` of a variable.
+abbrev pub type_open : ℕ → List Node × List gstore-GNode → Step ⊤ ℕ × (List Node × List gstore-GNode)
+type_open x s = elim (gn.free_id s.1 x) [
+  | some i ↦ elim (step_value (sgs.typeof_g x s).0) [
+      | some h ↦ (done h, (sgs.typeof_g x s).1)
+      | none ↦ (stop tt, (sgs.typeof_g x s).1) ]
+  | none ↦ (stop tt, s) ]
+
+-- What the head made, and the stores after: the value, with the cache emptied.
+abbrev pub open_made : Step ⊤ ℕ × (List Node × List Decl × List gstore-GNode) → Defs → Outcome × Defs
+open_made (r, (s, dls, g)) ds =
+  let ds1 : Defs = record { store = s; decls = dls; table = Defs.table ds; world = Defs.world ds; g = g; tvars = Defs.tvars ds;
+    names = Defs.names ds; wrappers = Defs.wrappers ds } in
+  elim (step_value r) [ | some h ↦ (open_value h ds1, ds1) | none ↦ (thrown unsupported, ds1) ]
+
+-- A settled tuple's handle, or none.
+abbrev pub settled : Step gsettle-Settle ℕ → Step ⊤ ℕ
+settled r = elim (step_value r) [ | some h ↦ done h | none ↦ stop tt ]
+
+abbrev pub apply_heads : ℕ → List ℕ → Defs → Step ⊤ ℕ × (List Node × List Decl × List gstore-GNode)
+apply_heads t xs ds =
+  cond (eqb t builtins-UNION)
+    ((gu.union_g (Defs.decls ds) (Defs.tvars ds) xs (Defs.store ds, Defs.g ds)).0,
+      ((gu.union_g (Defs.decls ds) (Defs.tvars ds) xs (Defs.store ds, Defs.g ds)).1.0, Defs.decls ds,
+        (gu.union_g (Defs.decls ds) (Defs.tvars ds) xs (Defs.store ds, Defs.g ds)).1.1))
+    (cond (eqb t builtins-ANYTYPE)
+      (elim xs [
+        | x ∷ rest ↦ elim rest [
+            | [] ↦ ((type_open x (Defs.store ds, Defs.g ds)).0,
+                ((type_open x (Defs.store ds, Defs.g ds)).1.0, Defs.decls ds, (type_open x (Defs.store ds, Defs.g ds)).1.1))
+            | y ∷ more ↦ (stop tt, (Defs.store ds, Defs.decls ds, Defs.g ds)) ]
+        | [] ↦ (stop tt, (Defs.store ds, Defs.decls ds, Defs.g ds)) ])
+      (settled (sgs.apply_tuple_g FUEL [] (Defs.tvars ds) xs none (Defs.store ds, Defs.decls ds, Defs.g ds)).0,
+        (sgs.apply_tuple_g FUEL [] (Defs.tvars ds) xs none (Defs.store ds, Defs.decls ds, Defs.g ds)).1))
+
+abbrev pub apply_xs : ℕ → Step ⊤ (List ℕ) × List gstore-GNode → Defs → Outcome × Defs
+apply_xs t (r, g) ds = elim (step_value r) [
+  | some xs ↦ open_made (apply_heads t xs (with_g g ds)) (with_g g ds)
+  | none ↦ (thrown unsupported, with_g g ds) ]
+
+-- `Core.apply_type` of `Tuple`, `Union` or `Type` over parameters one of which is open.
+abbrev pub apply_open : ℕ → List Value → Defs → Outcome × Defs
+apply_open t args ds =
+  cond (eqb t builtins-UNION || eqb t (suc builtins-COUNT) || eqb t builtins-ANYTYPE)
+    (apply_xs t (g_handles args [] (Defs.g ds)) ds)
+    (thrown unsupported, ds)
 
 -- ---- A struct with parameters
 
@@ -149,6 +256,11 @@ apply_param h args ds = elim (st.name_of (Defs.wrappers ds) h 0) [
 
 abbrev pub open_kind : gstore-GNode → Outcome
 open_kind (All x l u b) = ok (typ (ty_a builtins-UNIONALL) (bytes "UnionAll"))
+open_kind (GUnion xs) = ok (typ (ty_a builtins-UNION) (bytes "Union"))
+open_kind (GTuple xs) = ok (typ (ty_a builtins-DATATYPE) (bytes "DataType"))
+open_kind (GVararg xs r) = ok (typ (ty_a builtins-DATATYPE) (bytes "DataType"))
+open_kind (App w xs) = ok (typ (ty_a builtins-DATATYPE) (bytes "DataType"))
+open_kind (GTypeOf x) = ok (typ (ty_a builtins-DATATYPE) (bytes "DataType"))
 open_kind n = thrown unsupported
 
 abbrev pub typeof_open : ℕ → Defs → Outcome
