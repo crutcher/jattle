@@ -1,0 +1,174 @@
+-- The contract between a definition of Julia and any engine that runs it.
+--
+-- `Spec` is what any definition provides: plain states, the method/type judge `Env`, what a host sees
+-- (`Sight`), and one quiet or answered move of thread `i`.
+--
+-- `Impl` is the runtime engine itself (`Core`, `Room`, `empty_room`, `boot`, `turn`). There is NO
+-- engine-supplied `decode` or `shows` function: every state returned by `boot` or `turn` is a
+-- `Stamped Core Request End` carrying its current `Sight` as plain first-order data (`e.sight`), so
+-- neither `Rel` (ghost proof) nor `shows` (`e.sight`) can defer work or replay the definition.
+--
+-- `Contract` is what an `Impl` proves once: a structural relation `Rel` (which never receives `D.Env`),
+-- observable agreement (`e.sight ≡ D.view s`), action discipline (answers taken only when asked, each
+-- used once), room sufficiency (`enough_room`), and relational step-and-room simulation.
+from Prim.Native.Nat use ℕ, suc, zero
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+from std.WellFounded use Acc, WellFounded
+
+-- What the host sees of a state: either how the whole run ended, or for each thread whether it waits
+-- for a request (`some q`) or goes on by itself (`none`). Nothing here assumes one thread.
+pub data Sight (Request End : Type 0) : Type 0 where
+  ended : End → Sight Request End
+  waits : List (Option Request) → Sight Request End
+
+-- A legal move never passes a host answer to a thread that isn't waiting, and never ticks a waiting one.
+pub data StepAct (Datum : Type 0) : Type 0 where
+  tick : ℕ → StepAct Datum
+  reply : ℕ → Datum → StepAct Datum
+
+abbrev pub nth_opt : {A : Type 0} → List A → ℕ → Option A
+nth_opt [] _ = none
+nth_opt (x ∷ _) zero = some x
+nth_opt (_ ∷ xs) (suc i) = nth_opt xs i
+
+abbrev pub valid_act : {Request End Datum : Type 0} → Sight Request End → StepAct Datum → Bool
+valid_act (ended _) _ = false
+valid_act (waits qs) (tick i) = elim (nth_opt qs i) [
+    none ↦ false
+  | some o ↦ elim o [ none ↦ true | some _ ↦ false ]
+  ]
+valid_act (waits qs) (reply i _) = elim (nth_opt qs i) [
+    none ↦ false
+  | some o ↦ elim o [ none ↦ false | some _ ↦ true ]
+  ]
+
+-- What one runtime turn of an engine produces.
+pub data Turn (S : Type 0) : Type 0 where
+  moved : S → Turn S
+  out_of_room : Turn S
+  bad_action : Turn S
+
+-- An engine state carries its current `Sight` as plain data materialized eagerly by `boot` and `turn`.
+pub data Stamped (Core Request End : Type 0) : Type 0 where
+  stamped : Core → Sight Request End → Stamped Core Request End
+
+abbrev pub core_of : {Core Request End : Type 0} → Stamped Core Request End → Core
+core_of (stamped c _) = c
+
+abbrev pub sight_of : {Core Request End : Type 0} → Stamped Core Request End → Sight Request End
+sight_of (stamped _ s) = s
+
+abbrev pub join_list : {A : Type 0} → List A → List A → List A
+join_list [] ys = ys
+join_list (x ∷ xs) ys = x ∷ join_list xs ys
+
+-- What was said between the program and the host so far, in order.
+abbrev pub Talk : (Request Datum : Type 0) → Type 0
+Talk Request Datum = List (Request × Datum)
+
+abbrev pub Begins : {A : Type 0} → List A → List A → Type 0
+Begins xs ys = (rest : List _) × (ys ≡ join_list xs rest)
+
+-- What a definition of the language provides.
+pub record Spec : Type 1 where
+  pub Boot : Type 0
+  pub Env : Type 0
+  pub State : Type 0
+  pub Request : Type 0
+  pub Datum : Type 0
+  pub End : Type 0
+  pub boot : Boot → State
+  pub view : State → Sight Request End
+  pub move_quiet : Env → ℕ → State → State
+  pub move_reply : Env → ℕ → Datum → State → State
+  pub over_quiet : (env : Env) (i : ℕ) (s : State) (x : End) → view s ≡ ended x → move_quiet env i s ≡ s
+  pub over_reply : (env : Env) (i : ℕ) (d : Datum) (s : State) (x : End) → view s ≡ ended x → move_reply env i d s ≡ s
+
+-- Quiet moves of the named threads, in order. None consumes a host answer.
+abbrev pub run_quiet : (D : Spec) → D.Env → List ℕ → D.State → D.State
+run_quiet D env [] s = s
+run_quiet D env (i ∷ is) s = run_quiet D env is (D.move_quiet env i s)
+
+-- How an engine's `tick i` turn relates to the definition: either thread `i` makes a quiet move
+-- (followed by any finite fused quiet moves `extra`), or the engine did internal housekeeping (such as a
+-- standalone GC pass) with 0 definition moves and a strictly smaller well-founded index.
+pub data TickStep (D : Spec) (Ix : Type 0) (lt : Ix → Ix → Type 0)
+    (env : D.Env) (ix : Ix) (s : D.State) (i : ℕ) : Ix → D.State → Type 0 where
+  progressed : (ix' : Ix) (extra : List ℕ)
+      → TickStep D Ix lt env ix s i ix' (run_quiet D env (i ∷ extra) s)
+  stuttered : (ix' : Ix) → lt ix' ix → TickStep D Ix lt env ix s i ix' s
+
+-- How an engine's `reply i d` turn relates to the definition: thread `i` consumes `d` ONCE, followed
+-- only by quiet moves `extra` (never 0 moves, so `d` is never ignored; never a second `reply`, so `d`
+-- is never used twice).
+pub data ReplyStep (D : Spec) (Ix : Type 0)
+    (env : D.Env) (s : D.State) (i : ℕ) (d : D.Datum) : Ix → D.State → Type 0 where
+  answered_once : (ix' : Ix) (extra : List ℕ)
+      → ReplyStep D Ix env s i d ix' (run_quiet D env extra (D.move_reply env i d s))
+
+-- ---- The runtime engine (no ghost fields, no engine-defined `decode` or `shows`)
+
+pub record Impl (D : Spec) : Type 1 where
+  pub Core : Type 0
+  pub Room : Type 0
+  pub empty_room : Room
+  pub boot : D.Boot → Stamped Core D.Request D.End
+  pub turn : D.Env → Room → Stamped Core D.Request D.End → StepAct D.Datum → Turn (Stamped Core D.Request D.End)
+
+abbrev pub Own : {D : Spec} → Impl D → Type 0
+Own {D} E = Stamped E.Core D.Request D.End
+
+abbrev pub shows : {D : Spec} (E : Impl D) → Own E → Sight D.Request D.End
+shows _ e = sight_of e
+
+-- ---- What an engine must promise
+
+pub record Contract (D : Spec) (E : Impl D) : Type 1 where
+  -- A directed preorder on room allowances.
+  pub le : E.Room → E.Room → Type 0
+  pub le_refl : (r : E.Room) → le r r
+  pub le_trans : (r₁ r₂ r₃ : E.Room) → le r₁ r₂ → le r₂ r₃ → le r₁ r₃
+  pub join_room : (r₁ r₂ : E.Room) → (r : E.Room) × le r₁ r × le r₂ r
+
+  -- A structural relation between engine states and definition states (never receives `D.Env`),
+  -- with a well-founded measure for any 0-move internal turns.
+  pub Ix : Type 0
+  pub lt : Ix → Ix → Type 0
+  pub wf : WellFounded lt
+  pub Rel : Ix → Own E → D.State → Type 0
+
+  pub boot_rel : (b : D.Boot) → (ix : Ix) × Rel ix (E.boot b) (D.boot b)
+  pub seen : (ix : Ix) (e : Own E) (s : D.State) → Rel ix e s → shows E e ≡ D.view s
+
+  -- Action discipline: invalid actions are refused; valid ones only move or run out of room.
+  pub action_invalid : (env : D.Env) (r : E.Room) (e : Own E) (a : StepAct D.Datum)
+      → valid_act (shows E e) a ≡ false → E.turn env r e a ≡ bad_action
+  pub action_valid : (env : D.Env) (r : E.Room) (e : Own E) (a : StepAct D.Datum)
+      → valid_act (shows E e) a ≡ true → (E.turn env r e a ≡ out_of_room) ⊎ ((e' : Own E) × (E.turn env r e a ≡ moved e'))
+
+  -- Sufficiency of room: every valid move succeeds given enough room.
+  pub enough_room : (env : D.Env) (ix : Ix) (e : Own E) (s : D.State) (a : StepAct D.Datum)
+      → Rel ix e s → valid_act (shows E e) a ≡ true
+      → (r : E.Room) × (e' : Own E) × (E.turn env r e a ≡ moved e')
+
+  -- Simulation + relational room monotonicity: a move that succeeds at `r` advances `s` to `s'`, and
+  -- also succeeds at any `r₂ ≥ r` from any related engine representation `e₂` of `s` to reach `s'`.
+  pub step_tick : (env : D.Env) (r : E.Room) (ix : Ix) (e e' : Own E) (s : D.State) (i : ℕ)
+      → Rel ix e s → E.turn env r e (tick i) ≡ moved e'
+      → (ix' : Ix) × (s' : D.State) × TickStep D Ix lt env ix s i ix' s' × Rel ix' e' s'
+        × ((r₂ : E.Room) (e₂ : Own E) → le r r₂ → Rel ix e₂ s
+            → (e₂' : Own E) × (E.turn env r₂ e₂ (tick i) ≡ moved e₂') × Rel ix' e₂' s')
+
+  pub step_reply : (env : D.Env) (r : E.Room) (ix : Ix) (e e' : Own E) (s : D.State) (i : ℕ) (d : D.Datum)
+      → Rel ix e s → E.turn env r e (reply i d) ≡ moved e'
+      → (ix' : Ix) × (s' : D.State) × ReplyStep D Ix env s i d ix' s' × Rel ix' e' s'
+        × ((r₂ : E.Room) (e₂ : Own E) → le r r₂ → Rel ix e₂ s
+            → (e₂' : Own E) × (E.turn env r₂ e₂ (reply i d) ≡ moved e₂') × Rel ix' e₂' s')
+
+-- Trivial well-founded order for engines where every `moved` turn performs ≥ 1 definition moves (`Ix = Unit {0}`).
+pub no_stutter_wf : WellFounded (λ (_ _ : Unit {0}). ⊥)
+no_stutter_wf = record { apply = λ u. Acc.intro u (λ _ h. absurd h) }

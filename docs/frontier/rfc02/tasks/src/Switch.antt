@@ -1,0 +1,152 @@
+-- Which states does boot reach? Which can a future second thread reach?
+from std.Bool use false, true
+from native.Bool use eqb
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+use julia.Known as K
+use julia.TaskImage as Im
+from julia.Names use Foreign
+from julia.State use Frame, Image, Obj, Ref, State, Task, Thread, Val, answers, bits, ccall, clock, empty,
+    entry, eval, interrupts, lit, made, more, named, number, ptr, quiet, return, returned, ssa, start, statement, struct, typ
+from julia.Lists use each
+from julia.Maps use get, put
+from julia.Rows use Judge, unit
+from julia.Choice use ours
+from julia.Tasks use Dice, new_cells
+from julia.Run use booted, booted_with
+from julia.Driven use OneThread, one_at_first, still_one
+from julia.Meaning use Log, run, talk, view, waits
+from julia.Verbs use any_clash, touches
+from julia.Step use does, move
+
+one_after : (j : Judge) (l : Log) (s : State) → OneThread s → OneThread (run j l s)
+one_after j [] s h = h
+one_after j ((i, u) ∷ l) s h = one_after j l (move j i u s) (still_one j i u s h)
+
+-- All logs, including attempts to address a second thread.
+pub from_boot : (j : Judge) (l : Log) (d : Dice) (im : Image) (f : Val) (xs : List Val)
+    → OneThread (run j l (booted_with d im f xs))
+from_boot j l d im f xs = one_after j l _ (one_at_first d im f xs)
+
+-- A hand-built boundary, outside that theorem. Both workers have
+-- nominated the same suspended task. No readiness or queue model is assumed.
+abbrev root : Ref
+root = start 0
+abbrev second : Ref
+second = made root 0
+abbrev target : Ref
+target = made root 1
+
+abbrev switch_frame : Frame
+switch_frame = record {
+  body = record {
+    name = []; home = 0; file = []; lines = []; nargs = 0;
+    isva = false; statics = []; slots = [];
+    code = [
+      eval (ccall (lit (ptr (named K.Ptr′ (more (typ K.Nothing) empty)) (entry Foreign.jl_switch) 0)) K.Nothing [] []),
+      return (lit unit)
+    ];
+  };
+  pc = 1; slots = []; vals = [ none, none ]; statics = [];
+  handlers = []; world = 0; method = none; called = []; afterwards = none;
+}
+
+abbrev caller : Task
+caller = record { stack = [ switch_frame ]; doing = statement; caught = []; scope = unit }
+abbrev left : Thread
+left = record { number = 0; runs = root; next = some target }
+abbrev right : Thread
+right = record { number = 1; runs = second; next = some target }
+
+abbrev pair : State
+pair =
+  let s = booted Im.image Im.callee Im.arguments in
+  let obj : Obj = record { type = K.Task; at = none; bytes = 232; cells = new_cells s.defs true unit unit none (6, 7, 8, 9, 10) } in
+  record s {
+    threads = [ left, right ];
+    tasks = put root caller (put second caller (put target caller []));
+    heap = put second obj (put target obj s.heap);
+    makers = put root (record { made = 2; low = 1; high = 1; children = 2 })
+        (put second (record { made = 0; low = 2; high = 2; children = 0 })
+        (put target (record { made = 0; low = 3; high = 3; children = 0 }) []));
+  }
+
+abbrev owners : State → List Ref
+owners s = each (λ th. th.runs) s.threads
+
+pub distinct_before : owners pair ≡ [ root, second ]
+distinct_before = refl
+
+-- The current footprints only read the target. They do not acquire it.
+pub no_clash : any_clash
+    (touches root (does ours left caller statement quiet) pair)
+    (touches second (does ours right caller statement quiet) pair) ≡ false
+no_clash = refl
+
+pub two_winners : owners (move ours 1 quiet (move ours 0 quiet pair)) ≡ [ target, target ]
+two_winners = refl
+
+pub reverse : owners (move ours 0 quiet (move ours 1 quiet pair)) ≡ [ target, target ]
+reverse = refl
+
+-- Two workers independently ask the same question. Even observing all
+-- answered requests in order loses which thread received each answer.
+abbrev reads_clock : Task
+reads_clock = record caller {
+  stack = [ record switch_frame {
+    body = record switch_frame.body {
+      code = [
+        eval (ccall (lit (ptr (named K.Ptr′ (more (typ K.Nothing) empty)) (entry Foreign.jl_hrtime) 0)) K.UInt64 [] []),
+        return (ssa 1)
+      ];
+    };
+  } ];
+}
+
+abbrev two : State
+two = record pair {
+  threads = [ record left { next = none }, record right { next = none } ];
+  tasks = put root reads_clock (put second reads_clock pair.tasks);
+}
+
+abbrev asking : State
+asking = move ours 1 quiet (move ours 0 quiet two)
+
+pub two_asks : view asking ≡ waits [ some clock, some clock ]
+two_asks = refl
+
+abbrev first : Log
+first = [ (0, answers (number 11)), (1, answers (number 22)), (0, quiet) ]
+abbrev other : Log
+other = [ (1, answers (number 11)), (0, answers (number 22)), (0, quiet) ]
+
+pub same_talk : talk ours first asking ≡ talk ours other asking
+same_talk = refl
+pub eleven : (run ours first asking).over ≡ some (returned (bits K.UInt64 11))
+eleven = refl
+pub twenty_two : (run ours other asking).over ≡ some (returned (bits K.UInt64 22))
+twenty_two = refl
+
+-- Even on one thread a raw interrupt can strand a nomination.
+-- Here a surrounding handler skips over the switch to the return.
+abbrev nominated : State
+nominated = record pair {
+  threads = [ left ];
+  tasks = put root (record caller {
+    stack = [ record switch_frame {
+      handlers = [ record { target = 2; scope = unit; world = 0 } ];
+    } ];
+  }) pair.tasks;
+}
+abbrev interrupted : State
+interrupted = move ours 0 (interrupts (struct K.InterruptException empty)) nominated
+
+pub still_chosen : interrupted.threads ≡ [ left ]
+still_chosen = refl
+
+pub skipped_switch : (elim (get root interrupted.tasks) [
+    none ↦ false
+  | some t ↦ elim t.stack [ [] ↦ false | f ∷ _ ↦ eqb f.pc 2 ]
+  ]) ≡ true
+skipped_switch = refl

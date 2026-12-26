@@ -1,0 +1,114 @@
+-- A slow exact replay mode on the unchanged contract. Each live slot
+-- asks for one move. Its payload shows the actual Julia request, if any.
+-- This is one possible instantiation.
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool, cond, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+from text.TextBytes use bytes
+from julia.State use Image, Input, Request, State, Val, impossible, stops
+from julia.Lists use each
+from julia.Rows use Judge
+from julia.Tasks use Dice
+from julia.Run use booted_with
+from julia.Step use move
+from julia.Meaning use End, Log, end_of, run, wants
+from tasks.Contract use Contract, Impl, Own, ReplyStep, Sight, Spec, answered_once,
+    ended, moved, reply, run_quiet, shows, valid_act, waits
+
+-- The policy must check admission on the current state. This proof does
+-- not choose a policy. Reject forged or dead references before delivery.
+pub record Policy : Type 0 where
+  pub judge : Judge
+  pub admit : State → ℕ → Input → Bool
+
+abbrev pub inspect : State → Sight (Option Request) End
+inspect s = elim s.over [
+    some e ↦ ended (end_of s.defs e)
+  | none ↦ waits (each (λ th. some (wants s th)) s.threads)
+  ]
+
+-- A malformed entry ends replay at the first error. It is never a Julia throw.
+abbrev pub apply_input : Policy → ℕ → Input → State → State
+apply_input p i u s = elim s.over [
+    some _ ↦ s
+  | none ↦ cond (p.admit s i u) (move p.judge i u s)
+      (record s { over = some (stops (impossible (bytes "inadmissible log entry"))) })
+  ]
+
+pub ended_stays : (p : Policy) (i : ℕ) (u : Input) (s : State) (x : End)
+    → inspect s ≡ ended x → apply_input p i u s ≡ s
+ended_stays p i u s x eq = grind
+
+-- Fix the gate before choosing an engine. A collector needs one whose
+-- decisions agree on states with the same live objects.
+abbrev pub exact : Policy → Spec
+exact p = record {
+  Boot = Dice × Image × Val × List Val;
+  Env = Unit {0};
+  State = State;
+  Request = Option Request;
+  Datum = Input;
+  End = End;
+  boot = λ b. booted_with b.0 b.1 b.2 b.3;
+  view = inspect;
+  move_quiet = λ _ _ s. s;
+  move_reply = λ _. apply_input p;
+  over_quiet = λ _ _ _ _ _. refl;
+  over_reply = λ _. ended_stays p;
+}
+
+-- Extras have no effect. Even an engine allowed to fuse arbitrary
+-- auxiliary quiet moves cannot put a Julia move past the supplied entry.
+no_extra : (p : Policy) (is : List ℕ) (s : State) → run_quiet (exact p) tt is s ≡ s
+no_extra p [] s = refl
+no_extra p (i ∷ is) s = no_extra p is s
+
+one : (p : Policy) (i : ℕ) (u : Input) (s : State)
+    → p.admit s i u ≡ true → apply_input p i u s ≡ move p.judge i u s
+one p i u s h = grind
+
+only_one : {Ix : Type 0} (p : Policy) (s : State) (i : ℕ) (u : Input)
+    (ix : Ix) (t : State) → ReplyStep (exact p) Ix tt s i u ix t → t ≡ apply_input p i u s
+only_one p s i u ix t (answered_once _ is) = no_extra p is (apply_input p i u s)
+
+-- Any finite sequence of successful turns, even at varying room sizes.
+-- Its admissibility and its result are both stated on the Julia states.
+abbrev pub Admitted : Policy → Log → State → Type 0
+Admitted p [] s = Unit {0}
+Admitted p ((i, u) ∷ l) s = (p.admit s i u ≡ true) × Admitted p l (move p.judge i u s)
+
+mod _ (p : Policy) {E : Impl (exact p)} (C : Contract (exact p) E) where
+  pub data Played : Own E → Log → Own E → Type 0 where
+    empty : (e : Own E) → Played e [] e
+    more : {e f g : Own E} {l : Log} {i : ℕ} {u : Input} (r : E.Room)
+        → E.turn tt r e (reply i u) ≡ moved f → Played f l g → Played e ((i, u) ∷ l) g
+
+  pub replay : (ix : C.Ix) (s : State) (e : Own E) (l : Log) (g : Own E)
+      → C.Rel ix e s → Admitted p l s → Played e l g
+      → (ix' : C.Ix) × C.Rel ix' g (run p.judge l s) × (shows E g ≡ inspect (run p.judge l s))
+  replay ix s e _ _ rel _ (empty _) = (ix, rel, C.seen ix e s rel)
+  replay ix s e _ g rel adm (more {f = f} {l = l} {i = i} {u = u} r ok rest) =
+    let (iy, t, st, related, _) = C.step_reply tt r ix e f s i u rel ok in
+    let same : t ≡ move p.judge i u s = rw (only_one p s i u iy t st, one p i u s adm.0) in
+    replay iy (move p.judge i u s) f l g (rw same at related) adm.1 rest
+
+  -- A syntactically live slot is separate from permission to deliver this input.
+  -- A stopped replay needs no further steps. Room may be chosen anew each time.
+  abbrev pub Enabled : Log → State → Type 0
+  Enabled [] s = Unit {0}
+  Enabled ((i, u) ∷ l) s =
+    (valid_act (inspect s) (reply i u) ≡ true) × Enabled l (move p.judge i u s)
+
+  pub can_play : (ix : C.Ix) (s : State) (e : Own E) (l : Log)
+      → C.Rel ix e s → Admitted p l s → Enabled l s
+      → (g : Own E) × Played e l g
+  can_play ix s e [] rel adm en = (e, empty e)
+  can_play ix s e ((i, u) ∷ l) rel adm en =
+    let valid : valid_act (shows E e) (reply i u) ≡ true = rw (C.seen ix e s rel) en.0 in
+    let (r, f, ok) = C.enough_room tt ix e s (reply i u) rel valid in
+    let (iy, t, st, related, _) = C.step_reply tt r ix e f s i u rel ok in
+    let same : t ≡ move p.judge i u s = rw (only_one p s i u iy t st, one p i u s adm.0) in
+    let (g, rest) = can_play iy (move p.judge i u s) f l (rw same at related) adm.1 en.1 in
+    (g, more r ok rest)
