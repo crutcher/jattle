@@ -246,6 +246,45 @@ function lower_pair()
     chance(0.5) ? (a, b) : (b, a)
 end
 
+# Methods whose static parameters bound each other, from above and from below, and what a call gives each of them.
+const BOUNDING = "methods whose static parameters bound each other"
+const FLOORS = ["Int", "Nothing", "Union{}", "Union{Nothing,Int}", "Real", "Vector", "Type{Int}", "Tuple{Int}"]
+const ROOFS = ["Any", "Any", "Int", "Real", "Union{Nothing,Int}", "Union{Int,String}", "Vector", "Type", "Tuple", "Union{}"]
+const VALUES = Any[1, 1, 2, nothing, nothing, 0x01, 2.5, "a", [1], Any[1], [nothing], Union{Nothing,Int}[1], (1,), (nothing,), (1, 2), (1, nothing), ([1],),
+    Int, Real, Nothing, Vector, Vector{Int}, Union{}, Union{Nothing,Int}, Tuple{Int}]
+"The variables and the arguments of a method, as they are written."
+function bounded_method()
+    vars, bounds = ["W", "V", "U"][1:draw(Any[2, 2, 3])], String[]
+    other(i, plain) = i == 1 || chance(0.35) ? draw(plain) :
+        (v = vars[draw(1:i-1)]; draw(Any[v, v, v, v, "Union{Nothing,$v}", "Vector{$v}", "AbstractVector{$v}", "Tuple{$v}", "Type{$v}"]))
+    for (i, v) in enumerate(vars)
+        push!(bounds, draw(Any[() -> "$v<:$(other(i, ROOFS))", () -> "$v>:$(other(i, FLOORS))", () -> "$(other(i, FLOORS))<:$v<:$(other(i, ROOFS))", () -> v])())
+    end
+    any(b -> count(v -> occursin(v, b), vars) > 1, bounds) || return bounded_method()
+    shape(v) = draw(Any[v, v, v, v, v, v, "Vector{$v}", "Tuple{$v}", "Tuple{$v,$v}", "Union{Nothing,$v}", "Type{$v}", "Type{<:$v}", "Vector{<:$v}", "Tuple{$v,$(draw(vars))}"])
+    arguments = [chance(0.1) ? draw(["Int", "Real", "Any"]) : shape(chance(0.5) ? vars[end] : draw(vars)) for _ in 1:draw(Any[1, 2, 2, 3])]
+    chance(0.1) && (arguments[end] *= "...")
+    vars, bounds, arguments
+end
+"Such a method `f` of its own, or `nothing` if Julia refuses it. A static parameter without a value gives `nothing`."
+function bounded_function()
+    vars, bounds, arguments = bounded_method()
+    f = gensym(:f)
+    gives = join(("@isdefined($v) ? Some($v) : nothing" for v in vars), ", ")
+    try
+        Core.eval(@__MODULE__, Meta.parse("function var\"$f\"(" * join(("::" * a for a in arguments), ", ") * ") where {" * join(bounds, ", ") * "}; Any[$gives]; end"))
+    catch e
+        e isa InterruptException && rethrow(); return nothing
+    end
+    g = Base.invokelatest(getglobal, @__MODULE__, f)
+    g, only(methods(g)).sig, length(arguments)
+end
+"The signature without the function. It keeps the variables that no argument mentions, as a method does; `UnionAll` would drop them."
+arguments_of(@nospecialize(sig)) = sig isa UnionAll ? ccall(:jl_new_unionall, Any, (Any, Any), sig.var, arguments_of(sig.body)) :
+    Tuple{sig.parameters[2:end]...}
+bounded() = (for _ in 1:100; f = bounded_function(); f === nothing || return arguments_of(f[2]); end; Tuple{Any})
+MAKERS[BOUNDING] = bounded
+
 const KINDS = Any[DataType, UnionAll, Union, Core.TypeofBottom, Core.TypeEq, Core.TypeEgal]
 const PAIRS = [
     "two signatures of one function" => () -> two_of(some_sigs()),
@@ -263,6 +302,7 @@ const PAIRS = [
     "two tuples with types inside types" => () -> (nested(), nested()),
     "two tuples grown at random" => grown_pair,
     "two tuples with counts" => () -> (A = counted(); (A, chance(0.2) ? filled(A) : counted())),
+    BOUNDING => () -> (bounded(), bounded()),
     "the type of one type, and kinds of types" => () -> (A = draw(PIECES); (Type{chance(0.5) ? A : formed(A, small())}, Union{draw(KINDS),draw(KINDS)})),
 ]
 
@@ -380,7 +420,33 @@ end
 
 # ---- 4. One signature, and its static parameters
 
+"The same for methods whose static parameters bound each other, each of which is called."
+function called(n)
+    found, asked, left = Tuple[], Set{String}(), Dict(true => cld(9n, 10), false => fld(n, 10))
+    for _ in 1:300n
+        f = bounded_function()
+        f === nothing && continue
+        g, sig = f[1], arguments_of(f[2])
+        tries = [Any[draw(VALUES) for _ in 1:(f[3] + (Base.isvatuple(Base.unwrap_unionall(sig)) ? draw(-1:1) : 0))] for _ in 1:30]
+        for fits in (true, false)
+            left[fits] == 0 && continue
+            i = findfirst(xs -> Base.invokelatest(applicable, g, xs...) == fits, tries)
+            i === nothing && continue
+            types = Any[Core.Typeof(x) for x in tries[i]]
+            name = string(Tuple{types...}, " | ", sig)
+            (name in asked || !written(types..., sig)) && continue
+            push!(asked, name)
+            given = fits ? Base.invokelatest(g, tries[i]...) : nothing
+            push!(found, (types, sig, fits ? Any[x === nothing ? app("none") : app("some", val(something(x))) for x in given] : nothing, given))
+            left[fits] -= 1
+        end
+        length(found) >= n && break
+    end
+    found
+end
+
 function fitted(n)
+    ONLY == BOUNDING && return called(n)
     found, asked, left = Tuple[], Set{String}(), Dict(true => cld(3n, 4), false => fld(n, 4))
     for _ in 1:300n
         sig = some_tuple()

@@ -200,3 +200,21 @@ function t042()
         fieldtype(Swap{Int,3}, 1) === Swap{3,Int}
     end
 end
+
+# F67. A static parameter that bounds another one, and one with a lower bound: which value it has, or none.
+above_one(x::W, y::V) where {W<:Int, W<:V<:Union{Nothing,Int}} = (W, V)
+t043() = above_one(1, 1)
+between_two(x::U, y::U, z::Tuple{U}) where {Union{Nothing,Int}<:U<:Union{Nothing,Int}} = @isdefined(U)
+t044() = (between_two(1, nothing, (1,)), between_two(1, 1, (1,)))
+only_above(x::V) where {W>:Int, V>:W} = (@isdefined(W), @isdefined(V))
+t045() = only_above(1)
+its_upper(x::U, y::Vector{U}) where {V, U, Nothing<:W<:Int, X>:W} = (U, @isdefined(V), @isdefined(W))
+t046() = its_upper(1, [2])
+through_another(x::Vector{U}) where {W, W<:V<:Vector{W}, U>:Union{Nothing,V}} = (U, @isdefined(V))
+t047() = through_another(Union{Nothing,Int}[1])
+one_below(x::V) where {W<:Int, W<:V<:Real} = V
+t048() = (one_below(1), one_below(1.5))
+type_above(x::U) where {U>:Type{Int}} = U
+t049() = type_above(Int)
+nothing_below(x::V, y::V) where {Int<:W<:Real, W<:V<:Real} = @isdefined(V)
+t050() = try nothing_below(1, 1.5) catch e; e isa MethodError end

@@ -17,15 +17,15 @@ from julia.Rows use Verdict, Choice, runs, nobody, unsettled
 from julia.Choice use
     Answer, Ask, Binder, Fit, ANY_TYPE, ONE_TYPE, PATIENCE, all_equal, all_same, alternatives, and_then, apart,
     arms, as_kind, as_now, ask, below_var, can't_tell, changed, either, equal_every, equal_var, fit, fit_closed,
-    misses, doubtful, fits, fits_pin, fitting, from_outside, held, in_bounds, is_any, is_bottom, is_bound, is_kind, is_member,
-    is_noted, is_one_of, is_sure, is_type_type, loose, meant, mentions, mentions_val, no, one_of_them, open_still,
-    or_fit, or_try, renamed, same_param, stays_within, tight, topmost, tuples, unknown, verdict, way, within_kinds,
+    misses, doubtful, each_way, fits, fits_pin, fitting, from_outside, held, is_any, is_bottom, is_bound, is_kind, is_member,
+    is_noted, is_one_of, is_sure, is_type_type, is_yes, joined, loose, meant, mentions, mentions_val, no, one_of_them, open_lengths, open_still,
+    or_fit, or_try, renamed, same_param, sure_if, tight, topmost, tuples, unknown, up_to_bounds, verdict, way, within_kinds,
     yes, if_so, ours
 from choosing.Hierarchy use Same, leaf_eq
 from choosing.Order use apart_eq
 
 -- Lines 253–367 and 499–508. No tests on methods, fields or modules.
-mod _ (leaf : Ty → Bool) where
+mod _ (leaf : Ty → Bool) (disjoint : (Ty → Ty → Verdict) → Ty → Ty → Bool) where
   abbrev leaf_or_var : Ty → Bool
   leaf_or_var (var v) = elim (var_ref v) [ made r k ↦ not (eqb k ANY_TYPE) | _ ↦ true ]
   leaf_or_var t = leaf t
@@ -59,40 +59,79 @@ mod _ (leaf : Ty → Bool) where
   abbrev crooked : Binder → Bool
   crooked b = elim b.pin [ some v ↦ false | none ↦ elim (contained b) [ some ts ↦ false | none ↦ true ] ]
   abbrev given_as : Ask → List Binder → Binder → Option Val
-  given_as J e b = elim b.pin [ some v ↦ cond (is_sure J e b) (some v) none | none ↦ cond (is_sure J e b) (elim (as_told (join (or_else (contained b) []) b.above)) [
-      [] ↦ below_all b.within
-    | t ∷ ts ↦ one_of (typ (union_of (kept [] (no_repeats (t ∷ ts)))))
-    ]) (below_all b.within) ]
+  given_as J e b = elim b.pin [ some v ↦ cond (is_sure J e b) (some (with_low v)) none | none ↦ cond (is_sure J e b) (elim (join (or_else (contained b) []) b.above) [
+      [] ↦ cond (is_bottom (lower b.name)) least (one (joined J b.name []) true)
+    | t ∷ ts ↦ one (no_repeats (as_told (joined J b.name (t ∷ ts)))) (is_bottom (lower b.name))
+    ]) least ]
     where
-      -- without those that lie below another
-      kept : List Ty → List Ty → List Ty
-      kept done [] = done
-      kept done (t ∷ ts) = cond (not (open_ty [] t) && below_one (join done ts)) (kept done ts) (kept (join done (t ∷ [])) ts)
+      -- it equals `t`, but rc1 doesn't look at the lower bound if that is its upper bound
+      with_low : Val → Val
+      with_low (typ t) = typ (cond (open_ty [] (lower b.name)) t (union_of (joined J b.name (t ∷ []))))
+      with_low v = v
+      has_ours : List Ty → Bool
+      has_ours [] = false
+      has_ours (t ∷ ts) = mentions e t || has_ours ts
+      one : List Ty → Bool → Option Val
+      one ts any = let t = union_of ts in cond (not (has_ours ts) && (any || leaf t)) (some (typ t)) none
+      least : Option Val
+      least = cond (is_bottom (lower b.name) && (is_bottom (upper b.name) || any_apart (upper b.name ∷ b.within))) (some (typ bottom)) none
         where
-          below_one : List Ty → Bool
-          below_one [] = false
-          below_one (u ∷ us) = elim (J.below [] t u) [ way _ _ ↦ true | _ ↦ false ] || below_one us
-      -- nothing but `Union{}` lies below two concrete types
-      below_all : List Ty → Option Val
-      below_all (t ∷ u ∷ us) = cond (leaf t && leaf u && not (same_ty t u)) (some (typ bottom)) (below_all (u ∷ us))
-      below_all us = none
+          -- nothing but `Union{}` lies below two types that have no value in common
+          any_apart : List Ty → Bool
+          any_apart [] = false
+          any_apart (t ∷ ts) = is_bottom t || apart_from ts || any_apart ts
+            where
+              apart_from : List Ty → Bool
+              apart_from [] = false
+              apart_from (u ∷ us) = leaf t && leaf u && not (same_ty t u) || not (is_yes (J.below [] t u) || is_yes (J.below [] u t)) && disjoint (λ a c. verdict (J.below [] a c)) t u || apart_from us
       as_told : List Ty → List Ty
       as_told ts = cond (eqb (len b.within) 0 && (leb 2 (len b.contains) && not b.fixed || eqb (len b.contains) 1 && eqb (len b.above) 0)) (each as_kind ts) ts
-      one_of : Val → Option Val
-      one_of v = cond (is_bottom (lower b.name) || same_val v (typ (lower b.name))) (some v) none
   abbrev kinds_fit : Ask → Binder → Answer
   kinds_fit J b = elim (contained b) [
       some ts ↦ elim ts [ t ∷ others ↦ cond (elim b.pin [ some v ↦ true | none ↦ false ] || open_ty [] (upper b.name) || all_same t b.contains) (yes []) (J.below [] t (upper b.name)) | [] ↦ yes [] ]
     | none ↦ yes []
     ]
 
+  -- Do these, with variables of ours in them, lie below `p`? One that is a variable then has to lie within `p`
+  abbrev ours_below : Ask → Ty → List Ty → List Binder → Answer
+  ours_below J p [] e = yes e
+  ours_below J p (t ∷ ts) e = cond (not (mentions e t)) (if_so (J.below [] t p) (ours_below J p ts e)) (elim t [
+      var v ↦ ours_below J p ts (changed (var_ref v) (λ c. record c { within = p ∷ c.within }) e)
+    | other ↦ elim (J.below [] other p) [
+        -- It does whatever they are. One in an invariant place has its lower bound then, if nothing else is known about it
+        way _ _ ↦ ours_below J p ts (each (λ c. cond (tight (var_ref c.name) other) (record c { sure = true }) c) e)
+      | _ ↦ let u = put_ty (as_now e) other in cond (not (mentions e u)) (if_so (J.below [] u p) (ours_below J p ts (held other e)))
+          (cond (disjoint (λ a b. verdict (J.below [] a b)) u p) no (can't_tell "whether an open type lies below another"))
+      ]
+    ])
+
+  abbrev in_bounds : Ask → List Binder → Binder → Val → Answer
+  in_bounds J e b (typ t) = let v = b.name in each_way (sure_if (is_sure J (b ∷ e) b) e) (elim b.pin [
+      some x ↦ and_then (from_outside e t (up_to_bounds J e t v)) (λ e'. cond (not (eqb (open_lengths e) (open_lengths e'))) no
+        (cond (is_bottom (lower v) || same_ty t (upper v)) (yes e') (ours_below J t (joined J v (t ∷ [])) e')))
+    | none ↦ all_up_to e (no_repeats (join b.contains b.above))
+    ])
+    where
+      all_up_to : List Binder → List Ty → Answer
+      all_up_to e [] = yes e
+      all_up_to e (u ∷ us) = and_then (up_to_bounds J e u b.name) (λ e'. all_up_to e' us)
+  in_bounds J e b x = cond (is_any (upper b.name)) (yes e) no
+
+  -- Is what it turned out to be, or could least be, below all that it has to lie below?
+  abbrev stays_within : Ask → Binder → List Ty → List Binder → Answer
+  stays_within J b [] e = yes e
+  stays_within J b (u ∷ us) e = and_then (elim b.pin [
+      some v ↦ elim v [ typ t ↦ apart e (J.below [] t u) | _ ↦ no ]
+    | none ↦ ours_below J u (joined J b.name (join b.contains b.above)) e
+    ]) (stays_within J b us)
+
   abbrev closing : Ask → List Binder → Answer
   closing J [] = no
-  closing J (b ∷ e) = if_so (fits_pin J b.pin (join b.contains b.above)) (if_so (stays_within J b b.within) (cond (crooked b) no
-    (if_so (kinds_fit J b) (elim (meant b) [ none ↦ yes e | some v ↦ in_bounds J e b v ]))))
+  closing J (b ∷ e) = if_so (fits_pin J b.pin (join b.contains b.above)) (and_then (stays_within J b b.within e) (λ e'. cond (crooked b) no
+    (if_so (kinds_fit J b) (elim (meant b) [ none ↦ yes e' | some v ↦ in_bounds J e' b v ]))))
 
 -- Lines 550–555, 578–582, 605–615, 629–631, 697–725, 753–762, 776–798.
-  mod _ (parent : Ty → Option Ty) (disjoint : (Ty → Ty → Verdict) → Ty → Ty → Bool) where
+  mod _ (parent : Ty → Option Ty) where
     abbrev below_named : Ask → List Binder → ℕ → Vals → ℕ → Vals → Answer
     below_named J e n ps m qs = cond (eqb m K.Tuple′)
       (cond (eqb n K.Tuple′) (tuples J e (given ps) (given qs)) no)
@@ -148,15 +187,7 @@ mod _ (leaf : Ty → Bool) where
     below_by J e (named n ps) (named m qs) = below_named J e n ps m qs
     below_by J e a b = no
     abbrev both_ways : Ask → List Binder → Ty → Ty → Answer
-    both_ways J e p q = and_then (from_outside e p (J.below e p q)) (under (members q []))
-      where
-        under : List Ty → List Binder → Answer
-        under [] e' = yes e'
-        under (t ∷ ts) e' = cond (not (mentions e' t)) (if_so (J.below [] t p) (under ts e')) (elim t [
-            var v ↦ under ts (changed (var_ref v) (λ c. record c { within = p ∷ c.within }) e')
-          | other ↦ let u = put_ty (as_now e') other in cond (not (mentions e' u)) (if_so (J.below [] u p) (under ts (held other e')))
-              (cond (disjoint (λ a b. verdict (J.below [] a b)) u p) no (can't_tell "whether an open member of a union lies below a type"))
-          ])
+    both_ways J e p q = and_then (from_outside e p (J.below e p q)) (ours_below J p (members q []))
     abbrev equal_open : Ask → List Binder → Ty → Ty → Answer
     equal_open J e (named n ps) (named m qs) = cond (eqb n m) (all_equal J e (given ps) (given qs)) no
     equal_open J e (type x) (type y) = J.equal e x y
@@ -183,7 +214,7 @@ mod _ (leaf : Ty → Bool) where
 mod _ (D E : Defs) (h : Same D E) where
   pub ask_eq : (k : ℕ) → ask k D ≡ ask k E
   ask_eq zero = refl
-  ask_eq (suc k) = λ i. round (λ t. leaf_eq D E h t i) (h.parent i) (λ test. apart_eq D E h test 60 i)
+  ask_eq (suc k) = λ i. round (λ t. leaf_eq D E h t i) (λ test. apart_eq D E h test 60 i) (h.parent i)
     (ask_eq k i)
 
   pub sub_key : ours.sub D ≡ ours.sub E
@@ -194,8 +225,9 @@ mod _ (D E : Defs) (h : Same D E) where
   closed_eq v (fits vs (b ∷ e) others) = λ i.
     let test = ask_eq PATIENCE i in
     let single : Ty → Bool = λ t. leaf_eq D E h t i in
-    or_fit (fitting (or_else (given_as single test (b ∷ e) b) (typ (var v)) ∷ vs)
-      (closing single test (b ∷ e))) (closed_eq v others i)
+    let disjoint : (Ty → Ty → Verdict) → Ty → Ty → Bool = λ asked. apart_eq D E h asked 60 i in
+    or_fit (fitting (or_else (given_as single disjoint test (b ∷ e) b) (typ (var v)) ∷ vs)
+      (closing single disjoint test (b ∷ e))) (closed_eq v others i)
   closed_eq v f = refl
 
   pub fit_eq : (e : List Binder) (a s : Ty) →
