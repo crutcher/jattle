@@ -730,6 +730,20 @@ export function lastFresh(ledger: string, lane: string, now: Date): { at: string
 }
 
 /** What `presubmit start` says of the lane's fresh runs: when the last was, and whether one is due. */
+/**
+ * `range`'s arguments (#1741): `--record` first records each PR's picks, `--lane L` names the lane they
+ * are held for (else `envLane`, then the coordinator's), and every other argument is a PR number. With no
+ * `--lane`, no argument is taken as the lane's name: before this, the one after index -1, the first PR,
+ * was dropped, and `range PR…` without `--record` gave nothing for it.
+ */
+export function rangeArgs(args: string[], envLane: string | undefined): { record: boolean; lane: string; prs: number[] } {
+  const record = args[0] === "--record";
+  const laneAt = args.indexOf("--lane");
+  const lane = laneAt >= 0 ? args[laneAt + 1]! : envLane ?? "the coordinator's";
+  const prs = args.filter((a, i) => a !== "--record" && (laneAt < 0 || (i !== laneAt && i !== laneAt + 1))).map(Number);
+  return { record, lane, prs };
+}
+
 export function freshNote(ledger: string, lane: string, now: Date, fresh: boolean): string {
   const last = lastFresh(ledger, lane, now);
   const when = last === null ? "none recorded" : `${last.name}, ${last.hours.toFixed(1)} h ago (${last.at})`;

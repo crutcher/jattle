@@ -4,7 +4,7 @@ import { afterAll, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { commitKey, definedName, fillPlan, freshNote, lastFresh, deletedButImported, stalePorts, strayFiles, duplicateImports, duplicateTsImports, git, importedButUndefined, liftedWarnings, moduleFiles, unbalancedAntt, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Runner, type Stack } from "../lib/merge_queue.ts";
+import { rangeArgs, commitKey, definedName, fillPlan, freshNote, lastFresh, deletedButImported, stalePorts, strayFiles, duplicateImports, duplicateTsImports, git, importedButUndefined, liftedWarnings, moduleFiles, unbalancedAntt, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Runner, type Stack } from "../lib/merge_queue.ts";
 import { otherCheckout } from "./merge_queue.ts";
 
 const run = spawnRunner;
@@ -678,4 +678,11 @@ test("a module deleted from a package is matched through its package, not by its
     "tools/python/difftest_gens/types.py: tools/python/difftest.py:1:from difftest_gens import common, types",
     "tools/python/difftest_gens/types.py: tools/python/difftest_gens/common.py:1:from .types import gen",
   ]);
+});
+
+test("rangeArgs keeps every PR, with or without --record and --lane", () => {
+  expect(rangeArgs(["2401", "2402"], undefined)).toEqual({ record: false, lane: "the coordinator's", prs: [2401, 2402] });
+  expect(rangeArgs(["--record", "2401", "2402"], "1")).toEqual({ record: true, lane: "1", prs: [2401, 2402] });
+  expect(rangeArgs(["--record", "--lane", "2", "2401"], "1")).toEqual({ record: true, lane: "2", prs: [2401] });
+  expect(rangeArgs(["2401", "--lane", "1", "2402"], undefined)).toEqual({ record: false, lane: "1", prs: [2401, 2402] });
 });
