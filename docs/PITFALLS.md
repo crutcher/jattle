@@ -367,6 +367,13 @@ belongs to.
   case (#644) then fails the gate on a layer that didn't cause it. Find which part is slow
   (`time` the driver on the case, and on it with the new construct swapped out) before deciding
   whose fix it is.
+- **Never write a closing keyword before an issue number in a PR body, unless that issue is meant to
+  close.** GitHub reads close, closes, closed, fix, fixes, fixed, resolve, resolves and resolved, in
+  any case, with or without a colon. #2337's body said "listed to close: #122 #843 …", and GitHub
+  recorded 11 closing references. `handoff.sh` then posted **Handed off** on 15 unrelated issues and
+  rewrote their actuals, and the merge would have closed them all. Write "listed for closing:", or
+  name the issues without the keyword. `handoff.sh` now stops on a closing reference that the title
+  doesn't name, nor a parent of it (#2340); `--yes` goes on when each one is meant.
 
 ## Many agents at once
 

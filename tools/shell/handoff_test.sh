@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests of tools/shell/handoff.sh against a fake `gh` on the PATH, without the network: the label-only
 # fallback for an account that can't write the schedule project (#1461), the `**Handed off**` comments,
-# a second run posting nothing new, each PR's mergeable state with a warning on a conflict, and a gh as old as 2.46, which has no `closingIssuesReferences` in
+# a second run posting nothing new, a PR that closes issues its title doesn't name (#2340), each PR's mergeable state with a warning on a conflict, and a gh as old as 2.46, which has no `closingIssuesReferences` in
 # `gh pr view --json` (#1526). The presubmit's static checks run it.
 #
 #   tools/shell/handoff_test.sh
@@ -12,9 +12,10 @@ trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/bin" "$WORK/comments"
 
 # The fake gh: answers what handoff.sh asks, already filtered as its --jq would be, and logs each call.
-# PRs: 1470 closes #1460 and names it; 1471 closes #1461 and names #1459 (an open issue) and #1470 (a
-# PR), and GitHub doesn't know yet whether it merges; 1472 closes #1461, names #1300 (closed) and
-# conflicts with its base. FAKE_GH_EDIT_FAILS=1: `gh project item-edit` fails.
+# PRs: 1470 closes #1460 and names it; 1471 closes #1461, a sub-issue of #1459, and names #1459 (an
+# open issue) and #1470 (a PR), and GitHub doesn't know yet whether it merges; 1472 closes #1461, names
+# it and #1300 (closed) and conflicts with its base; 1473 closes #1460, which it names, and #122 and #843,
+# which it doesn't (#2337's "close: #122 #843"). FAKE_GH_EDIT_FAILS=1: `gh project item-edit` fails.
 # FAKE_GH_RATE=1: the GraphQL API answers with the burst rate limit as the real one does (`gh api graphql`
 # writes the error as JSON on stdout as well; `gh project` says only "unknown owner type"), and REST
 # still works. FAKE_GH_RATE=all: REST answers with it too.
@@ -26,7 +27,8 @@ info() {  # a PR's number, URL, mergeable state and base, closing issues, and ti
   case "$1" in
     1470) printf '1470 https://github.com/crutcher/verne/pull/1470 MERGEABLE main\n1460\nschedule.py: claims (#1460)\n' ;;
     1471) printf '1471 https://github.com/crutcher/verne/pull/1471 UNKNOWN crutcher/a/base\n1461\nhandoff.sh (#1459 layer 2, on #1470)\n' ;;
-    1472) printf '1472 https://github.com/crutcher/verne/pull/1472 CONFLICTING main\n1461\nmore of it (#1300)\n' ;;
+    1472) printf '1472 https://github.com/crutcher/verne/pull/1472 CONFLICTING main\n1461\nmore of #1461 (#1300)\n' ;;
+    1473) printf '1473 https://github.com/crutcher/verne/pull/1473 MERGEABLE main\n1460 122 843\nschedule.py sync (#1460)\n' ;;
     *) echo "no PR $1" >&2; exit 1 ;;
   esac
 }
@@ -50,6 +52,7 @@ case "$1 $2" in
     info "$n" > /dev/null && echo "$n" ;;
   "api graphql")
     n=$(sed -nE 's/.* -F n=([0-9]+) .*/\1/p' <<< "$*")
+    if [[ "$*" == *"parent { number }"* ]]; then [ "$n" != 1461 ] || echo 1459; exit 0; fi
     [[ "$*" == *"mergeable baseRefName closingIssuesReferences(first: 50)"* ]] || { echo "fake gh: unexpected query: $*" >&2; exit 3; }
     info "$n" ;;
   *)
@@ -185,7 +188,26 @@ grep -q "can't write the schedule project" "$WORK/err" && fail "a REST rate limi
 # 7. No PR: the usage, exit 2.
 code=0; run || code=$?
 expect_eq "usage exit" "$code" 2
-grep -q 'handoff.sh \[--agent REF\] PR' "$WORK/err" || fail "no usage: $(cat "$WORK/err")"
+grep -q 'handoff.sh \[--agent REF\] \[--yes\] PR' "$WORK/err" || fail "no usage: $(cat "$WORK/err")"
+
+# 8. A PR that closes issues its title doesn't name, nor a parent of (#2340): every PR is read first, the
+#    issues are listed, and nothing is written, for any PR of the run; --yes goes on. A closed issue that
+#    is a sub-issue of one the title names (1471's #1461, under #1459) passes, as in 1 to 6.
+rm -f "$WORK/comments/"*
+code=0; run --agent napes/7f3a21 1470 1473 || code=$?
+expect_eq "stray exit" "$code" 1
+expect_eq "stray lines" "$(grep '^  - ' "$WORK/err")" "$(printf '  - #1473 closes #122, which its title doesn'"'"'t name\n  - #1473 closes #843, which its title doesn'"'"'t name')"
+grep -q 'with or without a colon' "$WORK/err" || fail "the stop doesn't say why: $(cat "$WORK/err")"
+grep -q 'run again with --yes' "$WORK/err" || fail "the stop doesn't name --yes: $(cat "$WORK/err")"
+grep -q -- '-X POST' "$WORK/log" && fail "the stop wrote: $(grep -- '-X POST' "$WORK/log")"
+grep -q '^gh project item' "$WORK/log" && fail "the stop set a Status: $(grep '^gh project item' "$WORK/log")"
+expect_eq "stray output" "$(cat "$WORK/out")" ""
+expect_eq "stray actuals" "$(cat "$WORK/actuals")" ""
+run --agent napes/7f3a21 --yes 1473 || fail "the --yes run exits $?"
+expect_eq "--yes #1460" "$(comments 1460)" '**Handed off** #1473 by `napes/7f3a21`'
+expect_eq "--yes #122" "$(comments 122)" '**Handed off** #1473 by `napes/7f3a21`'
+expect_eq "--yes #843" "$(comments 843)" '**Handed off** #1473 by `napes/7f3a21`'
+expect_eq "--yes actuals" "$(cat "$WORK/actuals")" "122 843 1460 --apply"
 
 [ $FAILED = 0 ] || exit 1
 echo "handoff_test.sh: ok"
