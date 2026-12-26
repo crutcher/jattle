@@ -342,12 +342,15 @@ if [ $build = yes ]; then
   # seconds (default 900); only a survivor that its tests/mutants/NAME.txt doesn't list fails, and not
   # one that main has too, which is reported for the merge coordinator to file or record. A changed
   # crate with no such file (a big one recorded a file at a time, or none yet, #1710) gets a kill rate:
-  # PRESUBMIT_MUTANTS_RATE mutants (default 2) of the whole crate, within PRESUBMIT_MUTANTS_RATE_BUDGET
-  # seconds of their own (default 180), failing only on a survivor in a file whose current record
-  # doesn't list it. The rates go to build/mutants/rates.tsv; `mutants.py --rates` sums them.
+  # PRESUBMIT_MUTANTS_RATE mutants (default 2) of the whole crate, failing only on a survivor in a file
+  # whose current record doesn't list it. The rates go to build/mutants/rates.tsv, with the seconds the
+  # mutants took; `mutants.py --rates` sums them. The crates take turns (#2502: B67 to B69 skipped lower,
+  # eval, syntax and cli, whose mutants take 35 to 115 s each): every crate's first mutant, bound only
+  # by PRESUBMIT_MUTANTS_BUDGET, then every crate's second, a kill-rate crate's only within
+  # PRESUBMIT_MUTANTS_RATE_BUDGET seconds of the sample (default 180).
   # Before either budget starts, the crates to sample are built and tested as they are, warm, with
   # Bazel's output shown (#2366: cold and charged to the budget, B60's baseline builds spent all of it).
-  # A crate the budget skips, or a sample that builds none, prints `warning: mutant sample: …`, which
+  # A changed crate the budget leaves with no mutant built prints `warning: mutant sample: …`, which
   # `merge_queue.ts presubmit wait` repeats under a PASS.
   if [ "${PRESUBMIT_MUTANTS:-4}" -gt 0 ] && git rev-parse --verify -q origin/main > /dev/null; then
     tools/python/mutants.py --changed origin/main --count "${PRESUBMIT_MUTANTS:-4}" --budget "${PRESUBMIT_MUTANTS_BUDGET:-900}" \

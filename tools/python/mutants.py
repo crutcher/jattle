@@ -45,19 +45,22 @@ against BASE (under the crate's directory, or its known-survivors file): a file 
 BASE's tree and the head's and also changed since their merge base, so that layers `main` has
 squash-merged since, or files `main` gained since, are not the head's (#2014). `--count` mutants of each (4 by
 default here), seeded from the commit so that a rerun draws the same ones, one build at a time, and no
-new mutant started past `--budget` seconds. It fails only on a survivor that the crate's file doesn't
+new mutant started past `--budget` seconds of the sample. It fails only on a survivor that the crate's file doesn't
 list, and that `main` doesn't have too (a survivor in a file the head leaves as it is, when nothing else
 the head changes in the crate is a spec, a record, a BUILD file or a test, is `main`'s: it is reported,
 to be filed or recorded, and doesn't fail). A listed mutant that is killed now, or one that timed out,
 is a note. Then each changed crate with no record for every file (records per file, or none yet;
-#1710), in an order the seed draws:
-`--rate-count` mutants (2) drawn from the whole crate, within `--rate-budget` seconds (180) of their
-own, reported as a kill rate. Of those, only a survivor in a file whose current record doesn't list it
-fails; one in a file with no current record is counted in the rate and noted. Each crate's sample is
-appended to build/mutants/rates.tsv, and `--rates` sums each crate's over every run there.
+#1710): `--rate-count` mutants (2) drawn from the whole crate, reported as a kill rate. Of those, only
+a survivor in a file whose current record doesn't list it fails; one in a file with no current record
+is counted in the rate and noted. Each crate's sample, with the seconds its mutants took, is appended
+to build/mutants/rates.tsv, and `--rates` sums each crate's over every run there.
+The crates take turns (#2502): every crate's first mutant, then every crate's second, and so on (those
+with a record first, then the others in an order the seed draws), so a budget that ends part way leaves
+no changed crate unsampled while another has two. A crate's first mutant is bound only by `--budget`;
+a kill-rate crate's later ones, also by `--rate-budget` seconds (180) of the sample.
 Before the budget starts, every crate to be sampled is built and tested as it is, warm, in one Bazel
 command each with its output shown, so a crate that is broken fails with its real error (#2366). A
-crate the budget then skips, or whose sample builds no mutant, is a `warning: mutant sample:` line,
+crate whose sample the budget leaves with no mutant built is a `warning: mutant sample:` line,
 which `merge_queue.ts presubmit wait` repeats under a PASS.
 `tools/python/mutants.py NAME --count N --seed S` reruns one crate's sample, with the N and S it printed.
 """
@@ -71,6 +74,7 @@ import re
 import subprocess
 import sys
 import time
+import typing
 
 from plant import Planting, PlantError
 from toolkit import ROOT
@@ -498,6 +502,7 @@ class Run:
         self.counts = {"killed": 0, "survived": 0, "equivalent": 0, "timeout": 0}
         self.survivors, self.stale, self.timeouts = [], [], []
         self.not_run = 0
+        self.seconds = 0.0  # spent building and testing its mutants
         self.verdicts = []  # (path, line index, operator, new line, verdict), each mutant built
 
 
@@ -509,11 +514,25 @@ def classify(verdict, listed):
     return verdict, verdict == "killed" and listed
 
 
-def run_mutants(run, target, mutants, lines_of, rel, timeout, tests, deadline=None):
-    """Build and test each mutant, restoring the files after each. With `deadline` (a time.monotonic()
-    value), no mutant starts after it; those are counted in `run.not_run`. Returns False when the run
-    was interrupted."""
-    paths = sorted({p for p, _, _, _ in mutants})
+class Job(typing.NamedTuple):
+    """One mutant to build, for `run_jobs`: the crate's `Run`, target and tests, its sources' lines and
+    relative names, the mutant `(path, line index, operator, new line)`, the time.monotonic() value
+    past which it isn't started (None: no limit), and the tag its line is printed with."""
+    run: "Run"
+    target: str
+    tests: list
+    lines_of: dict
+    rel: dict
+    mutant: tuple
+    limit: typing.Optional[float]
+    tag: str
+
+
+def run_jobs(jobs, timeout):
+    """Build and test each job's mutant, in order, restoring the files after each. A job past its
+    `limit` isn't started; it is counted in its run's `not_run`, and the first such of a crate is
+    printed. Returns False when the run was interrupted."""
+    paths = sorted({job.mutant[0] for job in jobs})
     # plant.py's lock and backups (#713): one run at a time, the files backed up by full path and
     # compared with their backups byte for byte after each mutant, and restored on a signal, or by
     # `tools/python/plant.py --restore` after `kill -9`.
@@ -523,23 +542,27 @@ def run_mutants(run, target, mutants, lines_of, rel, timeout, tests, deadline=No
     except PlantError as e:
         sys.exit(f"error: {e}")
     try:
-        for n, (p, i, op, new) in enumerate(mutants, 1):
-            if deadline is not None and time.monotonic() > deadline:
-                run.not_run = len(mutants) - n + 1
-                print(f"  the budget is spent: {run.not_run} of {run.name}'s mutants not built", flush=True)
-                break
-            lines = lines_of[p]
+        for job in jobs:
+            run, (p, i, op, new) = job.run, job.mutant
+            if job.limit is not None and time.monotonic() > job.limit:
+                if not run.not_run:
+                    print(f"  the budget is spent: {run.name}'s mutants from here on not built", flush=True)
+                run.not_run += 1
+                continue
+            lines = job.lines_of[p]
             p.write_text("\n".join(lines[:i] + [new] + lines[i + 1:]))
+            began = time.monotonic()
             try:
-                verdict = build(target, timeout, tests)
+                verdict = build(job.target, timeout, job.tests)
             finally:
                 planting.restore()
+            run.seconds += time.monotonic() - began
             verdict, stale = classify(verdict, run.known.lists(p, op, new.strip()))
             run.verdicts.append((p, i, op, new, verdict))
             if stale:
                 run.stale.append((p, i, op, new))
             run.counts[verdict] += 1
-            print(f"[{n}/{len(mutants)}] {verdict:8} {rel[p]}:{i + 1}: {op}: {new.strip()}", flush=True)
+            print(f"{job.tag} {verdict:8} {job.rel[p]}:{i + 1}: {op}: {new.strip()}", flush=True)
             if verdict == "survived":
                 run.survivors.append((p, i, op, new))
             elif verdict == "timeout":
@@ -552,9 +575,26 @@ def run_mutants(run, target, mutants, lines_of, rel, timeout, tests, deadline=No
     return True
 
 
-def report(run, lines_of, rel):
+def run_mutants(run, target, mutants, lines_of, rel, timeout, tests):
+    """One crate's mutants, built and tested one at a time (`run_jobs`), with no time limit. Returns
+    False when the run was interrupted."""
+    return run_jobs([Job(run, target, tests, lines_of, rel, m, None, f"[{n}/{len(mutants)}]")
+                     for n, m in enumerate(mutants, 1)], timeout)
+
+
+def round_robin(draws):
+    """Each crate's drawn mutants in turns (#2502): every crate's first, then every crate's second, and
+    so on. `draws` is [(key, [mutant, ...])] in the crates' order; returns [(key, k, mutant)], with k
+    the mutant's place in its crate's draw, from 0. A budget that ends part way through then leaves no
+    crate with none while another has two: in turn, B67 to B69 skipped eval, lower, syntax and cli,
+    the crates whose mutants take longest, which the seed had drawn after the others."""
+    rounds = max((len(ms) for _, ms in draws), default=0)
+    return [(key, k, ms[k]) for k in range(rounds) for key, ms in draws if k < len(ms)]
+
+
+def report(run, lines_of, rel, who=""):
     c = run.counts
-    print(f"\n{c['killed']} killed, {c['survived']} survived, {c['equivalent']} known to be equivalent, "
+    print(f"\n{who}{c['killed']} killed, {c['survived']} survived, {c['equivalent']} known to be equivalent, "
           f"{c['timeout']} timed out")
     for p, i, op, new in run.survivors:
         print(f"  survived {rel[p]}:{i + 1}: {op}\n    was: {lines_of[p][i].strip()}\n    now: {new.strip()}")
@@ -575,7 +615,9 @@ def prepare(name, only_files=(), only_fn=None):
 
 
 RATES = "build/mutants/rates.tsv"
-RATE_FIELDS = ["date", "commit", "crate", "kind", "seed", "sampled", "killed", "survived", "uncovered", "timeout"]
+# `seconds` (#2502), the time its mutants took to build and test, is missing from rows written before it.
+RATE_FIELDS = ["date", "commit", "crate", "kind", "seed", "sampled", "killed", "survived", "uncovered", "timeout",
+               "seconds"]
 
 
 def head_commit():
@@ -601,18 +643,22 @@ def log_rate(row):
 
 
 def rates_summary(path):
-    """Each crate's kill rate over every sample in the log: (crate, samples, sampled, killed, last date)."""
+    """Each crate's kill rate over every sample in the log: (crate, samples, sampled, killed, last date,
+    seconds a mutant). The last is the mean over the rows that time their mutants (#2502), or None."""
     totals = {}
     if path.exists():
         lines = path.read_text().splitlines()
         for line in lines[1:]:
             row = dict(zip(RATE_FIELDS, line.split("\t")))
-            t = totals.setdefault(row["crate"], [0, 0, 0, ""])
+            t = totals.setdefault(row["crate"], [0, 0, 0, "", 0, 0])
             t[0] += 1
             t[1] += int(row["sampled"])
             t[2] += int(row["killed"])
             t[3] = max(t[3], row["date"])
-    return [(crate, *t) for crate, t in sorted(totals.items())]
+            if row.get("seconds"):
+                t[4] += int(row["sampled"])
+                t[5] += int(row["seconds"])
+    return [(crate, *t[:4], t[5] / t[4] if t[4] else None) for crate, t in sorted(totals.items())]
 
 
 # Each line of the sample that this starts, `merge_queue.ts presubmit wait` repeats under a PASS (#2366).
@@ -665,34 +711,41 @@ def sample_changed(args):
         if failed:
             sys.exit(f"error: `{' '.join(failed)}` fails before any mutant is made: a crate to sample doesn't build, or "
                      "its tests don't pass, as it is (Bazel's output is above)")
+    # One queue for every crate, in turns (#2502): each crate's first mutant, then each one's second, and
+    # so on. Run a crate at a time, the first crates drawn spent the budget, and lower, eval, syntax and
+    # cli, whose mutants take a minute or two each, were skipped in B67, B68 and B69. A crate's first
+    # mutant is bound only by --budget, so every changed crate is sampled unless that is spent; a
+    # kill-rate crate's later ones, also by --rate-budget, both from the start of the sample.
     started = time.monotonic()
     deadline = started + args.budget
-    rate_started = None  # the kill rates' own budget starts with the first of those crates
+    rate_deadline = min(deadline, started + args.rate_budget)
+    runs, draws = {}, []
+    print(f"\nThe sample, a mutant of each crate in turn, seed {seed}:", flush=True)
     for name, whole, n_draw, mutants, crate_dir, lines_of, rel in plan:
-        if whole:
-            until = deadline
-        else:
-            rate_started = rate_started or time.monotonic()
-            until = min(deadline, rate_started + args.rate_budget)
-        if time.monotonic() > until:
-            warnings.append(f"{name}: skipped, since the budget is spent")
-            continue
-        kind = "whole" if whole else ("files" if records_dir_of(name).is_dir() else "none")
-        print(f"\n{name}: {len(mutants)} mutant(s){'' if whole else ' of the whole crate, for a kill rate'}, seed {seed} "
+        print(f"  {name}: {len(mutants)} mutant(s){'' if whole else ' of the whole crate, for a kill rate'} "
               f"(rerun: tools/python/mutants.py {name} --count {n_draw} --seed {seed})", flush=True)
-        if not mutants:
+        if mutants:
+            runs[name] = Run(name, Known.load(name, crate_dir))
+            draws.append((name, mutants))
+    entry = {name: (whole, lines_of, rel) for name, whole, _, _, _, lines_of, rel in plan}
+    turns, jobs = round_robin(draws), []
+    for n, (name, k, mutant) in enumerate(turns, 1):
+        whole, lines_of, rel = entry[name]
+        limit = deadline if whole or k == 0 else rate_deadline
+        jobs.append(Job(runs[name], label(name), tests_of[name], lines_of, rel, mutant, limit, f"[{n}/{len(turns)}] {name}:"))
+    if not run_jobs(jobs, args.timeout):
+        return 130
+    for name, whole, n_draw, mutants, crate_dir, lines_of, rel in plan:
+        if name not in runs:
             continue
-        target = label(name)
-        tests = tests_of[name]
-        known = Known.load(name, crate_dir)
-        run = Run(name, known)
-        sampled += 1
-        if not run_mutants(run, target, mutants, lines_of, rel, args.timeout, tests, until):
-            return 130
-        report(run, lines_of, rel)
-        if run.not_run and not run.verdicts:
+        run, known = runs[name], runs[name].known
+        kind = "whole" if whole else ("files" if records_dir_of(name).is_dir() else "none")
+        if not run.verdicts:
             warnings.append(f"{name}: none of its {run.not_run} mutant(s) built, since the budget is spent")
-        elif run.not_run:
+            continue
+        sampled += 1
+        report(run, lines_of, rel, f"{name}: ")
+        if run.not_run:
             notes.append(f"{name}: {run.not_run} of its mutants not built, since the budget is spent")
         # A crate with one record fails on every unlisted survivor; another, only on one in a file
         # whose record is current.
@@ -708,7 +761,7 @@ def sample_changed(args):
         c = run.counts
         row = {"date": time.strftime("%Y-%m-%dT%H:%M:%S"), "commit": commit[:12], "crate": name, "kind": kind,
                "seed": seed, "sampled": built, "killed": c["killed"], "survived": c["survived"] + c["equivalent"],
-               "uncovered": len(uncovered), "timeout": c["timeout"]}
+               "uncovered": len(uncovered), "timeout": c["timeout"], "seconds": round(run.seconds)}
         rates.append(row)
         if not args.no_log:
             log_rate(row)
@@ -878,12 +931,13 @@ def main():
     ap.add_argument("--changed", metavar="BASE",
                     help="sample the crates the head itself changes against BASE, in place of one crate (presubmit)")
     ap.add_argument("--budget", type=int, default=900,
-                    help="with --changed: start no mutant after this many seconds (default 900)")
+                    help="with --changed: start no mutant after this many seconds of the sample (default 900)")
     ap.add_argument("--rate-count", type=int, default=2,
                     help="with --changed: how many mutants of each changed crate with no record for every file, drawn "
                          "from the whole crate for a kill rate (default 2; 0 skips them)")
     ap.add_argument("--rate-budget", type=int, default=180,
-                    help="with --changed: start no kill-rate mutant after this many seconds of them (default 180)")
+                    help="with --changed: start no second or later kill-rate mutant of a crate after this many seconds "
+                         "of the sample (default 180); each crate's first is bound only by --budget")
     ap.add_argument("--no-log", action="store_true", help=f"with --changed: don't append to {RATES}")
     ap.add_argument("--rates", action="store_true",
                     help=f"each crate's kill rate over every sample in {RATES}, and build nothing")
@@ -910,9 +964,10 @@ def main():
     args = ap.parse_args()
     if args.rates:
         rows = rates_summary(ROOT / RATES)
-        for crate, samples, n, killed, last in rows:
-            print(f"{crate}: {killed} of {n} killed ({100 * killed / n:.0f}%) over {samples} sample(s), the last {last}"
-                  if n else f"{crate}: {samples} sample(s), none built")
+        for crate, samples, n, killed, last, each in rows:
+            print((f"{crate}: {killed} of {n} killed ({100 * killed / n:.0f}%) over {samples} sample(s), the last {last}"
+                   if n else f"{crate}: {samples} sample(s), none built")
+                  + ("" if each is None else f", about {each:.0f} s a mutant"))
         print(f"{len(rows)} crate(s) in {RATES}")
         return 0
     if args.changed:
