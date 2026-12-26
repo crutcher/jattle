@@ -28,7 +28,7 @@ from Rattle.ir.specs use main, base, core, CodeInfo, slot_ok
 from Rattle.ir.specs.Lemmas.WellFormed use op_slots, ops_slots, rhs_slots, stmt_slots, stmts_slots
 from Rattle.ir.specs.Linear use
     LOperand, l_slot, l_temp, l_global, l_literal, LStmt, l_call, l_atom, l_assign, l_goto, l_gotoifnot, l_ret, l_unreachable,
-    l_newvar, l_isdefined, l_define_method, l_declare_struct, l_new_struct, l_declare_type, l_declare_function, l_latestworld,
+    l_newvar, l_isdefined, l_define_method, l_declare_struct, l_new_struct, l_declare_type, l_declare_const, l_declare_function, l_latestworld,
     l_rhs_atom, l_rhs_call, LRhs, l_to_slot, l_to_global, LTarget, Item, item, label, stmt, stmts, operand, operands, rhs, Linear,
     renumber, tables
 from Rattle.lower.crate.proofs.Operands use cond-of
@@ -36,7 +36,7 @@ from Rattle.syntax.types use tree-Head as Head, Call, Block, Toplevel, Compariso
 from Rattle.lexer.types use AmpAmp, BarBar, KwIf, KwElseif, KwWhile, KwBreak, KwContinue, KwReturn, Dot
 from Rattle.syntax.specs.Classes use same_head
 from Rattle.lexer.specs.Lex use same
-from Rattle.lower.specs.Desugar use PType, tname, tcurly, tva_any, tva, tcore
+from Rattle.lower.specs.Desugar use PType, tname, tcurly, tva_any, tva, tcore, const_ssa
 from Rattle.lower.specs.Scopes use Res
 from Rattle.eval.specs.EvalIr use core_value
 use Rattle.eval.specs.Eval as e
@@ -68,6 +68,7 @@ l_slots n (l_ret x) = lop_slots n x
 l_slots n (l_newvar s) = slot_ok n s
 l_slots n (l_isdefined s) = slot_ok n s
 l_slots n (l_declare_type t s) = lop_slots n s
+l_slots n (l_declare_const x s) = lop_slots n s
 l_slots n (l_declare_struct t s m fs xs ps) = lop_slots n s && lops_slots n xs && lops_slots n ps
 l_slots n (l_new_struct xs) = lops_slots n xs
 l_slots n (l_define_method f xs k) = lops_slots n xs
@@ -100,6 +101,7 @@ l_slots-stmt n ts ls (l_assign (l_to_global m x) r) = lrhs-rhs n ts r
 l_slots-stmt n ts ls (l_gotoifnot x l) = lop-op n ts x
 l_slots-stmt n ts ls (l_ret x) = lop-op n ts x
 l_slots-stmt n ts ls (l_declare_type t s) = lop-op n ts s
+l_slots-stmt n ts ls (l_declare_const x s) = lop-op n ts s
 l_slots-stmt n ts ls (l_declare_struct t s m fs xs ps) = λ i. (lop-op n ts s i && lops-ops n ts xs i) && lops-ops n ts ps i
 l_slots-stmt n ts ls (l_new_struct xs) = lops-ops n ts xs
 l_slots-stmt n ts ls (l_define_method f xs k) = lops-ops n ts xs
@@ -156,6 +158,7 @@ l_slots-mono m m' (l_ret x) le h = lop-mono m m' x le h
 l_slots-mono m m' (l_newvar s) le h = slot_ok-mono m m' s le h
 l_slots-mono m m' (l_isdefined s) le h = slot_ok-mono m m' s le h
 l_slots-mono m m' (l_declare_type t s) le h = lop-mono m m' s le h
+l_slots-mono m m' (l_declare_const x s) le h = lop-mono m m' s le h
 l_slots-mono m m' (l_declare_struct t s md fs xs ps) le h =
   let hl = and-l (lop_slots m s && lops_slots m xs) (lops_slots m ps) h in
   and-both (lop_slots m' s && lops_slots m' xs) (lops_slots m' ps)
@@ -507,6 +510,15 @@ ssa_op-ns x [] h = refl
 ssa_op-ns x (p ∷ ps) h =
   cond-of (λ o. opt_ns o ≡ true) (same p.0 x) (some p.1) (lw.ssa_op x ps) (and-l (not_slot p.1) (ssa_ns ps) h)
     (ssa_op-ns x ps (and-r (not_slot p.1) (ssa_ns ps) h))
+
+-- `const x = v` (#1867), given the value's operand, if it is bound: `declare_const` and `latestworld`.
+pub const-ok : (S : ℕ) (x : List ℕ) (o : Option LOperand) → opt_ns o ≡ true
+    → Code S (λ b. elim o [ | some p ↦ lw.const_emit x p b | none ↦ lw.unsupported b ])
+const-ok S x (some p) h b e =
+  let b1 = lw.emit_ (l_declare_const x p) b in
+  (h, fine-then S b b1 (lw.emit_ l_latestworld b1) (emit-fine S (l_declare_const x p) b e (ns-lop (S + lw.Build.extra b) p h))
+    (emit-fine S l_latestworld b1 e refl))
+const-ok S x none h b e = unsupported-ok S b e
 
 pub ssa_ref-ok : (S : ℕ) (o : Option LOperand) → opt_ns o ≡ true → Code S (λ b. elim o [ | some p ↦ (p, b) | none ↦ lw.unsupported b ])
 ssa_ref-ok S (some p) h b e = (h, fine-refl S b e)
@@ -1465,6 +1477,8 @@ cmp-slots (suc n) c cc (sc.r_type_decl t s) hr b e =
   let hso = sup_operand-ok S s b e in
   let R : lw.Build = lw.emit_ (l_declare_type t so.0) so.1 in
   (refl, fine-then S b so.1 R hso.1 (emit-fine S (l_declare_type t so.0) so.1 hso.1.0.1 (ns-lop (S + lw.Build.extra so.1) so.0 hso.0)))
+cmp-slots (suc n) c cc (sc.r_const x) hr b e =
+  const-ok (lw.Ctx.slots c) x (lw.ssa_op const_ssa (lw.Ctx.ssa c)) (ssa_op-ns const_ssa (lw.Ctx.ssa c) cc.2) b e
 cmp-slots (suc n) c cc (sc.r_struct_decl at t s m ns ts) hr b e = struct_decl-ok (lw.Ctx.slots c) at t s m ns ts hr b e
 cmp-slots (suc n) c cc (sc.r_new t ns cs) hr b e = new-ok (lw.Ctx.slots c) t ns cs b e hr
 cmp-slots (suc n) c cc (sc.r_method f at ns ts body) hr b e = method_node-ok (lw.Ctx.slots c) f at ns ts body hr b e

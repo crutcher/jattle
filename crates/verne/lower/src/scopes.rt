@@ -55,6 +55,10 @@ pub enum Error {
     OuterMissing,
     /// A method's parameter named twice (#656, `sc.dup_param`).
     DupParam(Vec<u8>),
+    /// `const` inside a function (#1867, `sc.const_function`).
+    ConstFunction,
+    /// `const x = v` with `x` a local (#1867, `sc.const_local`).
+    ConstLocal,
 }
 
 impl Model for Error {
@@ -65,6 +69,8 @@ impl Model for Error {
     ghost InvalidSyntax = { sc.invalid_syntax };
     ghost OuterMissing = { sc.outer_missing };
     ghost DupParam = { sc.dup_param };
+    ghost ConstFunction = { sc.const_function };
+    ghost ConstLocal = { sc.const_local };
 }
 
 /// The resolution so far (`sc.State`): each binding id's name, the warnings, the first error.
@@ -142,6 +148,8 @@ pub enum Res {
     /// A local function's later method (#1732), on its first definition's closure type: `Closure`'s
     /// fields, with where that first definition starts boxed beside the body.
     More(Vec<u8>, usize, Vec<Vec<u8>>, Vec<Option<PType>>, Vec<(Vec<u8>, usize, usize)>, Box<(usize, Res)>),
+    /// `const x = v` (#1867), `x` a global: declared constant to the value bound to `#const`.
+    Const(Vec<u8>),
     Bad,
 }
 
@@ -176,6 +184,7 @@ impl Model for Res {
     ghost New = { sc.r_new };
     ghost Closure = { sc.r_closure };
     ghost More = { λ t at ns ts cs p. sc.r_more t p.0 at ns ts cs p.1 };
+    ghost Const = { sc.r_const };
     ghost Bad = { sc.r_bad };
 }
 
@@ -297,6 +306,8 @@ fn direct(c: &Core) -> Direct
         }
         // A method assigns its function's name (#1578): below the top scope, a local function's.
         Core::Method(f, _, _) => Direct { assigned: one(copy(f)), decls: Vec::new() },
+        // A constant's name is assigned (#1867).
+        Core::ConstDecl(x) => Direct { assigned: one(copy(x)), decls: Vec::new() },
         _ => none_direct(),
     }
 }
@@ -730,13 +741,54 @@ fn has_invalid(c: &Core) -> bool
     }
 }
 
-/// The statement's first syntax error: an `&` anywhere, before all the others; else `jl_first`'s
-/// (`sc.first_err`).
+/// Whether a tree declares a constant (`sc.has_const`, #1867).
+fn has_const(c: &Core) -> bool
+    ensures { result ≡ sc.has_const c.now }
+{
+    match c {
+        Core::App(p) => has_const(&p.0) | has_const(&p.1),
+        Core::Assign(_, _, v) => has_const(v),
+        Core::Scope(_, b) => has_const(b),
+        Core::LetIn(_, _, p) => has_const(&p.0) | has_const(&p.1),
+        Core::LoopFor(_, p) => has_const(&p.0) | has_const(&p.1),
+        Core::Seq(p) => has_const(&p.0) | has_const(&p.1),
+        Core::SsaLet(_, p) => has_const(&p.0) | has_const(&p.1),
+        Core::Destructure(p, _) => has_const(&p.0) | has_const(&p.1),
+        Core::Method(_, _, p) => has_const(&p.1),
+        Core::Lambda(_, _, p) => has_const(&p.1),
+        Core::ConstDecl(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether a function in a tree declares a constant (`sc.fn_const`, #1867).
+fn fn_const(c: &Core) -> bool
+    ensures { result ≡ sc.fn_const c.now }
+{
+    match c {
+        Core::App(p) => fn_const(&p.0) | fn_const(&p.1),
+        Core::Assign(_, _, v) => fn_const(v),
+        Core::Scope(_, b) => fn_const(b),
+        Core::LetIn(_, _, p) => fn_const(&p.0) | fn_const(&p.1),
+        Core::LoopFor(_, p) => fn_const(&p.0) | fn_const(&p.1),
+        Core::Seq(p) => fn_const(&p.0) | fn_const(&p.1),
+        Core::SsaLet(_, p) => fn_const(&p.0) | fn_const(&p.1),
+        Core::Destructure(p, _) => fn_const(&p.0) | fn_const(&p.1),
+        Core::Method(_, _, p) => has_const(&p.1),
+        Core::Lambda(_, _, p) => has_const(&p.1),
+        _ => false,
+    }
+}
+
+/// The statement's first syntax error: an `&` anywhere, before all the others; then a `const` in a
+/// function (#1867); else `jl_first`'s (`sc.first_err`).
 fn first_err(c: &Core) -> Option<Error>
     ensures { result ≡ sc.first_err c.now }
 {
     if has_invalid(c) {
         Some(Error::InvalidSyntax)
+    } else if fn_const(c) {
+        Some(Error::ConstFunction)
     } else {
         jl_first(c)
     }
@@ -840,6 +892,16 @@ fn res(known: &[Vec<u8>], env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
         }
         Core::TypeDecl(t, s) => {
             if at_top(env) { (Res::TypeDecl(t, s), st) } else { (Res::Bad, st) }
+        }
+        // `const x = v` (#1867): of a global, its declaration; of a local, the error.
+        Core::ConstDecl(x) => {
+            if is_local(env, &x) {
+                let mut st1 = st;
+                fail(&mut st1, Error::ConstLocal);
+                (Res::Bad, st1)
+            } else {
+                (Res::Const(x), st)
+            }
         }
         Core::StructDecl(at, t, s, m, ns, ts) => {
             if at_top(env) { (Res::StructDecl(at, t, s, m, ns, ts), st) } else { (Res::Bad, st) }

@@ -37,6 +37,9 @@ function error_code(msg)
     startswith(msg, "syntax: invalid syntax: unknown form `&`") && return "invalid"
     # `for outer x` with no local `x` outside (#338).
     startswith(msg, "syntax: `outer` annotations must match with a local variable") && return "outer"
+    # `const` inside a function, and of a local (#1867).
+    startswith(msg, "syntax: unsupported `const` inside function") && return "const_fn"
+    startswith(msg, "syntax: unsupported `const` declaration on local variable") && return "const_local"
     "other"
 end
 

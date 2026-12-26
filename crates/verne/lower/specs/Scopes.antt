@@ -28,7 +28,7 @@ from Rattle.lower.specs.Desugar use is_intrinsic, core_type_name
 from Rattle.lower.specs.Desugar use core_ref as c_core_ref, ssa_let as c_ssa_let, ssa_ref as c_ssa_ref
 from Rattle.lower.specs.Desugar use lit as c_lit, ref, quoted as c_quoted, head as c_head, named as c_named, kw as c_kw,
     app as c_app, assign, decl_local, decl_global, scope, let_in, loop_for, next_elem, seq as c_seq, bad as c_bad,
-    destructure, pnames, next_outer, the_elem, kw_repeat, invalid, mem, fn_decl, method, param, type_decl, struct_decl, lambda
+    destructure, pnames, next_outer, the_elem, kw_repeat, invalid, mem, fn_decl, method, param, type_decl, struct_decl, lambda, const_decl
 
 -- ---- Names (compared by `lexer`'s `same`)
 
@@ -66,6 +66,9 @@ direct (loop_for l it body) = join (direct it) (direct body)
 -- the name takes, as an assignment's value (at the top, a name the block assigns is a global, as a
 -- method's function is).
 direct (method f at ps body) = record { assigned = f ∷ []; decls = [] }
+-- A constant's name is assigned (#1867): 1.14 resolves it as an assignment's target, so below the top it
+-- may be a local, which is the error.
+direct (const_decl x) = record { assigned = x ∷ []; decls = [] }
 direct other = none_direct
 
 -- ---- Bindings, frames and the state
@@ -161,6 +164,8 @@ pub data Res : Type 0 where
   -- `merged` makes it; scope resolution never does). JuliaLowering names a local function's type once
   -- and adds each of its methods to it (`convert_local_function_decl`, `method_defs`).
   r_more : List ℕ → ℕ → ℕ → List (List ℕ) → List (Option PType) → List (List ℕ × ℕ × ℕ) → Res → Res
+  -- `const x = v` (#1867), `x` a global: `x` declared constant to the value bound to `ds.const_ssa`.
+  r_const : List ℕ → Res
   r_bad : Res
 
 -- How many nodes a resolved tree has: a measure for recursion over it.
@@ -194,6 +199,10 @@ pub data Error : Type 0 where
   outer_missing : Error
   -- A method's parameter named twice (#656): `function argument name not unique: "x"`.
   dup_param : List ℕ → Error
+  -- `const` inside a function (#1867): 1.14's validation error, before desugaring's.
+  const_function : Error
+  -- `const x = v` where `x` is a local (#1867).
+  const_local : Error
 
 -- The resolution so far: each binding id's name (so the next id is their count), the warnings (a
 -- name each), and the first error.
@@ -391,10 +400,40 @@ has_invalid (lambda self at ps b) = has_invalid b
 has_invalid invalid = true
 has_invalid other = false
 
+-- Whether a tree declares a constant (#1867), in a function in it or not.
+abbrev pub has_const : Core → Bool
+has_const (c_app f a) = has_const f || has_const a
+has_const (assign x sp v) = has_const v
+has_const (scope k b) = has_const b
+has_const (let_in k x v b) = has_const v || has_const b
+has_const (loop_for l it b) = has_const it || has_const b
+has_const (c_seq a b) = has_const a || has_const b
+has_const (c_ssa_let x a b) = has_const a || has_const b
+has_const (destructure p sp v) = has_const p || has_const v
+has_const (method f at ps b) = has_const b
+has_const (lambda self at ps b) = has_const b
+has_const (const_decl x) = true
+has_const other = false
+
+-- Whether a function in a tree declares a constant (#1867): 1.14's validation refuses it.
+abbrev pub fn_const : Core → Bool
+fn_const (c_app f a) = fn_const f || fn_const a
+fn_const (assign x sp v) = fn_const v
+fn_const (scope k b) = fn_const b
+fn_const (let_in k x v b) = fn_const v || fn_const b
+fn_const (loop_for l it b) = fn_const it || fn_const b
+fn_const (c_seq a b) = fn_const a || fn_const b
+fn_const (c_ssa_let x a b) = fn_const a || fn_const b
+fn_const (destructure p sp v) = fn_const p || fn_const v
+fn_const (method f at ps b) = has_const b
+fn_const (lambda self at ps b) = has_const b
+fn_const other = false
+
 -- The statement's first syntax error: an `&` anywhere, which JuliaLowering finds before all the
--- others (#405); else `jl_first`'s.
+-- others (#405); then a `const` in a function, which its validation finds too (#1867); else
+-- `jl_first`'s.
 abbrev pub first_err : Core → Option Error
-first_err c = cond (has_invalid c) (some invalid_syntax) (jl_first c)
+first_err c = cond (has_invalid c) (some invalid_syntax) (cond (fn_const c) (some const_function) (jl_first c))
 
 -- `res known env in_hard c st`: `c` resolved in the frames `env`, `in_hard` if a hard block encloses it.
 -- ---- Definitions (#656)
@@ -607,6 +646,8 @@ res known env h invalid st = (r_bad, st)
 res known env h c_bad st = (r_bad, st)
 res known env h (fn_decl f) st = cond (at_top env) (r_fn_decl f, st) (r_bad, st)
 res known env h (type_decl t s) st = cond (at_top env) (r_type_decl t s, st) (r_bad, st)
+-- `const x = v` (#1867): of a global, its declaration; of a local, 1.14's error.
+res known env h (const_decl x) st = cond (is_local env x) (r_bad, fail st const_local) (r_const x, st)
 res known env h (struct_decl at t s m ns ts) st = cond (at_top env) (r_struct_decl at t s m ns ts, st) (r_bad, st)
 res known env h (param x t) st = (r_bad, st)
 res known env h (method f at ps body) st = cond (at_top env) (elim (cond (eqb (length f) 0) (call_open known env ps body st) (method_open known env ps body st)) [
