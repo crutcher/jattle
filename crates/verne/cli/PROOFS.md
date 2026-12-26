@@ -6,6 +6,7 @@ What `cli` claims, and how each claim stands (#369; the format is `tools/typescr
 |---|---|---|---|
 | `cli.interpret_trace` | `interpret_trace` is `specs.interpret`'s ending, with everything the run did in order (`specs.run_trace`: each write on either stream and each log record) and its line (#957) | proved: `interpret_trace` | `syntax.parse_validated`, `ast.to_expr`, `lower.run_program` |
 | `cli.interpret` | `interpret_line` is `specs.interpret`: a file's ending, output, log records and line, the trace split in two | proved: `interpret_line` | `cli.interpret_trace` |
+| `cli.one_tree` | a source that parses with no error and reaches its end within the parse's depth and steps (`parse_ends`) is prepared as one tree over the whole source (`prepare`'s `ends`, #702) | proved: `prepare` | `syntax.parse_validated` |
 | `cli.roots` | `interpret_line_by` and `interpret_trace_by` (which it calls) run the program by either evaluator (`Root`, #1566: the recursion or the machine) with `interpret_trace`'s and `interpret_line`'s contracts, whichever runs: `lowered` calls lower's `run_program_at_by`; `interpret_trace` and `interpret_line` are them with `Root::Recursion` | proved: `interpret_line_by` | `cli.interpret_trace`, `lower.roots-at` |
 | `cli.stderr_report` | `stderr_report` and `render_logs` are the default binding's renderings (#367) | proved: `stderr_report` | `cli.syntax_report` |
 | `cli.syntax_report` | `syntax_report` is a syntax error's report, as `specs.syntax_report` | proved: `syntax_report` | |
