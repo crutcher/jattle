@@ -8,14 +8,14 @@ from std.Option use Option, none, some
 from text.TextBytes use bytes
 use julia.Known as K
 from julia.State use
-    Defs, Ref, Text, Ty, Val, Vals, Var, abstract, bits, bottom, def, empty, every, gap, made, more, named, only, primitive, ptr, ref, start, struct,
+    Defs, Map, Ref, Text, Ty, Val, Vals, Var, abstract, bits, bottom, def, empty, every, gap, made, more, named, only, primitive, ptr, ref, start, struct,
     sym, tvar, typ, type, union, var, vararg, varargs
 from julia.Maps use same_ref
-from julia.Lists use all_of, each, join, len, nth, same, upto
+from julia.Lists use all_of, each, join, len, nth, or_else, same, upto
 from julia.Verbs use Do, definitions, give, new, throw, ◌>>=◌, ◌>>◌
 from julia.Types use
-    alike, any_free, decl, field_names, field_types, given, is_named, isa_type, kind_of, lower, members, open_ty, pack, place_of, put_ty, same_ty,
-    same_val, spread, typeof, under_one, union_of, upper, var_name, var_ref
+    alike, any_free, bind, decl, field_names, field_types, given, is_named, isa_type, kind_of, lower, members, open_ty, pack, place_of, put_ty, put_val,
+    put_vals, same_ty, same_val, spread, stands_for, typeof, types_given, under_one, union_of, upper, var_name, var_ref, wrapper
 from julia.Layout use by_kind, concrete, element, fields_placed, is_bits, layout_of, stride
 from julia.Rows use Judge, bool, can't_happen, complain, decimal, int, not_yet, out_of_bounds, settle, tuple_of, type_error
 from julia.Fields use elements
@@ -395,11 +395,12 @@ with_other_names (every v t) = let w = tvar (made (var_ref v) OTHER_NAME) (var_n
   every w (put_ty ((var_ref v, typ (var w)) ∷ []) (with_other_names t))
 with_other_names t = t
 
+-- Only `apply_type` asks whether something may be a parameter at all. An application put off until its type is there doesn't (datatype.c:2618–2671).
+abbrev pub applied_later : Judge → Defs → Ty → List Val → Do Ty
+applied_later J D t ps = do u ← applied_from J D (len ps) 0 (cond (names_own t ps && is_whole D (len ps) t) (with_other_names t) t) ps; pair_fits D u; give u
+
 abbrev pub applied : Judge → Defs → Ty → List Val → Do Ty
-applied J D t ps = elim (unfit D ps) [
-    some p ↦ type_error "Type" "parameter" TYPE p
-  | none ↦ do u ← applied_from J D (len ps) 0 (cond (names_own t ps && is_whole D (len ps) t) (with_other_names t) t) ps; pair_fits D u; give u
-  ]
+applied J D t ps = elim (unfit D ps) [ some p ↦ type_error "Type" "parameter" TYPE p | none ↦ applied_later J D t ps ]
 
 -- After variables were replaced, unions inside may need their order again.
 abbrev mutual
@@ -477,21 +478,64 @@ abbrev pub unwrapped : Ty → Ty
 unwrapped (vararg t) = t
 unwrapped t = t
 
+-- Can a field's type be made when these values stand for its struct's variables? If not, rc1 has `Union{}` in its place (jltypes.c:2857–2881)
+abbrev pub within_all : Judge → Defs → Ty → List Val → Do Bool
+within_all J D (every v t) (x ∷ xs) = do ok ← within J D v x; cond ok (within_all J D (put_ty ((var_ref v, x) ∷ []) t) xs) (give false)
+within_all J D t xs = give true
+
+abbrev pub is_count : Val → Bool
+is_count (bits t n) = alike K.Int64 t && ltb n (2 ^ 63)
+is_count (typ t) = elim (body_of_all t) [ var v ↦ true | union a b ↦ true | _ ↦ false ]
+is_count v = false
+
+abbrev mutual
+  -- `must`: must a variable stand for a type here? As a parameter it needn't
+  pub can_be_made : Judge → Defs → Map Val → Bool → Ty → Do Bool
+  can_be_made J D e must (var v) = give (not must || elim (stands_for e (var v)) [ some x ↦ elim x [ typ t ↦ true | _ ↦ false ] | none ↦ true ])
+  can_be_made J D e must (union a b) = do x ← can_be_made J D e true a; y ← can_be_made J D e true b; give (x && y)
+  can_be_made J D e must (every (tvar r x lo hi) t) = do
+    x ← can_be_made J D e true lo
+    y ← can_be_made J D e true hi
+    z ← can_be_made J D e true t
+    give (x && y && z)
+  can_be_made J D e must (vararg t) = can_be_made J D e false t
+  can_be_made J D e must (varargs t n) = do x ← can_be_made J D e false t; give (x && is_count (put_val e n))
+  can_be_made J D e must (type x) = param_made J D e x
+  can_be_made J D e must (named n ps) = do
+    x ← params_made J D e ps
+    cond x (within_all J D (or_else (wrapper D n) bottom) (given (put_vals e ps))) (give false)
+  can_be_made J D e must t = give true
+
+  pub param_made : Judge → Defs → Map Val → Val → Do Bool
+  param_made J D e (typ t) = can_be_made J D e false t
+  param_made J D e x = give true
+
+  pub params_made : Judge → Defs → Map Val → Vals → Do Bool
+  params_made J D e (more x vs) = do y ← param_made J D e x; z ← params_made J D e vs; give (y && z)
+  params_made J D e vs = give true
+
+abbrev pub field_made : Judge → Defs → Ty → ℕ → Do Bool
+field_made J D (named n ps) i = cond (eqb n K.Tuple′ || eqb n K.NamedTuple′) (give true) (elim (nth D.types n) [
+    some d ↦ elim (nth (types_given D n d) i) [ some u ↦ can_be_made J D (bind d.params (given ps)) true u | none ↦ give true ]
+  | none ↦ give true
+  ])
+field_made J D t i = give true
+
 -- `fieldtype(t, f)`. `strict`: a field that isn't there is an error; else it's `Union{}`, as one member of a union may have it.
-abbrev pub at_place : Defs → Bool → Ty → Val → ℕ → Do Ty
-at_place D strict t f i = elim (nth (field_types D t) i) [
-    some u ↦ give (unwrapped u)
+abbrev pub at_place : Judge → Defs → Bool → Ty → Val → ℕ → Do Ty
+at_place J D strict t f i = elim (nth (field_types D t) i) [
+    some u ↦ do ok ← field_made J D t i; give (cond ok (unwrapped u) bottom)
   | none ↦ elim (last_vararg (field_types D t)) [ some w ↦ give w | none ↦ cond strict (out_of_bounds (typ t) f) (give bottom) ]
   ]
 
-abbrev pub own_field : Defs → Bool → Ty → Val → Do Ty
-own_field D strict t (sym x) = elim (place_of x (field_names D t) 0) [
-    some i ↦ at_place D strict t (sym x) i
+abbrev pub own_field : Judge → Defs → Bool → Ty → Val → Do Ty
+own_field J D strict t (sym x) = elim (place_of x (field_names D t) 0) [
+    some i ↦ at_place J D strict t (sym x) i
   | none ↦ cond strict (throw (struct K.FieldError (pack (typ t ∷ sym x ∷ [])))) (give bottom)
   ]
-own_field D strict t (bits u i) = cond (not (alike K.Int64 u)) (type_error "fieldtype" "" K.Symbol (bits u i))
-  (cond (eqb i 0 || leb (2 ^ 63) i) (cond strict (out_of_bounds (typ t) (bits u i)) (give bottom)) (at_place D strict t (bits u i) (i - 1)))
-own_field D strict t f = type_error "fieldtype" "" K.Symbol f
+own_field J D strict t (bits u i) = cond (not (alike K.Int64 u)) (type_error "fieldtype" "" K.Symbol (bits u i))
+  (cond (eqb i 0 || leb (2 ^ 63) i) (cond strict (out_of_bounds (typ t) (bits u i)) (give bottom)) (at_place J D strict t (bits u i) (i - 1)))
+own_field J D strict t f = type_error "fieldtype" "" K.Symbol f
 
 abbrev pub fieldtype_in : ℕ → Judge → Defs → Bool → Ty → Val → Do Ty
 fieldtype_in zero J D strict t f = not_yet "fieldtype of a type nested so deep"
@@ -508,9 +552,9 @@ fieldtype_in (suc n) J D strict (union a b) f = do
 fieldtype_in (suc n) J D strict (named k (more names (more (typ (var v)) empty))) f = cond (eqb k K.NamedTuple′)
   (elim (number_of names f) [
       some i ↦ cond (alike K.Any (upper v)) (give K.Any) (fieldtype_in n J D strict (upper v) i)  -- `NamedTuple{(:a,)}`: some type in a tuple
-    | none ↦ own_field D strict (named k (more names (more (typ (var v)) empty))) f
+    | none ↦ own_field J D strict (named k (more names (more (typ (var v)) empty))) f
     ])
-  (own_field D strict (named k (more names (more (typ (var v)) empty))) f)
+  (own_field J D strict (named k (more names (more (typ (var v)) empty))) f)
   where
     number_of : Val → Val → Option Val
     number_of (struct t vs) (sym x) = elim (place_of (sym x) (given vs) 0) [ some i ↦ some (int (suc i)) | none ↦ none ]
@@ -520,7 +564,7 @@ fieldtype_in (suc n) J D strict (named k (more names (more (typ (var v)) empty))
         place_of x (y ∷ ys) i = cond (same_val x y) (some i) (place_of x ys (suc i))
     number_of (struct t vs) (bits u i) = cond (leb 1 i && leb i (len (given vs))) (some (bits u i)) none
     number_of v f = none
-fieldtype_in (suc n) J D strict (named k ps) f = own_field D strict (named k ps) f
+fieldtype_in (suc n) J D strict (named k ps) f = own_field J D strict (named k ps) f
 fieldtype_in (suc n) J D strict t f = type_error "fieldtype" "" K.DataType (typ t)
 
 abbrev pub fieldtype_row : Judge → Val → List Val → Do Val

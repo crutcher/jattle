@@ -218,3 +218,52 @@ type_above(x::U) where {U>:Type{Int}} = U
 t049() = type_above(Int)
 nothing_below(x::V, y::V) where {Int<:W<:Real, W<:V<:Real} = @isdefined(V)
 t050() = try nothing_below(1, 1.5) catch e; e isa MethodError end
+
+# F68. A field whose type can't be made is Union{}.
+struct Holder{N}
+    x::NTuple{N,Int}
+end
+struct Small{T<:Real}
+    a::T
+end
+struct Outer{T}
+    r::Small{T}
+    u::Union{Nothing,T}
+    t::T
+    w::Tuple{T,Int}
+    v::Vector{Small{T}}
+    m::Small{<:T}
+end
+its_fields(S) = (fieldtype(S, 1), fieldtype(S, 2), fieldtype(S, 3), fieldtype(S, 4), fieldtype(S, 5), fieldtype(S, 6))
+t051() = (fieldtype(Holder{:x}, 1), fieldtype(Holder{-1}, 1), fieldtype(Holder{Int8(2)}, 1), fieldtype(Holder{2}, 1), fieldtype(Holder, 1))
+t052() = its_fields(Outer{String})
+t053() = its_fields(Outer{3})
+t054() = (its_fields(Outer{Int}), its_fields(Outer))
+
+# F68. Only apply_type itself asks whether something may be a parameter.
+function t055()
+    @top begin
+        mutable struct TextInside{T}
+            x::TextInside{"a"}
+        end
+        fieldtype(TextInside{Int}, 1).parameters[1]
+    end
+end
+function t056()
+    @top begin
+        mutable struct TextDeeper{T,N}
+            x::Vector{TextDeeper{"a",N}}
+        end
+        fieldtype(TextDeeper{Int,2}, 1).parameters[1].parameters[2]
+    end
+end
+function t057()
+    @top mutable struct TextOutside{T}
+        x::Array{TextOutside,"a"}
+    end
+end
+function t058()
+    @top mutable struct TextInTuple{T}
+        x::Tuple{TextInTuple,"a"}
+    end
+end
