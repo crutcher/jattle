@@ -411,6 +411,7 @@ from [crates/README.md](crates/README.md).
 | [docs/design/collections.md](docs/design/collections.md) | `Pair`, `NamedTuple`, `Dict`, `Set`, `IdDict` and hashing: which output depends on hash values, and the layers for M9 |
 | [docs/design/dispatch.md](docs/design/dispatch.md) | How Julia orders methods by specificity, picks one, and reports a call it can't resolve |
 | [docs/design/world-age.md](docs/design/world-age.md) | Which methods and globals a call can see, as definitions change |
+| [docs/design/modules.md](docs/design/modules.md) | Modules, bindings, `using`/`import`, `const` and `include`: Julia 1.14 surveyed, and the layers for M11 |
 | [docs/design/machine.md](docs/design/machine.md) | How a call runs: the waiting callers as data, and the two interpreters proved to agree |
 | [docs/design/numbers.md](docs/design/numbers.md) | Numbers of any size: every user surveyed, and the libraries' design |
 | [docs/design/speed.md](docs/design/speed.md) | How fast `verne` is, where its time goes, and how to measure both again |
