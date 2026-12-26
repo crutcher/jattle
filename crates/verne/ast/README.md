@@ -198,7 +198,7 @@ is smaller than `e`, the measure a pass recurses by) and `spine-head-size`.
   `(+)(x)`; and type definitions, #740: `abstract type`, `struct` and `mutable struct`, fields with
   docstrings; and docstrings before definitions); string and character literals (`gen_string_program`, #70: strings
   dense with escapes, good and bad, triple-quoted ones indented, a backslash before a newline,
-  interpolations of names and calls, and characters); and the rest
+  interpolations of names, calls and string literals (#1508), and characters); and the rest
   `m5prog`: half M4's (`m4expr`: numbers with and without signs,
   names, `true`, `false`, `nothing`, arithmetic, comparisons and their chains, `!`, `&&`, `||`,
   parentheses, calls, assignment, statements), half M5's statements around them (`if`, `elseif`,
