@@ -590,6 +590,20 @@ def last_handoffs(threads_by_number):
     return out
 
 
+def has_open_pr(n, rows_by_number, handoffs, refs, live, depth=0):
+    """Whether an open pull request is for issue `n`, or for one of its open sub-issues (#1897): one
+    that closes it (GitHub's record, its row's `prs`), one its last hand-off names (`handoffs`,
+    `last_handoffs`), or one whose body names it (`refs`, `pr_refs`: a stacked layer, or a PR on
+    another base). `live` are the repository's open PR numbers. `audit`'s `review_no_pr` and `sync`'s
+    release of a merged hand-off (#2016) both ask it."""
+    row = rows_by_number.get(n) or {}
+    return (any(p["state"] == "OPEN" for p in row.get("prs") or [])
+            or any(m in live for m in handoffs.get(n, ()))
+            or any(m in live for m in refs.get(n, ()))
+            or (depth < 3 and any(has_open_pr(m, rows_by_number, handoffs, refs, live, depth + 1)
+                                  for m in row.get("subs") or ())))
+
+
 def main_moved_at():
     """When main's head commit was made."""
     out = gh_read("api", f"repos/{OWNER}/{REPO}/commits/main", "--jq", ".commit.committer.date")
@@ -2390,23 +2404,31 @@ def idle(row, now, hours=LEASE_HOURS):
     return bool(times) and max(times) < now - datetime.timedelta(hours=hours)
 
 
-def plan_claim_sync(rows, claims, now):
+def plan_claim_sync(rows, claims, now, has_pr=None):
     """What `sync` changes to mirror the claim comments into Status and Agent, without changing it.
 
     `rows` are the project's open items (`items`, `project_prs`); `claims` their settled claims
-    (`live_claims`). Returns {"changes", "active", "outside"}:
+    (`live_claims`); `has_pr(number)` whether an open PR is for an issue (`has_open_pr`), or None to
+    leave handed-off claims as they are. Returns {"changes", "active", "outside", "close"}:
       changes  [{number, item, issue, status, agent, comment, why}]: the queue state to set (or None),
                the Agent value to set ("" clears it; None leaves it), a comment to post (or None);
                - a live claim: Agent its agent; Status In progress from Backlog or Ready, or for a
                  handed-off claim In review from those or In progress;
+               - a handed-off claim that no open PR is for any more (`has_pr`: its PRs, and its
+                 open sub-issues' PRs, have merged or closed; #2016): `**Released** (hand-off
+                 merged)`, Agent cleared, and, if the issue has open sub-issues, Status Backlog
+                 with them listed, since a parent whose layers are sub-issues is not an item to
+                 pick; with none, it is listed in `close`;
                - a claim past its lease that the fields still show (In progress, or an Agent), on an
                  item idle for `LEASE_HOURS` (`idle`): `**Released** (lease expired)`, Status Ready
                  (Float for a Float item) from In progress, Agent cleared;
                - a claim ended by a comment while the Agent field still names its agent: Status
                  Ready from In progress, Agent cleared;
       active   items whose claim is past its lease but that are active, left alone;
-      outside  claimed items the project doesn't hold."""
-    changes, active = [], []
+      outside  claimed items the project doesn't hold;
+      close    items whose merged hand-off is released here and that have no open sub-issue: their
+               work is in, so close them, or say on them what is left."""
+    changes, active, close = [], [], []
     by_number = {r["number"]: r for r in rows}
     for r in rows:
         s = claims.get(r["number"])
@@ -2418,7 +2440,18 @@ def plan_claim_sync(rows, claims, now):
             h = s["holder"]
             if "/" in h["agent"] and not same_agent(r.get("agent"), h["agent"]):
                 agent = agent_field(h["agent"])
-            if h["handed"]:
+            if h["handed"] and has_pr is not None and not has_pr(r["number"]):
+                subs, agent = r.get("subs") or [], "" if r.get("agent") else None
+                note = claim_line("released", h["agent"], reason="hand-off merged")
+                if subs:
+                    status = "backlog" if q != "backlog" else None
+                    note += (f"\n\nNo open pull request is for it any more. Its open sub-issues "
+                             f"{', '.join(f'#{m}' for m in subs)} are the items to pick; it waits in Backlog "
+                             "until they close.")
+                else:
+                    close.append(r["number"])
+                why = f"`{h['agent']}`'s hand-off has merged"
+            elif h["handed"]:
                 status = "review" if q in (None, "backlog", "ready", "progress") else None
                 why = f"handed off by `{h['agent']}`"
             else:
@@ -2443,7 +2476,7 @@ def plan_claim_sync(rows, claims, now):
             changes.append({"number": r["number"], "item": r["item"], "issue": r.get("issue"), "status": status,
                             "agent": agent, "comment": note, "why": why})
     outside = sorted(n for n, s in claims.items() if s["holder"] and n not in by_number)
-    return {"changes": changes, "active": active, "outside": outside}
+    return {"changes": changes, "active": active, "outside": outside, "close": sorted(close)}
 
 
 def describe_claim_change(change, rows_by_number):
@@ -2464,12 +2497,19 @@ def sync_claims(proj, apply=False, now=None):
     with `apply` makes them, one write a second. Returns the plan."""
     now = now or utcnow()
     rows = [r for r in items(proj) + project_prs(proj) if r["state"] == "OPEN"]
-    plan = plan_claim_sync(rows, live_claims(claim_threads(rows), now), now)
     by_number = {r["number"]: r for r in rows}
+    # The open sub-issues of the items in review, whose hand-offs count for their parents (#1897), as
+    # `audit` reads them.
+    claimed = claim_threads(rows, {m for r in rows if r.get("queue") == "review" for m in r.get("subs") or ()})
+    bodies = open_pr_bodies()
+    handoffs, refs, live = last_handoffs(claimed), pr_refs(bodies), {b["number"] for b in bodies}
+    plan = plan_claim_sync(rows, live_claims(claimed, now), now,
+                           has_pr=lambda n: has_open_pr(n, by_number, handoffs, refs, live))
     for c in plan["changes"]:
         print(describe_claim_change(c, by_number))
     for key, name in (("active", "past their lease, but active: left claimed"),
-                      ("outside", "claimed, but not in the project (schedule.py add N)")):
+                      ("outside", "claimed, but not in the project (schedule.py add N)"),
+                      ("close", "handed off, all merged, no open sub-issue: close each, or say what is left")):
         print(f"{len(plan[key]):4}  {name}" + (": " + " ".join(f"#{n}" for n in plan[key]) if plan[key] else ""))
     print(f"{len(plan['changes']):4}  claim changes" + ("" if apply else " (a dry run: --apply makes them)"))
     if apply:
@@ -2932,14 +2972,6 @@ def audit(rows, repo_open, now, stale_hours=LEASE_HOURS, prs=(), main_at=None, c
     handoffs, refs = handoffs or {}, refs or {}
     live = set(open_numbers) if open_numbers is not None else {p["number"] for p in open_prs}
 
-    def has_pr(n, depth=0):
-        """Whether an open PR is for issue `n`, or for one of its open sub-issues."""
-        row = by_row.get(n) or {}
-        return (any(p["state"] == "OPEN" for p in row.get("prs") or [])
-                or any(m in live for m in handoffs.get(n, ()))
-                or any(m in live for m in refs.get(n, ()))
-                or (depth < 3 and any(has_pr(m, depth + 1) for m in row.get("subs") or ())))
-
     return {
         "missing": sorted(i["number"] for i in repo_open if i["number"] not in inside),
         "no_kind": [r["number"] for r in open_rows if not r.get("kind")],
@@ -2949,7 +2981,7 @@ def audit(rows, repo_open, now, stale_hours=LEASE_HOURS, prs=(), main_at=None, c
         "ready_blocked": [r["number"] for r in open_rows
                           if r.get("queue") == "ready" and (r["blockers"] or "decision" in (r.get("labels") or ()))],
         "review_no_pr": sorted(n for n, s in seen.items() if n in by_row and claim_state(s) == "review"
-                               and not has_pr(n)),
+                               and not has_open_pr(n, by_row, handoffs, refs, live)),
         "closed_not_done": [r["number"] for r in closed_rows if r.get("queue") != "done"],
         "open_done": [r["number"] for r in open_rows if r.get("queue") == "done"],
         "pr_no_handoff": sorted(p["number"] for p in open_prs if p.get("author") and p["author"] != OWNER

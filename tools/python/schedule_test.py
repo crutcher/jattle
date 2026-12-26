@@ -37,8 +37,8 @@ class FakeProject:
     def __init__(self, rows, iterations=3, refuse_new_iterations=False, statuses=TODAY, agent_field=True, prs=(),
                  claimable_field=False, number_fields=True, merged=(), saves_field=True):
         # rows: (number, rank, state), or (number, rank, state, {milestone, epic, blockers, iteration,
-        # kind, status, agent, claimable, labels, updated, prs, type}). `epic` is the label; `type` the
-        # issue type; `claimable` the Claimable field's option name.
+        # kind, status, agent, claimable, labels, updated, prs, type, subs}). `epic` is the label; `type`
+        # the issue type; `claimable` the Claimable field's option name; `subs` its sub-issues' numbers.
         self.items = []
         for n, r, s, *more in rows:
             more = more[0] if more else {}
@@ -49,7 +49,8 @@ class FakeProject:
                                "claimable": more.get("claimable"),
                                "labels": list(more.get("labels", [])), "updated": more.get("updated"),
                                "prs": more.get("prs", []), "type": more.get("type"), "closed": more.get("closed"),
-                               **{k: more.get(k) for k in self.NUMBERS.values()}, "saves": more.get("saves")})
+                               **{k: more.get(k) for k in self.NUMBERS.values()}, "saves": more.get("saves"),
+                               "subs": list(more.get("subs", []))})
         # prs: (number, author, status, labels, base, head) pull request items, kept apart from the issues.
         self.prs = [{"id": f"I{n}", "number": n, "author": a, "status": st, "agent": None, "labels": list(ls),
                      "base": b, "head": h, "state": "OPEN"} for n, a, st, ls, b, h in prs]
@@ -114,6 +115,9 @@ class FakeProject:
                                                  (["epic"] if i["epic"] else ["bug"]) + i["labels"]]},
                             "closedByPullRequestsReferences": {"nodes": [
                                 {"number": n, "state": st, "updatedAt": t} for n, st, t in i["prs"]]},
+                            "subIssues": {"nodes": [
+                                {"number": m, "state": by_number[m]["state"] if m in by_number else "OPEN"}
+                                for m in i.get("subs", [])]},
                             "blockedBy": {"nodes": [
                                 {"number": b, "state": by_number[b]["state"] if b in by_number else "OPEN",
                                  "repository": {"nameWithOwner": f"{schedule.OWNER}/{schedule.REPO}"}}
@@ -2125,7 +2129,7 @@ class ClaimProtocolTest(unittest.TestCase):
             (5, 50, "OPEN", {"status": "In progress", "agent": "e"}),                    # released by comment
             (6, 60, "OPEN", {"status": "In progress", "agent": "f"}),                    # in step already
             (7, 70, "OPEN", {"status": "Ready", "updated": old}),                         # lease over, not shown
-        ])
+        ], prs=[(90, "napes", None, [], "main", "napes/d/x")])                            # #4's PR, open
         fake.post(1, schedule.claimed_comment("napes/7f3a21", at(48)), "napes", at())
         fake.post(2, schedule.claimed_comment("crutcher/b", at(-100)), at=at(-148))
         fake.post(3, schedule.claimed_comment("crutcher/c", at(-100)), at=at(-148))
@@ -2154,6 +2158,58 @@ class ClaimProtocolTest(unittest.TestCase):
                                  4: ("In review", "napes/d"), 5: ("Ready", None), 6: ("In progress", "f"),
                                  7: ("Ready", None)})
         self.assertEqual(fake.comments, [(2, "**Released** `crutcher/b` (lease expired)")])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(schedule.sync_claims(proj)["changes"], [])  # in step now
+
+    def test_sync_releases_a_hand_off_whose_prs_have_merged(self):
+        # Threads shaped like 12-25's (#2016): #1236's hand-offs all merged and nothing left in it
+        # (here 1); #1237, a parent whose own PR merged and whose layers are sub-issues (here 2, with
+        # 21 and 22); a parent whose sub-issue's PR is still open (3, with 31 and its PR 93); a hand-off
+        # named by a stacked PR's `Part of` (4, PR 94); and a Ready item in the crate they all named (5).
+        paths = ["crates/verne/types"]
+        fake, proj = self.use([
+            (1, 10, "OPEN", {"status": "In review", "agent": "a469d9", "prs": [(81, "MERGED", None)]}),
+            (2, 20, "OPEN", {"status": "In review", "agent": "a469d9", "subs": [21, 22]}),
+            (21, 21, "OPEN", {"status": "Ready"}),
+            (22, 22, "OPEN", {"status": "Backlog"}),
+            (3, 30, "OPEN", {"status": "In review", "agent": "a469d9", "subs": [31]}),
+            (31, 31, "OPEN", {"status": "In review", "agent": "napes/e"}),
+            (4, 40, "OPEN", {"status": "In review", "agent": "a469d9"}),
+            (5, 50, "OPEN", {"status": "Ready", "kind": "Meta"}),
+        ], prs=[(93, "napes", None, [], "main", "napes/e/x"), (94, "crutcher", None, [], "crutcher/a469d9/y", "z")])
+        fake.bodies = {5: "Edit crates/verne/types/src/lib.rt."}
+        real_read = fake.gh_read
+
+        def gh_read(*args):  # PR 94's body names #4 as a layer of it
+            if args[:2] == ("pr", "list") and "number,body" in args:
+                return schedule.json.dumps([{"number": 93, "body": "Closes #31"}, {"number": 94, "body": "Part of #4"}])
+            return real_read(*args)
+        schedule.gh_read = gh_read
+        for n, prs in [(1, [81, 82]), (2, [83]), (3, [84]), (4, [85])]:
+            fake.post(n, schedule.claimed_comment("crutcher/a469d9", at(40), paths=paths), at=at(-8))
+            fake.post(n, schedule.claim_line("handed off", "crutcher/a469d9", prs=prs), at=at(-6))
+        fake.post(31, schedule.claimed_comment("napes/e", at(40), paths=paths), "napes", at(-4))
+        fake.post(31, schedule.claim_line("handed off", "napes/e", prs=[93]), "napes", at(-3))
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            plan = schedule.sync_claims(proj)
+        changes = {c["number"]: (c["status"], c["agent"], (c["comment"] or "").split("\n")[0]) for c in plan["changes"]}
+        released = "**Released** `crutcher/a469d9` (hand-off merged)"
+        self.assertEqual(changes, {1: (None, "", released), 2: ("backlog", "", released)})
+        self.assertEqual(plan["close"], [1])
+        self.assertIn("handed off, all merged, no open sub-issue: close each, or say what is left: #1", out.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()):
+            schedule.sync_claims(proj, apply=True)
+        state = {n: (fake.item(n)["status"], fake.item(n)["agent"]) for n in (1, 2, 3, 4)}
+        self.assertEqual(state, {1: ("In review", None), 2: ("Backlog", None), 3: ("In review", "a469d9"),
+                                 4: ("In review", "a469d9")})
+        said = dict(fake.comments)
+        self.assertIn("Its open sub-issues #21, #22 are the items to pick; it waits in Backlog", said[2])
+        # The claims are over, so nothing of theirs holds the crate, and `next` offers the Ready item.
+        claims = schedule.live_claims(schedule.threads([1, 2]), at())
+        self.assertEqual([claims[n]["holder"] for n in (1, 2)], [None, None])
+        with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
+            schedule.main(["next", "--kind", "Meta"])
+        self.assertIn("#5", out.getvalue())
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(schedule.sync_claims(proj)["changes"], [])  # in step now
 
