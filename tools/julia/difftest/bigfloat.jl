@@ -110,6 +110,12 @@ OPS = Dict(
     end,
     # log2 p mode fuel: the crate's fuel is always enough here.
     "log2" => (p, m, fuel) -> p < 1 ? :error : show_float(under(() -> log(BigFloat(2)), p, m)),
+    # atan (#1449): the crate gives `none` for an x of MPFR exponent past ±2^14, for now.
+    "atan" => (a, pa, k, p, m) -> (pa < 1 || p < 1) ? :error : begin
+        x = scaled(a, pa, k)
+        (isfinite(x) && !iszero(x) && abs(exponent(x) + 1) > (1 << 14)) && return :none
+        show_float(under(() -> atan(x), p, m))
+    end,
     # pi p mode fuel (#1449): the crate's fuel is always enough here.
     "pi" => (p, m, fuel) -> p < 1 ? :error : show_float(under(() -> BigFloat(π), p, m)),
     # Julia's sqrt throws a DomainError below zero, where MPFR (and the crate) give NaN.
