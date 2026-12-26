@@ -1,0 +1,222 @@
+#![targets("x86_64-linux")]
+#![total]
+#![never_panics]
+
+//! Main-task objects. The index is the last part of Julia's reference.
+//! The caller holds the image prefix separately.
+pub mod memory;
+
+use core::marker::Model;
+use nat::Nat;
+use transcribe::state::{Obj, Stop};
+use transcribe::data::{Cell, Ty, Val};
+use transcribe::memory::{Got, unit};
+use transcribe::copy::copy_val;
+use transcribe::lists::nth;
+
+ghost { use julia.State as S };
+ghost { use julia.Lists as L };
+ghost { use julia.Maps as M };
+ghost { from julia.Verbs use perform, cell, ◌>>=◌ };
+ghost { from julia.Fields use loaded };
+ghost { use julia.Memory as jmemory };
+ghost { use julia.Verbs as verbs };
+ghost { from julia.Rows use int };
+
+#[derive(Drop)]
+pub struct Heap {
+    objects: Vec<Obj>,
+}
+
+impl Model for Heap {
+    ghost Value = { List S.Obj };
+    ghost Heap = { λ xs. xs };
+}
+
+impl Heap {
+    pub fn new() -> Heap
+        ensures { result ≡ [] }
+    {
+        Heap { objects: Vec::new() }
+    }
+
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now }
+    {
+        self.objects.len()
+    }
+
+    pub fn append(&mut self, o: Obj) -> usize
+        ensures { result ≡ length self.old }
+        ensures list { self.new ≡ self.old ++ [ o ] }
+        ensures map { (p : _) → specs.initial p → specs.materialize p self.new ≡ M.put (specs.name result) o (specs.materialize p self.old) }
+    {
+        let id = self.objects.len();
+        self.objects.push(o);
+        id
+    }
+
+    pub fn get(&self, id: usize) -> Option<&Obj>
+        ensures none { result ≡ None → L.nth self.now id ≡ None }
+        ensures some { (o : _) → result ≡ Some o → L.nth self.now id ≡ Some o.now }
+    {
+        nth(&self.objects, id)
+    }
+
+    pub fn read(&self, id: usize, i: usize) -> Option<&Cell>
+        ensures none { result ≡ None → specs.read self.now id i ≡ None }
+        ensures some { (c : _) → result ≡ Some c → specs.read self.now id i ≡ Some c.now }
+    {
+        let o = self.get(id)?;
+        nth(&o.cells, i)
+    }
+
+    /// Return Julia's answer, including an undefined reference or a missing cell.
+    pub fn load(&self, id: usize, i: usize) -> Got<Val>
+        ensures {
+            (p : _) (s : _) (me : _) → specs.initial p →
+            (result, specs.install p self.now s) ≡ perform me (cell (specs.name id) i >>= loaded) (specs.install p self.now s)
+        }
+    {
+        match self.read(id, i) {
+            Some(Some(v)) => Got::Got(copy_val(v)),
+            Some(None) => Got::Threw(Val::Struct(Ty::Named(58, Vec::new()), Vec::new())),
+            None => Got::Stopped(Stop::Undefined(b"a cell that its object doesn't have".to_vec())),
+        }
+    }
+
+    fn write(&mut self, id: usize, i: usize, c: Cell) -> bool
+        ensures { (self.new, result) ≡ specs.write self.old id i c }
+    {
+        if id >= self.objects.len() { return false; }
+        if i >= self.objects[id].cells.len() { return false; }
+        self.objects[id].cells[i] = c;
+        true
+    }
+
+    pub fn put_cell(&mut self, id: usize, i: usize, c: Cell) -> Got<Val>
+        ensures {
+            (p : _) (s : _) (me : _) → specs.initial p →
+            (result, specs.install p self.new s) ≡ perform me (jmemory.put_cell (specs.name id) i c) (specs.install p self.old s)
+        }
+    {
+        if self.write(id, i, c) {
+            return Got::Got(unit());
+        }
+        Got::Stopped(Stop::Undefined(b"a write past the end of an object".to_vec()))
+    }
+}
+
+/// Addresses for the main task. A failed reservation leaves the object
+/// with no address. The object still has a reference and cells.
+#[derive(Drop)]
+pub struct Space {
+    low: u64,
+    high: u64,
+    room: u64,
+}
+
+impl Model for Space {
+    ghost Value = { specs.Space };
+    ghost Space = { λ low high room. record { low = low; high = high; room = room } };
+}
+
+fn span(n: u64) -> u128
+    ensures { result ≡ verbs.span n }
+    ensures room { 16 ≤ result }
+    ensures size { result ≤ 2 ^ 64 + 32 }
+{
+    16 + ((n as u128 + 15) / 16) * 16
+}
+
+impl Space {
+    pub fn boot() -> Space
+        ensures { result ≡ specs.boot }
+    {
+        Space { low: 1 << 40, high: 1 << 47, room: 1 << 47 }
+    }
+
+    fn reserve(&mut self, n: u64) -> Option<u64>
+        ensures { specs.Reserved self.old n self.new result }
+    {
+        let size = span(n);
+        let end = self.low as u128 + size;
+        if end <= self.high as u128 {
+            let at = self.low + 16;
+            self.low = end as u64;
+            return Some(at);
+        }
+        let next = self.room as u128 + if size < (1 << 32) { 1 << 32 } else { size };
+        if next > (1 << 62) { return None; }
+        let at = self.room + 16;
+        self.low = (self.room as u128 + size) as u64;
+        self.high = next as u64;
+        self.room = next as u64;
+        Some(at)
+    }
+}
+
+impl Heap {
+    /// Give the next object its name and address in one step.
+    pub fn make(&mut self, space: &mut Space, t: Ty, n: u64, cells: Vec<Cell>) -> usize
+        ensures id { result ≡ length self.old }
+        ensures {
+            (p : _) (s : _) → specs.initial p →
+            (verbs.got (specs.name result), specs.context p self.new space.new s) ≡
+            perform (S.start 0) (verbs.new t n cells) (specs.context p self.old space.old s)
+        }
+    {
+        let at = space.reserve(n);
+        self.append(Obj { type_: t, at, bytes: n, cells })
+    }
+}
+
+fn int_cell(value: u64) -> Cell
+    ensures { result ≡ Some (int value) }
+{
+    Some(Val::Bits(Ty::Named(16, Vec::new()), Nat::from_u64(value)))
+}
+
+impl Heap {
+    /// A one-field mutable object whose only field is an Int64.
+    pub fn new_int(&mut self, space: &mut Space, type_id: usize, value: u64) -> usize
+        ensures id { result ≡ length self.old }
+        ensures {
+            (p : _) (s : _) → specs.initial p →
+            (verbs.got (specs.name result), specs.context p self.new space.new s) ≡
+            perform (S.start 0) (verbs.new (S.named type_id S.empty) 8 [ Some (int value) ]) (specs.context p self.old space.old s)
+        }
+    {
+        self.make(space, Ty::Named(type_id as u64, Vec::new()), 8, vec![int_cell(value)])
+    }
+
+    /// Borrow and check an Int64 cell without cloning a Julia value.
+    pub fn read_int(&self, id: usize, field: usize) -> Option<u64>
+        ensures value_at { (x : _) → result ≡ Some x → specs.read self.now id field ≡ Some (Some (int x)) }
+        ensures {
+            (p : _) (s : _) (x : _) → specs.initial p → result ≡ Some x →
+            verbs.find_cell (specs.name id) field (specs.install p self.now s) ≡ Some (Some (int x))
+        }
+    {
+        let Some(Val::Bits(Ty::Named(16, ps), x)) = self.read(id, field)? else { return None; };
+        if !ps.is_empty() { return None; }
+        x.to_u64()
+    }
+
+    /// Write an Int64 after the caller has checked the declared field type.
+    pub fn write_int(&mut self, id: usize, field: usize, value: u64) -> bool
+        ensures outcome { specs.Applied self.old self.new id field (Some (int value)) result }
+        ensures failed { result ≡ false → self.new ≡ self.old }
+        ensures count { length self.new ≡ length self.old }
+        ensures {
+            (p : _) (s : _) → specs.initial p → result ≡ true → (old : S.Cell) ×
+            (verbs.find_cell (specs.name id) field (specs.install p self.old s) ≡ Some old) ×
+            (specs.install p self.new s ≡ verbs.stored (specs.name id) field (Some (int value)) (specs.install p self.old s))
+        }
+    {
+        self.write(id, field, int_cell(value))
+    }
+}
+
+#[cfg(test)]
+mod tests;

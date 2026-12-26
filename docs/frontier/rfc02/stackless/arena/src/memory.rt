@@ -1,0 +1,51 @@
+//! Reserve a contiguous set of zeroed Int64 cells. The caller supplies an
+//! element count limit and decides which type may use this layout.
+use crate::{Heap, Space, int_cell};
+use nat::Nat;
+use transcribe::data::{Cell, Ty, Val};
+
+ghost { use julia.State as S };
+ghost { use julia.Known as K };
+ghost { use julia.Verbs as verbs };
+ghost { from julia.Fields use memory_of };
+ghost { from julia.Lists use all_of };
+ghost { from julia.Rows use int };
+
+/// The ordinary non-atomic Memory{Int64} in Core's address space.
+pub fn memory_type() -> Ty
+    ensures { result ≡ memory_of K.Int64 }
+{
+    let core = Val::Def(Ty::Named(29, Vec::new()), 0);
+    let tag = Val::Bits(Ty::Named(34, vec![Some(core)]), Nat::from_u64(0));
+    let element = Val::Typ(Ty::Named(16, Vec::new()));
+    let order = Val::Sym(b"not_atomic".to_vec());
+    Ty::Named(32, vec![Some(order), Some(element), Some(tag)])
+}
+
+fn zeroes(n: usize) -> Vec<Cell>
+    ensures { result ≡ all_of n (Some (int 0)) }
+{
+    let mut cells = Vec::with_capacity(n);
+    for i in 0..n {
+        cells.push(int_cell(0));
+    }
+    cells
+}
+
+impl Heap {
+    /// The 9 in the length check is 1 plus the stride, as in memorynew_row.
+    pub fn new_memory(&mut self, space: &mut Space, t: Ty, n: usize, limit: usize) -> Option<usize>
+        ensures refused {
+            result ≡ None → (self.new ≡ self.old) × (space.new ≡ space.old) × ((limit < n) ⊎ (2 ^ 63 ≤ n * 9))
+        }
+        ensures count { (id : _) → result ≡ Some id → (id ≡ length self.old) × (n ≤ limit) × (n * 9 < 2 ^ 63) }
+        ensures allocated {
+            (p : _) (s : _) (id : _) → specs.initial p → result ≡ Some id →
+            (verbs.got (specs.name id), specs.context p self.new space.new s) ≡
+            verbs.perform (S.start 0) (verbs.new t (n * 8) (all_of n (Some (int 0)))) (specs.context p self.old space.old s)
+        }
+    {
+        if n > limit || (n as u128) * 9 >= 1 << 63 { return None; }
+        Some(self.make(space, t, (n as u64) * 8, zeroes(n)))
+    }
+}

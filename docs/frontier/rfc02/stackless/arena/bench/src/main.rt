@@ -1,0 +1,101 @@
+#![targets("x86_64-linux")]
+#![never_panics]
+
+//! Compare the same cell and result type in both heaps. Also time
+//! borrowing the cell, which avoids the cost of copying an Int64.
+use arena::{Heap, Space};
+use bench::{main_of, repeat, Suite};
+use core::hint::black_box;
+use core::mem::size_of;
+use show::Text;
+use nat::Nat;
+use transcribe::data::{Cell, Ref, Ty, Val};
+use transcribe::memory::load;
+use transcribe::state::{Defs, Obj, State};
+
+fn cell(n: u64) -> Cell {
+    Some(Val::Bits(Ty::Named(16, Vec::new()), Nat::from_u64(n)))
+}
+
+fn name(id: u64) -> Ref {
+    Ref::Made(Box::new(Ref::Start(0)), id)
+}
+
+fn dense(count: u64) -> Heap {
+    let mut heap = Heap::new();
+    let mut space = Space::boot();
+    for i in 0..count {
+        heap.make(&mut space, Ty::Bottom, 8, vec![cell(i)]);
+    }
+    heap
+}
+
+fn linear(count: u64) -> State {
+    let mut heap: Vec<(Ref, Obj)> = Vec::new();
+    for i in 0..count {
+        let at = (1u64 << 40).wrapping_add(i.wrapping_mul(32)).wrapping_add(16);
+        heap.push((name(i), Obj { type_: Ty::Bottom, at: Some(at), bytes: 8, cells: vec![cell(i)] }));
+    }
+    let defs = Defs { decls: Vec::new(), modules: Vec::new(), events: Vec::new() };
+    State { heap, makers: Vec::new(), room: 0, tasks: Vec::new(), defs, threads: Vec::new(), over: None }
+}
+
+#[derive(Drop)]
+struct Inputs {
+    small: Heap,
+    large: Heap,
+    few: State,
+    many: State,
+    first: Ref,
+    last: Ref,
+}
+
+const NAMES: [&[u8]; 8] = [
+    b"map/load/16", b"map/load/1024",
+    b"arena/load/16", b"arena/load/1024",
+    b"arena/read/16", b"arena/read/1024",
+    b"arena/read_int/1024", b"arena/make_and_drop/1024",
+];
+
+impl Suite for Inputs {
+    fn count(&self) -> u32 { NAMES.len() as u32 }
+
+    fn name(&self, which: u32) -> Vec<u8> {
+        let mut out = Text::new();
+        out.push(NAMES[which as usize % NAMES.len()]);
+        if which == 7 {
+            out.push(b"/inline_bytes(Obj,Cell,Pair,Heap,Space)");
+            for size in [size_of::<Obj>(), size_of::<Cell>(), size_of::<(Ref, Obj)>(), size_of::<Heap>(), size_of::<Space>()] {
+                out.push(b"/");
+                out.push_decimal(size as u64);
+            }
+        }
+        out.bytes().to_vec()
+    }
+
+    fn run(&self, which: u32, iterations: u64) {
+        match which {
+            0 => repeat(iterations, || load(black_box(&self.first), 0, black_box(&self.few))),
+            1 => repeat(iterations, || load(black_box(&self.last), 0, black_box(&self.many))),
+            2 => repeat(iterations, || black_box(&self.small).load(black_box(15), 0)),
+            3 => repeat(iterations, || black_box(&self.large).load(black_box(1023), 0)),
+            4 => repeat(iterations, || black_box(&self.small).read(black_box(15), 0)),
+            5 => repeat(iterations, || black_box(&self.large).read(black_box(1023), 0)),
+            6 => repeat(iterations, || black_box(&self.large).read_int(black_box(1023), 0)),
+            _ => repeat(iterations, || dense(black_box(1024))),
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+fn main() -> u8 {
+    main_of(&Inputs {
+        small: dense(16),
+        large: dense(1024),
+        few: linear(16),
+        many: linear(1024),
+        first: name(15),
+        last: name(1023),
+    })
+}
