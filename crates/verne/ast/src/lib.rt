@@ -240,12 +240,37 @@ fn macro_leaf(h: Head, t: Vec<u8>) -> Vec<u8>
     name
 }
 
-/// The arguments of an inner node, off the top of the stack (`specs.take_args`): their `Expr`s, the
-/// latest first (the spec's list reversed), and the first one's root, or none if the entries don't
-/// cover `count` nodes.
-fn take_args(count: usize, stack: &mut Vec<Entry>) -> Option<(Vec<Expr>, Option<Node>)>
+/// A string literal in parentheses as the string it is interpolated into reads it (#1508,
+/// `specs.wrap_str`): `(string "b")`, so that it isn't joined into the text around it.
+fn wrap_str(x: Expr) -> Expr
+    ensures { result ≡ specs.wrap_str x }
+{
+    match x {
+        Expr::Lit(l, sp) => match l {
+            Lit::Str(s) => Expr::App(Box::new((Expr::Head(Head::StringLit, sp), Expr::Lit(Lit::Str(s), sp)))),
+            other => Expr::Lit(other, sp),
+        },
+        other => other,
+    }
+}
+
+/// An argument's `Expr` as its node reads it (`specs.interp`), `in_str` if the node is a string and
+/// `c` the argument's root: parentheses' string literal in a string is wrapped (`wrap_str`).
+fn interp(in_str: bool, c: &Node, x: Expr) -> Expr
+    ensures { result ≡ specs.interp in_str c.now x }
+{
+    if in_str & same_head(c.head, Head::Parens) {
+        return wrap_str(x);
+    }
+    x
+}
+
+/// The arguments of an inner node, off the top of the stack (`specs.take_args`), `in_str` if the
+/// node is a string: their `Expr`s as it reads them (`interp`), the latest first (the spec's list
+/// reversed), and the first one's root, or none if the entries don't cover `count` nodes.
+fn take_args(in_str: bool, count: usize, stack: &mut Vec<Entry>) -> Option<(Vec<Expr>, Option<Node>)>
     ensures {
-        specs.take_args count count (reverse stack.old) [] none
+        specs.take_args in_str count count (reverse stack.old) [] none
           ≡ elim result [ | None ↦ none | Some r ↦ some (reverse r.0, r.1, reverse stack.new) ]
     }
 {
@@ -269,7 +294,7 @@ fn take_args(count: usize, stack: &mut Vec<Entry>) -> Option<(Vec<Expr>, Option<
         c -= more + 1;
         match expr {
             Some(x) => {
-                rev.push(x);
+                rev.push(interp(in_str, &node, x));
                 fst = Some(node);
             }
             None => {}
@@ -2306,7 +2331,8 @@ pub fn to_expr(src: &[u8], nodes: &[Node]) -> Option<Expr>
             // JuliaSyntax drops a tombstone and keeps its children: theirs stay on the stack.
             stack.push(Entry { more: 0, expr: None, node: *n });
         } else {
-            match take_args(n.descendants, &mut stack) {
+            let in_str = same_head(n.head, Head::StringLit);
+            match take_args(in_str, n.descendants, &mut stack) {
                 None => return None,
                 Some((rev, fst)) => {
                     let sp = Span { start: if at >= n.span { at - n.span } else { 0 }, stop: at };
