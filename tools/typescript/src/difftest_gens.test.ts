@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { cratePath } from "../lib/crate_dirs.ts";
 import { Choices, EDGES, GENERATORS as COMMON } from "../lib/difftest_gens/common.ts";
-import { CRATES, fuzz, GENERATORS, made } from "../lib/difftest_gens/index.ts";
+import { CRATES, fuzz, GENERATORS, line, made, Program } from "../lib/difftest_gens/index.ts";
+import { genValueProgram } from "../lib/difftest_gens/types.ts";
 import { PyRandom } from "../lib/pyrandom.ts";
 import { ROOT } from "../lib/toolkit.ts";
 
@@ -87,6 +88,19 @@ describe("draws", () => {
       }
     }
     expect(out).toEqual(want);
+  });
+
+  test("a program keeps its leading zeros", () => {
+    // #1657: a program is written byte by byte, so a leading `Int64` (byte 0) reaches the driver.
+    expect(line("thash", [new Program([0, 3])])).toBe("thash 0003");
+    expect(line("add", [0x1fn, 2n])).toBe("add 1f 2");
+    expect(() => new Program([256])).toThrow("ValueError");
+  });
+
+  test("value programs may start with byte 0", () => {
+    const rng = new PyRandom(1n);
+    const firsts = new Set(Array.from({ length: 200 }, () => genValueProgram(new Choices(null, rng)).bytes[0]));
+    expect(firsts.has(0)).toBe(true);
   });
 
   test("a replayed choice is cut to its bound, and past the end is 0", () => {

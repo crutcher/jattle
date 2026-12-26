@@ -15,8 +15,9 @@ import * as bigfloat from "./bigfloat.ts";
 import * as bigint from "./bigint.ts";
 import * as cli from "./cli.ts";
 import * as syntax from "./syntax.ts";
+import * as types from "./types.ts";
 import * as common from "./common.ts";
-import { at, Choices, type Generator, type OperandsGenerator } from "./common.ts";
+import { at, Choices, type Generator, type Operand, type OperandsGenerator, Program, type ProgramGenerator } from "./common.ts";
 import * as nat from "./nat.ts";
 import * as unicode from "./unicode.ts";
 
@@ -28,30 +29,33 @@ export interface Crate {
   same?: string[];
 }
 
+/** A generator of any kind: an operand, several, or a program. */
+export type AnyGenerator = Generator | OperandsGenerator | ProgramGenerator;
+
 /** The ported crates, by name. */
-export const MODULES: Record<string, { GENERATORS: Record<string, Generator | OperandsGenerator>; CRATE: Crate }> = { nat, unicode, bigint, bigfloat, base, cli, syntax };
+export const MODULES: Record<string, { GENERATORS: Record<string, AnyGenerator>; CRATE: Crate }> = { nat, unicode, bigint, bigfloat, base, cli, syntax, types };
 
 export const CRATES: Record<string, Crate> = Object.fromEntries(Object.entries(MODULES).map(([name, m]) => [name, m.CRATE]));
 
 /** Every ported generator, by the name operations use. */
-export const GENERATORS: Record<string, Generator | OperandsGenerator> = Object.assign({}, common.GENERATORS, ...Object.values(MODULES).map((m) => m.GENERATORS));
+export const GENERATORS: Record<string, AnyGenerator> = Object.assign({}, common.GENERATORS, ...Object.values(MODULES).map((m) => m.GENERATORS));
 
-/** An operation line, as the driver and Julia read it: the operation, then each operand in hex (Python's `line`). */
-export const line = (op: string, args: bigint[]) => [op, ...args.map((a) => a.toString(16))].join(" ");
+/** An operation line, as the driver and Julia read it: the operation, then each operand in hex, a program's byte by byte (Python's `line`). */
+export const line = (op: string, args: Operand[]) => [op, ...args.map((a) => (a instanceof Program ? a.hex() : a.toString(16)))].join(" ");
 
 /** The case that choices `c` make: an operation of `ops` and its operands (Python's `make_case`). */
-export function makeCase(spec: Crate, ops: string[], c: Choices): [string, bigint[]] {
+export function makeCase(spec: Crate, ops: string[], c: Choices): [string, Operand[]] {
   const op = at(ops, c.draw(ops.length - 1));
   const kinds = spec.ops[op];
   if (kinds === undefined) throw new Error(`KeyError: '${op}'`);
-  const gen = (kind: string): bigint[] => {
+  const gen = (kind: string): Operand[] => {
     const g = GENERATORS[kind];
     if (g === undefined) throw new Error(`no generator ${kind}`);
     const made = g(c);
     return Array.isArray(made) ? made : [made];
   };
   const args = gen(kinds[0] as string);
-  if (kinds.length === 2 && (spec.same ?? []).includes(op) && c.draw(4) === 4n) args.push(args[0] as bigint);
+  if (kinds.length === 2 && (spec.same ?? []).includes(op) && c.draw(4) === 4n) args.push(args[0] as Operand);
   else for (const kind of kinds.slice(1)) args.push(...gen(kind));
   return [op, args];
 }
@@ -69,4 +73,4 @@ export function fuzz(spec: Crate, ops: string[], n: bigint, rng: PyRandom): { li
   return out;
 }
 
-export { Choices };
+export { Choices, Program };
