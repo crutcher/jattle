@@ -444,6 +444,22 @@ method_open known env ps body st = elim (params ps) [
   | none ↦ none
 ]
 
+-- A call method's scope opened (#1850): as a method's, but its first parameter is the callee, slot 0,
+-- under its own name (`q` of `(q::Q)(x)`, or `#self#`); its types, the callee's first.
+abbrev pub call_open : List (List ℕ) → List Frame → Core → Core → State → Option (Frame × List ℕ × State × List (Option PType))
+call_open known env ps body st = elim (params ps) [
+  | some pt ↦ elim pt.0 [
+      | self ∷ rest ↦
+          let st0 : State = record { names = self ∷ rest; warns = State.warns st; err = State.err st } in
+          let st1 : State = elim (first_dup pt.0) [ | some x ↦ fail st0 (dup_param x) | none ↦ st0 ] in
+          let o = open_method known env rest (direct body) body st1 in
+          some (record { top = Frame.top o.0; binds = (self, local 0) ∷ Frame.binds o.0 }, o.1, o.2, pt.1)
+      -- (Desugaring always gives a callee; with none, a method's scope.)
+      | [] ↦ method_open known env ps body st
+    ]
+  | none ↦ none
+]
+
 -- ---- Closures (#1578)
 
 -- The enclosing frames' bindings, innermost first.
@@ -593,14 +609,15 @@ res known env h (fn_decl f) st = cond (at_top env) (r_fn_decl f, st) (r_bad, st)
 res known env h (type_decl t s) st = cond (at_top env) (r_type_decl t s, st) (r_bad, st)
 res known env h (struct_decl at t s m ns ts) st = cond (at_top env) (r_struct_decl at t s m ns ts, st) (r_bad, st)
 res known env h (param x t) st = (r_bad, st)
-res known env h (method f at ps body) st = cond (at_top env) (elim (method_open known env ps body st) [
+res known env h (method f at ps body) st = cond (at_top env) (elim (cond (eqb (length f) 0) (call_open known env ps body st) (method_open known env ps body st)) [
   | some mo ↦
       let rb = res known (mo.0 ∷ env) true body mo.2 in
       let back : State = record { names = State.names st; warns = State.warns rb.1; err = State.err rb.1 } in
       (r_method f at (State.names rb.1) mo.3 (block mo.1 rb.0), back)
   | none ↦ (r_bad, st)
--- Below the top scope, a local function (#1578): its closure, which `f` takes.
-]) (closure_case known env true f at ps body st (λ e s. res known e true body s))
+-- Below the top scope, a local function (#1578): its closure, which `f` takes; a call method (#1850)
+-- isn't supported there yet.
+]) (cond (eqb (length f) 0) (r_bad, st) (closure_case known env true f at ps body st (λ e s. res known e true body s)))
 -- An anonymous function (#1578).
 res known env h (lambda self at ps body) st = closure_case known env false self at ps body st (λ e s. res known e true body s)
 

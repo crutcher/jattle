@@ -851,6 +851,10 @@ fn res(known: &[Vec<u8>], env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
         }
         Core::Method(f, at, p) => {
             if !at_top(env) {
+                // A call method (#1850) isn't supported below the top scope yet.
+                if f.len() == 0 {
+                    return (Res::Bad, st);
+                }
                 // A local function (#1578): its closure, which `f` takes.
                 let (ps, body) = *p;
                 return closure_res(known, env, true, f, at, ps, body, st);
@@ -860,7 +864,8 @@ fn res(known: &[Vec<u8>], env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
                 return (Res::Bad, st);
             }
             let outer = crate::reval::copy_names(&st.names);
-            match method_open(known, env, &ps, &body, st) {
+            let opened = if f.len() == 0 { call_open(known, env, &ps, &body, st) } else { method_open(known, env, &ps, &body, st) };
+            match opened {
                 None => (Res::Bad, State { names: outer, warns: Vec::new(), err: None }),
                 Some((fr, ids, st1, ts)) => {
                     env.insert(0, fr);
@@ -1079,6 +1084,40 @@ fn method_open(known: &[Vec<u8>], env: &[Frame], ps: &Core, body: &Core, st: Sta
             let d = direct(body);
             let (fr, ids, st1) = open_method(known, env, &ns, &d, body, st0);
             Some((fr, ids, st1, ts))
+        }
+    }
+}
+
+/// A call method's scope opened (`sc.call_open`, #1850): its first parameter the callee, slot 0, under its
+/// own name.
+fn call_open(known: &[Vec<u8>], env: &[Frame], ps: &Core, body: &Core, st: State) -> Option<(Frame, Vec<usize>, State, Vec<Option<PType>>)>
+    ensures { result ≡ sc.call_open known.now env.now ps.now body.now st }
+{
+    match params(ps) {
+        None => None,
+        Some((ns, ts)) => {
+            let mut rest = crate::reval::copy_names(&ns);
+            if rest.len() == 0 {
+                return method_open(known, env, ps, body, st);
+            }
+            let self_name = rest.remove(0);
+            let State { names: _, warns, err } = st;
+            let mut names: Vec<Vec<u8>> = Vec::new();
+            names.push(copy(&self_name));
+            let mut more = crate::reval::copy_names(&rest);
+            names.append(&mut more);
+            let mut st0 = State { names, warns, err };
+            if let Some(x) = first_dup(&ns) {
+                fail(&mut st0, Error::DupParam(x));
+            }
+            let d = direct(body);
+            let (fr, ids, st1) = open_method(known, env, &rest, &d, body, st0);
+            let Frame { top, binds } = fr;
+            let mut all: Vec<(Vec<u8>, Bound)> = Vec::new();
+            all.push((self_name, Bound::Local(0)));
+            let mut tail = binds;
+            all.append(&mut tail);
+            Some((Frame { top, binds: all }, ids, st1, ts))
         }
     }
 }
