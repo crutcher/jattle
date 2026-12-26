@@ -45,3 +45,29 @@ end
 function check(x)
     @test x > 0
 end
+
+@test !(1 == 2)
+@test 1 < 2 <= 3
+@test isequal(1, 1.0)
+@test Int <: Integer
+@test iseven(2)
+
+if false
+    @test 1 == 2
+elseif 1 > 2
+    @test 2 == 3
+else
+    @test 3 == 3
+end
+
+struct P
+    x::Int
+end
+Base.isless(a::P, b::P) = isless(a.x, b.x)
+io = IOBuffer()
+write(io, "a")
+@test min(P(1), P(2)) == P(1)
+@test String(take!(io)) == "a"
+for c in (pi, length(randstring(4)))
+    @test c > 3
+end

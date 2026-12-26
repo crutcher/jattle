@@ -2,9 +2,24 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { extract, type Extracted, type FileShape } from "../lib/julia_tests.ts";
+import { comparisonLines, extract, type Extracted, type FileShape } from "../lib/julia_tests.ts";
 import { juliaCommand, juliaVersion, referenceJulia, ROOT } from "../lib/toolkit.ts";
-import { formatPassing, judge, type Outcome, parseFiles, parsePassing, programHash, ratchet, statusOf, survey, tally, type Verdict } from "./julia_tests.ts";
+import {
+  bothPasses,
+  formatPassing,
+  judge,
+  type Outcome,
+  parseFiles,
+  parseKnown,
+  parsePassing,
+  programHash,
+  ratchet,
+  statusOf,
+  survey,
+  tally,
+  type Verdict,
+  withKnown,
+} from "./julia_tests.ts";
 
 const DATA = join(ROOT, "tools", "typescript", "src", "julia_tests_testdata");
 const shape = () => JSON.parse(readFileSync(join(DATA, "sample.json"), "utf8")) as FileShape;
@@ -12,6 +27,13 @@ const sample = () => extract(shape(), readFileSync(join(DATA, "test", "sample.jl
 const byId = (xs: Extracted[]) => new Map(xs.map((x) => [x.id.replace("test/sample.jl:", ""), x]));
 /** A program's text after its header line. */
 const body = (x: Extracted | undefined) => x?.program?.split("\n").slice(1).join("\n");
+/** A comparison's lines (#2557): the terms bound once, then the verdict and each term's `repr`, indented `depth` levels. */
+const cmp = (depth: number, verdict: string, ...terms: string[]) => {
+  const pad = "    ".repeat(depth);
+  const lets = terms.map((t, i) => `operand_${i + 1} = (${t})`).join(", ");
+  const lines = [`let ${lets}`, `    println(repr(${verdict}))`, ...terms.map((_, i) => `    println(repr(operand_${i + 1}))`), "end"];
+  return lines.map((l) => pad + l).join("\n");
+};
 
 test.skipIf(juliaVersion() !== referenceJulia())("the fixture's shape is what the reader gives (needs the reference Julia)", () => {
   const [cmd = "", ...args] = juliaCommand(join(ROOT, "tools", "julia", "julia_tests_read.jl"), DATA, "test/sample.jl");
@@ -23,7 +45,7 @@ test.skipIf(juliaVersion() !== referenceJulia())("the fixture's shape is what th
 test("a test with nothing but Base is the print of its value, in its testset's `let`", () => {
   const x = byId(sample()).get("8");
   expect(x?.need).toBe("literal");
-  expect(body(x)).toBe("let\n    println(repr(1 + 1 == 2))\nend\n");
+  expect(body(x)).toBe(`let\n${cmp(1, "operand_1 == operand_2", "1 + 1", "2")}\nend\n`);
   expect(x?.program?.split("\n")[0]).toBe("# @test at test/sample.jl:8 of Julia X, extracted by tools/typescript/src/julia_tests.ts (#2551)");
 });
 
@@ -35,55 +57,87 @@ test("@test_throws runs the expression last, so the program ends with its error"
 
 test("setup is the statements that define what the test needs, and no others", () => {
   const xs = byId(sample());
-  expect(body(xs.get("17"))).toBe("let\n    a = 3\n    b = 4\n    println(repr(a + 1 == b))\nend\n");
+  expect(body(xs.get("17"))).toBe(`let\n    a = 3\n    b = 4\n${cmp(1, "operand_1 == operand_2", "a + 1", "b")}\nend\n`);
   expect(xs.get("17")?.need).toBe("setup");
 });
 
 test("a statement that changes a needed name in place is setup; one that only reads it is not", () => {
   const xs = byId(sample());
-  expect(body(xs.get("19"))).toBe("let\n    a = 3\n    v = [1]\n    push!(v, a)\n    println(repr(length(v) == 2))\nend\n");
+  expect(body(xs.get("19"))).toBe(`let\n    a = 3\n    v = [1]\n    push!(v, a)\n${cmp(1, "operand_1 == operand_2", "length(v)", "2")}\nend\n`);
   expect(body(xs.get("18"))).not.toContain("push!");
 });
 
 test("a helper the test calls comes from the file's top level; one it doesn't call is left out", () => {
   const x = byId(sample()).get("18");
   expect(x?.need).toBe("helpers");
-  expect(body(x)).toBe("double(x) = 2x\nlet\n    a = 3\n    println(repr(double(a) == 6))\nend\n");
+  expect(body(x)).toBe(`double(x) = 2x\nlet\n    a = 3\n${cmp(1, "operand_1 == operand_2", "double(a)", "6")}\nend\n`);
   expect(x?.program).not.toContain("unused");
 });
 
 test("a `@testset … for` is its loop; a plain `for` keeps the statements that continue it", () => {
   const xs = byId(sample());
-  expect(body(xs.get("23"))).toBe("for T in (Int8, Int16)\n    println(repr(T(1) + T(1) == 2))\nend\n");
+  expect(body(xs.get("23"))).toBe(`for T in (Int8, Int16)\n${cmp(1, "operand_1 == operand_2", "T(1) + T(1)", "2")}\nend\n`);
   expect(xs.get("23")?.need).toBe("wrapped");
-  expect(body(xs.get("28"))).toBe("for x in (1, 2)\n    x == 2 && continue\n    println(repr(x == 1))\nend\n");
+  expect(body(xs.get("28"))).toBe(`for x in (1, 2)\n    x == 2 && continue\n${cmp(1, "operand_1 == operand_2", "x", "1")}\nend\n`);
 });
 
 test("@inferred is dropped, its expression kept, in the test and in a `let`'s header", () => {
-  expect(body(byId(sample()).get("32"))).toBe("double(x) = 2x\nlet y = (identity(2))\n    println(repr((double(y)) == 4))\nend\n");
+  expect(body(byId(sample()).get("32"))).toBe(`double(x) = 2x\nlet y = (identity(2))\n${cmp(1, "operand_1 == operand_2", "(double(y))", "4")}\nend\n`);
 });
 
-test("an `if`'s first branch keeps its header; a test in an `else` is skipped", () => {
+test("an `if`'s first branch keeps its header; an `elseif` or `else` branch negates the conditions before it", () => {
   const xs = byId(sample());
-  expect(body(xs.get("36"))).toBe("if true\n    println(repr(1 < 2))\nend\n");
-  expect(xs.get("38")).toMatchObject({ skip: "else" });
+  expect(body(xs.get("36"))).toBe(`if true\n${cmp(1, "operand_1 < operand_2", "1", "2")}\nend\n`);
+  expect(body(xs.get("38"))).toBe(`if !(true)\n${cmp(1, "operand_1 > operand_2", "1", "2")}\nend\n`);
+  expect(body(xs.get("56"))).toBe(`if false\n${cmp(1, "operand_1 == operand_2", "1", "2")}\nend\n`);
+  expect(body(xs.get("58"))).toBe(`if !(false) && (1 > 2)\n${cmp(1, "operand_1 == operand_2", "2", "3")}\nend\n`);
+  expect(body(xs.get("60"))).toBe(`if !(false) && !(1 > 2)\n${cmp(1, "operand_1 == operand_2", "3", "3")}\nend\n`);
+  expect(xs.get("60")?.need).toBe("wrapped");
 });
 
 test("keywords go to the call, as Test adds them; `broken=` is skipped", () => {
   const xs = byId(sample());
-  expect(body(xs.get("41"))).toBe("println(repr((≈)(0.1 + 0.2, 0.3; atol=1e-12)))\n");
+  expect(body(xs.get("41"))).toBe(`${cmp(0, "(≈)(operand_1, operand_2; atol=1e-12)", "0.1 + 0.2", "0.3")}\n`);
   expect(xs.get("42")).toMatchObject({ skip: "broken" });
 });
 
 test("a name from a package keeps the file's `using` lines; a test inside a function is skipped", () => {
   const xs = byId(sample());
   expect(xs.get("43")?.need).toBe("package");
-  expect(body(xs.get("43"))).toBe("using Random\nprintln(repr(randstring() isa String))\n");
+  expect(body(xs.get("43"))).toBe(`using Random\n${cmp(0, "operand_1 isa operand_2", "randstring()", "String")}\n`);
   expect(xs.get("46")).toMatchObject({ skip: "function" });
 });
 
+test("a comparison prints its verdict, then each term (#2557): chains, `!`, `isequal`, `<:`; other tests print their value", () => {
+  const xs = byId(sample());
+  expect(body(xs.get("49"))).toBe(`${cmp(0, "!(operand_1 == operand_2)", "1", "2")}\n`);
+  expect(body(xs.get("50"))).toBe(`${cmp(0, "operand_1 < operand_2 <= operand_3", "1", "2", "3")}\n`);
+  expect(body(xs.get("51"))).toBe(`${cmp(0, "isequal(operand_1, operand_2)", "1", "1.0")}\n`);
+  expect(body(xs.get("52"))).toBe(`${cmp(0, "operand_1 <: operand_2", "Int", "Integer")}\n`);
+  expect(body(xs.get("53"))).toBe("println(repr(iseven(2)))\n");
+});
+
+test("a comparison whose text already holds an operand's name prints only its value", () => {
+  const src = Buffer.from("operand_1 == 2");
+  const st = { k: "test", s: 0, e: 14, line: 1, x: [0, 14], cmp: { neg: false, ops: ["=="], terms: [[0, 9], [13, 14]], infix: true } };
+  expect(comparisonLines(src, st)).toBeNull();
+  expect(comparisonLines(Buffer.from("x == 2"), { ...st, cmp: { ...st.cmp, terms: [[0, 1], [5, 6]] } })).toBe(cmp(0, "operand_1 == operand_2", "x", "2"));
+});
+
+test("setup keeps a method added to Base's function for a type the test uses, and a call made for its effect", () => {
+  const xs = byId(sample());
+  expect(body(xs.get("69"))).toBe(`struct P\n    x::Int\nend\nBase.isless(a::P, b::P) = isless(a.x, b.x)\n${cmp(0, "operand_1 == operand_2", "min(P(1), P(2))", "P(1)")}\n`);
+  expect(body(xs.get("70"))).toBe(`io = IOBuffer()\nwrite(io, "a")\n${cmp(0, "operand_1 == operand_2", "String(take!(io))", "\"a\"")}\n`);
+});
+
+test("a package name in a loop's header keeps the `using` lines", () => {
+  const x = byId(sample()).get("72");
+  expect(x?.need).toBe("package");
+  expect(body(x)).toBe(`using Random\nfor c in (pi, length(randstring(4)))\n${cmp(1, "operand_1 > operand_2", "c", "3")}\nend\n`);
+});
+
 test("every test of the file is accounted for, in line order", () => {
-  expect(sample().map((x) => x.line)).toEqual([8, 9, 17, 18, 19, 23, 28, 32, 36, 38, 41, 42, 43, 46]);
+  expect(sample().map((x) => x.line)).toEqual([8, 9, 17, 18, 19, 23, 28, 32, 36, 38, 41, 42, 43, 46, 49, 50, 51, 52, 53, 56, 58, 60, 69, 70, 72]);
 });
 
 test("files.txt pins a commit and lists files; without a commit it is an error", () => {
@@ -130,6 +184,26 @@ test("the expected-pass set: a member that fails or changes is bad; one no longe
   expect(r.fresh.map((x) => x.id)).toEqual(["t/a.jl:5"]);
 });
 
+test("known differences: each cites its issue; a listed program that differs is `known`, and one that stops differing is stale", () => {
+  const known = parseKnown("# comment\n\ntest/tuple.jl:191 # getindex(t, :), #2555\n");
+  expect(known).toEqual(new Map([["test/tuple.jl:191", "getindex(t, :), #2555"]]));
+  expect(() => parseKnown("test/tuple.jl:191 # no issue\n")).toThrow("cites no issue");
+  expect(withKnown({ verdict: "differ", detail: "d" }, "why, #1")).toEqual({ verdict: "known", detail: "why, #1 | d" });
+  expect(withKnown({ verdict: "refused", detail: "r" }, "why, #1").verdict).toBe("refused");
+  expect(withKnown({ verdict: "differ", detail: "d" }, undefined).verdict).toBe("differ");
+  const v = (id: string, verdict: Verdict["verdict"]): Verdict => ({ id, verdict, hash: "h", detail: "" });
+  const r = ratchet(new Map(), ["t/a.jl"], [v("t/a.jl:1", "known"), v("t/a.jl:2", "agree")], new Map([["t/a.jl:1", "x, #1"], ["t/a.jl:2", "y, #2"], ["t/a.jl:3", "z, #3"]]));
+  expect(r.stale.map((x) => x.id)).toEqual(["t/a.jl:2"]);
+  expect(r.missing).toEqual(["t/a.jl:3"]);
+});
+
+test("both evaluators must agree: the machine's verdict stands, marked, only where the recursion agrees", () => {
+  const agree = { verdict: "agree" as const, detail: "" };
+  expect(bothPasses(agree, agree)).toEqual(agree);
+  expect(bothPasses(agree, { verdict: "refused", detail: "x" })).toEqual({ verdict: "refused", detail: "[--machine] x" });
+  expect(bothPasses({ verdict: "differ", detail: "d" }, { verdict: "refused", detail: "x" })).toEqual({ verdict: "differ", detail: "d" });
+});
+
 test("the tally counts verdicts, then refusals and skips by reason", () => {
   const vs: Verdict[] = [
     { id: "a", verdict: "refused", detail: "(unnamed)", hash: "" },
@@ -146,5 +220,5 @@ test("the survey counts each group's tests by kind, need and skip", () => {
   const all = rows.find((r) => r[0] === "= all") ?? [];
   const at = (c: string) => all[head.indexOf(c)];
   expect(rows.map((r) => r[0])).toEqual(["group", "= Base", "= all", "test"]);
-  expect([at("@test"), at("@throws"), at("literal"), at("helpers"), at("skip:else"), at("skip:function")]).toEqual(["13", "1", "3", "2", "1", "1"]);
+  expect([at("@test"), at("@throws"), at("literal"), at("helpers"), at("skip:else"), at("skip:function")]).toEqual(["24", "1", "8", "3", "0", "1"]);
 });

@@ -384,6 +384,13 @@ rm -f "$long"
 step "The binary writes what Julia does, on the conformance programs (#313)"
 bun tools/typescript/src/binary_check.ts || fail "verne's binary differs from Julia on a conformance program"
 
+step "Julia's own tests in the expected-pass set still agree, by both evaluators (#2551)"
+# The ratchet: each program of tests/conformance/julia_tests/passing.txt, extracted from the pinned
+# Julia tree (exported from ~/git/julia, or JULIA_SRC, once a worktree), must still be extracted the same
+# and agree with Julia, as `verne FILE` and `verne --machine FILE`; each known difference must still
+# differ. Julia runs only the programs the reuse store hasn't seen.
+bun tools/typescript/src/julia_tests.ts check || fail "a program of Julia's own tests left the expected-pass set (julia_tests.ts check)"
+
 step "The differential tests agree with Julia $reference_julia"
 if [ $build = yes ] && have_julia; then
   # Side by side, but few at a time, since the machine is shared (#1264): PRESUBMIT_DIFFTESTS at once
