@@ -46,7 +46,9 @@ are written twenty values to a request (`set_values`).
                                  of the issues closed in the last D days (7), posts their table on
                                  the planning log (#1340) with the drift since the last calibrate
                                  comment and the issues whose actual ran 4x over or under their
-                                 estimate, then re-packs the iterations at the new room (sync); a
+                                 estimate, the open work's estimated hours by Kind against the
+                                 10:50:40 budget, and the payback of each item that records Saves
+                                 (h/day), then re-packs the iterations at the new room (sync); a
                                  dry run without --apply
   schedule.py estimate --from FILE [--from FILE...] [--apply]
                                  sets Estimate (h) and Layers from TSV files of number, hours, layers
@@ -105,7 +107,11 @@ agent-hours from each claim's start to its last `**Handed off**`, summed over cl
 handed off, all of them. A claim starts at the earlier of its comment and its first commit (the
 earliest authored commit of the PRs it handed off, which a rebase keeps, else of the branch it
 names), never before the issue was filed (#2262's calibration: claims were often posted late). An epic carries none: it sums its sub-issues. A task with no estimate counts as the median
-actuals until it has one. `calibration` tables the actuals, to estimate from. The Roadmap view draws by the date field its settings name, which has to be Iteration (set in the
+actuals until it has one. `calibration` tables the actuals, to estimate from. An optional fifth,
+`Saves (h/day)`, is the agent-hours a day a meta item would save once done, recorded by the
+planning pass that claims a payback: its payback is `Estimate (h)` over it, and one within
+`PAYBACK_DAYS` (4) may be ranked ahead of the 10:50:40 order (docs/META_CYCLE.md, "Picking by kind");
+`list` and `calibrate` show it. The Roadmap view draws by the date field its settings name, which has to be Iteration (set in the
 web UI). An
 epic (type Epic, or with no type, labelled `epic`) takes no room: it goes in the iteration of its
 milestone's last open task, or, if its milestone has none, the first one after its blockers. A
@@ -164,6 +170,14 @@ KINDS = ("Feature", "Meta", "Introspection")
 # hand-off (`actuals`). An epic carries none: it sums its sub-issues.
 ESTIMATE, EST_LAYERS, ACTUAL, ACTUAL_LAYERS = "Estimate (h)", "Layers", "Actual (h)", "Actual layers"
 NUMBER_FIELDS = (ESTIMATE, EST_LAYERS, ACTUAL, ACTUAL_LAYERS)
+# An optional number field (`setup` makes it; `check` doesn't ask for it): the agent-hours a day a meta
+# item would save once done, recorded by the planning pass that claims a payback (the maintainer,
+# 2026-12-25: meta work is an investment in velocity, pulled forward when it pays back within
+# `PAYBACK_DAYS`; docs/META_CYCLE.md, "Picking by kind").
+SAVES = "Saves (h/day)"
+PAYBACK_DAYS = 4
+# The kinds' shares of the work, introspection:meta:feature (docs/META_CYCLE.md).
+KIND_BUDGET = {"Introspection": 10, "Meta": 50, "Feature": 40}
 SCALE = (0.25, 0.5, 1, 2, 4, 8, 16, 32)
 # The work queue's states (docs/PLANNING.md), each with the Status option names that mean it, lower
 # case, the preferred first: Todo is Backlog until the maintainer renames it.
@@ -298,7 +312,7 @@ def project():
             "kind": kind and kind["id"], "kinds": {o["name"]: o["id"] for o in (kind or {}).get("options") or []},
             "status": status and status["id"], "statuses": queue_options(status), "agent": agent and agent["id"],
             "claimable": claimable and claimable["id"],
-            "numbers": {name: fields[name]["id"] for name in NUMBER_FIELDS if name in fields},
+            "numbers": {name: fields[name]["id"] for name in (*NUMBER_FIELDS, SAVES) if name in fields},
             "claimables": {o["name"].strip().lower(): o["id"] for o in (claimable or {}).get("options") or []
                            if o["name"].strip().lower() in CLAIMABLE}}
 
@@ -384,7 +398,8 @@ ITEM_FIELDS = """
   est_l: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldNumberValue { number } }
   act_h: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldNumberValue { number } }
   act_l: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldNumberValue { number } }
-""" % (RANK, ITERATION, KIND, STATUS, AGENT, CLAIMABLE_FIELD, *NUMBER_FIELDS)
+  saves: fieldValueByName(name: "%s") { ... on ProjectV2ItemFieldNumberValue { number } }
+""" % (RANK, ITERATION, KIND, STATUS, AGENT, CLAIMABLE_FIELD, *NUMBER_FIELDS, SAVES)
 ISSUE_FIELDS = """id number title state url updatedAt closedAt issueType { name } milestone { title }
   labels(first: 50) { nodes { name } }
   closedByPullRequestsReferences(first: 10, includeClosedPrs: true) { nodes { number state updatedAt } }
@@ -401,7 +416,8 @@ def number_of(value):
 
 
 # The row keys of the number fields.
-NUMBER_KEYS = {ESTIMATE: "estimate", EST_LAYERS: "est_layers", ACTUAL: "actual_h", ACTUAL_LAYERS: "actual_layers"}
+NUMBER_KEYS = {ESTIMATE: "estimate", EST_LAYERS: "est_layers", ACTUAL: "actual_h", ACTUAL_LAYERS: "actual_layers",
+               SAVES: "saves"}
 
 
 def issue_row(node, issue):
@@ -426,6 +442,7 @@ def issue_row(node, issue):
             "updated": issue.get("updatedAt"), "closed": issue.get("closedAt"),
             "estimate": number_of(node.get("est_h")), "est_layers": number_of(node.get("est_l")),
             "actual_h": number_of(node.get("act_h")), "actual_layers": number_of(node.get("act_l")),
+            "saves": number_of(node.get("saves")),
             "prs": [{"number": p["number"], "state": p["state"], "updated": p.get("updatedAt")}
                     for p in (issue.get("closedByPullRequestsReferences") or {}).get("nodes", [])],
             "subs": sorted(s["number"] for s in (issue.get("subIssues") or {}).get("nodes", [])
@@ -1339,7 +1356,37 @@ def misestimated(rows, factor=CALIBRATION_FLAG):
     return out
 
 
-def calibration_comment(rows, summary, old, old_at, flags, days):
+def payback(row):
+    """A row's payback in days, `Estimate (h)` over `Saves (h/day)`; None without both."""
+    return row["estimate"] / row["saves"] if row.get("estimate") and row.get("saves") else None
+
+
+def paybacks(rows):
+    """Lines for the open items of `rows` with a payback (`payback`), soonest first, those within
+    `PAYBACK_DAYS` marked to pull forward."""
+    out = []
+    for r in sorted((r for r in rows if payback(r) is not None), key=payback):
+        d = payback(r)
+        out.append(f"#{r['number']} ({r.get('kind') or 'no kind'}): {r['estimate']:g} h / {r['saves']:g} h a day "
+                   f"saved = {d:.1f} days" + (f", pays back within {PAYBACK_DAYS}: pull forward" if d <= PAYBACK_DAYS else ""))
+    return out
+
+
+def kind_budget(rows):
+    """A Markdown table of the estimated hours of the open tasks of `rows` by Kind, against the
+    introspection:meta:feature budget (`KIND_BUDGET`)."""
+    tasks = [r for r in rows if not r["epic"] and r["state"] == "OPEN"]
+    hours = {k: sum(r.get("estimate") or 0 for r in tasks if r.get("kind") == k) for k in KIND_BUDGET}
+    hours["(none)"] = sum(r.get("estimate") or 0 for r in tasks if r.get("kind") not in KIND_BUDGET)
+    total = sum(hours.values()) or 1
+    out = ["| Kind | open tasks | estimated hours | share | budget |", "|---|---:|---:|---:|---:|"]
+    for k, h in hours.items():
+        n = sum(1 for r in tasks if (r.get("kind") if r.get("kind") in KIND_BUDGET else "(none)") == k)
+        out.append(f"| {k} | {n} | {h:g} | {h / total:.0%} | {str(KIND_BUDGET[k]) + '%' if k in KIND_BUDGET else '-'} |")
+    return "\n".join(out)
+
+
+def calibration_comment(rows, summary, old, old_at, flags, days, open_rows=()):
     """The `calibrate` comment for the planning log: the drift since `old` (posted at `old_at`), the
     flagged issues, the table (`calibration`), and the summary as a hidden mark for the next run."""
     since = f" since the last one ({old_at})" if old_at else ""
@@ -1350,7 +1397,13 @@ def calibration_comment(rows, summary, old, old_at, flags, days):
         lines += [f"- #{n}: {what} estimated {e:g}, actual {a:g}" for n, what, e, a in flags] + [""]
     else:
         lines += [f"No issue's actual ran more than {CALIBRATION_FLAG}x over or under its estimate.", ""]
-    lines += [calibration(rows), "", f"<!-- calibration {json.dumps(summary, sort_keys=True)} -->"]
+    lines += [calibration(rows), ""]
+    if open_rows:
+        lines += ["Open work by Kind, against the 10:50:40 budget:", "", kind_budget(open_rows), ""]
+        pay = paybacks(open_rows)
+        lines += ([f"Payback (`{SAVES}`; pull forward within {PAYBACK_DAYS} days):", ""] + [f"- {l}" for l in pay] + [""]
+                  if pay else [f"No open item records `{SAVES}` yet.", ""])
+    lines += [f"<!-- calibration {json.dumps(summary, sort_keys=True)} -->"]
     return "\n".join(lines)
 
 
@@ -1367,10 +1420,10 @@ def calibrate(proj, days=ACTUAL_DAYS, apply=False):
     if not log or not log["issue"]:
         sys.exit(f"schedule.py: can't read the planning log #{PLAN_LOG}")
     old, old_at = last_calibration(log["comments"])
-    body = calibration_comment(measured, calibration_summary(measured), old, old_at, misestimated(measured), days)
+    rows = scheduled(proj)
+    body = calibration_comment(measured, calibration_summary(measured), old, old_at, misestimated(measured), days, rows)
     if apply:
         comment(log, body)
-    rows = scheduled(proj)
     return body, sync(proj, apply=apply, rows=rows)
 
 
@@ -2449,7 +2502,7 @@ def setup(found=None):
         graphql("""mutation($p: ID!, $n: String!) { createProjectV2Field(input: {projectId: $p, dataType: TEXT,
           name: $n}) { projectV2Field { ... on ProjectV2Field { id name } } } }""", p=found["id"], n=AGENT)
         lines.append(f"field {AGENT!r}: created")
-    for name in NUMBER_FIELDS:
+    for name in (*NUMBER_FIELDS, SAVES):
         if name in found["fields"]:
             lines.append(f"field {name!r}: present")
         else:
@@ -2711,8 +2764,10 @@ def show(rows):
         rank = "-" if r["rank"] is None else r["rank"]
         kind = f"  ({r['kind']})" if r.get("kind") else ""
         held = f"  <{r.get('status') or CLAIMED}: {r['agent']}>" if r.get("agent") else ""
+        d = payback(r)
+        pay = "" if d is None else f"  (payback {d:.1f} d{', pull forward' if d <= PAYBACK_DAYS else ''})"
         print(f"{rank:>6}  #{r['number']:<5} {r['title']}" + (f"  [{r['iteration']}]" if r["iteration"] else "")
-              + kind + held)
+              + kind + held + pay)
 
 
 def report(proj, result, verbose, rows=None):

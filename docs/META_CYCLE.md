@@ -112,7 +112,13 @@ old, or there is none, run a pass (below) before picking feature work.
   - **Introspection** is the analysis of the process: what work costs, where time is lost (the spill
     log), which meta work would pay off, and whether past meta work did pay off.
   - **Meta** is harnesses, fuzzers, matchers, lemma libraries, proof tools, parsimony, proof debt and
-    process.
+    process. Unification, formalization and proof count as velocity investments, eligible for the
+    4-day pull-forward below. The maintainer (2026-12-25): "Proofs, formality and implementation
+    unification are a form of future cost reduction: they are cheap to reason about and manipulate,
+    and give strong confidence in system behaviour at reduced context. A variation into a special
+    case must therefore pay for itself in utility and velocity higher than the benefit of the
+    unification, counting the cost of context and of manipulating the special case." The design
+    rule that follows is in [AGENTS.md](../AGENTS.md#rules).
   - **Feature** is Julia's surface.
 
   The aim is to lower the cost of both meta and feature work, step by step, by addressing the largest
@@ -123,6 +129,16 @@ old, or there is none, run a pass (below) before picking feature work.
     that can start, `tools/python/schedule.py next --kind K`. Otherwise take the first item that can
     start, `schedule.py next`. Among meta items, prefer the ones introspection ranked highest by cost
     saved.
+  - **Meta work is an investment in velocity:** it changes the cost curve of development (the
+    maintainer, 2026-12-25). A meta item may be ranked ahead of the 10:50:40 order when evidence
+    shows it pays back within 4 days: its estimated hours are less than the agent-hours it saves a
+    day times 4. The evidence is measured cost: the spill log, cost-point reviews, presubmit and
+    merge timings, repeated repairs. Record the saving as the item's `Saves (h/day)` (`schedule.py
+    list` and `calibrate` show its payback), and cite each pull-forward, with its evidence, on #1340.
+  - **A hunch is enough for an experiment** (the maintainer, 2026-12-25): a small, bounded spike,
+    measurement or prototype toward a pull-forward needs only a stated intuition, not measured
+    payback. It names what it tests, and its result goes on #1340, as evidence for or against the
+    full pull-forward.
   - **A layer that mixes kinds** counts in each by its share of the time.
   - **The budget binds agents.** The maintainer chooses their own work, and it counts in the audits
     without being steered by them.
