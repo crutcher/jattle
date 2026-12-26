@@ -42,8 +42,10 @@ use Rattle.base.specs.Intrinsics as n
 use Rattle.eval.specs.Builtins as b
 from Rattle.eval.specs.BaseNames use is_base_export
 from Rattle.types.specs.Typeof use type_value
-from Rattle.eval.specs.Process use Event, wrote, uncaught, stdout_of, Defs, start_defs, Cell, assign_error, constant
+from Rattle.eval.specs.Process use Event, wrote, uncaught, stdout_of, Defs, start_defs, Cell, assign_error, constant, Global, assigned, module_globals
 from Rattle.eval.specs.Reflect use call_process, heap_args, run_builtin_at
+-- Main's, Base's and Core's names (#2352), held below `Reflect.antt`, which reads them for a module's globals.
+pub from Rattle.eval.specs.Modules use named_module, base_value, base_name
 use Rattle.eval.specs.Construct as cs
 
 -- ---- State
@@ -72,6 +74,16 @@ abbrev pub bind : List ℕ → Value → List Binding → List Binding
 bind n v [] = record { name = n; value = v } ∷ []
 bind n v (g ∷ rest) =
   cond (same (Binding.name g) n) (record { name = Binding.name g; value = v } ∷ rest) (g ∷ bind n v rest)
+
+-- The bindings as a process holds them (#2352): each assigned, in order.
+abbrev pub globals_of : List Binding → List Global
+globals_of [] = []
+globals_of (g ∷ gs) = record { name = Binding.name g; kind = assigned (Binding.value g) } ∷ globals_of gs
+
+-- Main's bindings as a process holds them (#2352): its module constants first (`module_globals`), then
+-- the state's globals, which the tree evaluator keeps apart, as no program of its can assign them.
+abbrev pub state_globals : State → List Global
+state_globals s = module_globals ++ globals_of (State.globals s)
 
 abbrev pub set_global : List ℕ → Value → State → State
 set_global n v s = record { globals = bind n v (State.globals s); trace = State.trace s; defs = State.defs s; heap = State.heap s }
@@ -119,32 +131,6 @@ raised-tell y s = path_sym (tell_at-list state_trace (uncaught y ∷ []) s)
 -- What the run so far wrote to stdout.
 abbrev pub out_of : State → List ℕ
 out_of s = stdout_of (State.trace s)
-
--- The modules reached by name from Main, Base and Core (#2352): `Core`, `Base` and `Main`. Each is a
--- constant of Main (1.14 binds them in C, `toplevel.c:66-73`; `Process.module_globals`, tested in the
--- same order), and Base and Core reach the same ones (`Base.Main === Main`, `Core.Core === Core`).
-abbrev pub named_module : List ℕ → Option Value
-named_module n = cond (same (bytes "Core") n) (some core_module)
-  (cond (same (bytes "Base") n) (some base_module) (cond (same (bytes "Main") n) (some main_module) none))
-
--- A name that Main has no global for, as Base gives it, other than a module's (`base_name`): `nothing`, `Inf` and `NaN` (0x7ff0… and
--- 0x7ff8…); a type the program can name, as a value (#655, `Typeof.type_value`); a builtin, as a
--- value, isn't supported, nor any other name Base or Core exports (#513:
--- Julia finds it, so calling it undefined would be a wrong answer); any other is `UndefVarError`.
-abbrev pub base_value : List ℕ → Outcome
-base_value n =
-  cond (same n (bytes "nothing")) (ok nothing)
-    (cond (same n (bytes "Inf")) (ok (float (of_bits binary64 9218868437227405312)))
-    (cond (same n (bytes "NaN")) (ok (float (of_bits binary64 9221120237041090560)))
-    (elim (type_value n) [
-      | some t ↦ ok (typ (ty_a t.0) t.1)
-      | none ↦ cond (eqb (b.op_of n) 0) (cond (is_base_export n) (thrown unsupported) (thrown (undef_var_error n main_scope)))
-          (elim (b.fn_of_op (b.op_of n)) [ | some f ↦ ok f | none ↦ thrown unsupported ])
-    ])))
-
--- A name that Main has no global for, as Base gives it: a module (`named_module`, #2352), else `base_value`.
-abbrev pub base_name : List ℕ → Outcome
-base_name n = elim (named_module n) [ | some m ↦ ok m | none ↦ base_value n ]
 
 -- A name's value: a global's, or Base's (`base_name`).
 abbrev pub read_var : List ℕ → State → Outcome
@@ -309,9 +295,10 @@ abbrev pub kwcall : (Expr → State → Outcome × State) → List ℕ → Expr 
 kwcall ev n e s = then_o (pass ev 0 e s) (λ v s1. then_o (pass ev 1 e s1) (λ w s2. let r2 = pass ev 2 e s2 in kw_last n r2.0 r2.1))
 
 -- A builtin called by its name on its values, with what it prints; a process operation on the state's
--- definitions (#740), as `Reflect.run_builtin` runs it on a process's.
+-- definitions (#740), and one on a module on its bindings (`state_globals`, #2352), as `Reflect.run_builtin`
+-- runs it on a process's.
 abbrev pub named_call : List ℕ → List Value → State → Outcome × State
-named_call n vs s = run_builtin_at state_dh (λ bs t. emit t bs) n vs s
+named_call n vs s = run_builtin_at state_dh state_globals (λ bs t. emit t bs) n vs s
 
 -- A call of a value: the builtin behind it, by its name (#667); with no method bodies (#656, as `eval_ir`'s
 -- `user_call` without them), a type constructed as `cs.bare_ctor` says on the state's definitions (#2435),

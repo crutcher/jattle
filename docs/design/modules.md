@@ -297,6 +297,8 @@ globals, backed by static name tables.
   - `Base.f(x) = …` isn't a method name yet (`Desugar.antt:523-530`, #2082).
   - `Core = 1` made a new global, where Julia refuses it, since `Main.Core` is a constant (#1608).
     #2352's first layer made `Core`, `Base` and `Main` Main's constants, holding `Module` values.
+    Its second made a module's globals readable (`M.x`, `getglobal`, `isdefined`, `isdefinedglobal`,
+    `isconst`) and `parentmodule`, `nameof` and `fullname` of Main, Base and Core (`eval/specs/Modules.antt`).
 - **What is refused.** `module`, `baremodule`, `const`, `import`, `using`, `export` and `public`
   have no case in `Desugar`. They lower to `unreachable`, which runs as `Unsupported` ("not
   supported by verne yet"), with no reason given (base-inventory.md). `include("…")` lowers as a
