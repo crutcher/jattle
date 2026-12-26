@@ -201,6 +201,7 @@ export const CRATE: Crate = {
     atan: ["int", "precision", "logscale", "precision", "bfmode"],
     sin: ["int", "precision", "logscale", "precision", "bfmode"],
     cos: ["int", "precision", "logscale", "precision", "bfmode"],
+    tan: ["int", "precision", "logscale", "precision", "bfmode"],
     fromf64: ["f64", "precision", "bfmode"],
     dec: ["int", "decexp", "precision", "bfmode"],
     decz: ["int", "bigdecexp", "precision", "bfmode"],

@@ -1090,6 +1090,102 @@ impl BigFloat {
         }
     }
 
+    /// tan x rounded to `precision` bits by `mode`, as MPFR's `mpfr_tan` (#1449), or `None` when `fuel`
+    /// rounds of Ziv's strategy don't decide it. NaN for NaN and ±∞, ±0 for ±0. A finite x is reduced as
+    /// for `sin` (`tan_round`), and quotients of the series of sin and cos at the ends of |r|'s interval
+    /// bracket tan |r| or, for an odd multiple of π/2, cot |r|. `None` for now for an x of exponent above
+    /// 2^12 or below -2^14 (the oracle says `none` there too).
+    pub fn tan(&self, precision: u64, mode: Mode, fuel: u64) -> Option<BigFloat>
+        requires { (1 ≤ precision) × (precision < 2 ^ 62) }
+        ensures sound {
+            (v : specs.Mp) → result ≡ Some v
+              → (specs.precision_of v ≡ precision) × specs.TanValue mode precision (specs.precision_of self.now) (specs.value_of self.now) (specs.value_of v)
+        }
+    {
+        match self.class {
+            Class::Nan => Some(BigFloat::nan(precision)),
+            Class::Inf => Some(BigFloat::nan(precision)),
+            Class::Zero => Some(BigFloat::zero(precision, self.negative)),
+            Class::Finite => self.tan_ziv(precision, mode, fuel),
+        }
+    }
+
+    /// Ziv's rounds for tan of a finite x, the working precision doubling each round (#1449).
+    fn tan_ziv(&self, precision: u64, mode: Mode, fuel: u64) -> Option<BigFloat>
+        requires { (1 ≤ precision) × (precision < 2 ^ 62) }
+        ensures {
+            (v : specs.Mp) → result ≡ Some v
+              → (specs.precision_of v ≡ precision) × specs.TanValue mode precision (specs.precision_of self.now) (specs.value_of self.now) (specs.value_of v)
+        }
+    {
+        if (precision >= (1u64 << 30)) | (self.exponent > (1i64 << 12)) | (self.exponent < -(1i64 << 14)) {
+            return None;
+        }
+        let mut w = precision + 32;
+        let mut left = fuel;
+        while left > 0 {
+            left -= 1;
+            let r = match self.class {
+                Class::Finite => BigFloat::tan_round(self.negative, &self.mantissa, self.exponent, self.precision, precision, mode, w),
+                _ => None,
+            };
+            match r {
+                Some(x) => {
+                    return Some(x);
+                }
+                None => {}
+            }
+            if w >= (1u64 << 30) {
+                return None;
+            }
+            w = 2 * w;
+        }
+        None
+    }
+
+    /// One round of Ziv's strategy for tan of `x = ± m × 2^(e - q)` (#1449): the reduction and |r|'s bounds
+    /// are `sin`'s (`trig_reduce`, `red_bounds`); for k mod 2 = t the series' quotients bracket tan |r|
+    /// (t = 0) or cot |r| (`tan_quot`, `specs.tan_lo`, `tan_hi`), made one bracket (`qt_bracket`). When it
+    /// puts the magnitude strictly inside one interval (`br_decide`), the value is the rounding of its
+    /// midpoint with the sign of `specs.tan_neg` and x's.
+    fn tan_round(negative: bool, m: &Nat, e: i64, q: u64, precision: u64, mode: Mode, w: u64) -> Option<BigFloat>
+        requires { (1 ≤ precision) × (precision < 2 ^ 62) }
+        requires sizes { (1 ≤ w) × (w < 2 ^ 31) }
+        ensures {
+            (v : specs.Mp) → result ≡ Some v
+              → (specs.precision_of v ≡ precision) × specs.TanValue mode precision q (specs.big_fin negative m.now e) (specs.value_of v)
+        }
+    {
+        let k = e as i128 - q as i128;
+        if (k > (1i128 << 40)) | (k < -(1i128 << 40)) | (e > (1i64 << 20)) {
+            return None;
+        }
+        let one = Nat::from_u64(1);
+        let a = if k > 0 { m.shl(k as u64) } else { m.clone() };
+        let d = if k < 0 { one.shl((-k) as u64) } else { one.clone() };
+        let wp = w + (if e > 0 { e as u64 } else { 0 }) + 8;
+        let near = d.less(&a.mul_small_add(2, 0));
+        let i = if near { wp / 9 + 1 } else { 0 };
+        let j = if near { wp / 31 + 1 } else { 0 };
+        let (b, kq, sigma) = trig_reduce(&a, &d, i, j);
+        let wr = w + 8;
+        let Some((c1, c2, ee)) = red_bounds(b, wr) else {
+            return None
+        };
+        let t = kq.divrem_small(2).1;
+        let n = trig_levels(wr, ee.bit_length(), c2.bit_length());
+        let (lo, hi) = tan_quot(t, &c1, &c2, &ee, n);
+        let Some(bb) = qt_bracket(lo, hi) else {
+            return None
+        };
+        let neg = if t == 0 { sigma } else { !sigma };
+        let sign = if negative { !neg } else { neg };
+        match br_decide(bb, precision, w) {
+            Some((nn, xe)) => Some(BigFloat::from_exact(precision, mode, sign, &nn.mul_small_add(2, 1), xe - 1)),
+            None => None,
+        }
+    }
+
     /// One round of Ziv's strategy for log x, `x = m × 2^(e - q)` above zero (#1449). An approximation t
     /// of log x comes from `ex·log 2 + 2·atanh((m' - 1)/(m' + 1))` in fixed point, for `x = m'·2^ex` with
     /// m' in [1, 2) (`atanh_fixed`); nothing rests on it but the chance to decide. Its top `precision + 1`
@@ -1639,9 +1735,9 @@ fn atan_brackets(a: &Nat, d: &Nat, w: u64) -> ((Nat, Nat, Nat, Nat, Nat), u64, u
 }
 
 /// The interval (n, n+1)·2^E with n of `precision + 1` bits that a bracket puts its value strictly inside
-/// (#1449), or `None` when it doesn't decide one: the bounds are scaled so that the upper one is between
-/// 1/4 and 1, bounded at `w` bits from the denominator's top bits (`ratio_bounds`), and `exp_decide` picks
-/// the interval.
+/// (#1449), or `None` when it doesn't decide one: the bounds are scaled (or the denominator, for a value
+/// above 1) so that the upper one is between 1/4 and 2, bounded at `w` bits from the denominator's top
+/// bits (`ratio_bounds`), and `exp_decide` picks the interval.
 fn br_decide(b: (Nat, Nat, Nat, Nat, Nat), precision: u64, w: u64) -> Option<(Nat, i128)>
     requires { (1 ≤ w) × (w < 2 ^ 31) }
     ensures above {
@@ -1668,14 +1764,16 @@ fn br_decide(b: (Nat, Nat, Nat, Nat, Nat), precision: u64, w: u64) -> Option<(Na
         return None;
     }
     let sh: u64 = if wden > wt + 1 { (wden - wt - 1) as u64 } else { 0 };
+    let sd: u64 = if wt + 1 > wden { (wt + 1 - wden) as u64 } else { 0 };
     let num_s = num.shl(sh);
     let top_s = top.shl(sh);
-    if den.mul_small_add(2, 0).less(&top_s) | den.is_zero() {
+    let den_s = den.shl(sd);
+    if den_s.mul_small_add(2, 0).less(&top_s) | den_s.is_zero() {
         return None;
     }
-    let (lo, hi) = ratio_bounds(&num_s, &top_s, &den, w);
+    let (lo, hi) = ratio_bounds(&num_s, &top_s, &den_s, w);
     let qx = w as u128 + sh as u128;
-    exp_decide(&lo, 0, qx, &hi, 0, qx, precision)
+    exp_decide(&lo, sd as u128, qx, &hi, sd as u128, qx, precision)
 }
 
 /// sin(c/e)'s (s = 1) or cos(c/e)'s (s = 0) level-n brackets, summed exactly (#1449): the added terms,
@@ -1802,6 +1900,65 @@ fn quad_bracket(t: u64, c1: &Nat, c2: &Nat, e: &Nat, n: u64) -> (Nat, Nat, Nat, 
     } else {
         br_join(trig_bracket(0, c2, e, n), trig_bracket(0, c1, e, n))
     }
+}
+
+/// The tangent's quotients for k mod 2 = t (`specs.tan_lo`, `specs.tan_hi`) at level n of each series
+/// (#1449), each as `(np, nn, dp, dn)`.
+fn tan_quot(t: u64, c1: &Nat, c2: &Nat, e: &Nat, n: u64) -> ((Nat, Nat, Nat, Nat), (Nat, Nat, Nat, Nat))
+    requires { n < 2 ^ 40 }
+    ensures {
+        (specs.qt result.0.0 result.0.1 result.0.2 result.0.3 ≡ specs.tan_lo t c1.now c2.now e.now n n)
+          × (specs.qt result.1.0 result.1.1 result.1.2 result.1.3 ≡ specs.tan_hi t c1.now c2.now e.now n n)
+    }
+{
+    if t == 0 {
+        (br_over(trig_bracket(1, c1, e, n), trig_bracket(0, c1, e, n)), br_under(trig_bracket(1, c2, e, n), trig_bracket(0, c2, e, n)))
+    } else {
+        (br_over(trig_bracket(0, c2, e, n), trig_bracket(1, c2, e, n)), br_under(trig_bracket(0, c1, e, n), trig_bracket(1, c1, e, n)))
+    }
+}
+
+/// One bracket's lower bound over another's upper one (`specs.br_over`).
+fn br_over(x: (Nat, Nat, Nat, Nat, Nat), y: (Nat, Nat, Nat, Nat, Nat)) -> (Nat, Nat, Nat, Nat)
+    ensures { specs.qt result.0 result.1 result.2 result.3 ≡ specs.br_over (specs.br x.0 x.1 x.2 x.3 x.4) (specs.br y.0 y.1 y.2 y.3 y.4) }
+{
+    let (a, b, _c, _d, e) = x;
+    let (_a2, _b2, c2, d2, e2) = y;
+    (a.mul(&e2), b.mul(&e2), c2.mul(&e), d2.mul(&e))
+}
+
+/// One bracket's upper bound over another's lower one (`specs.br_under`).
+fn br_under(x: (Nat, Nat, Nat, Nat, Nat), y: (Nat, Nat, Nat, Nat, Nat)) -> (Nat, Nat, Nat, Nat)
+    ensures { specs.qt result.0 result.1 result.2 result.3 ≡ specs.br_under (specs.br x.0 x.1 x.2 x.3 x.4) (specs.br y.0 y.1 y.2 y.3 y.4) }
+{
+    let (_a, _b, c, d, e) = x;
+    let (a2, b2, _c2, _d2, e2) = y;
+    (c.mul(&e2), d.mul(&e2), a2.mul(&e), b2.mul(&e))
+}
+
+/// A bracket from two quotients, `(np - nn)/(dp - dn)` below and above (#1449): `(Xl·Yu, 0, Xu·Yl, 0,
+/// Yl·Yu)` for the lower quotient Xl/Yl and the upper one Xu/Yu, or `None` when a part isn't positive. What
+/// it shows above or below a point, the quotients show.
+fn qt_bracket(lo: (Nat, Nat, Nat, Nat), hi: (Nat, Nat, Nat, Nat)) -> Option<(Nat, Nat, Nat, Nat, Nat)>
+    ensures above {
+        (x0 x1 x2 x3 x4 : ℕ) → result ≡ Some (x0, x1, x2, x3, x4) → (u v : ℕ) → specs.BrAbove (specs.br x0 x1 x2 x3 x4) u v
+          → specs.QtAbove (specs.qt lo.0 lo.1 lo.2 lo.3) u v
+    }
+    ensures below {
+        (x0 x1 x2 x3 x4 : ℕ) → result ≡ Some (x0, x1, x2, x3, x4) → (u v : ℕ) → specs.BrBelow (specs.br x0 x1 x2 x3 x4) u v
+          → specs.QtBelow (specs.qt hi.0 hi.1 hi.2 hi.3) u v
+    }
+{
+    let (lnp, lnn, ldp, ldn) = lo;
+    let (hnp, hnn, hdp, hdn) = hi;
+    if !lnn.less(&lnp) | !ldn.less(&ldp) | !hnn.less(&hnp) | !hdn.less(&hdp) {
+        return None;
+    }
+    let xl = lnp.sub(&lnn);
+    let yl = ldp.sub(&ldn);
+    let xu = hnp.sub(&hnn);
+    let yu = hdp.sub(&hdn);
+    Some((xl.mul(&yu), Nat::zero(), xu.mul(&yl), Nat::zero(), yl.mul(&yu)))
 }
 
 /// The magnitude's sign for quadrant t (`specs.quad_neg`) (#1449).

@@ -1,6 +1,6 @@
-# bigfloat_bench: how long BigFloat's exponential, logarithm, π, atan, sin and cos take, by precision
+# bigfloat_bench: how long BigFloat's exponential, logarithm, π, atan, sin, cos and tan take, by precision
 
-Times [`BigFloat`](..)'s `exp`, `log`, `const_log2`, `const_pi`, `atan`, `sin` and `cos` at 64, 128, 256 and 384 bits
+Times [`BigFloat`](..)'s `exp`, `log`, `const_log2`, `const_pi`, `atan`, `sin`, `cos` and `tan` at 64, 128, 256 and 384 bits
 with [`bench`](../../../rattle/bench). A faster series or division (#2152, #1449) uses it to show that it is faster, and
 from what precision.
 
@@ -22,7 +22,8 @@ bazel run //crates/math/bigfloat/bench:bigfloat_bench > bigfloat.tsv
   - `pi` is `const_pi`;
   - `atan` is atan 3 (π/2 - atan(1/3));
   - `sin` is sin 3 (k = 2);
-  - `cos` is cos(1/3), with 1/3 rounded to the precision, so the argument has as many bits as the result.
+  - `cos` is cos(1/3), with 1/3 rounded to the precision, so the argument has as many bits as the result;
+  - `tan` is tan 3 (k = 2, so tan r: quotients of the sin and cos series).
 
 ## The baseline
 
