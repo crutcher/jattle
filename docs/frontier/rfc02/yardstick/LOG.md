@@ -59,3 +59,21 @@ The definition as given (commit 5d2c9b0e; sha256 of its `src/*.antt` as measured
 
 *Wrapping*: right as the wrapped program, but the untouched file writes something else, so it's my wrapping that differs. *Chance*: rc1 itself writes something else
 each time. Of the 40 without an answer 8 were over a million steps in the exporter. The deliberate differences aren't sorted out here yet: they're among *differs*.
+
+## What the first count shows, cause by cause (nothing is repaired)
+
+**The 21 that differ.** 14 are right: in 13 a type that the program made has another number in the image than in the run, so equal errors looked unequal; in `run/type_error`
+the expected value was the exporter's mistake. All 14 agree with the message that rc1 prints. 2 differ on purpose (one NaN, DECISIONS.md, 3). 4 (`array-3` to `array-6`) had an
+image without a program, and are exported again: the definition stops in them. 1 is a mistake, the first below.
+
+**Mistakes of the definition:**
+1. `run/struct_field_type_error`: for a field whose type is no type rc1 says "in Q, in type definition, expected Type"; here it's "in typeassert".
+2. `run/blocks`: it stops with `impossible: "a statement's value before it has one"`. In code that comes as data, as each top-level statement does, `src/Code.antt` reads a
+   statement that is only `nothing` as `skip`, and `z = begin end` reads its value later. (In methods the exporter knows the difference.)
+3. The field `world` of an `UndefVarError` is an `Int` here and a `UInt` in rc1 (`undefined_name` in `src/Globals.antt`). `Base`'s hint for that error then finds no method, so
+   every program that shows such an error stops.
+
+**Mistakes of the images**, corrected in `tools/export.jl`; the programs run again with the same definition:
+- An image said that a name means nothing in `Main`, also if the program itself says `using` and gets it that way: then the definition called it undefined.
+- The definition's path differs a little from rc1's without being wrong: keys collide in other places of a hash table, a `GlobalRef` hasn't its binding at hand. The methods on that
+  path weren't in the image, and it stopped with "this image has no method".
