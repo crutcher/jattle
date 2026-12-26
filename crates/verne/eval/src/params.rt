@@ -1,27 +1,64 @@
 //! Parametric types in a process (#1236, layer 2; docs/design/parametric.md §3): `Core.TypeVar`, a
 //! struct declared with parameters, which binds its name to its wrapper (`P{T} where T`, a `UnionAll` of
 //! the open store), and `Core.apply_type` of such a wrapper, `P{Int64}`, a declaration made as
-//! `types::structs::instantiate_struct` makes it (`specs/Params.antt`).
+//! `types::structs::instantiate_struct` makes it (`specs/Params.antt`). Layer 3: `Core.UnionAll(tv, body)`,
+//! a `TypeVar`'s lower bound, and `Core.apply_type` of `Tuple`, `Union` and `Type` over open types, each a
+//! value printed as Julia 1.14 prints it, a closed one a Stage A type.
 
 use base::values::{Exception, Outcome, TyRef, Value};
 use dispatch::new_cache;
-use types::builtins::COUNT;
-use types::gstore::{put_g, GNode};
+use types::builtins::{ANYTYPE, COUNT, UNION};
+use types::gnodes::{closed_id, free_id};
+use types::gsettle::{apply_tuple_g, typeof_g};
+use types::gshow::show_open;
+use types::gstore::{put_g, union_all, GNode};
+use types::gunion::union_g;
 use types::show::show_type;
 use types::structs::{declare_name, g_handle, instantiate_struct, name_of};
 use types::templates::Instance;
 use types::{intern, Node, Param};
 use crate::define;
+use lexer::scan::same;
 use crate::process::{BindingKind, Defs};
 
 ghost { use Rattle.eval.specs.Params as pm };
+ghost { use Rattle.types.specs.GStore as sg };
 
 /// `instantiate_struct`'s fuel for its substitutions (`pm.FUEL`).
 pub const FUEL: usize = 64;
 
-/// `Core.TypeVar(:T)` and `Core.TypeVar(:T, ub)` (`pm.type_var`): a new variable, its lower bound
-/// `Union{}`, its upper one `ub` or `Any`, as a `Free` node of the open store, printed as its name. A
-/// lower bound (`TypeVar(:T, lb, ub)`), or anything else, isn't supported yet.
+/// A `TypeVar`'s lower bound (`pm.lb_handle`): with both bounds given (`TypeVar(:T, lb, ub)`), the first's
+/// handle; else `Union{}`, interned, at a `Closed` node.
+fn lb_handle(rest: &[Value], ds: &mut Defs) -> Option<u32>
+    ensures { (sg.as_step result, ds.new) ≡ pm.lb_handle rest.now ds.old }
+{
+    if rest.len() == 2 {
+        return g_handle(&mut ds.g, &rest[0]);
+    }
+    let bot = intern(&mut ds.store, Node::Bottom);
+    ds.cache = new_cache();
+    if bot >= 4294967296 {
+        return None;
+    }
+    put_g(&mut ds.g, GNode::Closed(bot as u32))
+}
+
+/// A `TypeVar`'s upper bound (`pm.ub_handle`): the last bound given, or `Any`.
+fn ub_handle(rest: &[Value], g: &mut Vec<GNode>) -> Option<u32>
+    ensures { (sg.as_step result, g.new) ≡ pm.ub_handle rest.now g.old }
+{
+    if rest.len() == 2 {
+        return g_handle(g, &rest[1]);
+    }
+    if rest.len() == 1 {
+        return g_handle(g, &rest[0]);
+    }
+    put_g(g, GNode::Closed(COUNT as u32))
+}
+
+/// `Core.TypeVar(:T)`, `Core.TypeVar(:T, ub)` and `Core.TypeVar(:T, lb, ub)` (`pm.type_var`): a new
+/// variable, its lower bound `lb` or `Union{}`, its upper one `ub` or `Any`, as a `Free` node of the open
+/// store, printed as its name. A bound that isn't a type, or anything else, isn't supported yet.
 pub fn type_var(vs: &[Value], ds: &mut Defs) -> Outcome
     ensures { result ≡ (pm.type_var vs.now ds.old).0 }
     ensures defs { ds.new ≡ (pm.type_var vs.now ds.old).1 }
@@ -30,22 +67,13 @@ pub fn type_var(vs: &[Value], ds: &mut Defs) -> Outcome
         Some((Value::Symbol(x), rest)) => (x.as_ref().clone(), rest),
         _ => return Outcome::Thrown(Exception::Unsupported),
     };
-    if rest.len() > 1 {
+    if rest.len() > 2 {
         return Outcome::Thrown(Exception::Unsupported);
     }
-    let bot = intern(&mut ds.store, Node::Bottom);
-    ds.cache = new_cache();
-    if bot >= 4294967296 {
-        return Outcome::Thrown(Exception::Unsupported);
-    }
-    let Some(lb) = put_g(&mut ds.g, GNode::Closed(bot as u32)) else {
+    let Some(lb) = lb_handle(rest, ds) else {
         return Outcome::Thrown(Exception::Unsupported);
     };
-    let r = match rest.split_first() {
-        Some((u, _)) => g_handle(&mut ds.g, u),
-        None => put_g(&mut ds.g, GNode::Closed(COUNT as u32)),
-    };
-    let Some(ub) = r else {
+    let Some(ub) = ub_handle(rest, &mut ds.g) else {
         return Outcome::Thrown(Exception::Unsupported);
     };
     let id = ds.tvars.len();
@@ -55,6 +83,144 @@ pub fn type_var(vs: &[Value], ds: &mut Defs) -> Outcome
     ds.tvars.push((name.clone(), lb, ub));
     match put_g(&mut ds.g, GNode::Free(id as u32)) {
         Some(h) => Outcome::Ok(Value::Type(TyRef::TyG(h), Box::new(name))),
+        None => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+/// The type value at open store handle `h` (`pm.open_value`): a `Closed` node's Stage A type, printed as
+/// Julia shows it, so that a type has one value whichever store made it; else the open type, printed as
+/// Julia 1.14 prints it (`show_open`).
+pub fn open_value(h: u32, ds: &Defs) -> Outcome
+    ensures { result ≡ pm.open_value h ds.now }
+{
+    if ds.g.len() >= 4294967296 {
+        return Outcome::Thrown(Exception::Unsupported);
+    }
+    let mut shown: Vec<u8> = Vec::new();
+    match closed_id(&ds.g, h) {
+        Some(a) => {
+            show_type(&ds.store, &ds.decls, a, &mut shown);
+            Outcome::Ok(Value::Type(TyRef::TyA(a), Box::new(shown)))
+        }
+        None => {
+            show_open(&ds.store, &ds.decls, &ds.g, &ds.tvars, h, &mut shown);
+            Outcome::Ok(Value::Type(TyRef::TyG(h), Box::new(shown)))
+        }
+    }
+}
+
+/// The `TypeVar` a value is (`pm.var_of`): its identity, name and bounds; none for any other value.
+fn var_of(v: &Value, ds: &Defs) -> Option<(u32, Vec<u8>, u32, u32)>
+    ensures { result ≡ pm.var_of v.now ds.now }
+{
+    let h = match v {
+        Value::Type(TyRef::TyG(h), _) => *h,
+        _ => return None,
+    };
+    let Some(id) = free_id(&ds.g, h) else {
+        return None;
+    };
+    let i = id as usize;
+    if i >= ds.tvars.len() {
+        return None;
+    }
+    Some((id, ds.tvars[i].0.clone(), ds.tvars[i].1, ds.tvars[i].2))
+}
+
+/// `Core.UnionAll(tv, body)` (`pm.union_all_v`, Julia's `jl_type_unionall`, jltypes.c:1065): the bound
+/// `T where lb<:T<:ub` over the body, as `gstore::union_all` makes it (`T where T<:S` is `S`; a body
+/// without the variable is the body). A first argument that isn't a `TypeVar`, or a body that isn't a
+/// type (Julia's `TypeError`), isn't supported yet.
+pub fn union_all_v(vs: &[Value], ds: &mut Defs) -> Outcome
+    ensures { result ≡ (pm.union_all_v vs.now ds.old).0 }
+    ensures defs { ds.new ≡ (pm.union_all_v vs.now ds.old).1 }
+{
+    if vs.len() != 2 {
+        return Outcome::Thrown(Exception::Unsupported);
+    }
+    let Some((id, name, lb, ub)) = var_of(&vs[0], ds) else {
+        return Outcome::Thrown(Exception::Unsupported);
+    };
+    let Some(b) = g_handle(&mut ds.g, &vs[1]) else {
+        return Outcome::Thrown(Exception::Unsupported);
+    };
+    if ds.g.len() >= 4294967296 {
+        return Outcome::Thrown(Exception::Unsupported);
+    }
+    match union_all(&mut ds.g, &name, lb, ub, id, b) {
+        Some(r) => open_value(r, ds),
+        None => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+/// `Core.TypeVar(…)` or `Core.UnionAll(…)`, by the callee's name `n` (`pm.where_op`).
+pub fn where_op(n: &[u8], vs: &[Value], ds: &mut Defs) -> Outcome
+    ensures { result ≡ (pm.where_op n.now vs.now ds.old).0 }
+    ensures defs { ds.new ≡ (pm.where_op n.now vs.now ds.old).1 }
+{
+    if same(n, b"UnionAll") {
+        return union_all_v(vs, ds);
+    }
+    type_var(vs, ds)
+}
+
+/// Each value's open store handle (`pm.g_handles vs []`): none if one isn't a type.
+fn g_handles(vs: &[Value], g: &mut Vec<GNode>) -> Option<Vec<u32>>
+    ensures { (sg.as_step result, g.new) ≡ pm.g_handles vs.now [] g.old }
+{
+    let mut out: Vec<u32> = Vec::new();
+    for v in vs {
+        match g_handle(g, v) {
+            Some(h) => out.push(h),
+            None => return None,
+        }
+    }
+    Some(out)
+}
+
+/// `Type{x}` of an open type (`pm.type_open`): a variable's, `GTypeOf`; any other open parameter, which
+/// Julia may normalize, isn't supported yet.
+fn type_open(store: &mut Vec<Node>, g: &mut Vec<GNode>, x: u32) -> Option<u32>
+    ensures { (sg.as_step result, (store.new, g.new)) ≡ pm.type_open x (store.old, g.old) }
+{
+    match free_id(g, x) {
+        Some(_) => match typeof_g(store, g, x) {
+            Ok(h) => Some(h),
+            Err(_) => None,
+        },
+        None => None,
+    }
+}
+
+/// `Core.apply_type(H, X…)` of `Tuple`, `Union` or `Type` (the head's Stage A handle `t`) over parameters
+/// one of which is open (`pm.apply_open`): `Tuple{X…}` as `jl_apply_tuple_type` makes it, each parameter
+/// normalized (`apply_tuple_g`); `Union{X…}` as `jl_type_union` makes it (`union_g`); `Type{T}` of a
+/// variable. The value is `open_value`'s. Any other head, a parameter that isn't a type, and what those
+/// decline or throw for, isn't supported yet.
+pub fn apply_open(t: u32, args: &[Value], ds: &mut Defs) -> Outcome
+    ensures { result ≡ (pm.apply_open t args.now ds.old).0 }
+    ensures defs { ds.new ≡ (pm.apply_open t args.now ds.old).1 }
+{
+    if (t != UNION) & (t != COUNT as u32 + 1) & (t != ANYTYPE) {
+        return Outcome::Thrown(Exception::Unsupported);
+    }
+    let Some(xs) = g_handles(args, &mut ds.g) else {
+        return Outcome::Thrown(Exception::Unsupported);
+    };
+    let r = if t == UNION {
+        union_g(&mut ds.store, &ds.decls, &mut ds.g, &ds.tvars, &xs)
+    } else if t == ANYTYPE {
+        if xs.len() == 1 { type_open(&mut ds.store, &mut ds.g, xs[0]) } else { None }
+    } else {
+        let supers: Vec<Option<u32>> = Vec::new();
+        match apply_tuple_g(FUEL, &mut ds.store, &mut ds.decls, &mut ds.g, &supers, &ds.tvars, &xs, None) {
+            Ok(h) => Some(h),
+            Err(_) => None,
+        }
+    };
+    ds.cache = new_cache();
+    match r {
+        Some(h) => open_value(h, ds),
         None => Outcome::Thrown(Exception::Unsupported),
     }
 }
@@ -183,8 +349,9 @@ pub fn apply_param(h: u32, args: &[Value], ds: &mut Defs) -> Outcome
     Outcome::Thrown(Exception::Unsupported)
 }
 
-/// The type of the open type value at `h` (`pm.typeof_open`): `UnionAll` for a binder (a wrapper);
-/// anything else (a `TypeVar`, whose type Verne doesn't declare yet) isn't supported.
+/// The type of the open type value at `h` (`pm.typeof_open`): `UnionAll` for a binder (a wrapper, or
+/// `Tuple{T} where T`); `Union` for a union; `DataType` for a tuple, an applied type or a `Type{T}` with a
+/// variable in it; anything else (a `TypeVar`, whose type Verne doesn't declare yet) isn't supported.
 pub fn typeof_open(h: u32, ds: &Defs) -> Outcome
     ensures { result ≡ pm.typeof_open h ds.now }
 {
@@ -194,6 +361,11 @@ pub fn typeof_open(h: u32, ds: &Defs) -> Outcome
     }
     match &ds.g[i] {
         GNode::All(_, _, _, _) => Outcome::Ok(base::values::stage_type(types::builtins::UNIONALL, b"UnionAll".to_vec())),
+        GNode::GUnion(_) => Outcome::Ok(base::values::stage_type(UNION, b"Union".to_vec())),
+        GNode::GTuple(_) => Outcome::Ok(base::values::stage_type(types::builtins::DATATYPE, b"DataType".to_vec())),
+        GNode::GVararg(_, _) => Outcome::Ok(base::values::stage_type(types::builtins::DATATYPE, b"DataType".to_vec())),
+        GNode::App(_, _) => Outcome::Ok(base::values::stage_type(types::builtins::DATATYPE, b"DataType".to_vec())),
+        GNode::GTypeOf(_) => Outcome::Ok(base::values::stage_type(types::builtins::DATATYPE, b"DataType".to_vec())),
         _ => Outcome::Thrown(Exception::Unsupported),
     }
 }
