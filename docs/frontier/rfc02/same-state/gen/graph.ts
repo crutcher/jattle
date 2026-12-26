@@ -65,7 +65,7 @@ function generate(k:string,x:Node,need:(file:string,n:string)=>void){
       }
       const u=emit(f,n,p,true)
       if(!p)return app(u,[v])
-      const pa=f.label=="X.makeState_tvar"?"tt":emit(a,n,true)
+      const pa=f.label=="X.makeState_tvar"||f.label==j("Hash.mutable_id")?"tt":emit(a,n,true)
       return app(u,[v,pa])
     }
     if(l[0]=="!")return p?"("+l.slice(1)+"P L)":l.slice(1)+"V"

@@ -68,19 +68,19 @@ Maybe P (some x) = P x
       const here=p+" L"+(a?" PA":"")
       const sig=(pre?"":"abbrev ")+"pub "+p+" : "+(a?"{A : Type 0} → ":"")+"("+name(ref)+" → Type 0) → "+(a?"(A → Type 0) → ":"")+type(a?[k,"A"]:k)+" → Type 0"
       chunk.push(pre+sig)
-      const fields=(ts:T[],xs:string[])=>prod(ts.map((t,i)=>{
+      const fields=(ts:T[],xs:string[],key="")=>prod(ts.map((t,i)=>{
         dep(t)
         if(t[0]=="→"&&head(t[2])==k){
           return "((x : "+type(t[1])+") → "+pred(t[1])+" x → "+here+" ("+xs[i]+" x))"
         }
-        return pred(t,k==j("State.Var"))+" "+xs[i]
+        return pred(t,k==j("State.Var")||key==j("Verbs.identity"))+" "+xs[i]
       }))
       if(records.has(k)){
         const fs=records.get(k)!
         chunk.push(pre+here+" s =\n"+pre+"  "+fields(fs.map(f=>ty(f.ty)),fs.map(f=>"s."+f.key)).replaceAll(" × "," ×\n"+pre+"  "))
       }else for(const c of data.get(k)!){
         const xs=ids(c.fields.length)
-        chunk.push(pre+here+" "+pat(c.key,xs)+" = "+fields(c.fields.map(ty),xs))
+        chunk.push(pre+here+" "+pat(c.key,xs)+" = "+fields(c.fields.map(ty),xs,c.key))
       }
       chunk.push("")
     }

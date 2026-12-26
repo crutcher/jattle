@@ -59,7 +59,7 @@ export function operations(){
 export function introLaw(k:string){
   const {shape:t,params,fields}=tab.get(k)!
   const v=app("v"+k,params)
-  let raw=k=="madeR"||k=="startR"||k=="makeState_tvar"
+  let raw=k=="madeR"||k=="startR"||k=="makeState_tvar"||k=="makeVerbs_identity"
   const sig="pub p"+k+" : "+lbind+tyBind(params)+" → "+goal(t,v,raw)
   const lhs="p"+k+" L"+tyNames(params)
   let n=0,r=t

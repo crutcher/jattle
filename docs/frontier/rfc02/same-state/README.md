@@ -1,13 +1,15 @@
 # Garbage and one Julia move
 
-An engine can delete unreachable objects that have no address, including a cycle.
-It must keep the names and allocation counters. In this definition an address
-is a root even if nobody has asked for its digits.
+An engine can delete unreachable objects without published addresses, including cycles.
+A fresh object starts in this class. Only a request for address digits pins it.
+A placed integer remains an edge while it is reachable. Entries in the serial
+table retain names, without keeping their objects alive.
 
 ## Check from scratch
 
-Run `./check.sh` (30 s). It needs Bun, and finds the checker and its libraries as `../unknown-inputs/antt.sh` does;
-`ANTT`, `RATTLE` and `EVAL_WORK` (a scratch directory) say otherwise. It prints the core of the definition and builds a fresh project in the directory it
+Run `nice -n 19 ./check.sh` with Bun, AnTT and a Rattle checkout. Set
+`RATTLE` and `ANTT` to override their locations and `EVAL_WORK` for scratch files.
+The script prints the core of the definition and builds a fresh project in the directory it
 reports. It checks the entire project with the cache disabled. AnTT trusts native
 extensions for numbers, characters and strings, so `trust.clean` is false. To inspect
 that field, run `nice -n 19 "$ANTT" report --no-cache -j 2 --process-memory 4GiB src`
@@ -28,9 +30,10 @@ Everything outside the heap stays identical.
 * `collector` compares transcripts, views and endings for any finite [plan](src/Runs.antt)
   of sweeps. Before each move, supply an ordered heap and a closed mask that covers the
   remaining inputs. [Example](src/Example.antt) deletes a cycle during a write.
-* `storage` allows the engine to omit the storage of a fresh, unaddressed, discarded
-  allocation while [charging](src/Omit.antt) its maker. [Box](src/Box.antt) shows what
-  happens if the address or the counter rule is ignored.
+* `storage` permits omitting a discarded allocation while [advancing](src/Omit.antt)
+  only its private name counter. `after_drop` preserves the relation under a common
+  schedule. `after_ask` gives equal answers for every permitted later ticket.
+  [Box](src/Box.antt) also compares particular runs that skip the counter increment.
 
 ## How the proof scales
 

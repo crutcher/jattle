@@ -1,4 +1,4 @@
--- An address is a root, even if the program never asked for it.
+-- A fresh box is invisible to a search by number.
 -- The code creates a mutable box, clears the only slot that held it and
 -- compares two pointers. Neither pointer is dereferenced.
 from Prim.Native.Nat use ◌+◌
@@ -11,14 +11,15 @@ use julia.Known as K
 from julia.State use State, Body, Decl, Stmt, Ty, Val, ptr, nowhere, entry, bits, typ, struct, named, empty, mutable,
     assign, new, newvar, skip, eval, call, lit, slot, ssa, ccall, start, statement, made
 from julia.Names use other, jl_object_id
+from julia.Hash use scrambled
 from julia.Lists use join, len
 from julia.LengthImage use image
 from julia.Rows use pointer_to, unit
 from julia.Calls use frame_of
-from julia.Run use booted, quietly, LOW, HIGH
+from julia.Run use booted, quietly, LOW
 from julia.Choice use ours
 from julia.Meaning use view, ended, left, Sight
-from julia.Verbs use find_holder, TOP
+from julia.Verbs use find_holder, TOP, issue, base
 from julia.Maps use put, get
 from safe.Omit use charge
 
@@ -59,42 +60,53 @@ initial first =
   record s {
     defs = record image.defs { types = join image.defs.types [ box ] };
     tasks = [ (start 0, record {
-      stack = [ frame_of none (body first) [] [] 0 ]; doing = statement; caught = []; scope = unit;
+      stack = [ frame_of none (body first) [] [] 0 ]; doing = statement; caught = [];
     }) ];
   }
 
 abbrev cleared : State
 cleared = quietly ours 2 (initial allocate)
 
-pub holds_guess : find_holder (LOW + 16) cleared ≡ some (made (start 0) 0, 0)
-holds_guess = refl
+pub free_guess : find_holder (LOW + 16) cleared ≡ none
+free_guess = refl
 
-pub with_box : view (quietly ours 4 cleared) ≡ ended (left 0)
+pub with_box : view (quietly ours 4 cleared) ≡ ended (left 1)
 with_box = refl
 
 pub without_box : view (quietly ours 6 (initial skip)) ≡ ended (left 1)
 without_box = refl
 
--- Even preserving the counters while deleting just this object fails.
+-- Erasing only the heap entry gives the same answer.
 pub erased : view (quietly ours 4 (record cleared { heap = (initial allocate).heap })) ≡ ended (left 1)
 erased = refl
 
 -- The slot and every saved statement value are empty. The only change
--- to the heap was the one insertion. The definition keeps the address.
+-- to the heap was the one insertion. The address supply is untouched.
 pub dropped_slot : cleared.tasks ≡
     [ (start 0, record {
       stack = [ record (frame_of none (body allocate) [] [] 0) { pc = 3 } ];
-      doing = statement; caught = []; scope = unit;
+      doing = statement; caught = [];
     }) ]
 dropped_slot = refl
 
 pub one_box : cleared.heap ≡ put (made (start 0) 0)
-    (record { type = named (len image.defs.types) empty; at = some (LOW + 16); bytes = 8; cells = [ none ] })
+    (record { type = named (len image.defs.types) empty; at = none; bytes = 8; cells = [ none ] })
     (initial allocate).heap
 one_box = refl
 
+-- Asking for digits now pins this box. Waiting for a later box leaves
+-- these same digits free for that one.
+pub untouched : cleared.room ≡ (initial allocate).room
+untouched = refl
+
+abbrev asked : State
+asked = (issue (base (made (start 0) 0)) cleared).1
+
+pub pinned_now : find_holder (LOW + 16) asked ≡ some (made (start 0) 0, 0)
+pinned_now = refl
+
 -- Exhaust the address supply. The next box still has a name. An
--- object_id call on that next box can observe the counter increment.
+-- object_id call asks for a number for the first time in each run.
 abbrev numbered : Stmt → State
 numbered first =
   let s = initial first in
@@ -109,9 +121,9 @@ numbered first =
   } in
   record s {
     room = TOP;
-    makers = [ (start 0, record { made = 0; low = HIGH; high = HIGH; children = 0 }) ];
+    makers = [ (start 0, record { made = 0 }) ];
     tasks = [ (start 0, record {
-      stack = [ frame_of none code [] [] 0 ]; doing = statement; caught = []; scope = unit;
+      stack = [ frame_of none code [] [] 0 ]; doing = statement; caught = [];
     }) ];
   }
 
@@ -125,11 +137,30 @@ with_first = view (quietly ours 5 (numbered allocate))
 abbrev skipped : Sight
 skipped = view (quietly ours 5 (numbered skip))
 
-pub counted : with_first ≡ ended (left 8792938824170106032)
+pub counted : with_first ≡ skipped
 counted = refl
 
-pub uncounted : skipped ≡ ended (left 18369478860081452015)
-uncounted = refl
-
-pub charged : view (quietly ours 5 (charge (start 0) 8 (numbered skip))) ≡ with_first
+pub charged : view (quietly ours 5 (charge (start 0) (numbered skip))) ≡ with_first
 charged = refl
+
+-- The live box has a different internal name. Both calls return the
+-- image of serial zero, even though the address supply ran out.
+pub serial_zero : with_first ≡ ended (left (scrambled 0))
+serial_zero = refl
+
+pub named_later : (quietly ours 4 (numbered allocate)).numbers ≡ [ (made (start 0) 1, 0) ]
+named_later = refl
+
+pub named_first : (quietly ours 4 (numbered skip)).numbers ≡ [ (made (start 0) 0, 0) ]
+named_first = refl
+
+-- With ordinary room for addresses, the live box gets the first base
+-- after either prefix.
+abbrev before_digits : Stmt → State
+before_digits first = quietly ours 3 (record (numbered first) { room = LOW })
+
+pub address_later : (issue (base (made (start 0) 1)) (before_digits allocate)).0 ≡ some (LOW + 16)
+address_later = refl
+
+pub address_first : (issue (base (made (start 0) 0)) (before_digits skip)).0 ≡ some (LOW + 16)
+address_first = refl

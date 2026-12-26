@@ -1,6 +1,8 @@
 -- Each verb has the same result on both heaps. An edit preserves closure
 -- of the original state and leaves exactly the same entries missing.
-from Prim.Native.Nat use ℕ, ◌≤◌
+from Prim.Native.Nat use ℕ, ◌≤◌, ◌+◌
+from native.Bool use leb
+from std.Bool use Bool, false, true
 from native.Nat use le_trans
 from std.List use List
 from std.Option use Option, some, none
@@ -8,10 +10,10 @@ from std.Path use refl, sym, ap, ◌∙◌, ◌≡◌
 from julia.State use Ref, State, Obj, Map, Maker, made, Cell, Task, Ty, Text, Decl, Event
 from julia.Maps use Side, here, side, get, put, get-put, get-put_other, side_is, side_self
 from julia.Verbs use
-    maker, address, stretched, next_name, stored, obj_set, with_new, with_task, with_maker, with_defs, find_cell, find_head, find_holder, holder, only_one, Holder
+    Ticket, base, identity, fixed, issue, site, span, TOP, maker, next_name, stored, obj_set, with_new, with_task, with_maker, with_defs, find_cell, find_head, find_holder, holder, only_one, Holder
 from julia.Lists use nth
 from julia.Verbs use head_of
-from safe.Support use PTask, PVal, PTy, PDecl, PEvent, PVerbs_Head, All, Maybe, Both2, Any
+from safe.Support use PTask, PVal, PTy, PDecl, PEvent, PVerbs_Ticket, PVerbs_Head, All, Maybe, Both2, Any
 from safe.Relation use SetOfNames, Closed, Same, Pinned, Extras
 from safe.Heap use Found, pinned_search, insert, append, update, at_index, edit, same_get
 
@@ -99,7 +101,7 @@ mod _ (L : SetOfNames) where
         let r = next_name me s in
         let c = d.closed in
         let l = new_name me s c in
-        let o : Obj = record { type = T; at = address (stretched (maker me s) n s.room).0 n; bytes = n; cells = h } in
+        let o : Obj = record { type = T; at = none; bytes = n; cells = h } in
         record {
           closed = record {
             threads = c.threads; tasks = c.tasks; defs = c.defs; over = c.over;
@@ -162,3 +164,65 @@ mod _ (L : SetOfNames) where
       };
       heap = d.heap; rest = ap (with_defs ts ms es) d.rest;
     }
+
+  -- Numbering and non-heap addresses only change the supplies and tables.
+  tables : (s : State) (k : Map Obj) → Closed L s → Extras L s.heap k →
+      (ids : Map ℕ) (i : ℕ) (sites : List (Text × ℕ)) (a : ℕ) →
+      Same L (record s { numbers = ids; serial = i; sites = sites; room = a })
+        (record s { numbers = ids; serial = i; sites = sites; room = a; heap = k })
+  tables s k c d ids i sites a = record {
+    closed = record {
+      threads = c.threads; tasks = c.tasks; defs = c.defs; over = c.over;
+      pinned = c.pinned; edges = c.edges; future = c.future;
+    };
+    heap = d; rest = refl;
+  }
+
+  abbrev pub Answers : Ticket → State → State → Type 0
+  Answers q s t = ((issue q s).0 ≡ (issue q t).0) × Same L (issue q s).1 (issue q t).1
+
+  published : (q : Ticket) (s : State) (k : Map Obj) → PVerbs_Ticket L q →
+      Closed L s → Extras L s.heap k → Answers q s (record s { heap = k })
+  published (identity r) s k p c d = go (get r s.numbers) refl
+    where
+      go : (v : Option ℕ) → get r s.numbers ≡ v → Answers (identity r) s (record s { heap = k })
+      go none e = rw e (refl, tables s k c d _ _ _ _)
+      go (some i) e = rw e (refl, tables s k c d _ _ _ _)
+  published (fixed x n) s k p c d = go (site x s.sites) (leb (s.room + span n) TOP) refl refl
+    where
+      go : (v : Option ℕ) (b : Bool) → site x s.sites ≡ v → leb (s.room + span n) TOP ≡ b →
+          Answers (fixed x n) s (record s { heap = k })
+      go (some i) b e f = rw e (refl, tables s k c d _ _ _ _)
+      go none true e f = rw (e, f) (refl, tables s k c d _ _ _ _)
+      go none false e f = rw (e, f) (refl, tables s k c d _ _ _ _)
+
+  -- Assigning an address pins an already permitted name. The object
+  -- has the same type and cells and gains no edges.
+  published (base r) s k p c d = go (get r s.heap) refl
+    where
+      enough : (o : Obj) → get r s.heap ≡ some o → o.at ≡ none → (b : Bool) →
+          leb (s.room + span o.bytes) TOP ≡ b → Answers (base r) s (record s { heap = k })
+      enough o e f false g = rw (← same_get L r p s.heap k d, e, f, g) (refl, tables s k c d _ _ _ _)
+      enough o e f true g =
+        let edge = c.edges r p o e in
+        let u = record o { at = some (s.room + 16) } in
+        rw (← same_get L r p s.heap k d, e, f, g) (refl, record {
+          closed = record {
+            threads = c.threads; tasks = c.tasks; defs = c.defs; over = c.over; future = c.future;
+            pinned = put_pin r u s p c;
+            edges = put_edge r u s edge.0 edge.1 c;
+          };
+          heap = edit L r p u s.heap k d; rest = refl;
+        })
+
+      object : (o : Obj) → get r s.heap ≡ some o → (a : Option ℕ) → o.at ≡ a →
+          Answers (base r) s (record s { heap = k })
+      object o e none f = enough o e f (leb (s.room + span o.bytes) TOP) refl
+      object o e (some i) f = rw (← same_get L r p s.heap k d, e, f) (refl, tables s k c d _ _ _ _)
+
+      go : (v : Option Obj) → get r s.heap ≡ v → Answers (base r) s (record s { heap = k })
+      go none e = rw (← same_get L r p s.heap k d, e) (refl, tables s k c d _ _ _ _)
+      go (some o) e = object o e o.at refl
+
+  pub issue_same : (q : Ticket) (s t : State) → PVerbs_Ticket L q → Same L s t → Answers q s t
+  issue_same q s t p d = rw d.rest (published q s t.heap p d.closed d.heap)
