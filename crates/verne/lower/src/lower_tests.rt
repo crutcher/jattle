@@ -1764,6 +1764,76 @@ fn runs_annotations() -> u8
     }).finish()
 }
 
+/// A program run through lowering as `Base`'s code (#2449): each macro call's name resolved in `Base`
+/// first (`in_module`), then run as `run_defs` runs it.
+fn run_base(src: &[u8]) -> Option<(Run, Vec<u8>)> {
+    if src.len() >= 0x1000000000000000 {
+        return None;
+    }
+    match parse_top(src) {
+        Some(top) => {
+            let (ended, p) = crate::run::run_program(1000000, crate::in_module(ir::Module::Base, top));
+            match ended {
+                crate::run::Ended::Ran(o) => Some((Run::Finished(o), stdout(&p))),
+                crate::run::Ended::RanOut => Some((Run::OutOfFuel, stdout(&p))),
+                crate::run::Ended::LoweringError(_) => None,
+            }
+        }
+        None => None,
+    }
+}
+
+/// Base's annotation macros written bare, in `Base`'s own code (#2449): each lowers as its `Base.@m`
+/// form does in `Main`, except the effects' hints, which are `meta` statements in `Base` (`nothing`),
+/// not `false`. Expansions checked against rc1's `macroexpand(Base, …)`. In `Main` (`run_defs`) the bare
+/// names stay refused, and `in_module` leaves a `Main` statement as written.
+#[test]
+#[partial]
+fn runs_base_annotations() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let ran = |v: u64| -> Option<(Run, Vec<u8>)> total_if { ⊤ } { Some((Run::returned(Value::Int(v)), Vec::new())) };
+        let nothing = || -> Option<(Run, Vec<u8>)> total_if { ⊤ } { Some((Run::returned(Value::Nothing), Vec::new())) };
+        let truth = |b: bool| -> Option<(Run, Vec<u8>)> total_if { ⊤ } { Some((Run::returned(Value::Bool(b)), Vec::new())) };
+        let refused = || -> Option<(Run, Vec<u8>)> total_if { ⊤ } { Some((Run::threw(Exception::Unsupported), Vec::new())) };
+        // The issue's table: refused in `Main`, lowered in `Base`.
+        expect_that_pure!(log, run_defs(b"@propagate_inbounds h(x) = x * 3\nh(2)\n"), eq(refused()));
+        expect_that_pure!(log, run_base(b"@propagate_inbounds h(x) = x * 3\nh(2)\n"), eq(ran(6)));
+        expect_that_pure!(log, run_defs(b"@constprop :aggressive c(x) = x + 2\nc(1)\n"), eq(refused()));
+        expect_that_pure!(log, run_base(b"@constprop :aggressive c(x) = x + 2\nc(1)\n"), eq(ran(3)));
+        expect_that_pure!(log, run_defs(b"@assume_effects :total e(x) = x\ne(4)\n"), eq(refused()));
+        expect_that_pure!(log, run_base(b"@assume_effects :total e(x) = x\ne(4)\n"), eq(ran(4)));
+        expect_that_pure!(log, run_defs(b"f(x) = (@_propagate_inbounds_meta; x)\nf(5)\n"), eq(refused()));
+        expect_that_pure!(log, run_base(b"f(x) = (@_propagate_inbounds_meta; x)\nf(5)\n"), eq(ran(5)));
+        // The others, on definitions, expressions and alone.
+        expect_that_pure!(log, run_base(b"@nospecializeinfer n(@nospecialize x) = x\nn(8)\n"), eq(ran(8)));
+        expect_that_pure!(log, run_base(b"f(x) = (@_nospecializeinfer_meta; x + 1)\nf(1)\n"), eq(ran(2)));
+        expect_that_pure!(log, run_base(b"@inline @propagate_inbounds k(x) = 5\nk(0)\n"), eq(ran(5)));
+        expect_that_pure!(log, run_base(b"@propagate_inbounds 3\n"), eq(ran(3)));
+        expect_that_pure!(log, run_base(b"@assume_effects :foldable 1 + 2\n"), eq(ran(3)));
+        expect_that_pure!(log, run_base(b"@constprop :none\n"), eq(nothing()));
+        expect_that_pure!(log, run_base(b"@assume_effects :nothrow\n"), eq(nothing()));
+        expect_that_pure!(log, run_base(b"@_boundscheck\n"), eq(truth(true)));
+        expect_that_pure!(log, run_base(b"\"doc\"\n@propagate_inbounds f(x) = 7\nf(0)\n"), eq(ran(7)));
+        // The effects' hints: a `meta` statement in `Base`, bare or `Base.@m`; `false` in `Main`.
+        expect_that_pure!(log, run_base(b"function q()\n  @_total_meta\nend\nq()\n"), eq(nothing()));
+        expect_that_pure!(log, run_base(b"function q()\n  Base.@_foldable_meta\nend\nq()\n"), eq(nothing()));
+        expect_that_pure!(log, run_base(b"g(x) = (@_terminates_locally_meta; x + 1)\ng(1)\n"), eq(ran(2)));
+        expect_that_pure!(log, run_defs(b"function q()\n  Base.@_foldable_meta\nend\nq()\n"), eq(truth(false)));
+        expect_that_pure!(log, run_defs(b"function q()\n  @_total_meta\nend\nq()\n"), eq(refused()));
+        // What Julia can't expand stays refused in `Base` too, and so does a macro that isn't an annotation.
+        expect_that_pure!(log, run_base(b"@propagate_inbounds (1, 2)\n"), eq(refused()));
+        expect_that_pure!(log, run_base(b"@_total_meta 1\n"), eq(refused()));
+        expect_that_pure!(log, run_base(b"@constprop :wrong f(x) = 1\n"), eq(refused()));
+        expect_that_pure!(log, run_base(b"@show 1\n"), eq(refused()));
+        Ok(())
+    }).finish()
+}
+
 /// Unnamed parameters (#2078): `f(::T) = …` dispatches on the type alone, each such parameter a local of
 /// its own that no program can name, with defaults after them and as varargs, and a `MethodError` names
 /// the candidate as Julia does.

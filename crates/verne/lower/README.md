@@ -85,8 +85,17 @@ desugaring drops them:
 
 Some cases stay the macro call and are refused:
 - what Julia refuses to expand (`Base.@constprop :wrong`, `@inbounds` with no argument);
-- a macro that `Base` doesn't export, written without `Base.` (`@propagate_inbounds`), which `Main`
-  doesn't see.
+- in `Main`, a macro that `Base` doesn't export, written without `Base.` (`@propagate_inbounds`), which
+  `Main` doesn't see.
+
+Lowering is told the module a statement is in by `in_module` (#2449), which runs before `desugar`, as
+Julia expands a statement's macros in its module. In `Base`, whose own files write its annotation
+macros bare, `in_base` resolves each annotation macro's name, bare or `Base.@m`, to `GlobalRef(Base,
+@m)`, so `@propagate_inbounds`, `@constprop`, `@assume_effects`, `@nospecializeinfer`, `@_boundscheck`
+and the `@_…_meta`s lower as their `Base.@m` forms do; the effects' hints are `meta` statements there,
+`nothing`, as `_is_internal(Base)` holds. Nothing below a `quote` is expanded. In `Main` the statement
+is unchanged. Not yet: Base's submodules (#2353), where only imported names resolve and `_is_internal`
+is false.
 
 `desugar` recurses over spines with fuel (`dsg n`), as `eval` does: each helper takes `dsg` one level
 down, so that only `dsg` recurses, and the fuel (2^60) is more than any expression's size.
