@@ -20,10 +20,10 @@ Reads lines of standard input and resolves each case's scopes with [`lower`](..)
   as Julia's `include` runs them (`cli::before_error`): an exception there is the outcome, and
   otherwise `error`.
 - `types T`: the same, for the programs that ask about types (`typeof`, `isa`, `<:` over defined
-  abstract types and structs, #740), which `difftest.py lower` generates as an operation of their own.
+  abstract types and structs, #740), which `difftest.ts lower` generates as an operation of their own.
 - `mrun T`: `run T`, with each statement run by the machine instead of the recursion
   (`lower::run::run_program_by` with `Root::Machine`, #921). The two evaluators are proved to agree
-  (`eval`'s `lemmas/Agree.antt`); `difftest.py lower` draws `run` and `mrun` alike, so both roots are
+  (`eval`'s `lemmas/Agree.antt`); `difftest.ts lower` draws `run` and `mrun` alike, so both roots are
   checked against Julia.
 - `ir T`: the program `T` (in hex), each top-level statement lowered as `run` lowers it, with the
   globals that exist when it is reached, and then run. It prints, in hex, `top` and the statement's

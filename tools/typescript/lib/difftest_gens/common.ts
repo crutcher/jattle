@@ -472,9 +472,8 @@ export function genSourceText(c: Choices): bigint {
 
 // ---- Programs as trees (#746): jtree's templates, printed with a layout drawn from the same stream
 //
-// `genM4Program` builds trees (as Python's `gen_m5_run_program` and `gen_def_run_program` do). The
-// printer brackets them, so no generator has to know what binds tighter or which operators would lex as
-// one.
+// `genM4Program`, `genM5RunProgram` and `genDefRunProgram` build trees. The printer brackets them, so no
+// generator has to know what binds tighter or which operators would lex as one.
 
 /** A number from 0 to `top`, as the printer and the trees take it. */
 const d = (c: Choices, top: number): number => Number(c.draw(top));
@@ -518,7 +517,7 @@ export function comparison(c: Choices, parts: (Tree | string)[]): Tree {
  */
 export function exponent(c: Choices, name: () => Tree, operand: () => Tree): Tree {
   const k = d(c, 2);
-  return k === 0 ? atom(String(d(c, 70))) : k === 1 ? name() : template("(call-i 0 + ?a)").fill(null, { a: operand() });
+  return k === 0 ? atom(String(c.draw(70))) : k === 1 ? name() : template("(call-i 0 + ?a)").fill(null, { a: operand() });
 }
 
 /**
@@ -572,8 +571,9 @@ export function genM4Program(c: Choices): bigint {
 
   const literal = (): string => {
     const k = d(c, withFloats ? 11 : 8);
-    if (k >= 9) return pick(c, ["1.5", "0.1", "5.0e-5", "1.0e300", "-0.0", "3.0"]);
-    if (k < 7) return String(d(c, 20));
+    if (k >= 9) return choose(c, ["1.5", "0.1", "5.0e-5", "1.0e300", "-0.0", "3.0"]);
+    // A bigint's text: a replayed choice can be far from 0, past a Number's exact integers.
+    if (k < 7) return String(c.draw(20));
     return ["9223372036854775807", "-9223372036854775808", "4611686018427387904"][k - 7] as string;
   };
 
@@ -582,13 +582,13 @@ export function genM4Program(c: Choices): bigint {
     const k = depth > 0 ? d(c, 10) : d(c, 2);
     const make = (): Filler => expr(depth - 1);
     if (k === 0) return atom(literal());
-    if (k === 1) return atom(pick(c, ["x", "y", "x", "y", "x", "y", "true", "z"]));
-    if (k === 2) return atom(pick(c, ["true", "false", "nothing"]));
-    if (k === 3 || k === 4 || k === 5) return infix(c, pick(c, ops), () => expr(depth - 1), () => atom("x"));
-    if (k === 6) return template("(call-pre ?op ?a:expr)").fill(make, { op: pick(c, ["-", "!", "~", "+"]) });
-    if (k === 7) return template(pick(c, ["?a:expr", "(block-p ?a:expr)", "(block-p ?a:expr ?b:expr)"])).fill(make);
+    if (k === 1) return atom(choose(c, ["x", "y", "x", "y", "x", "y", "true", "z"]));
+    if (k === 2) return atom(choose(c, ["true", "false", "nothing"]));
+    if (k === 3 || k === 4 || k === 5) return infix(c, choose(c, ops), () => expr(depth - 1), () => atom("x"));
+    if (k === 6) return template("(call-pre ?op ?a:expr)").fill(make, { op: choose(c, ["-", "!", "~", "+"]) });
+    if (k === 7) return template(choose(c, ["?a:expr", "(block-p ?a:expr)", "(block-p ?a:expr ?b:expr)"])).fill(make);
     if (k === 8) {
-      const f = pick(c, calls);
+      const f = choose(c, calls);
       return call(f, args(depth - 1));
     }
     if (k === 9) {
@@ -596,7 +596,7 @@ export function genM4Program(c: Choices): bigint {
       const b = expr(depth - 1);
       return comparison(c, [a, "<", b, "<=", expr(depth - 1)]);
     }
-    return template("(= ?x ?a:expr)").fill(make, { x: pick(c, ["x", "y"]) });
+    return template("(= ?x ?a:expr)").fill(make, { x: choose(c, ["x", "y"]) });
   };
 
   /**
@@ -622,7 +622,7 @@ export function genM4Program(c: Choices): bigint {
   const statement = (): Tree => {
     const k = d(c, 5);
     if (k < 2) {
-      const x = pick(c, ["x", "y"]);
+      const x = choose(c, ["x", "y"]);
       return template("(= ?x ?a)").fill(null, { x, a: expr(d(c, 3)) });
     }
     if (k === 2) return call("println", args(d(c, 2)));
@@ -640,7 +640,7 @@ export function genM4Program(c: Choices): bigint {
     first.push(template("(= x ?a)").fill(null, { a: literal() }));
     // `pick(c, ["true", "false", literal()])`: the list's literal draws before the pick.
     const y = literal();
-    first.push(template("(= y ?a)").fill(null, { a: pick(c, ["true", "false", y]) }));
+    first.push(template("(= y ?a)").fill(null, { a: choose(c, ["true", "false", y]) }));
   }
   const statements = [...first];
   for (let i = 1 + d(c, 4); i > 0; i--) statements.push(statement());
@@ -662,10 +662,10 @@ export function ix<T>(list: readonly T[], i: bigint): T {
 }
 
 /** One of `choices`, drawn, raising past either end as Python's `pick` does. */
-const choose = <T>(c: Choices, choices: readonly T[]): T => ix(choices, c.draw(choices.length - 1));
+export const choose = <T>(c: Choices, choices: readonly T[]): T => ix(choices, c.draw(choices.length - 1));
 
 /** `count` drawn values of `f`, joined by `sep`: Python's `sep.join(f() for _ in range(count))`. */
-function joined(count: bigint, sep: string, f: () => string): string {
+export function joined(count: bigint, sep: string, f: () => string): string {
   const out: string[] = [];
   for (let i = 0n; i < count; i++) out.push(f());
   return out.join(sep);
@@ -678,7 +678,7 @@ const repeated = (text: string, n: bigint): string => (n > 0n ? text.repeat(Numb
 const radix = (n: bigint, prefix: string, base: number): string => (n < 0n ? `-${prefix}${(-n).toString(base)}` : `${prefix}${n.toString(base)}`);
 
 /** Text's UTF-8 bytes as one number (Python's `int.from_bytes(text, "big")`). */
-const textInt = (s: string): bigint => bytesInt(a(s));
+export const textInt = (s: string): bigint => bytesInt(a(s));
 
 /** One of M4's expressions, nested `depth` deep. */
 export function m4Expr(c: Choices, depth: bigint): string {
@@ -727,7 +727,7 @@ export function m4Expr(c: Choices, depth: bigint): string {
 }
 
 /** `list[:stop]`, as Python slices: a negative `stop` counts from the end. */
-function pySliceTo<T>(list: readonly T[], stop: bigint): T[] {
+export function pySliceTo<T>(list: readonly T[], stop: bigint): T[] {
   const n = BigInt(list.length);
   let s = stop < 0n ? stop + n : stop;
   if (s < 0n) s = 0n;
@@ -1290,6 +1290,662 @@ export function genGenProgram(c: Choices): bigint {
   return textInt(joined(1n + c.draw(2), sep, () => ix([generator, array], c.draw(1))()));
 }
 
+// ---- Programs that run, as trees: M5's statements (`genM5RunProgram`) and definitions
+// (`genDefRunProgram`), for lowering's runs (#1995). They draw as Python's `gen_m5_run_program` and
+// `gen_def_run_program` do, choice for choice, with every pick by `choose` (which raises where Python's
+// indexing does) and every list built whole before its index is drawn.
+
+/** Python's `list.pop(i)`: a negative `i` counts from the end, and past either end it raises. */
+export function pyPop<T>(list: T[], i: bigint): T {
+  const n = BigInt(list.length);
+  if (i < -n || i >= n) throw new Error("IndexError: pop index out of range");
+  return list.splice(Number(i < 0n ? n + i : i), 1)[0] as T;
+}
+
+/** Python's `list.insert(i, x)`: a negative `i` counts from the end, and past either end it is the end. */
+export function pyInsert<T>(list: T[], i: bigint, x: T): void {
+  const n = BigInt(list.length);
+  let at = i < 0n ? i + n : i;
+  if (at < 0n) at = 0n;
+  if (at > n) at = n;
+  list.splice(Number(at), 0, x);
+}
+
+/**
+ * M5 programs that end, to run (#335): M5's statements over Int64, Bool and `nothing`. `if`/`elseif`/`else`,
+ * `?:`, `while`, `let`, `begin`, `local`, `global`, compound assignment, `break` and `continue` (in loops
+ * only), `print` and `println`. Each `while` counts on a counter of its own (`k1`, `k2`, `k3` by depth, set
+ * to 0 just before it), so that it runs at most three times. Tuples (#378) are held only in `tt`, which no
+ * other expression names, with scalar elements, and meet only indexing, `length`, `==`, `===` and printing
+ * (nested there): Julia orders tuples with `<`, which M5 doesn't. Destructuring (#378): a pattern of
+ * distinct names (nested, or after `local` or `global`) from a tuple literal (fewer elements than names is
+ * Julia's syntax error), from `tt`, or from a scalar. `for` (#338) over a short range (of small literals,
+ * empty too), a tuple literal, `tt`, or a scalar (a number iterates once, `nothing` not at all), with one
+ * or two specs, `break` and `continue`, some `outer`, and some a pattern of names (#390). `print` and
+ * `println` take keyword arguments now and then (#379), inline or after a `;`. Implicit multiplication
+ * (`2x`, `3(…)`, #395). `^` (#940), but by no negative literal (`2^-1`, which Julia gives a method of its
+ * own; not supported yet). Now and then a call of a name or of `tt`, whose value isn't callable (#1801).
+ * Not yet: strings, and literals no `Int64` holds.
+ */
+export function genM5RunProgram(c: Choices): bigint {
+  const T = template;
+  const names = ["x", "y", "i", "zz"];
+  const name = (): Tree => atom(choose(c, names));
+
+  /**
+   * What a template's holes ask for, `depth` deep: an expression, a condition, an argument (no bare
+   * assignment, which would be a keyword there), a name, or a tuple literal.
+   */
+  const make =
+    (depth: bigint) =>
+    (sort: string): Filler => {
+      const rules: Record<string, (depth: bigint) => Tree> = { expr, test, arg: argument, tuple: tupleLit, name: () => name() };
+      const rule = rules[sort];
+      if (rule === undefined) throw new Error(`KeyError: '${sort}'`);
+      return rule(depth);
+    };
+
+  function expr(depth: bigint): Tree {
+    const k = depth > 0n ? c.draw(7) : c.draw(2);
+    const below = make(depth - 1n);
+    if (k === 0n) return atom(choose(c, [String(c.draw(20)), "true", "false", "nothing", "-3"]));
+    if (k === 1n || k === 2n) return name();
+    if (k === 3n) return infix(c, choose(c, OPERATORS.m5run as string[]), () => expr(depth - 1n), name);
+    if (k === 4n) {
+      // Implicit multiplication (#395): a number before a name or a bracketed expression.
+      if (c.draw(3) === 0n) return T(choose(c, ["(juxtapose ?n ?a:name)", "(juxtapose ?n ?a:expr)"])).fill(below, { n: String(c.draw(9)) });
+      return T(choose(c, ["(call-pre - ?a:expr)", "(call-pre ! ?a:expr)"])).fill(below);
+    }
+    if (k === 5n) return comparison(c, [expr(depth - 1n), "<", expr(depth - 1n), "<=", expr(depth - 1n)]);
+    if (k === 6n) return T("(? ?c:test ?a:expr ?b:expr)").fill(below);
+    if (k === 7n && c.draw(3) === 0n) return tupleExpr(depth - 1n);
+    return T("(= ?x:name ?a:expr)").fill(below);
+  }
+
+  // A condition: a comparison most often, so that more programs take their branches than stop at a
+  // TypeError. Now and then two of them, under an `&&` or an `||`.
+  function test(depth: bigint): Tree {
+    if (c.draw(3) === 0n) return expr(depth);
+    if (c.draw(23) === 23n) return infix(c, choose(c, LOGIC), () => test(depth - 1n > 0n ? depth - 1n : 0n));
+    return infix(c, choose(c, COMPARE), () => expr(depth));
+  }
+
+  // An assignment in a call or a tuple is a keyword argument or a named tuple's field: in a block, it is
+  // an assignment.
+  function argument(depth: bigint): Tree {
+    const a = expr(depth);
+    return assigns(a) ? T(choose(c, ["(block ?a)", "(block-p ?a)"])).fill(null, { a }) : a;
+  }
+
+  // Positional arguments; now and then keyword ones too (#379), inline or after a `;` (a bare name there
+  // is `name = name`), their names distinct but now and then (Julia's syntax error, #397).
+  function callArgs(): Tree[] {
+    const args: Tree[] = [];
+    for (let i = c.draw(2); i > 0n; i--) args.push(argument(c.draw(2)));
+    if (c.draw(3) !== 0n) return args;
+    const left = [...names];
+    const repeat = c.draw(7) === 0n;
+    const take = (): string => (repeat ? choose(c, left) : pyPop(left, c.draw(left.length - 1)));
+    const keyword = (): Tree => {
+      const x = take();
+      return T("(= ?x ?a)").fill(null, { x, a: expr(c.draw(2)) });
+    };
+    for (let i = c.draw(2); i > 0n; i--) {
+      const at = c.draw(args.length);
+      pyInsert(args, at, keyword());
+    }
+    const params: (Tree | string)[] = [];
+    for (let i = c.draw(2); i > 0n; i--) params.push(c.draw(2) === 0n ? take() : keyword());
+    return params.length || c.draw(3) === 0n ? [...args, T("(parameters ?kw...)").fill(null, { kw: params })] : args;
+  }
+
+  const tupleOf = (items: (Tree | string)[]): Tree => T(items.length === 1 ? "(tuple-p-, ?x...)" : "(tuple-p ?x...)").fill(null, { x: items });
+
+  function tupleLit(depth: bigint): Tree {
+    const items: Tree[] = [];
+    for (let i = c.draw(3); i > 0n; i--) items.push(argument(c.draw(depth > 0n ? depth : 0n)));
+    return tupleOf(items);
+  }
+
+  // Distinct names; a tuple literal on the right has at least as many elements as the pattern.
+  function destructure(depth: bigint): Tree {
+    const left = [...names];
+    const taken: string[] = [];
+    for (let i = 2n + c.draw(1); i > 0n; i--) taken.push(pyPop(left, c.draw(left.length - 1)));
+    const args = (n: bigint, dd: bigint): Tree[] => {
+      const out: Tree[] = [];
+      for (let i = n; i > 0n; i--) out.push(argument(dd));
+      return out;
+    };
+    let pattern: Tree;
+    let k: bigint;
+    let rhs: Tree | null;
+    if (c.draw(2) === 0n) {
+      pattern = T("(tuple ?a ?rest)").fill(null, { a: ix(taken, 0n), rest: tupleOf(taken.slice(1)) });
+      k = c.draw(2);
+      rhs = k === 0n ? tupleOf([argument(depth), tupleOf(args(BigInt(taken.length) - 1n, 0n))]) : null;
+    } else {
+      pattern = T("(tuple ?x...)").fill(null, { x: taken });
+      k = c.draw(4);
+      if (k === 0n) rhs = tupleOf(args(BigInt(taken.length) + c.draw(1), depth));
+      else if (k === 3n) rhs = tupleOf([...taken].reverse());
+      else if (k === 4n) rhs = tupleOf(args(1n, depth));
+      else rhs = null;
+    }
+    if (rhs === null) rhs = k === 1n ? atom("tt") : expr(depth);
+    return T(choose(c, ["(= ?p ?v)", "(= ?p ?v)", "(local (= ?p ?v))", "(global (= ?p ?v))"])).fill(null, { p: pattern, v: rhs });
+  }
+
+  function tupleExpr(depth: bigint): Tree {
+    const mk = (sort: string): Filler => {
+      const rules: Record<string, () => Filler> = {
+        small: () => atom(choose(c, ["0", "1", "2", "3", "-1"])),
+        count: () => atom(choose(c, ["0", "2", "9", "-1", "true", "i"])),
+        index: () => atom(choose(c, ["1", "2", "0", "true", "i"])),
+        any: () => atom(choose(c, ["0", "1", "2", "3", "-1", "true", "false", "i"])),
+        name,
+        tuple: () => tupleLit(depth),
+        arg: () => argument(depth),
+      };
+      const rule = rules[sort];
+      if (rule === undefined) throw new Error(`KeyError: '${sort}'`);
+      return rule();
+    };
+    let forms: string[][];
+    if (c.draw(3) === 0n) {
+      // #405: `first`/`last` of a range and a count, and several indices (trailing `1`s).
+      forms = [
+        ["(call length (call first (call-i ?a:small : ?b:small) ?n:count))", "(call length (call last (call-i ?a:small : ?b:small) ?n:count))"],
+        ["(ref (call-i ?a:small : ?b:small) ?i:index ?j:index)"],
+        ["(ref ?x:name ?i:index ?j:index)"],
+      ];
+    } else {
+      forms = [
+        ["(ref tt ?i:any)"],
+        ["(call length tt)", "(call length ?t:tuple)"],
+        ["(call-i tt == ?t:tuple)", "(call-i tt != ?t:tuple)", "(call-i tt === ?t:tuple)"],
+        ["(ref ?t:tuple ?i:index)"],
+        ["(call length ?a:arg)"],
+      ];
+    }
+    return T(choose(c, choose(c, forms))).fill(mk);
+  }
+
+  const printed = (args: Tree[]): Tree => call(choose(c, ["print", "println"]), args);
+
+  function block(depth: bigint, loop: boolean): Tree[] {
+    const out: Tree[] = [];
+    for (let i = c.draw(3); i > 0n; i--) out.push(...stmt(depth, loop));
+    return out;
+  }
+
+  // Something short.
+  function iterand(): Tree {
+    const k = c.draw(3);
+    if (k === 0n) return T("(call-i ?a : ?b)").fill(null, { a: String(c.draw(3)), b: String(c.draw(3)) });
+    return k === 1n ? tupleLit(1n) : k === 2n ? atom("tt") : expr(1n);
+  }
+
+  function iterations(): Tree[] {
+    let specs: Tree[];
+    if (c.draw(3) === 0n) {
+      // A pattern of distinct names takes each element apart (#390).
+      const [a, b] = choose(c, [
+        ["x", "y"],
+        ["i", "zz"],
+        ["y", "i"],
+      ]) as [string, string];
+      const over = choose(c, ["(tuple-p (tuple-p ?a:arg ?b:arg) (tuple-p ?c:arg ?d:arg))", "tt", "(tuple-p-, (tuple-p ?a:arg ?b:arg))"]);
+      specs = [T("(in (tuple-p ?x ?y) ?over)").fill(null, { x: a, y: b, over: T(over).fill(make(1n)) })];
+    } else {
+      const outer = c.draw(3) === 0n && c.draw(1) === 1n;
+      specs = [T(outer ? "(in (outer ?x) ?over)" : "(in ?x ?over)").fill(null, { x: name(), over: iterand() })];
+    }
+    if (c.draw(3) === 0n) specs.push(T("(in ?x ?over)").fill(null, { x: name(), over: iterand() }));
+    return specs;
+  }
+
+  /** What follows an `if`'s condition: its block, and now and then `elseif`s and an `else`. */
+  function branches(depth: bigint, loop: boolean): Tree[] {
+    const out = [T("(block ?body...)").fill(null, { body: block(depth, loop) })];
+    const k = c.draw(3);
+    if (k === 1n) out.push(T("(block ?body...)").fill(null, { body: block(depth, loop) }));
+    else if (k > 1n) out.push(T("(elseif ?c ?rest...)").fill(null, { c: test(c.draw(2)), rest: branches(depth, loop) }));
+    return out;
+  }
+
+  const LOCALS = ["local", "global"].flatMap((word) => ["?x:name", "(= ?x:name ?a:expr)", "?x:name ?y:name"].map((what) => `(${word} ${what})`));
+
+  /** One statement, as a list: a `while` comes with the statement that sets its counter. */
+  function stmt(depth: bigint, loop: boolean): Tree[] {
+    // Python's `{...}[sort](c.draw(2))`: the draw is made for a name too.
+    const value = (sort: string): Filler => {
+      const rules: Record<string, (depth: bigint) => Tree> = { name: () => name(), expr, test };
+      const rule = rules[sort];
+      if (rule === undefined) throw new Error(`KeyError: '${sort}'`);
+      return rule(c.draw(2));
+    };
+    if (c.draw(5) === 0n) {
+      // Tuples: `tt` set, printed (nested too), or read; or a destructuring.
+      if (c.draw(2) === 0n) return [destructure(1n)];
+      const k = c.draw(2);
+      if (k === 0n) return [T("(= tt ?a:tuple)").fill(make(1n))];
+      if (k === 1n) return [printed([T(choose(c, ["tt", "?a:tuple", "(tuple-p ?a:tuple tt)"])).fill(make(1n))])];
+      return [tupleExpr(1n)];
+    }
+    const k = depth > 0n ? c.draw(11) : c.draw(3);
+    if (k === 0n) return [T("(= ?x:name ?a:expr)").fill(value)];
+    if (k === 1n) {
+      const op = choose(c, ASSIGN_OPS.m5run as string[]);
+      const right = op === "^" ? exponent(c, name, () => expr(0n)) : expr(c.draw(1));
+      return [T("(op= ?x:name ?op ?a)").fill(value, { op, a: right })];
+    }
+    if (k === 2n) return [printed(callArgs())];
+    // Now and then an `&` (#405): Julia's invalid syntax, ahead of the statement's other errors.
+    if (k === 3n) return [c.draw(31) !== 0n ? expr(c.draw(3)) : T("(call print (& ?x:name))").fill(value)];
+    if (k === 4n) return [T("(if ?c:test ?rest...)").fill(value, { rest: branches(depth - 1n, loop) })];
+    if (k === 5n && c.draw(1) === 0n) return [T("(for (iteration ?specs...) (block ?body...))").fill(null, { specs: iterations(), body: block(depth - 1n, true) })];
+    if (k === 5n || k === 6n) {
+      // The counter bounds the loop whatever the rest of the condition is: `&&` is the root, and the
+      // printer brackets an `||` under it.
+      const count = "(call-i (= ?k (call-i ?k + 1)) <= 3)";
+      const t = T(choose(c, [`(while ${count} (block ?body...))`, `(while (&& ${count} ?c:test) (block ?body...))`]));
+      const counter = `k${4n - depth}`;
+      return [T("(= ?k 0)").fill(null, { k: counter }), t.fill(make(c.draw(1)), { k: counter, body: block(depth - 1n, true) })];
+    }
+    if (k === 7n) {
+      const binds: Tree[] = [];
+      for (let i = c.draw(2); i > 0n; i--) binds.push(T(choose(c, ["?x:name", "(= ?x:name ?a:expr)"])).fill(make(c.draw(1))));
+      return [T("(let (block ?binds...) (block ?body...))").fill(null, { binds, body: block(depth - 1n, loop) })];
+    }
+    if (k === 8n) return [T("(block ?body...)").fill(null, { body: block(depth - 1n, loop) })];
+    if (k === 9n) return [T(choose(c, LOCALS)).fill(make(c.draw(1)))];
+    if (loop) return [T(choose(c, ["(break)", "(continue)"])).fill()];
+    return [T("(= ?x:name ?a:expr)").fill(value)];
+  }
+
+  // Most programs set the names first, so that fewer stop at an UndefVarError.
+  const stmts: Tree[] = c.draw(3) === 0n ? [] : ["(= x 1)", "(= y 2)", "(= i 0)", "(= zz true)", "(= tt (tuple-p 1 2.5 nothing))"].map((t) => T(t).fill());
+  for (let i = 1n + c.draw(3); i > 0n; i--) stmts.push(...stmt(3n, false));
+  if (c.draw(7) === 0n) {
+    // A value called (#1801): a number, a `Bool`, `nothing` or a tuple isn't callable; now and then with a
+    // keyword argument, through `Core.kwcall` (#1847).
+    const forms = ["(call ?f:name ?a:arg)", "(call tt ?a:arg)", "(call ?f:name)", "(call ?f:name (= k ?a:arg))", "(call tt ?a:arg (parameters (= k ?b:arg)))"];
+    stmts.push(T(choose(c, forms)).fill(make(1n)));
+  }
+  return program(c, stmts);
+}
+
+/**
+ * The sorts of `genDefRunProgram`'s expressions, each with its simplest values: `Type` is a type as a
+ * value, `IntType` only `Int` (what `::Type{Int}` takes), `Pair` a `Tuple{Int, Bool}`, and `TypeInt` a
+ * type and an `Int` in a tuple, a `Tuple{DataType, Int64}`: a type inside a tuple has its kind (#1004).
+ * `Println` and `Isa` are those functions, which `::typeof(println)` tells apart (#2088).
+ */
+export const DEF_VALUES: Record<string, string[]> = {
+  Int: ["0", "1", "2", "3", "7", "9", "-2"],
+  Bool: ["true", "false"],
+  Type: ["Int", "Bool"],
+  IntType: ["Int"],
+  Pair: ["(tuple-p 1 true)"],
+  Tuple: ["(tuple-p)", "(tuple-p 1 true)"],
+  TypeInt: ["(tuple-p Int 1)", "(tuple-p Bool 1)"],
+  // Functions as values, each a sort of its own, for `::typeof(f)` (#2088).
+  Println: ["println"],
+  Isa: ["isa"],
+};
+const DEF_SORTS = Object.keys(DEF_VALUES);
+/** A value of the first sort is one of the second. */
+export const DEF_WIDER: [string, string][] = [
+  ["IntType", "Type"],
+  ["Pair", "Tuple"],
+];
+/** A parameter's annotations, and the sorts of argument each takes. */
+export const DEF_ANNOTATIONS: [string, string[]][] = [
+  ["?p", DEF_SORTS],
+  ["(::-i ?p Int)", ["Int"]],
+  ["(::-i ?p Bool)", ["Bool"]],
+  ["(::-i ?p Any)", DEF_SORTS],
+  ["(::-i ?p DataType)", ["Type"]],
+  ["(::-i ?p (curly Type Int))", ["IntType"]],
+  ["(::-i ?p Type)", ["Type"]],
+  ["(::-i ?p (curly Union Int Bool))", ["Int", "Bool"]],
+  ["(::-i ?p (curly Tuple Int Bool))", ["Pair"]],
+  ["(::-i ?p (curly Union Bool DataType))", ["Bool", "Type"]],
+  ["(::-i ?p (curly Union Bool (curly Tuple Int Bool) (curly Tuple)))", ["Bool", "Pair", "Tuple"]],
+  ["(::-i ?p (curly Tuple (curly Union Bool Int) (curly Union Bool (curly Tuple Int))))", ["Pair"]],
+  // A type inside a tuple (#1004, #1422): `(Int, 1)` is a `Tuple{DataType, Int}`, so the first takes it and
+  // the third does; `Tuple{Type{Int}, Int}` takes no value at all, and its calls are Julia's `MethodError`.
+  ["(::-i ?p (curly Tuple DataType Int))", ["TypeInt"]],
+  ["(::-i ?p (curly Tuple (curly Type Int) Int))", ["TypeInt"]],
+  ["(::-i ?p (curly Tuple (curly Union Int Type) Int))", ["TypeInt"]],
+  // A curly whose head is a global holding a type (#2088, #1855): `TT = Tuple` and `UU = Union`, which the
+  // program defines first when an annotation names them (`DEF_ALIASES`).
+  ["(::-i ?p (curly TT Int Bool))", ["Pair"]],
+  ["(::-i ?p (curly UU Bool (curly TT Int Bool)))", ["Bool", "Pair"]],
+  ["(::-i ?p (curly Tuple (curly UU Bool Int) Bool))", ["Pair"]],
+  // A call in a type (#2088): a function's own type, alone and in a union.
+  ["(::-i ?p (call typeof println))", ["Println"]],
+  ["(::-i ?p (curly Union Bool (call typeof isa) (call typeof println)))", ["Bool", "Isa", "Println"]],
+];
+/** The globals that hold a type, for the annotations above that name them. */
+export const DEF_ALIASES: Record<string, string> = { TT: "Tuple", UU: "Union" };
+/** A function: its name, the sorts of its arguments, and the sort it gives. */
+export type DefSignature = [string, string[], string];
+/** The operators that a local may hold (#745), as functions: what each takes and gives. */
+export const DEF_HELD: DefSignature[] = [
+  ["+", ["Int", "Int"], "Int"],
+  ["-", ["Int", "Int"], "Int"],
+  ["*", ["Int", "Int"], "Int"],
+  ["==", ["Int", "Int"], "Bool"],
+  ["<", ["Int", "Int"], "Bool"],
+];
+/** How an expression of a sort is made from others: each hole's sort is the type its place needs. */
+export const DEF_FORMS: Record<string, string[]> = {
+  Int: [
+    "(call-i ?a:Int + ?b:Int)", "(call-i ?a:Int - ?b:Int)", "(call-i ?a:Int * ?b:Int)", "(call-i ?a:Bool + ?b:Int)",
+    "(call-i ?a:Int - ?b:Bool)", "(call-i ?a:Int * ?b:Bool)", "(call-i ?a:Int + ?b:Int ?c:Int)", "(call-i ?a:Int * ?b:Int ?c:Int)",
+    "(call-i ?a:Int & ?b:Int)", "(call-i ?a:Int | ?b:Int)",
+  ],
+  Bool: [
+    "(call-i ?a:Int < ?b:Int)", "(call-i ?a:Int < ?b:Int)", "(call-i ?a:Bool < ?b:Int)", "(call-i ?a:Int == ?b:Int)",
+    "(comparison ?a:Int < ?b:Int < ?c:Int)", "(comparison ?a:Int == ?b:Int < ?c:Int)",
+    "(comparison ?a:Int < ?b:Int == ?c:Int < ?d:Int)",
+    "(call-i ?a:Bool == ?b:Bool)", "(call-i ?a:Bool & ?b:Bool)", "(call-i ?a:Bool | ?b:Bool)",
+    "(call-i ?a:Type == ?b:Type)", "(call-i ?a:Tuple == ?b:Tuple)",
+  ],
+};
+
+/** How many times `name` is written in `tree`. */
+export const mentions = (tree: Tree, name: string): number =>
+  tree instanceof Node ? tree.children.reduce((n, x) => n + mentions(x, name), 0) : tree.text === name ? 1 : 0;
+
+/** `tree` with the subtree `old` (that very one) replaced by `neu`. Every other node is built anew, as Python's `swap` builds it. */
+export const swap = (tree: Tree, old: Tree, neu: Tree): Tree =>
+  tree === old ? neu : tree instanceof Node ? new Node(tree.head, tree.children.map((x) => swap(x, old, neu))) : tree;
+
+/** Annotation macros on a definition, and hints alone in a body (#2077): lowering drops them. */
+export const DEF_ANNOTATION_MACROS = [
+  "(macrocall (macro_name inline) ?d)",
+  "(macrocall (macro_name noinline) ?d)",
+  "(macrocall (. Base (macro_name propagate_inbounds)) ?d)",
+  // `@boundscheck blk`, whose block always runs (#2077, the maintainer's answer B).
+  "(macrocall (macro_name boundscheck) ?d)",
+];
+export const BODY_HINTS = ["(macrocall (macro_name inline))", "(macrocall (macro_name noinline))", "(macrocall (. Base (macro_name _propagate_inbounds_meta)))"];
+
+/** Docstrings' texts (#2076): any, since lowering drops them. */
+export const DOC_TEXTS = ['"Doc."', '"Adds `x`."', '"f(x)\\n\\nTwice."'];
+
+/** Python's `list(zip(a, b))`. */
+const zip = <A, B>(a: readonly A[], b: readonly B[]): [A, B][] => a.slice(0, Math.min(a.length, b.length)).map((x, i) => [x, b[i] as B]);
+
+/**
+ * Programs with function definitions to run (#656): one to three definitions, long and short forms, with
+ * no parameters to two, plain or typed (`Int`, `Bool`, `Any`), a name now and then defined again (a
+ * redefinition, or a second method), `return` from an `if`, and a body's own local; then calls of them,
+ * printed. A body calls only functions defined before it, by other names, and none whose bodies can call
+ * back to it, so no call recurses, even through a redefinition, and every program ends. Type values
+ * (`Int`, `Bool`) are arguments too, and `::DataType`, `::Type{Int}` and `::Type` annotations, so that
+ * calls dispatch on `Core.TypeEgal{T}` (#655). `Union{…}` and `Tuple{…}` annotations, with the tuples
+ * `(1, true)` and `()` (#739), and curlies inside them (#764), `Type{Int}` among them, with `(Int, 1)` and
+ * `(Bool, 1)`: a type inside a tuple has its kind, so `Tuple{Type{Int}, Int}` takes neither (#1004).
+ * Curlies whose head is a global holding `Tuple` or `Union` (`TT{Int, Bool}`, #2088), which the program
+ * defines first, and `typeof(println)` (#2088), alone and in a union, with the functions `println` and
+ * `isa` as values. Now and then a default for the last parameter, or both, and calls that leave them out
+ * (#739): a parameter then sometimes has the function's own name, or the name of a function or a global
+ * that its default reads, and a default may assign an earlier parameter (#745). Or a Vararg last parameter
+ * (`b...`, `b::Int...`), called with one argument fewer or more (#739). A body or a `let` may call through
+ * a local that holds a function (#745), now and then one that an argument assigns, or that is undefined.
+ * Annotation macros and docstrings now and then (#2076, #2077), and an unnamed typed parameter (#2078).
+ * Ends with `nothing`, so that no function is the outcome.
+ *
+ * Expressions are typed (#752): each is made for a sort, from forms whose holes have the sorts their
+ * places need, and a call passes what the callee's signature takes. Now and then one is of any sort
+ * instead, so some calls still have no method, or two that are ambiguous (both `MethodError`).
+ */
+export function genDefRunProgram(c: Choices): bigint {
+  const T = template;
+  const aliases = new Set<string>(); // the globals of DEF_ALIASES that an annotation names
+  // (name, its annotations) -> the calls it takes: (name, argument sorts, result's sort). A Map keeps the
+  // first place of a key set again, as Python's dict does.
+  const signatures = new Map<string, DefSignature[]>();
+  const calls = new Map<string, Set<string>>(); // name -> the names its methods' bodies call
+  const fits = (have: string, want: string) => have === want || DEF_WIDER.some(([a, b]) => a === have && b === want);
+  let globalNames: string[] = [];
+
+  /** Whether calling `n` can reach `target`, through the bodies defined so far. */
+  const reaches = (n: string, target: string | null): boolean => {
+    const seen = new Set<string>();
+    const todo = [n];
+    while (todo.length) {
+      const x = todo.pop() as string;
+      if (x === target) return true;
+      if (!seen.has(x)) {
+        seen.add(x);
+        todo.push(...(calls.get(x) ?? []));
+      }
+    }
+    return false;
+  };
+
+  const valuesOf = (sort: string): string[] => {
+    const v = DEF_VALUES[sort];
+    if (v === undefined) throw new Error(`KeyError: '${sort}'`);
+    return v;
+  };
+  const value = (sort: string): Tree => T(choose(c, valuesOf(sort))).fill();
+
+  /** The sort asked for, or now and then any. */
+  const astray = (sort: string): string => (c.draw(15) === 15n ? choose(c, DEF_SORTS) : sort);
+
+  /**
+   * The calls that a body of `me` may make: a redefinition must not close a cycle, so to no function whose
+   * bodies can call back to `me`; nor to one that a parameter's name in `scope` hides. Outside a
+   * definition `me` is null.
+   */
+  const able = (me: string | null, scope: [string, string][] = []): DefSignature[] => {
+    const hidden = new Set<string | null>([me, ...scope.map(([p]) => p)]);
+    return [...signatures.values()].flat().filter((x) => !hidden.has(x[0]) && !reaches(x[0], me));
+  };
+
+  /**
+   * The two statements of a call through a local `t` (#745), and the sort it gives. The call is of the
+   * function's arity, or one more. Now and then its first argument assigns `t`, which doesn't change what
+   * is called, or `t` is undefined. `val(sort)` makes an argument.
+   */
+  const throughLocal = (me: string | null, called: Set<string>, val: (sort: string) => Tree, scope: [string, string][] = []): [Tree[], string] => {
+    const held = (): DefSignature => {
+      const some = able(me, scope);
+      const x = choose(c, some.length && c.draw(3) !== 0n ? some : DEF_HELD);
+      called.add(x[0]);
+      return x;
+    };
+    const [f, takes, gives] = held();
+    const args = takes.map((s) => val(s));
+    if (c.draw(7) === 0n) args.push(val("Int"));
+    if (args.length && c.draw(3) === 0n) args[0] = T("(block-p (= t ?f) ?a)").fill(null, { f: held()[0], a: args[0] as Tree });
+    const local = c.draw(7) === 0n ? T("(local t)").fill() : T("(local (= t ?f))").fill(null, { f });
+    return [[local, call("t", args)], gives];
+  };
+
+  const definition = (): Tree => {
+    const me = choose(c, ["f", "g", "h"]);
+    const called = new Set<string>();
+
+    /** An expression of a sort, over the parameters in `scope` (each a name and its sort). */
+    const expr = (want: string, depth: bigint, scope: [string, string][]): Tree => {
+      const sort = astray(want);
+      const make = (s: string): Tree => expr(s, depth - 1n, scope);
+      const k = depth > 0n ? c.draw(4) : 0n;
+      if (k === 1n || k === 2n) {
+        const forms = Object.hasOwn(DEF_FORMS, sort) ? DEF_FORMS[sort] : undefined;
+        if (forms?.length) return T(choose(c, forms)).fill(make);
+      }
+      if (k === 3n) {
+        const some = able(me, scope).filter((x) => fits(x[2], sort));
+        if (some.length) {
+          const [f, takes] = choose(c, some);
+          called.add(f);
+          return call(f, takes.map(make));
+        }
+      }
+      if (k === 4n) {
+        const a = make(sort);
+        const b = make(sort);
+        return T("(? ?c:Bool ?a ?b)").fill(make, { a, b });
+      }
+      const near = scope.filter(([, s]) => fits(s, sort)).map(([p]) => p);
+      return near.length && c.draw(3) !== 0n ? atom(choose(c, near)) : value(sort);
+    };
+
+    /**
+     * A parameter's default (#739). It may read the parameters before it; now and then it assigns one, or
+     * reads the global of its own parameter's name (#745).
+     */
+    const fallback = (name: string, sort: string, before: [string, string][]): Tree => {
+      const k = c.draw(5);
+      if (k === 0n && globalNames.includes(name)) return atom(name);
+      const made = expr(sort, 1n, before);
+      if (k === 1n && before.length) {
+        const [p, s] = choose(c, before);
+        return T("(block-p (= ?p ?v) ?a)").fill(null, { p, v: value(s), a: made });
+      }
+      return made;
+    };
+
+    // Its parameters, each with an annotation, and the sort that the body reads it as.
+    const names = pySliceTo(["a", "b"], c.draw(2));
+    const annotated: string[] = [];
+    const takes: string[] = [];
+    for (let i = 0; i < names.length; i++) {
+      const [text, sorts] = choose(c, DEF_ANNOTATIONS);
+      for (const a of Object.keys(DEF_ALIASES)) if (text.includes(` ${a} `)) aliases.add(a);
+      annotated.push(text);
+      takes.push(choose(c, sorts));
+    }
+    // Now and then the last has a default, or both have, or it takes the rest of the arguments as a tuple
+    // (#739).
+    const kLast = names.length ? c.draw(4) : 3n;
+    const defaults = kLast === 0n || kLast === 4n;
+    // A parameter with the function's own name: the shorter method still calls the function (#745).
+    if (defaults && names.length === 2 && c.draw(2) === 0n) names[0] = me;
+    const both = defaults && names.length === 2 && c.draw(2) === 0n;
+    let named: Tree | null = null;
+    if (defaults && c.draw(2) === 0n) {
+      // A parameter with the name of a function that its default calls (#745).
+      const before = zip(names, takes).slice(0, -1);
+      const all = able(me, before);
+      const fitting = all.filter((x) => fits(x[2], takes.at(-1) as string));
+      const some = fitting.length ? fitting : all;
+      if (some.length) {
+        const [f, wants] = choose(c, some);
+        called.add(f);
+        named = call(f, wants.map((s) => expr(s, 0n, before)));
+        names[names.length - 1] = f;
+      }
+    }
+    const typed: Tree[] = zip(annotated, names).map(([text, p]) => T(text).fill(null, { p }));
+    const scope = zip(names, takes);
+    let accepts: string[][] = [takes];
+    if (defaults) {
+      const last = named ?? fallback(names.at(-1) as string, takes.at(-1) as string, scope.slice(0, -1));
+      typed[typed.length - 1] = T("(= ?p ?v)").fill(null, { p: typed.at(-1) as Tree, v: last });
+      accepts.push(takes.slice(0, -1));
+      if (both) {
+        typed[0] = T("(= ?p ?v)").fill(null, { p: typed[0] as Tree, v: fallback(names[0] as string, takes[0] as string, []) });
+        accepts.push([]);
+      }
+    } else if (kLast === 1n) {
+      const [text, each] = choose(c, [
+        ["?p", "Int"],
+        ["(::-i ?p Int)", "Int"],
+        ["(::-i ?p Bool)", "Bool"],
+      ]) as [string, string];
+      annotated[annotated.length - 1] = `(... ${text})`;
+      typed[typed.length - 1] = T(annotated.at(-1) as string).fill(null, { p: names.at(-1) as string });
+      accepts = [1, 0, 2].map((n) => [...takes.slice(0, -1), ...Array<string>(n).fill(each)]);
+      scope[scope.length - 1] = [names.at(-1) as string, "Tuple"];
+    }
+    // Now and then a parameter under `@nospecialize`, which only hints (#2077).
+    const params = typed.map((x) =>
+      !(x instanceof Node && (x.head === "=" || x.head === "...")) && c.draw(5) === 5n ? T("(macrocall-p (macro_name nospecialize) ?p)").fill(null, { p: x }) : x,
+    );
+    const sig = T("(call ?f ?params...)").fill(null, { f: me, params });
+    let gives = choose(c, ["Int", "Bool", "Int", "Bool", "Type", "Tuple"]);
+    const k = c.draw(3);
+    let body: Tree | Tree[];
+    if (k < 3n) body = expr(gives, 2n + c.draw(1), scope);
+    // Mostly plain values, so that more calls have a method.
+    else [body, gives] = throughLocal(me, called, (s) => (c.draw(3) !== 0n ? value(astray(s)) : expr(s, 1n, scope)), scope);
+    let tree: Tree;
+    if (k === 3n) {
+      // A hint alone, first in the body (#2077).
+      const lines = c.draw(4) === 4n ? [T(choose(c, BODY_HINTS)).fill(), ...(body as Tree[])] : (body as Tree[]);
+      tree = T("(function ?sig (block ?body...))").fill(null, { sig, body: lines });
+    } else if (k === 0n) tree = T("(function-= ?sig ?body)").fill(null, { sig, body: body as Tree });
+    else if (k === 1n) tree = T("(function ?sig (block (local (= t ?body)) t))").fill(null, { sig, body: body as Tree });
+    else {
+      const cond = expr("Bool", 1n, scope);
+      const early = expr(gives, 1n, scope);
+      tree = T("(function ?sig (block (if ?c (block (return ?early))) ?body))").fill(null, { sig, body: body as Tree, c: cond, early });
+    }
+    // Now and then a typed parameter that nothing reads is unnamed, `::T` (#2078).
+    for (const x of params) {
+      const inner = x instanceof Node && x.head === "..." ? (x.children[0] as Tree) : x;
+      if (inner instanceof Node && inner.head === "::-i" && mentions(tree, (inner.children[0] as { text: string }).text) === 1 && c.draw(4) === 4n) {
+        const unnamed = T("(::-pre ?t)").fill(null, { t: inner.children[1] as Tree });
+        tree = swap(tree, inner, unnamed);
+      }
+    }
+    const into = calls.get(me) ?? new Set<string>();
+    for (const f of called) into.add(f);
+    calls.set(me, into);
+    // A definition with the same annotations replaces the one before.
+    signatures.set(JSON.stringify([me, annotated]), accepts.map((a): DefSignature => [me, a, gives]));
+    return tree;
+  };
+
+  /**
+   * A definition, now and then under an annotation macro (#2077), and now and then with a docstring
+   * (#2076): lowering drops both. One draw decides both, a quarter each, so that the empty stream's
+   * program stays short. (Bigint shifts and masks, as Python's on a negative replayed choice.)
+   */
+  const dressed = (def: Tree): Tree => {
+    let tree = def;
+    const k = c.draw(15);
+    let documentable = true;
+    if (k >> 2n === 3n) {
+      const macro = choose(c, DEF_ANNOTATION_MACROS);
+      tree = T(macro).fill(null, { d: tree });
+      // `@boundscheck` expands to an `if` around the definition, which Julia's `Docs` can't document.
+      documentable = !macro.includes("boundscheck");
+    }
+    if ((k & 3n) === 3n && documentable) tree = T("(doc (string ?s) ?d)").fill(null, { s: atom(choose(c, DOC_TEXTS)), d: tree });
+    return tree;
+  };
+
+  // Now and then a global with a parameter's name.
+  globalNames = ["a", "b"].filter(() => c.draw(3) === 3n);
+  let statements: Tree[] = globalNames.map((x) => T("(= ?x ?v)").fill(null, { x, v: value(choose(c, DEF_SORTS)) }));
+  for (let i = 1n + c.draw(2); i > 0n; i--) statements.push(dressed(definition()));
+  // The aliases the annotations name, defined before anything else (#2088).
+  statements = [...[...aliases].sort().map((x) => T("(= ?x ?v)").fill(null, { x, v: atom(DEF_ALIASES[x] as string) })), ...statements];
+  // Now and then a docstring of a function's name or of a signature alone, which defines nothing (#2076).
+  if (c.draw(7) === 7n) {
+    const [f, takes] = choose(c, able(null));
+    const alone = c.draw(1) !== 0n ? atom(f) : T("(call ?f ?x...)").fill(null, { f: atom(f), x: ["a", "b", "c"].slice(0, takes.length).map((n) => atom(n)) });
+    statements.push(T("(doc (string ?s) ?x)").fill(null, { s: atom(choose(c, DOC_TEXTS)), x: alone }));
+  }
+  const plain = (sort: string) => value(astray(sort));
+  for (let i = 1n + c.draw(2); i > 0n; i--) {
+    const [f, takes] = choose(c, able(null));
+    const shown = c.draw(1) === 0n ? T("(let (block) (block ?body...))").fill(null, { body: throughLocal(null, new Set(), plain)[0] }) : call(f, takes.map(plain));
+    statements.push(T("(call println ?a)").fill(null, { a: shown }));
+  }
+  return program(c, [...statements, atom("nothing")]);
+}
+
 /** The generators by the names operations use, of those ported (Python's `common.GENERATORS` has the rest). */
 export const GENERATORS: Record<string, Generator> = {
   int: genInt,
@@ -1320,6 +1976,9 @@ export const GENERATORS: Record<string, Generator> = {
   callprog: genCallProgram,
   nameprog: genNameProgram,
   genprog: genGenProgram,
+  // lower's programs (#1995), registered in common's table on both sides, as Python has them.
+  m5run: genM5RunProgram,
+  defrun: genDefRunProgram,
   base: genBase,
   precision: genPrecision,
 };
