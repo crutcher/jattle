@@ -68,7 +68,7 @@ nice -n 19 ./check.sh --no-cache src
 wc -l src/*.antt *.ts
 ```
 
-We ran these commands in the original checkout and in a copy under a different path. Both exports matched [image.sha256](image.sha256) in both places. Regeneration left the proofs unchanged. AnTT accepted 2,798 declarations in 29 modules, zero with holes, and elaborated all 400 dependency modules.
+We ran these commands in the original checkout and in a copy under a different path. Both exports matched [image.sha256](image.sha256) in both places. Regeneration left the proofs unchanged. AnTT accepted 2,798 declarations in 29 modules, zero with holes, and elaborated all 401 dependency modules.
 
 Sample calls collect methods. The proofs use the images, never the lists of expected sample answers ([image.sh](image.sh#L4), `../definition/tools/export.jl:1229–1287` and [check.sh](check.sh#L7)). In each image Julia includes the checkout path in two comments about `detours`. `image.sh` makes just these paths relative, keeping the file and line. `check.sh` verifies the full files before building a fresh AnTT project.
 
