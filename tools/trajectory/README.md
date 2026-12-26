@@ -60,11 +60,33 @@ its merged pull requests.
 | Pending | Every other open chunk |
 | Unplanned | What the expected size leaves; a volt mark shows the expected size where the plan runs past it |
 
+## Base and stdlib coverage
+
+The **coverage map** (#2541) shows how much of Julia's own code lowers through Verne: one treemap for
+`base/`, grouped by folder (`base/` for the files at its top), and one for the `stdlib/` packages,
+grouped by package. Each tile is a file; its area is its top-level statements and its colour the share
+of them that lower, from dark (none) to bright cyan (all). Nothing runs Base yet, so this counts what
+lowers, not what runs. Tiles show Base overall, stdlib overall and both together; each group's
+label shows its share. Hovering over a tile, or tapping it, shows the file's numbers and the three gaps
+that stop the most of its statements, each linked to its issue. A group's label shows the same for the
+group, its five largest gaps summed over its files. A gap with no detector is *unclassified*. A gap that has a refusal code (#2544's `not supported by verne yet [RN]`) shows it beside its name; the inventory's `CODES` table gives gaps their codes, and it is empty until lowering's refusals get codes. Below
+the maps is a sortable table, by package and folder or by file, with a filter: the map's fallback on a
+narrow screen or for a screen reader. The header says when the numbers were measured, at which Verne
+commit, and against which Julia.
+
+The numbers are the inventory's ([docs/design/base-inventory.md](../../docs/design/base-inventory.md),
+[docs/design/stdlib-inventory.md](../../docs/design/stdlib-inventory.md)), exported per file by
+`tools/python/inventory.py coverage base stdlib` into `docs/design/inventory-coverage.json`, which
+`trajectory.py --coverage` reads into `trajectory.json`'s `coverage`. Without `--coverage` the section
+is hidden. Measuring again takes an hour or more and is done when the inventory pages are
+regenerated, not at every plan step.
+
 It reads a `trajectory.json` beside it. `tools/python/trajectory.py` builds that file from the issues
 and the schedule project. Nothing in it is stored in the repository ([docs/PLANNING.md](../../docs/PLANNING.md)).
 
 At a plan step, and only then:
 
-    python3 tools/python/trajectory.py build/trajectory/trajectory.json
+    python3 tools/python/trajectory.py build/trajectory/trajectory.json \
+        --coverage docs/design/inventory-coverage.json
 
 Then republish the console with two files: this `index.html`, and that `trajectory.json`.
