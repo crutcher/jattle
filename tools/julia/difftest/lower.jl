@@ -44,10 +44,15 @@ function error_code(msg)
     startswith(msg, "syntax: type declarations for global variables must be at top level, not inside a function") && return "global_type_fn"
     # A local's type declared twice in one scope (#2080).
     startswith(msg, "syntax: multiple type declarations found for") && return "multi_type"
-    # A foreign call's or global's syntax error (#2083), `expand_ccall`'s and `cglobal`'s.
+    # A foreign call's or global's syntax error (#2083), `expand_ccall`'s, `cglobal`'s and `@ccall`'s.
     any(p -> startswith(msg, "syntax: " * p), ("too few arguments to ccall", "ccall argument types must be a tuple",
         "C ABI prohibits vararg", "too few arguments in ccall", "more arguments than types in ccall",
-        "only the trailing ccall argument type", "cglobal must have one or two arguments")) && return "foreign"
+        "only the trailing ccall argument type", "cglobal must have one or two arguments",
+        # `@ccall`'s, JuliaLowering's `ccall_macro_parse`'s.
+        "expected a return type annotation", "argument needs a type annotation", "unknown option name for ccall",
+        "gc_safe must be true or false", "too many options provided to @ccall", "bad option to ccall",
+        "@ccall function name must be", "interpolated value should be a variable", "expected call expression with return type")) &&
+        return "foreign"
     "other"
 end
 
