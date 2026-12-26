@@ -38,6 +38,7 @@ use Rattle.eval.specs.Params as pm
 use Rattle.types.specs.Typeof as t
 use Rattle.types.specs.Normal as n
 use Rattle.types.specs.Sets as ss
+use Rattle.types.specs.Atoms as sa
 use Rattle.dispatch.specs as dp
 use Rattle.eval.specs.Ambiguity as am
 use Rattle.eval.specs.Closest as cl
@@ -249,6 +250,13 @@ lacks_node ds bare other = true
 abbrev pub lacks_ctors : List Node → List Decl → ℕ → Bool → Bool
 lacks_ctors store ds h bare = elim (get_elem? store h) [ | some n ↦ lacks_node ds bare n | none ↦ true ]
 
+-- Whether the type at `h` is under `Number` (`Integer`, `Real`, a program's own number, `Union{Int, Bool}`…),
+-- so that Base's `(::Type{T})(x::T) where T<:Number` and Julia's `convert(T, x::Number) = T(x)::T` make
+-- its constructor with one argument, where no method of Verne's takes it, `convert(T, x)` (`ctor_convert`,
+-- #1104).
+abbrev pub num_ctor : List Node → List Decl → ℕ → Bool
+num_ctor store ds h = sa.is_sub store ds h builtins-NUMBER
+
 -- The callee's frame: slot 1 the function, then the arguments, the rest undefined; in the caller's world.
 abbrev pub call_entry : CodeInfo → List Value → Machine → Machine
 call_entry body vals m = record {
@@ -300,9 +308,22 @@ entry_frame body vals = record {
   slots = map some vals ++ replicate (length (CodeInfo.slotnames body) - length vals) none;
   values = replicate (length (CodeInfo.code body)) none }
 
+-- `T(x)` for a type `T` under `Number` that no method takes `x` for (#1104): `convert(T, x)`. Julia's
+-- `convert(T, x::Number)` is `T(x)::T`, and `T(x::T)` is `x` (`(::Type{T})(x::T) where T<:Number`), so the
+-- two agree wherever both answer; checked in 1.14.0-rc1 for `Number`, `Real`, `Integer`, `Signed`,
+-- `Unsigned` and `AbstractFloat` on numbers and characters of each kind. `convert` refuses what it
+-- doesn't know (a value that isn't a number, a target it has no rule for), where Julia's constructor
+-- throws a `MethodError` listing Base's methods, so that stays refused. Another number of arguments is
+-- refused too.
+abbrev pub ctor_convert : Value → List Value → MS Machine Called
+ctor_convert fv (v ∷ []) m = ready_m (zoom machine_process
+  (λ p. ((rf.convert_of fv v (Process.defs p)).0, pr.set_defs (rf.convert_of fv v (Process.defs p)).1 p))) m
+ctor_convert fv other m = (stop unsupported, m)
+
 -- The method a call runs, by dispatch in the frame's world on `Tuple{typeof(f), typeof(x)…}`: its body to
 -- enter, with its first frame; `MethodError` if no method applies, with the closest candidates, or the
--- call is ambiguous (#642). The store must be well formed and addressable, as `dispatch` needs. A method
+-- call is ambiguous (#642). A type that Julia may have constructors for and Verne lacks is refused there
+-- (`lacks_ctors`), but one under `Number` with one argument is `convert(T, x)` (`ctor_convert`, #1104). The store must be well formed and addressable, as `dispatch` needs. A method
 -- that is `isva` (#739) takes the arguments past its fixed ones as one tuple (`args_for`).
 abbrev pub s_apply : Option (List CodeInfo) → ℕ → Value → List Value → MS Machine Called
 s_apply bs dl fv vs m =
@@ -327,7 +348,8 @@ s_apply bs dl fv vs m =
           | NoMethod ↦ cond (is_inst fv)
               (stop (inst_error ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (Machine.world m) ct fv vs), m2)
               (let cs = cl.closest ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (fn_name fv) (Machine.world m) ct in
-               cond (is_typ fv && lacks_ctors ty.0 (pr.Defs.decls defs) dl (eqb (length cs) 0)) (stop unsupported, m2)
+               cond (is_typ fv && lacks_ctors ty.0 (pr.Defs.decls defs) dl (eqb (length cs) 0))
+                 (cond (num_ctor ty.0 (pr.Defs.decls defs) dl) (ctor_convert fv vs m2) (stop unsupported, m2))
                  (stop (method_candidates (fn_name fv) vs cs (is_typ fv)), m2))
           | Ambiguous a ↦ cond (is_inst fv) (stop unsupported, m2)
               (let r = am.ambiguity ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (fn_name fv) a in
