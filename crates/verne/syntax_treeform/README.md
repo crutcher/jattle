@@ -20,7 +20,7 @@ match project(src, &nodes) {
 | Item | What it is |
 |---|---|
 | `project(src, nodes)` | The tree, `specs.project`, or `None` if `nodes` (in postorder) aren't one tree over `src`. |
-| `passes(depth, src, expected)` | Whether `src`'s validated parse, projected, and the tree the `.tree` text `expected` reads to are both there, the first well formed, and written alike (`specs.passes`): a parse test. A pass proves that the source parses to the expected tree (`passes-tree`). |
+| `passes(depth, src, expected)` | Whether `src`'s validated parse (a source of any length), projected, and the tree the `.tree` text `expected` reads to are both there, the first well formed, and written alike (`specs.passes`): a parse test. A pass proves that the source parses to the expected tree (`passes-tree`). |
 | `source::source(tree)` | Julia source for `tree` (its leaves with their kinds, `treeform::read(text, true)`), as tools/python/jtree.py's `source` writes it with no layout drawn: spaces around each infix operator, a statement on each line, no brackets that precedence doesn't need (`Source.source`). `None` for a tree deeper than `MAX_DEPTH`, or with a form or an operator the printer doesn't know, or a part out of its place. |
 | `head_text(head, flags)` | A head with the suffixes of its flags, as `untokenize(head)` writes them (`specs.head_text`): `call-i`, `error-t`, `nrow-2`. |
 | `error_head(head)` | Whether a head's kind is an error (`specs.error_head`): such a leaf shows as a node with no children, `(error)`. |
@@ -52,13 +52,13 @@ match project(src, &nodes) {
 
 [`tests/conformance/parser/known_differences.txt`](../../../tests/conformance/parser/known_differences.txt) lists the files that differ now, by cause.
 
-**Over the validated tree.** A bad escape, or a character literal of more than one character, is an error leaf in Julia's tree (`ErrorInvalidEscapeSequence`, `ErrorOverLongCharacter`). `syntax::validate::parse_validated` marks them so, and `parse_all` doesn't, so a check against Julia projects `parse_validated`'s nodes, as `passes` does. Over `parse_all`'s, such a chunk is `✘`, Julia's value that doesn't read.
+**Over the validated tree.** A bad escape, or a character literal of more than one character, is an error leaf in Julia's tree (`ErrorInvalidEscapeSequence`, `ErrorOverLongCharacter`). `syntax::validate::parse_validated` marks them so, and `parse_all` doesn't, so a check against Julia projects `parse_validated`'s nodes, as `passes` does (through `try_parse_validated`, which takes a source of any length and has no tree for one of 2^60 bytes or more). Over `parse_all`'s, such a chunk is `✘`, Julia's value that doesn't read.
 
 **Leaves the form can't hold.** `var"(a"` and `var" a"` give leaves that start with `(` and with a space, and a raw `var"…"` can hold a line break: `treeform`'s `well_formed` refuses them, and JuliaSyntax's own `.tree` of them doesn't read back either. The projection gives them as they are, so `treeform::write` writes a text that `read` doesn't give back. A check calls `treeform::well_formed` first, as `passes` does.
 
 ### The claim of layer 3
 
-A parse test is a source `s` and its `.tree` text `T`. `specs.passes d s T` (end of [`specs/Lib.antt`](specs/Lib.antt)) holds when `parsed d s`, the parser's validated tree of `s` (`parse_validated`, which marks bad escapes as Julia does) projected, is there and well formed (`treeform`'s `well_formed false`), the tree that `read false T` gives is there, both are no deeper than `MAX_DEPTH`, and they are `same_bytes` as `write` writes them. `passes` decides it, proved. What a pass gives is proved in [`proofs/Pair.antt`](proofs/Pair.antt):
+A parse test is a source `s` and its `.tree` text `T`. `specs.passes d s T` (end of [`specs/Lib.antt`](specs/Lib.antt)) holds when `parsed d s`, the parser's validated tree of `s` (`try_parse_validated`, which marks bad escapes as Julia does, and has none from 2^60 bytes on) projected, is there and well formed (`treeform`'s `well_formed false`), the tree that `read false T` gives is there, both are no deeper than `MAX_DEPTH`, and they are `same_bytes` as `write` writes them. `passes` decides it, proved. What a pass gives is proved in [`proofs/Pair.antt`](proofs/Pair.antt):
 
 > `passes-tree`: if `read false T ≡ Ok (u, rest)` and the test passes, then `parsed d s ≡ some u`: the source parses to the tree its `.tree` text reads to.
 

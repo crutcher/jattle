@@ -14,14 +14,13 @@
 
 use corpus::Checker;
 use expect::{Show, Text, verify_that_why};
-use syntax::validate::parse_validated;
+use syntax::validate::try_parse_validated;
 use syntax_matchers::tree::{green, green_text, tree_is, Nested};
 use syntax_treeform::{passes, project};
 use testfiles::lines;
 use treeform::{read, well_formed, write};
 
 ghost { use Rattle.syntax_treeform.specs as ts };
-ghost { from native.List use length };
 
 /// A line of a tree in the `.tree` form: how deep it is, and its text after the indentation.
 #[derive(Clone, PartialEq, Drop)]
@@ -72,7 +71,6 @@ pub fn rows(text: &[u8]) -> Vec<Row> {
 /// why, in `why`: the text that doesn't read, the parse that isn't one tree, the tree too deep to
 /// write, or the smallest subtree that differs, ours first.
 pub fn passes_why(depth: usize, source: &[u8], expected: &[u8], why: &mut Text) -> bool
-    requires { length source.now < 2 ^ 60 }
     ensures { result ≡ ts.passes depth source.now expected.now }
 {
     if passes(depth, source, expected) {
@@ -93,7 +91,13 @@ pub fn passes_why(depth: usize, source: &[u8], expected: &[u8], why: &mut Text) 
             return false;
         }
     };
-    let (nodes, _) = parse_validated(depth, source);
+    let (nodes, _) = match try_parse_validated(depth, source) {
+        Some(parse) => parse,
+        None => {
+            why.push(b"the source is 2^60 bytes or more, which the parser doesn't take");
+            return false;
+        }
+    };
     let ours = match project(source, &nodes) {
         Some(tree) => match write(&tree) {
             Some(text) => {
@@ -125,10 +129,6 @@ pub struct Projects;
 
 impl Checker for Projects {
     fn agrees(&self, _path: &[u8], source: &[u8], expected: &[u8], why: &mut Text) -> bool {
-        if source.len() >= 0x1000000000000000 {
-            // Past what `parse_validated` takes; no corpus file comes near it.
-            return false;
-        }
         // tree.jl's files have no kinds; diagnostics follow the tree, and are left.
         passes_why(semantics::testing().parse_depth, source, expected, why)
     }
@@ -142,13 +142,13 @@ pub struct Greens;
 impl Checker for Greens {
     fn agrees(&self, _path: &[u8], julia: &[u8], source: &[u8], why: &mut Text) -> bool {
         let expected = green_text(julia);
-        if source.len() >= 0x1000000000000000 {
-            // Past what `parse_validated` takes; no corpus file comes near it.
-            return false;
-        }
         // The tree after `validate_tokens`, as JuliaSyntax's `.green` is: a bad escape and a character
-        // of more than one are error leaves (#70).
-        let (nodes, _) = parse_validated(semantics::testing().parse_depth, source);
+        // of more than one are error leaves (#70). A source of 2^60 bytes or more has none; no corpus
+        // file comes near it.
+        let Some((nodes, _)) = try_parse_validated(semantics::testing().parse_depth, source) else {
+            why.push(b"the source is 2^60 bytes or more, which the parser doesn't take");
+            return false;
+        };
         let ours = green(source, &nodes);
         verify_that_why!(why, ours, tree_is(expected))
     }
