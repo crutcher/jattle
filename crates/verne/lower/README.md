@@ -519,6 +519,42 @@ whose parameters' kinds aren't allowed, is unsupported where it stands. Calling 
 compare their types' names with rc1's; `tools/python/difftest.py`'s `gen_closure_run_program` makes
 programs of them for `difftest lower run`.
 
+## Parity with Julia's lowered code (#368)
+
+Behaviour is the requirement. Statement-level parity with Julia 1.14's lowering (JuliaLowering,
+`Meta.lower`) is the direction (the maintainer, 2026-12-20). `bun tools/typescript/src/ir_parity.ts`
+measures it: a construct corpus and generated programs go through both lowerings, and two statements
+count as the same up to renumbering of slots, temporaries and labels. The measure is informative. A
+milestone's forms become a required difftest once their parity is total. On 2026-12-25 it was
+10927 of 32557 statements (34%) over 299 generated programs (#368's comment has the tables).
+
+The IR's meaning is `eval_ir`, not its shape. A later pass, optimization or retargeting, is a
+rewrite proved to preserve `eval_ir`'s trace (#367). So parity constrains what lowering emits, and
+nothing after it.
+
+**Differences kept on purpose**, each with its reason. A program can see these only where the text
+says:
+
+| Julia emits | Verne emits | Why | Decided |
+|---|---|---|---|
+| the annotation macros' hints: `meta` statements for `@inline`, `@noinline`, `@nospecialize`, `@propagate_inbounds`, `@constprop`, `@assume_effects`; `inbounds` statements for `@inbounds` | nothing; the annotated expression; a hint alone is `nothing` ([above](#the-core-tree)) | they only hint to the compiler. Verne always checks bounds, so `@inbounds` differs only where Julia's answer is undefined | #2077 |
+| `@boundscheck blk` as a block the compiler may skip when it inlines under a caller's `@inbounds` | `blk`, always run; `Base.@_boundscheck` is `true` | no fixed reading matches Julia's inlining choices. Running the check is always safe: it can only turn undefined behaviour into a `BoundsError` | the maintainer's answer B, #2077 |
+| a docstring's `Docs.docm` call, when `Docs` is loaded | the documented expression, its text dropped, as Core's `ignoredoc` does before `Docs` loads | Verne stores no docs. Only a program that uses the docstring's value, a `Docs.Binding`, sees it | #2076 |
+
+**Gaps, not decisions:** each is a difference to close, tracked where it says:
+- per form: global assignment (#1416), method definitions (#1417), type declarations (#1418),
+  local variables (#1419), conditional values in tail position (#1420), loops (#1421);
+- by milestone (#368's plan): M5 `latestworld` as a no-op; M6 `declare_global`, typed globals,
+  `get_binding_type` and `convert`; M7 `GlobalRef` forms and world age;
+- where Verne's code says less than Julia's, so that a translation to Julia's IR can't repair it (#2241's
+  research): a keyword call's names (#2046); a comparison chain's operator, `Base`'s and not the
+  program's (#2265); broadcasting (#2093); a type's own name inside its definition (#1008);
+- line-number statements (Julia's `quote (line info)`, 506 statements in the measure): Verne emits
+  none. No decision yet; it bears on stack traces and error lines, not on values.
+
+A new difference is added here when it is found: to the first table, with its reason and the
+decision, if it is kept, or else to the gaps, with its issue.
+
 ## How it is checked
 
 - **Proofs:** `desugar` and `scopes::resolve` are proved equal to their specs. Its functions recurse mutually, measured
