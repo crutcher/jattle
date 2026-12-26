@@ -13,7 +13,7 @@
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌
 from native.Bool use eqb, ltb
 from RattleGenerated.Prelude use min
-from Rattle.syntax.types use Tuple
+from Rattle.syntax.types use Tuple, Call, Curly
 from Rattle.syntax.specs.Classes use same_head
 from native.List use length
 from Rattle.lexer.specs.Lex use same
@@ -80,28 +80,6 @@ pub data Bound : Type 0 where
   local : ℕ → Bound
   declared : Bound
   implicit : Bound
-
-pub record Frame : Type 0 where
-  pub top : Bool
-  pub binds : List (List ℕ × Bound)
-
-abbrev pub in_frame : List (List ℕ × Bound) → List ℕ → Option Bound
-in_frame [] x = none
-in_frame ((y, b) ∷ rest) x = cond (same y x) (some b) (in_frame rest x)
-
--- The binding a name has in the enclosing frames, innermost first.
-abbrev pub lookup : List Frame → List ℕ → Option Bound
-lookup [] x = none
-lookup (f ∷ fs) x = elim (in_frame f.binds x) [ | some b ↦ some b | none ↦ lookup fs x ]
-
--- Whether the innermost binding of a name is a global of the top scope (which an assignment below it
--- doesn't take: JuliaLowering's `exclude_toplevel_globals`).
-abbrev pub top_global : List Frame → List ℕ → Bool
-top_global [] x = false
-top_global (f ∷ fs) x = elim (in_frame f.binds x) [
-  | some b ↦ elim b [ | local k ↦ false | declared ↦ f.top | implicit ↦ f.top ]
-  | none ↦ top_global fs x
-]
 
 -- ---- The resolved tree
 
@@ -189,6 +167,60 @@ rsize (r_closure self at ns ts cs b) = rsize b + 1
 rsize (r_more self a at ns ts cs b) = rsize b + 1
 rsize other = 1
 
+-- ---- Frames
+
+-- A typed local's type (#2080), as it is read at each assignment: a global, a global of Core, a curly's
+-- head, and applications of them (`Union{Nothing, Int}` is the curly head applied to `Union`, `Nothing`
+-- and `Int`).
+pub data TExpr : Type 0 where
+  ty_global : List ℕ → TExpr
+  ty_core : List ℕ → TExpr
+  ty_curly : TExpr
+  ty_app : TExpr → TExpr → TExpr
+
+-- How many nodes a type has: a measure for recursion over it.
+abbrev pub tsize : TExpr → ℕ
+tsize (ty_app f a) = tsize f + tsize a + 1
+tsize other = 1
+
+-- A type as the resolved tree reads it.
+abbrev pub texpr_res : TExpr → Res
+texpr_res (ty_global x) = global x
+texpr_res (ty_core k) = r_core k
+texpr_res ty_curly = r_head Curly
+texpr_res (ty_app f a) = r_app (texpr_res f) (texpr_res a)
+
+-- A block's frame: whether it is the top scope, its bindings, and its typed locals (#2080), each a name and
+-- its type as it is declared (`texpr_of`; none: a type that isn't supported, so neither is an
+-- assignment to the name).
+pub record Frame : Type 0 where
+  pub top : Bool
+  pub binds : List (List ℕ × Bound)
+  pub types : List (List ℕ × Option TExpr)
+
+abbrev pub in_frame : List (List ℕ × Bound) → List ℕ → Option Bound
+in_frame [] x = none
+in_frame ((y, b) ∷ rest) x = cond (same y x) (some b) (in_frame rest x)
+
+-- A typed local's type in a frame's list (none: the name isn't there).
+abbrev pub in_types : List (List ℕ × Option TExpr) → List ℕ → Option (Option TExpr)
+in_types [] x = none
+in_types ((y, t) ∷ rest) x = cond (same y x) (some t) (in_types rest x)
+
+-- The binding a name has in the enclosing frames, innermost first.
+abbrev pub lookup : List Frame → List ℕ → Option Bound
+lookup [] x = none
+lookup (f ∷ fs) x = elim (in_frame f.binds x) [ | some b ↦ some b | none ↦ lookup fs x ]
+
+-- Whether the innermost binding of a name is a global of the top scope (which an assignment below it
+-- doesn't take: JuliaLowering's `exclude_toplevel_globals`).
+abbrev pub top_global : List Frame → List ℕ → Bool
+top_global [] x = false
+top_global (f ∷ fs) x = elim (in_frame f.binds x) [
+  | some b ↦ elim b [ | local k ↦ false | declared ↦ f.top | implicit ↦ f.top ]
+  | none ↦ top_global fs x
+]
+
 -- The lowering error (`syntax: ...`): a `local` and a `global` of one name in one block, by the kind
 -- of the later declaration: ``global variable name `x` conflicts with an existing local variable from
 -- the same scope`` when it is `global` (`true`), and the reverse when it is `local`.
@@ -211,6 +243,9 @@ pub data Error : Type 0 where
   -- `x::T` where `x` is a global, inside a function (#2351): 1.14's "type declarations for global
   -- variables must be at top level, not inside a function".
   global_type_fn : Error
+  -- A local's type declared twice in one scope (#2080), even the same type: 1.14's "multiple type
+  -- declarations found for `x`".
+  multi_type : List ℕ → Error
 
 -- The resolution so far: each binding id's name (so the next id is their count), the warnings (a
 -- name each), and the first error.
@@ -301,12 +336,6 @@ abbrev pub def_decl : Option (List ℕ) → List (List ℕ × Bool)
 def_decl (some x) = (x, false) ∷ []
 def_decl none = []
 
-abbrev pub open_block : List (List ℕ) → List Frame → Bool → Bool → Option (List ℕ) → Direct → Core → State → Frame × List ℕ × State
-open_block known env top permeable def d body st =
-  let o1 = open_decls d.decls (open_decls (def_decl def) (record { binds = []; ids = []; st = st })) in
-  let o2 = open_assigned known env top permeable body d.assigned o1 in
-  (record { top = top; binds = o2.binds }, o2.ids, o2.st)
-
 -- ---- Resolving
 
 abbrev pub is_hard : Kind → Bool
@@ -316,9 +345,6 @@ is_hard neutral = false
 -- A name read: the innermost binding, or a global.
 abbrev pub read : List Frame → List ℕ → Res
 read env x = elim (lookup env x) [ | some b ↦ elim b [ | local k ↦ slot k | declared ↦ global x | implicit ↦ global x ] | none ↦ global x ]
-
-abbrev pub write : List Frame → List ℕ → Res → Res
-write env x v = elim (lookup env x) [ | some b ↦ elim b [ | local k ↦ set_slot k v | declared ↦ set_global x v | implicit ↦ set_global x v ] | none ↦ set_global x v ]
 
 -- Whether a name's innermost binding is a local.
 abbrev pub is_local : List Frame → List ℕ → Bool
@@ -336,6 +362,113 @@ core_res env k = cond ((is_intrinsic k && (is_local env (bytes "Core") || is_loc
 -- that local's property, which isn't supported.
 abbrev pub base_res : List Frame → List ℕ → Res
 base_res env k = cond (is_local env (bytes "Base")) r_bad (r_top k)
+
+-- ---- Typed locals (#2080)
+
+-- A local's type as it is declared (none: not supported): names, Core's, and curlies over them (`TExpr`).
+-- Any other form isn't supported.
+abbrev pub texpr_of : Core → Option TExpr
+texpr_of (ref x) = some (ty_global x)
+texpr_of (c_core_ref k) = some (ty_core k)
+texpr_of (c_head g) = cond (same_head g Curly) (some ty_curly) none
+texpr_of (c_app f a) = elim (texpr_of f) [
+  | some rf ↦ elim (texpr_of a) [ | some ra ↦ some (ty_app rf ra) | none ↦ none ]
+  | none ↦ none
+]
+texpr_of other = none
+
+-- Whether a type reads only globals where it is assigned (`env`): none of its names is a local there,
+-- nor `Core` or `Base` (which would hide Core's). Its value can then change only as a global's does, and
+-- each assignment reads it again, as 1.14's does, a closure's too. A type that reads a local isn't
+-- supported.
+abbrev pub reads_globals : List Frame → TExpr → Bool
+reads_globals env (ty_global x) = not (is_local env x)
+reads_globals env (ty_core k) = not (is_local env (bytes "Core") || is_local env (bytes "Base"))
+reads_globals env ty_curly = true
+reads_globals env (ty_app f a) = reads_globals env f && reads_globals env a
+
+-- The typed declarations a block makes directly, in tree order (where `direct` finds its declarations), of
+-- its own locals (`bs`). One of another name is left out: `typed_decl` refuses it where it stands.
+abbrev pub own_type : List (List ℕ × Bound) → List ℕ → Core → List (List ℕ × Option TExpr)
+own_type bs x t = elim (in_frame bs x) [
+  | some b ↦ elim b [ | local k ↦ (x, texpr_of t) ∷ [] | declared ↦ [] | implicit ↦ [] ]
+  | none ↦ []
+]
+
+abbrev pub types_in : List (List ℕ × Bound) → Core → List (List ℕ × Option TExpr)
+types_in bs (c_app f a) = types_in bs f ++ types_in bs a
+types_in bs (assign x sp v) = types_in bs v
+types_in bs (typed_decl x t) = own_type bs x t
+types_in bs (c_seq a b) = types_in bs a ++ types_in bs b
+types_in bs (c_ssa_let x a b) = types_in bs a ++ types_in bs b
+types_in bs (destructure p sp v) = types_in bs v
+types_in bs (let_in k x v body) = types_in bs v
+types_in bs (loop_for l it body) = types_in bs it ++ types_in bs body
+types_in bs other = []
+
+-- A name a block's typed locals declare twice, if any: 1.14's error, even for the same type.
+abbrev pub twice_typed : List (List ℕ × Option TExpr) → Option (List ℕ)
+twice_typed [] = none
+twice_typed ((x, t) ∷ rest) = elim (in_types rest x) [ | some u ↦ some x | none ↦ twice_typed rest ]
+
+-- A frame's typed locals, and the state with 1.14's error for a name declared twice.
+abbrev pub with_types : List (List ℕ × Bound) → Core → State → List (List ℕ × Option TExpr) × State
+with_types bs body st =
+  let ts = types_in bs body in
+  (ts, elim (twice_typed ts) [ | some x ↦ fail st (multi_type x) | none ↦ st ])
+
+-- The type of the local a name is bound to (none: it isn't typed; some none: its type isn't supported).
+abbrev pub type_of : List Frame → List ℕ → Option (Option TExpr)
+type_of [] x = none
+type_of (f ∷ fs) x = elim (in_frame f.binds x) [ | some b ↦ in_types f.types x | none ↦ type_of fs x ]
+
+-- The names an assignment to a typed local binds its value and its type to, with no scope and no local:
+-- no program can write them.
+abbrev pub val_ssa : List ℕ
+val_ssa = bytes "#val"
+
+abbrev pub type_ssa : List ℕ
+type_ssa = bytes "#type"
+
+-- `f(a, b)`, resolved.
+abbrev pub call2 : Res → Res → Res → Res
+call2 f a b = r_app (r_app (r_app (r_head Call) f) a) b
+
+-- An assignment to local `k` of type `t` (#2080), as 1.14 lowers it: the value, then the type (read
+-- again at each assignment), then `Base.convert(T, v)`, asserted a `T` by `Core.typeassert`, into the
+-- slot. Its value is the value assigned, unconverted. 1.14 tests `v isa T` first and converts only if
+-- not; that changes nothing `convert` gives, since Base's `convert(T, x::T)` is `x`.
+abbrev pub typed_set : ℕ → TExpr → Res → Res
+typed_set k t v = r_ssa_let val_ssa v (r_ssa_let type_ssa (texpr_res t)
+  (r_seq (set_slot k (call2 (r_core (bytes "typeassert")) (call2 (r_top (bytes "convert")) (r_ssa_ref type_ssa) (r_ssa_ref val_ssa)) (r_ssa_ref type_ssa)))
+    (r_ssa_ref val_ssa)))
+
+-- An assignment to local `k` in frames `env`, given its type (`type_of`): a typed local's converts
+-- (`typed_set`); one whose type isn't supported isn't either.
+abbrev pub typed_slot : List Frame → Option (Option TExpr) → ℕ → Res → Res
+typed_slot env none k v = set_slot k v
+typed_slot env (some (some t)) k v = cond (reads_globals env t) (typed_set k t v) r_bad
+typed_slot env (some none) k v = r_bad
+
+-- A name assigned: a typed local's value converted (#2080).
+abbrev pub write : List Frame → List ℕ → Res → Res
+write env x v = elim (lookup env x) [ | some b ↦ elim b [ | local k ↦ typed_slot env (type_of env x) k v | declared ↦ set_global x v | implicit ↦ set_global x v ] | none ↦ set_global x v ]
+
+-- A local that takes a value by other means than an assignment (a `for`'s element, a `let`'s value, a
+-- destructuring): a typed one isn't supported yet (1.14 converts there too).
+abbrev pub is_typed : List Frame → List ℕ → Bool
+is_typed env x = elim (type_of env x) [ | some t ↦ true | none ↦ false ]
+
+abbrev pub any_typed : List Frame → List (List ℕ) → Bool
+any_typed env [] = false
+any_typed env (x ∷ xs) = is_typed env x || any_typed env xs
+
+abbrev pub open_block : List (List ℕ) → List Frame → Bool → Bool → Option (List ℕ) → Direct → Core → State → Frame × List ℕ × State
+open_block known env top permeable def d body st =
+  let o1 = open_decls d.decls (open_decls (def_decl def) (record { binds = []; ids = []; st = st })) in
+  let o2 = open_assigned known env top permeable body d.assigned o1 in
+  let wt = with_types o2.binds body o2.st in
+  (record { top = top; binds = o2.binds; types = wt.0 }, o2.ids, wt.1)
 
 -- A tuple literal's elements counted: none for anything else.
 abbrev pub tuple_count : Core → Option ℕ
@@ -492,7 +625,8 @@ abbrev pub open_method : List (List ℕ) → List Frame → List (List ℕ) → 
 open_method known env ns d body st =
   let o1 = open_decls d.decls (record { binds = (bytes "#self#", local 0) ∷ param_binds 1 ns; ids = []; st = st }) in
   let o2 = open_assigned known env false false body d.assigned o1 in
-  (record { top = false; binds = o2.binds }, o2.ids, o2.st)
+  let wt = with_types o2.binds body o2.st in
+  (record { top = false; binds = o2.binds; types = wt.0 }, o2.ids, wt.1)
 
 -- A method's scope opened (none: a parameter isn't supported): its frame inside the top scope, its
 -- new locals' ids, the state with the body's own names (its parameters first; a repeated one the
@@ -516,7 +650,7 @@ call_open known env ps body st = elim (params ps) [
           let st0 : State = record { names = self ∷ rest; warns = State.warns st; err = State.err st } in
           let st1 : State = elim (first_dup pt.0) [ | some x ↦ fail st0 (dup_param x) | none ↦ st0 ] in
           let o = open_method known env rest (direct body) body st1 in
-          some (record { top = Frame.top o.0; binds = (self, local 0) ∷ Frame.binds o.0 }, o.1, o.2, pt.1)
+          some (record { top = Frame.top o.0; binds = (self, local 0) ∷ Frame.binds o.0; types = Frame.types o.0 }, o.1, o.2, pt.1)
       -- (Desugaring always gives a callee; with none, a method's scope.)
       | [] ↦ method_open known env ps body st
     ]
@@ -554,9 +688,14 @@ abbrev pub cap_binds : List (List ℕ × ℕ × ℕ) → List (List ℕ × Bound
 cap_binds [] = []
 cap_binds ((x, i, k) ∷ cs) = (x, local i) ∷ cap_binds cs
 
+-- The captures' typed locals (#2080): each keeps its type.
+abbrev pub cap_types : List Frame → List (List ℕ × ℕ × ℕ) → List (List ℕ × Option TExpr)
+cap_types env [] = []
+cap_types env ((x, i, k) ∷ cs) = elim (type_of env x) [ | some t ↦ (x, t) ∷ cap_types env cs | none ↦ cap_types env cs ]
+
 -- The captures' frame, between a closure's scope and the enclosing ones: each name is the closure's own.
-abbrev pub cap_frame : List (List ℕ × ℕ × ℕ) → Frame
-cap_frame cs = record { top = false; binds = cap_binds cs }
+abbrev pub cap_frame : List Frame → List (List ℕ × ℕ × ℕ) → Frame
+cap_frame env cs = record { top = false; binds = cap_binds cs; types = cap_types env cs }
 
 abbrev pub cap_names : List (List ℕ × ℕ × ℕ) → List (List ℕ)
 cap_names [] = []
@@ -609,8 +748,8 @@ abbrev pub closure_case : List (List ℕ) → List Frame → Bool → List ℕ �
 closure_case known env lf self at ps body st go = elim (params ps) [
   | some pt ↦
       let cs = caps_of env (length pt.0) in
-      let o = open_method known (cap_frame cs ∷ env) pt.0 (direct body) body (closure_st pt.0 cs st) in
-      let rb = go (o.0 ∷ cap_frame cs ∷ env) o.2 in
+      let o = open_method known (cap_frame env cs ∷ env) pt.0 (direct body) body (closure_st pt.0 cs st) in
+      let rb = go (o.0 ∷ cap_frame env cs ∷ env) o.2 in
       closure_fin lf env self
         (r_closure self at (State.names rb.1) pt.1 (used_caps rb.0 cs) (block o.1 rb.0),
          record { names = State.names st; warns = State.warns rb.1; err = State.err rb.1 })
@@ -651,19 +790,21 @@ res known env h (let_in k x v body) st =
   let rv = res known env h v st in
   let o = open_block known env false (not (is_hard k) && not h) (some x) (direct body) body (check_outers env (outers body) rv.1) in
   let rb = res known (o.0 ∷ env) (h || is_hard k) body o.2 in
-  (init (length rv.1.names) rv.0 (block o.1 rb.0), rb.1)
+  -- A `let`'s own variable declared typed in its body (#2080) would take its value unconverted: refused.
+  (cond (is_typed (o.0 ∷ env) x) r_bad (init (length rv.1.names) rv.0 (block o.1 rb.0)), rb.1)
 res known env h (loop_for l it body) st =
   let ri = res known env h it st in
   let rb = res known env h body ri.1 in
   (loop l ri.0 rb.0, rb.1)
 res known env h (next_elem x) st =
-  (elim (lookup env x) [ | some b ↦ elim b [ | local k ↦ take_slot k | declared ↦ take_global x | implicit ↦ take_global x ] | none ↦ take_global x ], st)
+  (elim (lookup env x) [ | some b ↦ elim b [ | local k ↦ cond (is_typed env x) r_bad (take_slot k) | declared ↦ take_global x | implicit ↦ take_global x ] | none ↦ take_global x ], st)
 res known env h (destructure p sp v) st =
   let rv = res known env h v st in
   let rp = res known env h p rv.1 in
-  (r_destructure rp.0 rv.0, rp.1)
+  -- A typed local among the names (#2080) would take its element unconverted: refused.
+  (cond (any_typed env (pnames p)) r_bad (r_destructure rp.0 rv.0), rp.1)
 res known env h (next_outer x) st = elim (lookup (outside env) x) [
-  | some b ↦ elim b [ | local k ↦ (take_slot k, st) | declared ↦ (take_global x, fail st outer_missing) | implicit ↦ (take_global x, fail st outer_missing) ]
+  | some b ↦ elim b [ | local k ↦ (cond (is_typed (outside env) x) r_bad (take_slot k), st) | declared ↦ (take_global x, fail st outer_missing) | implicit ↦ (take_global x, fail st outer_missing) ]
   | none ↦ (take_global x, fail st outer_missing)
 ]
 res known env h the_elem st = (r_elem, st)
@@ -674,9 +815,11 @@ res known env h (fn_decl f) st = cond (at_top env) (r_fn_decl f, st) (r_bad, st)
 res known env h (type_decl t s) st = cond (at_top env) (r_type_decl t s, st) (r_bad, st)
 -- `const x = v` (#1867): of a global, its declaration; of a local, 1.14's error.
 res known env h (const_decl x) st = cond (is_local env x) (r_bad, fail st const_local) (r_const x, st)
--- `x::T` (#2351, #2080): a typed local isn't supported yet (#2080); a global's, in a method, is 1.14's
--- error; else `T`'s value bound to `gtype_ssa`, and `x` given that type.
-res known env h (typed_decl x t) st = cond (is_local env x) (r_bad, st)
+-- `x::T` (#2351, #2080): of a typed local, nothing, as its frame holds the type (`open_block`) for each
+-- assignment, and a type that isn't supported, or a local an enclosing block declares, is refused; a
+-- global's, in a method, is 1.14's error; else `T`'s value bound to `gtype_ssa`, and `x` given that type.
+res known env h (typed_decl x t) st = cond (is_local env x)
+  (elim (type_of env x) [ | some ty ↦ elim ty [ | some r ↦ (void, st) | none ↦ (r_bad, st) ] | none ↦ (r_bad, st) ])
   (cond (in_method env) (r_bad, fail st global_type_fn)
     (let rt = res known env h t st in (r_ssa_let gtype_ssa rt.0 (r_gtype x), rt.1)))
 res known env h (struct_decl at t s m ns ts dc) st = cond (at_top env) (r_struct_decl at t s m ns ts dc, st) (r_bad, st)

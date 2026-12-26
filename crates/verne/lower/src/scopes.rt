@@ -27,16 +27,37 @@ impl Model for Bound {
     ghost Implicit = { sc.implicit };
 }
 
-/// A block's frame (`sc.Frame`): whether it is the top scope, and its bindings.
+/// A typed local's type (`sc.TExpr`, #2080): a global, a global of Core, a curly's head, and
+/// applications of them.
+#[derive(Drop)]
+#[total]
+pub enum TExpr {
+    Global(Vec<u8>),
+    Core(Vec<u8>),
+    Curly,
+    App(Box<(TExpr, TExpr)>),
+}
+
+impl Model for TExpr {
+    ghost Value = { sc.TExpr };
+    ghost Global = { sc.ty_global };
+    ghost Core = { sc.ty_core };
+    ghost Curly = { sc.ty_curly };
+    ghost App = { λ pair. sc.ty_app pair.0 pair.1 };
+}
+
+/// A block's frame (`sc.Frame`): whether it is the top scope, its bindings, and its typed locals'
+/// types (#2080; none: a type that isn't supported).
 #[derive(Drop)]
 pub struct Frame {
     pub top: bool,
     pub binds: Vec<(Vec<u8>, Bound)>,
+    pub types: Vec<(Vec<u8>, Option<TExpr>)>,
 }
 
 impl Model for Frame {
     ghost Value = { sc.Frame };
-    ghost Frame = { λ top binds. record { top = top; binds = binds } };
+    ghost Frame = { λ top binds types. record { top = top; binds = binds; types = types } };
 }
 
 /// A lowering error (`sc.Error`): a `local` and a `global` of one name in one block, by whether the
@@ -61,6 +82,8 @@ pub enum Error {
     ConstLocal,
     /// `x::T` of a global inside a function (#2351, `sc.global_type_fn`).
     GlobalTypeFn,
+    /// A local's type declared twice in one scope (#2080, `sc.multi_type`).
+    MultiType(Vec<u8>),
 }
 
 impl Model for Error {
@@ -74,6 +97,7 @@ impl Model for Error {
     ghost ConstFunction = { sc.const_function };
     ghost ConstLocal = { sc.const_local };
     ghost GlobalTypeFn = { sc.global_type_fn };
+    ghost MultiType = { sc.multi_type };
 }
 
 /// The resolution so far (`sc.State`): each binding id's name, the warnings, the first error.
@@ -223,6 +247,61 @@ fn in_frame(binds: &[(Vec<u8>, Bound)], x: &[u8]) -> Option<Bound>
     for b in binds {
         if same(&b.0, x) {
             return Some(b.1);
+        }
+    }
+    None
+}
+
+/// A typed local's type in a frame's list (`sc.in_types`, #2080), copied; none if the name isn't there.
+fn in_types(types: &[(Vec<u8>, Option<TExpr>)], x: &[u8]) -> Option<Option<TExpr>>
+    ensures { result ≡ sc.in_types types.now x.now }
+{
+    for t in types {
+        if same(&t.0, x) {
+            return match &t.1 {
+                Some(e) => Some(Some(copy_texpr(e))),
+                None => Some(None),
+            };
+        }
+    }
+    None
+}
+
+/// A type, copied.
+fn copy_texpr(t: &TExpr) -> TExpr
+    ensures { result ≡ t.now }
+{
+    match t {
+        TExpr::Global(x) => TExpr::Global(copy(x)),
+        TExpr::Core(k) => TExpr::Core(copy(k)),
+        TExpr::Curly => TExpr::Curly,
+        TExpr::App(p) => TExpr::App(Box::new((copy_texpr(&p.0), copy_texpr(&p.1)))),
+    }
+}
+
+/// A type as the resolved tree reads it (`sc.texpr_res`).
+fn texpr_res(t: TExpr) -> Res
+    ensures { result ≡ sc.texpr_res t }
+{
+    match t {
+        TExpr::Global(x) => Res::Global(x),
+        TExpr::Core(k) => Res::CoreRef(k),
+        TExpr::Curly => Res::Head(Head::Curly),
+        TExpr::App(p) => {
+            let (f, a) = *p;
+            Res::App(Box::new((texpr_res(f), texpr_res(a))))
+        }
+    }
+}
+
+/// The type of the local a name is bound to (`sc.type_of`, #2080).
+fn type_of(env: &[Frame], x: &[u8]) -> Option<Option<TExpr>>
+    ensures { result ≡ sc.type_of env.now x.now }
+{
+    for f in env {
+        match in_frame(&f.binds, x) {
+            Some(_) => return in_types(&f.types, x),
+            None => {}
         }
     }
     None
@@ -494,7 +573,8 @@ fn open_block(
     open_decls(&d.decls, &mut o);
     open_assigned(known, env, top, permeable, body, &d.assigned, &mut o);
     let Opening { binds, ids, st } = o;
-    (Frame { top, binds }, ids, st)
+    let (types, st1) = with_types(&binds, body, st);
+    (Frame { top, binds, types }, ids, st1)
 }
 
 // ---- Definitions (#656)
@@ -572,7 +652,8 @@ fn open_method(known: &[Vec<u8>], env: &[Frame], ns: &[Vec<u8>], d: &Direct, bod
     open_decls(&d.decls, &mut o);
     open_assigned(known, env, false, false, body, &d.assigned, &mut o);
     let Opening { binds, ids, st } = o;
-    (Frame { top: false, binds }, ids, st)
+    let (types, st1) = with_types(&binds, body, st);
+    (Frame { top: false, binds, types }, ids, st1)
 }
 
 // ---- Resolving
@@ -620,6 +701,129 @@ fn core_res(env: &[Frame], k: Vec<u8>) -> Res
     }
 }
 
+// ---- Typed locals (#2080)
+
+/// A local's type as it is declared (`sc.texpr_of`): names, Core's, curlies over them; none for any
+/// other form.
+fn texpr_of(c: &Core) -> Option<TExpr>
+    ensures { result ≡ sc.texpr_of c.now }
+{
+    match c {
+        Core::Ref(x) => Some(TExpr::Global(copy(x))),
+        Core::CoreRef(k) => Some(TExpr::Core(copy(k))),
+        Core::Head(g) => {
+            if same_head(*g, Head::Curly) { Some(TExpr::Curly) } else { None }
+        }
+        Core::App(p) => match texpr_of(&p.0) {
+            Some(f) => match texpr_of(&p.1) {
+                Some(a) => Some(TExpr::App(Box::new((f, a)))),
+                None => None,
+            },
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether a type reads only globals in frames `env` (`sc.reads_globals`).
+fn reads_globals(env: &[Frame], t: &TExpr) -> bool
+    ensures { result ≡ sc.reads_globals env.now t.now }
+{
+    match t {
+        TExpr::Global(x) => !is_local(env, x),
+        TExpr::Core(_) => !(is_local(env, b"Core") | is_local(env, b"Base")),
+        TExpr::Curly => true,
+        TExpr::App(p) => reads_globals(env, &p.0) & reads_globals(env, &p.1),
+    }
+}
+
+/// A typed declaration's entry, if it is of one of the block's own locals (`sc.own_type`).
+fn own_type(bs: &[(Vec<u8>, Bound)], x: &[u8], t: &Core) -> Vec<(Vec<u8>, Option<TExpr>)>
+    ensures { result ≡ sc.own_type bs.now x.now t.now }
+{
+    let mut out: Vec<(Vec<u8>, Option<TExpr>)> = Vec::new();
+    match in_frame(bs, x) {
+        Some(Bound::Local(_)) => out.push((copy(x), texpr_of(t))),
+        _ => {}
+    }
+    out
+}
+
+/// The typed declarations a block makes directly of its own locals (`sc.types_in`), in tree order.
+fn types_in(bs: &[(Vec<u8>, Bound)], c: &Core) -> Vec<(Vec<u8>, Option<TExpr>)>
+    ensures { result ≡ sc.types_in bs.now c.now }
+{
+    match c {
+        Core::App(p) => {
+            let mut a = types_in(bs, &p.0);
+            let mut b = types_in(bs, &p.1);
+            a.append(&mut b);
+            a
+        }
+        Core::Assign(_, _, v) => types_in(bs, v),
+        Core::TypedDecl(x, t) => own_type(bs, x, t),
+        Core::Seq(p) => {
+            let mut a = types_in(bs, &p.0);
+            let mut b = types_in(bs, &p.1);
+            a.append(&mut b);
+            a
+        }
+        Core::SsaLet(_, p) => {
+            let mut a = types_in(bs, &p.0);
+            let mut b = types_in(bs, &p.1);
+            a.append(&mut b);
+            a
+        }
+        Core::Destructure(p, _) => types_in(bs, &p.1),
+        Core::LetIn(_, _, p) => types_in(bs, &p.0),
+        Core::LoopFor(_, p) => {
+            let mut a = types_in(bs, &p.0);
+            let mut b = types_in(bs, &p.1);
+            a.append(&mut b);
+            a
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// A name a block's typed locals declare twice, if any (`sc.twice_typed`).
+fn twice_typed(ts: &[(Vec<u8>, Option<TExpr>)]) -> Option<Vec<u8>>
+    ensures { result ≡ sc.twice_typed ts.now }
+{
+    match ts.split_first() {
+        Some((t, rest)) => match in_types(rest, &t.0) {
+            Some(_) => Some(copy(&t.0)),
+            None => twice_typed(rest),
+        },
+        None => None,
+    }
+}
+
+/// A frame's typed locals, and the state with the error for a name declared twice (`sc.with_types`).
+fn with_types(bs: &[(Vec<u8>, Bound)], body: &Core, st: State) -> (Vec<(Vec<u8>, Option<TExpr>)>, State)
+    ensures { result ≡ sc.with_types bs.now body.now st }
+{
+    let ts = types_in(bs, body);
+    let mut st1 = st;
+    match twice_typed(&ts) {
+        Some(x) => fail(&mut st1, Error::MultiType(x)),
+        None => {}
+    }
+    (ts, st1)
+}
+
+/// An assignment to typed local `k` (`sc.typed_set`): the value and the type bound, `convert`ed and
+/// `typeassert`ed into the slot; its value the value assigned.
+fn typed_set(k: usize, t: TExpr, v: Res) -> Res
+    ensures { result ≡ sc.typed_set k t v }
+{
+    let conv = call2(Res::Top(b"convert".to_vec()), Res::SsaRef(b"#type".to_vec()), Res::SsaRef(b"#val".to_vec()));
+    let asserted = call2(Res::CoreRef(b"typeassert".to_vec()), conv, Res::SsaRef(b"#type".to_vec()));
+    let body = Res::Seq(Box::new((Res::SetSlot(k, Box::new(asserted)), Res::SsaRef(b"#val".to_vec()))));
+    let inner = Res::SsaLet(b"#type".to_vec(), Box::new((texpr_res(t), body)));
+    Res::SsaLet(b"#val".to_vec(), Box::new((v, inner)))
+}
+
 /// `Base.x` (`sc.base_res`, #2064): Base's binding, unless a local `Base` hides the module.
 fn base_res(env: &[Frame], k: Vec<u8>) -> Res
     ensures { result ≡ sc.base_res env.now k }
@@ -627,13 +831,55 @@ fn base_res(env: &[Frame], k: Vec<u8>) -> Res
     if is_local(env, b"Base") { Res::Bad } else { Res::Top(k) }
 }
 
-/// A name assigned (`sc.write`).
+/// `f(a, b)`, resolved (`sc.call2`).
+fn call2(f: Res, a: Res, b: Res) -> Res
+    ensures { result ≡ sc.call2 f a b }
+{
+    let c = Res::App(Box::new((Res::Head(Head::Call), f)));
+    let ca = Res::App(Box::new((c, a)));
+    Res::App(Box::new((ca, b)))
+}
+
+/// An assignment to local `k`, given its type (`sc.typed_slot`).
+fn typed_slot(env: &[Frame], ty: Option<Option<TExpr>>, k: usize, v: Res) -> Res
+    ensures { result ≡ sc.typed_slot env.now ty k v }
+{
+    match ty {
+        None => Res::SetSlot(k, Box::new(v)),
+        Some(Some(t)) => {
+            if reads_globals(env, &t) { typed_set(k, t, v) } else { Res::Bad }
+        }
+        Some(None) => Res::Bad,
+    }
+}
+
+/// A name assigned (`sc.write`): a typed local's value converted (#2080).
 fn write(env: &[Frame], x: Vec<u8>, v: Res) -> Res
     ensures { result ≡ sc.write env.now x v }
 {
     match lookup(env, &x) {
-        Some(Bound::Local(k)) => Res::SetSlot(k, Box::new(v)),
+        Some(Bound::Local(k)) => typed_slot(env, type_of(env, &x), k, v),
         _ => Res::SetGlobal(x, Box::new(v)),
+    }
+}
+
+/// Whether a name's local is typed (`sc.is_typed`).
+fn is_typed(env: &[Frame], x: &[u8]) -> bool
+    ensures { result ≡ sc.is_typed env.now x.now }
+{
+    match type_of(env, x) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// Whether any of the names' locals is typed (`sc.any_typed`).
+fn any_typed(env: &[Frame], xs: &[Vec<u8>]) -> bool
+    ensures { result ≡ sc.any_typed env.now xs.now }
+{
+    match xs.split_first() {
+        Some((x, rest)) => is_typed(env, x) | any_typed(env, rest),
+        None => false,
     }
 }
 
@@ -889,11 +1135,19 @@ fn res(known: &[Vec<u8>], env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
             let id = st1.names.len();
             let d = direct(&body);
             let st1b = check_outers(env, outers(&body), st1);
+            let typed_x = copy(&x);
             let (fr, ids, st2) = open_block(known, env, false, !hard & !h, Some(x), &d, &body, st1b);
             env.insert(0, fr);
             let (rb, st3) = res(known, env, h | hard, body, st2);
+            // A `let`'s own variable declared typed in its body (#2080) would take its value
+            // unconverted: refused.
+            let typed = is_typed(env, &typed_x);
             env.remove(0);
-            (Res::Init(id, Box::new((rv, Res::Block(ids, Box::new(rb))))), st3)
+            if typed {
+                (Res::Bad, st3)
+            } else {
+                (Res::Init(id, Box::new((rv, Res::Block(ids, Box::new(rb))))), st3)
+            }
         }
         Core::LoopFor(later, p) => {
             let (it, body) = *p;
@@ -901,20 +1155,27 @@ fn res(known: &[Vec<u8>], env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
             let (rb, st2) = res(known, env, h, body, st1);
             (Res::Loop(later, Box::new((ri, rb))), st2)
         }
+        // A typed local (#2080) would take its element unconverted: refused.
         Core::NextElem(x) => match lookup(env, &x) {
-            Some(Bound::Local(k)) => (Res::TakeSlot(k), st),
+            Some(Bound::Local(k)) => {
+                if is_typed(env, &x) { (Res::Bad, st) } else { (Res::TakeSlot(k), st) }
+            }
             _ => (Res::TakeGlobal(x), st),
         },
         Core::Destructure(p, _) => {
             let (pt, v) = *p;
+            let typed = any_typed(env, &crate::pnames(&pt));
             let (rv, st1) = res(known, env, h, v, st);
             let (rp, st2) = res(known, env, h, pt, st1);
-            (Res::Destructure(Box::new((rp, rv))), st2)
+            if typed { (Res::Bad, st2) } else { (Res::Destructure(Box::new((rp, rv))), st2) }
         }
         Core::NextOuter(x) => {
             let found = if env.len() > 0 { lookup(&env[1..], &x) } else { None };
+            let typed = if env.len() > 0 { is_typed(&env[1..], &x) } else { false };
             match found {
-                Some(Bound::Local(k)) => (Res::TakeSlot(k), st),
+                Some(Bound::Local(k)) => {
+                    if typed { (Res::Bad, st) } else { (Res::TakeSlot(k), st) }
+                }
                 _ => {
                     let mut st1 = st;
                     fail(&mut st1, Error::OuterMissing);
@@ -942,11 +1203,15 @@ fn res(known: &[Vec<u8>], env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
                 (Res::Const(x), st)
             }
         }
-        // `x::T` (#2351, #2080): a typed local isn't supported yet (#2080); a global's, in a method, is
-        // 1.14's error; at the top, not supported yet.
+        // `x::T` (#2351, #2080): of a typed local, nothing, as its frame holds the type for each
+        // assignment, and a type that isn't supported, or a local an enclosing block declares, is
+        // refused; a global's, in a method, is 1.14's error; else `T`'s value bound to `#gtype`.
         Core::TypedDecl(x, t) => {
             if is_local(env, &x) {
-                (Res::Bad, st)
+                match type_of(env, &x) {
+                    Some(Some(_)) => (Res::Void, st),
+                    _ => (Res::Bad, st),
+                }
             } else if in_method(env) {
                 let mut st1 = st;
                 fail(&mut st1, Error::GlobalTypeFn);
@@ -1069,6 +1334,20 @@ fn cap_binds(cs: &[(Vec<u8>, usize, usize)]) -> Vec<(Vec<u8>, Bound)>
     out
 }
 
+/// The captures' typed locals (`sc.cap_types`, #2080): each keeps its type.
+fn cap_types(env: &[Frame], cs: &[(Vec<u8>, usize, usize)]) -> Vec<(Vec<u8>, Option<TExpr>)>
+    ensures { result ≡ sc.cap_types env.now cs.now }
+{
+    let mut out: Vec<(Vec<u8>, Option<TExpr>)> = Vec::new();
+    for c in cs {
+        match type_of(env, &c.0) {
+            Some(t) => out.push((copy(&c.0), t)),
+            None => {}
+        }
+    }
+    out
+}
+
 /// The captures' names (`sc.cap_names`).
 fn cap_names(cs: &[(Vec<u8>, usize, usize)]) -> Vec<Vec<u8>>
     ensures { result ≡ sc.cap_names cs.now }
@@ -1164,7 +1443,8 @@ fn closure_res(known: &[Vec<u8>], env: &mut Vec<Frame>, lf: bool, f: Vec<u8>, at
             let outer = crate::reval::copy_names(&st.names);
             let st0 = closure_st(&ns, &cs, st);
             let d = direct(&body);
-            env.insert(0, Frame { top: false, binds: cap_binds(&cs) });
+            let types = cap_types(env, &cs);
+            env.insert(0, Frame { top: false, binds: cap_binds(&cs), types });
             let (fr, ids, st1) = open_method(known, env, &ns, &d, &body, st0);
             env.insert(0, fr);
             let (rb, st2) = res(known, env, true, body, st1);
@@ -1227,12 +1507,12 @@ fn call_open(known: &[Vec<u8>], env: &[Frame], ps: &Core, body: &Core, st: State
             }
             let d = direct(body);
             let (fr, ids, st1) = open_method(known, env, &rest, &d, body, st0);
-            let Frame { top, binds } = fr;
+            let Frame { top, binds, types } = fr;
             let mut all: Vec<(Vec<u8>, Bound)> = Vec::new();
             all.push((self_name, Bound::Local(0)));
             let mut tail = binds;
             all.append(&mut tail);
-            Some((Frame { top, binds: all }, ids, st1, ts))
+            Some((Frame { top, binds: all, types }, ids, st1, ts))
         }
     }
 }

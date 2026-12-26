@@ -11,6 +11,13 @@ Measured on 2026-12-26 with Verne at `4c4a8de4` (regenerated for #2089; first me
 [commands below](#regenerating-the-tables) regenerate every table, and
 [what changed](#since-the-first-measurement) compares the two.
 
+Gap 3's row (`x::T`) in the two gap tables was measured again on 2026-12-26, when #2080 made `x::T`
+a type assertion and typed locals convert (main at `4c4a8de4`, with #2351's typed-declaration node):
+it stops 1,033 statements (1,381 before), 78 of them first (260 before), in 149 files. Most of what is
+left are typed globals (`stdin::IO = devnull`, #2351) and statements that other gaps stop too. The
+other rows, the greedy order and the summary are still `40a7b86f`'s; at that later commit 6,597 of
+the 13,273 statements lower, so a full regeneration is due.
+
 ## Summary
 
 - **Parse.** All 200 files parse with no error, through Verne's syntax driver (`validate` of the

@@ -42,6 +42,8 @@ function error_code(msg)
     startswith(msg, "syntax: unsupported `const` declaration on local variable") && return "const_local"
     # A global's type declared inside a function (#2351).
     startswith(msg, "syntax: type declarations for global variables must be at top level, not inside a function") && return "global_type_fn"
+    # A local's type declared twice in one scope (#2080).
+    startswith(msg, "syntax: multiple type declarations found for") && return "multi_type"
     "other"
 end
 
