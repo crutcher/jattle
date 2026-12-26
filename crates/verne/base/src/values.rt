@@ -62,6 +62,9 @@ pub enum Value {
     /// `ncodeunits`, Julia's three fields (`specs.substr`). `===` by all three; its text is the parent's
     /// bytes from `offset + 1`, `ncodeunits` of them.
     Sub(Box<Vec<u8>>, u64, u64),
+    /// A module (#2352): its index in the process's module table (`Main` 0, `Base` 1, `Core` 2), and how
+    /// Julia prints it, boxed (`specs.module_v`). `===` by its index.
+    Module(u32, Box<Vec<u8>>),
 }
 
 impl Model for Value {
@@ -89,6 +92,7 @@ impl Model for Value {
     ghost Int128 = { λ hi lo. specs.fixed specs.i128k (hi * 2 ^ 64 + lo) };
     ghost UInt128 = { λ hi lo. specs.fixed specs.u128k (hi * 2 ^ 64 + lo) };
     ghost Sub = { specs.substr };
+    ghost Module = { specs.module_v };
 }
 
 /// A 128-bit word from its high and low halves, as `Int128` and `UInt128` hold it.
@@ -184,6 +188,27 @@ pub fn stage_type(h: u32, n: Vec<u8>) -> Value
     Value::Type(TyRef::TyA(h), Box::new(n))
 }
 
+/// `Main`, the module a program runs in (`specs.main_module`, #2352).
+pub fn main_module() -> Value
+    ensures { result ≡ specs.main_module }
+{
+    Value::Module(0, Box::new(b"Main".to_vec()))
+}
+
+/// `Base` (`specs.base_module`, #2352).
+pub fn base_module() -> Value
+    ensures { result ≡ specs.base_module }
+{
+    Value::Module(1, Box::new(b"Base".to_vec()))
+}
+
+/// `Core` (`specs.core_module`, #2352).
+pub fn core_module() -> Value
+    ensures { result ≡ specs.core_module }
+{
+    Value::Module(2, Box::new(b"Core".to_vec()))
+}
+
 /// A copy (proved equal to the original). Written, since Rattle derives no `Clone` for a type that
 /// recurs under a model.
 impl Clone for Value {
@@ -214,6 +239,7 @@ impl Clone for Value {
             Value::UInt64(w) => Value::UInt64(*w),
             Value::Int128(hi, lo) => Value::Int128(*hi, *lo),
             Value::Sub(x, o, n) => Value::Sub(Box::new(x.as_ref().clone()), *o, *n),
+            Value::Module(k, n) => Value::Module(*k, Box::new(n.as_ref().clone())),
             Value::UInt128(hi, lo) => Value::UInt128(*hi, *lo),
         }
     }
@@ -613,6 +639,7 @@ pub fn type_of(v: &Value, out: &mut Vec<u8>)
         Value::Int128(_, _) => out.extend_from_slice(b"Int128"),
         Value::UInt128(_, _) => out.extend_from_slice(b"UInt128"),
         Value::Sub(_, _, _) => out.extend_from_slice(b"SubString{String}"),
+        Value::Module(_, _) => out.extend_from_slice(b"Module"),
         Value::Tuple(xs) => {
             out.extend_from_slice(b"Tuple{");
             let mut i = 0;
@@ -714,6 +741,7 @@ pub fn same(a: &Value, b: &Value) -> bool
         (Value::Int128(a, b), Value::Int128(c, d)) => (*a == *c) & (*b == *d),
         (Value::UInt128(a, b), Value::UInt128(c, d)) => (*a == *c) & (*b == *d),
         (Value::Sub(x, o, n), Value::Sub(y, p, m)) => same_bytes(x, y) & ((*o == *p) & (*n == *m)),
+        (Value::Module(j, _), Value::Module(k, _)) => *j == *k,
         (Value::Tuple(xs), Value::Tuple(ys)) => {
             if xs.len() != ys.len() {
                 return false;
@@ -840,6 +868,13 @@ fn show_value(v: &Value, out: &mut Text) {
             out.push_hex(*hi);
             out.push(b"_");
             out.push_hex(*lo);
+            out.push_byte(b')');
+        }
+        Value::Module(k, n) => {
+            out.push(b"Module(");
+            out.push(n);
+            out.push(b", 0x");
+            out.push_hex(*k as u64);
             out.push_byte(b')');
         }
         Value::Sub(x, o, n) => {

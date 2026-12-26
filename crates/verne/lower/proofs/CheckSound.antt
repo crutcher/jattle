@@ -115,9 +115,31 @@ abbrev pub uniq : List e.Binding → Bool
 uniq [] = true
 uniq (b ∷ bs) = unbound (e.lookup (e.Binding.name b) bs) && uniq bs
 
--- A state's globals are those `g` declares, each holding a value of its declared type, under distinct names.
+-- No declared global is a module's name (#2352): Main's `Core`, `Base` and `Main` are constants, which a
+-- read gives before any global and an assignment refuses (`e.read_var`, `e.store_var`).
+abbrev pub nomods : TyEnv → Bool
+nomods [] = true
+nomods (d ∷ ds) = elim (e.named_module d.0) [ | some m ↦ false | none ↦ nomods ds ]
+
+pub mods-head : (o : Option Value) (r : Bool) → elim o [ | some m ↦ false | none ↦ r ] ≡ true → (o ≡ none) × (r ≡ true)
+mods-head (some m) r h = absurd (false≢true h)
+mods-head none r h = (refl, h)
+
+-- A declared name is no module's.
+pub nomods-ty : (g : TyEnv) (n : List ℕ) (t : Ty) → nomods g ≡ true → ty_of g n ≡ some t → e.named_module n ≡ none
+nomods-ty [] n t h ht = absurd (none-some t ht)
+nomods-ty (d ∷ ds) n t h ht =
+  let hd = mods-head (e.named_module d.0) (nomods ds) h in
+  elim (dec (same d.0 n)) [
+    | inl hs ↦ subst (λ z. e.named_module z ≡ none) (same-eq d.0 n hs) hd.0
+    | inr hs ↦ nomods-ty ds n t hd.1 (subst (λ c. cond c (some d.1) (ty_of ds n) ≡ some t) hs ht)
+  ]
+
+-- A state's globals are those `g` declares, each holding a value of its declared type, under distinct names,
+-- none a module's.
 abbrev pub Typed : TyEnv → e.State → Type 0
 Typed g s = (typed g (e.State.globals s) ≡ true) × (covers g (e.State.globals s) ≡ true) × (uniq (e.State.globals s) ≡ true)
+  × (nomods g ≡ true)
 
 abbrev pub first_ty : List ℕ → Option Ty → Value → Bool
 first_ty n o v = elim o [ | some t ↦ has_ty t v | none ↦ false ]
@@ -180,8 +202,24 @@ pub read-typed : (g : TyEnv) (s : e.State) (n : List ℕ) (t : Ty) → Typed g s
     → (v : Value) × (e.read_var n s ≡ ok v) × (has_ty t v ≡ true)
 read-typed g s n t hs ht =
   let c = covers-lookup g (e.State.globals s) n t hs.1 ht in
-  (c.0, subst (λ (o : Option Value). elim o [ | some w ↦ ok w | none ↦ e.base_name n ] ≡ ok c.0) (psym c.1) refl,
+  let nm = nomods-ty g n t hs.3 ht in
+  let r0 : elim (e.lookup n (e.State.globals s)) [ | some w ↦ ok w | none ↦ e.base_name n ] ≡ ok c.0 =
+    subst (λ (o : Option Value). elim o [ | some w ↦ ok w | none ↦ e.base_name n ] ≡ ok c.0) (psym c.1) refl in
+  (c.0, subst (λ (o : Option Value). elim o [ | some m ↦ ok m | none ↦ elim (e.lookup n (e.State.globals s)) [ | some w ↦ ok w | none ↦ e.base_name n ] ] ≡ ok c.0) (psym nm) r0,
    lookup-typed g (e.State.globals s) n t c.0 hs.0 ht c.1)
+
+-- A name with no global reads as Base gives it: a module's name as the module, in both (#2352).
+pub read-none : (s : e.State) (n : List ℕ) → e.lookup n (e.State.globals s) ≡ none → e.read_var n s ≡ e.base_name n
+read-none s n ln =
+  let r0 : elim (e.lookup n (e.State.globals s)) [ | some w ↦ ok w | none ↦ e.base_name n ] ≡ e.base_name n =
+    subst (λ (o : Option Value). elim o [ | some w ↦ ok w | none ↦ e.base_name n ] ≡ e.base_name n) (psym ln) refl in
+  elim (e.named_module n) as (λ o. e.named_module n ≡ o → e.read_var n s ≡ e.base_name n) [
+    | some m ↦ λ nm.
+        subst (λ (o : Option Value). elim o [ | some m2 ↦ ok m2 | none ↦ elim (e.lookup n (e.State.globals s)) [ | some w ↦ ok w | none ↦ e.base_name n ] ]
+            ≡ elim o [ | some m2 ↦ ok m2 | none ↦ e.base_value n ]) (psym nm) refl
+    | none ↦ λ nm.
+        subst (λ (o : Option Value). elim o [ | some m2 ↦ ok m2 | none ↦ elim (e.lookup n (e.State.globals s)) [ | some w ↦ ok w | none ↦ e.base_name n ] ] ≡ e.base_name n) (psym nm) r0
+  ] refl
 
 -- A global set: every name bound before still is.
 pub bind-keeps : (bs : List e.Binding) (n : List ℕ) (v : Value) (m : List ℕ) → is_some (e.lookup m bs) ≡ true
@@ -297,10 +335,10 @@ bind-uniq (b ∷ rest) n v h =
 pub set-typed : (g : TyEnv) (s : e.State) (n : List ℕ) (t : Ty) (v : Value) → Typed g s → ty_of g n ≡ some t → has_ty t v ≡ true
     → Typed g (e.set_global n v s)
 set-typed g s n t v hs ht hv =
-  (bind-typed g (e.State.globals s) n t v hs.0 ht hv, bind-covers g (e.State.globals s) n v hs.1, bind-uniq (e.State.globals s) n v hs.2)
+  (bind-typed g (e.State.globals s) n t v hs.0 ht hv, bind-covers g (e.State.globals s) n v hs.1, bind-uniq (e.State.globals s) n v hs.2, hs.3)
 
 pub typed-globals : (g : TyEnv) (s s2 : e.State) → e.State.globals s2 ≡ e.State.globals s → Typed g s → Typed g s2
-typed-globals g s s2 eq hs = subst (λ gl. (typed g gl ≡ true) × (covers g gl ≡ true) × (uniq gl ≡ true)) (psym eq) hs
+typed-globals g s s2 eq hs = subst (λ gl. (typed g gl ≡ true) × (covers g gl ≡ true) × (uniq gl ≡ true) × (nomods g ≡ true)) (psym eq) hs
 
 -- ---- Re-declaring a global (layer 10)
 
@@ -349,12 +387,13 @@ bind-redecl g (b ∷ rest) n t v h hq hv =
 -- **Re-declaration.** A state `g` types, with `n` set to a value of `t`, is typed by `g` with `n` declared
 -- `t` in front: what a top-level `x = e` leaves (`top-assign-sound`).
 pub redecl-typed : (g : TyEnv) (s : e.State) (n : List ℕ) (t : Ty) (v : Value) → Typed g s → has_ty t v ≡ true
-    → Typed ((n, t) ∷ g) (e.set_global n v s)
-redecl-typed g s n t v hs hv =
+    → e.named_module n ≡ none → Typed ((n, t) ∷ g) (e.set_global n v s)
+redecl-typed g s n t v hs hv nm =
   (bind-redecl g (e.State.globals s) n t v hs.0 hs.2 hv,
    subst (λ o. (is_some o && covers g (e.bind n v (e.State.globals s))) ≡ true) (psym (lookup-bind-same (e.State.globals s) n v))
      (bind-covers g (e.State.globals s) n v hs.1),
-   bind-uniq (e.State.globals s) n v hs.2)
+   bind-uniq (e.State.globals s) n v hs.2,
+   subst (λ (o : Option Value). elim o [ | some m ↦ false | none ↦ nomods g ] ≡ true) (psym nm) hs.3)
 
 -- ---- What soundness claims of a step
 
@@ -376,6 +415,19 @@ pub res-bind : {A B : Type 0} (Q : A → e.State → Type 0) (R : B → e.State 
     (k : A → e.State → FStep Exception B × e.State) → Res2 Q r → ((a : A) (s1 : e.State) → Q a s1 → Res2 R (k a s1)) → Res2 R (bind_step r k)
 res-bind Q R (done a, s1) k hr hk = hk a s1 hr
 res-bind Q R (stop y, s1) k hr hk = hr
+
+-- A store: a global's, which `k` covers, or a module's name, which throws an assignment error (#2352).
+pub store-res : (Q : Value → e.State → Type 0) (n : List ℕ) (v : Value) (s1 : e.State)
+    → (e.named_module n ≡ none → Q v (e.set_global n v s1)) → Res2 {A = Value} Q (e.store_var n v s1)
+store-res Q n v s1 k =
+  elim (e.named_module n) as (λ o. e.named_module n ≡ o → Res2 {A = Value} Q (e.store_var n v s1)) [
+    | some m ↦ λ nm.
+        subst (λ (o : Option Value). Res2 {A = Value} Q (elim o as (λ z. Outcome × e.State) [
+            | some m2 ↦ (thrown (pr.assign_error n (some (pr.constant m2))), s1) | none ↦ (ok v, e.set_global n v s1) ])) (psym nm) refl
+    | none ↦ λ nm.
+        subst (λ (o : Option Value). Res2 {A = Value} Q (elim o as (λ z. Outcome × e.State) [
+            | some m2 ↦ (thrown (pr.assign_error n (some (pr.constant m2))), s1) | none ↦ (ok v, e.set_global n v s1) ])) (psym nm) (k nm)
+  ] refl
 
 pub res-cond : (g : TyEnv) (t : Ty) (c : Bool) (X Y : Option Ty) (A B : Outcome × e.State)
     → (X ≡ some t → Res g t A) → (Y ≡ some t → Res g t B) → cond c X Y ≡ some t → Res g t (cond c A B)
@@ -594,8 +646,7 @@ kw-safe (done v) h = kw-error-safe v
 kw-safe (stop y) h = h
 
 pub read-base : (g : TyEnv) (s : e.State) (n : List ℕ) → Typed g s → ty_of g n ≡ none → e.read_var n s ≡ e.base_name n
-read-base g s n hs hn =
-  subst (λ (o : Option Value). elim o [ | some w ↦ ok w | none ↦ e.base_name n ] ≡ e.base_name n) (psym (lookup-none g (e.State.globals s) n hs.0 hn)) refl
+read-base g s n hs hn = read-none s n (lookup-none g (e.State.globals s) n hs.0 hn)
 
 pub kwlast-sound : (g : TyEnv) (t : Ty) (n : List ℕ) (r : Outcome × e.State) → ty_of g n ≡ none → base_safe n ≡ true
     → Res g tnothing r → Res g t (e.kw_last n r.0 r.1)
@@ -686,7 +737,7 @@ pub assign-sound : (g : TyEnv) (ck : Expr → Option Ty) (ev : Expr → e.State 
 assign-sound g ck ev sd (app (app (head h sp) (sym n sp2)) x) t s hc hs =
   let c1 = opt-some (ck x) (λ u. cond (is_none u) (some tnone) (elim (ty_of g n) [ | some t0 ↦ cond (ty_eq t0 u) (some t0) none | none ↦ none ])) t hc in
   elim (dec (is_none c1.0)) [
-    | inl hn ↦ res-none g (ev x s) (ValTy g t) (λ v s1. (ok v, e.set_global n v s1)) (subst (λ u. Res g u (ev x s)) (is-none c1.0 hn) (sd x c1.0 s c1.1 hs))
+    | inl hn ↦ res-none g (ev x s) (ValTy g t) (e.store_var n) (subst (λ u. Res g u (ev x s)) (is-none c1.0 hn) (sd x c1.0 s c1.1 hs))
     | inr hn ↦
         let h2 = subst (λ b. cond b (some tnone) (elim (ty_of g n) [ | some t0 ↦ cond (ty_eq t0 c1.0) (some t0) none | none ↦ none ]) ≡ some t) hn c1.2 in
         let c2 = opt-some (ty_of g n) (λ t0. cond (ty_eq t0 c1.0) (some t0) none) t h2 in
@@ -695,8 +746,9 @@ assign-sound g ck ev sd (app (app (head h sp) (sym n sp2)) x) t s hc hs =
               let e1 : c2.0 ≡ t = some-inj c2.0 t (subst (λ c. cond c (some c2.0) none ≡ some t) he c2.2) in
               let eu : c1.0 ≡ t = psym (ty_eq-eq c2.0 c1.0 he) ∙ e1 in
               let tn : ty_of g n ≡ some t = c2.1 ∙ ap some e1 in
-              res-bind (ValTy g c1.0) (ValTy g t) (ev x s) (λ v s1. (ok v, e.set_global n v s1)) (sd x c1.0 s c1.1 hs)
-                (λ v s1 q. let hv : has_ty t v ≡ true = subst (λ u. has_ty u v ≡ true) eu q.0 in (hv, set-typed g s1 n t v q.1 tn hv))
+              res-bind (ValTy g c1.0) (ValTy g t) (ev x s) (e.store_var n) (sd x c1.0 s c1.1 hs)
+                (λ v s1 q. let hv : has_ty t v ≡ true = subst (λ u. has_ty u v ≡ true) eu q.0 in
+                  store-res (ValTy g t) n v s1 (λ nm. (hv, set-typed g s1 n t v q.1 tn hv)))
           | inr he ↦ absurd (none-some t (subst (λ c. cond c (some c2.0) none ≡ some t) he c2.2))
         ]
   ]
@@ -1078,9 +1130,7 @@ pub name-at : (g : TyEnv) (s : e.State) (x : List ℕ) (t : Ty) (o : Option Ty) 
 name-at g s x t (some u) hs ho h =
   let r = read-typed g s x t hs (ho ∙ h) in subst (λ o. Res g t (o, s)) (psym r.1) (r.2, hs)
 name-at g s x t none hs ho h =
-  let ln = lookup-none g (e.State.globals s) x hs.0 ho in
-  let rv : e.read_var x s ≡ e.base_name x =
-    subst (λ (o : Option Value). elim o [ | some w ↦ ok w | none ↦ e.base_name x ] ≡ e.base_name x) (psym ln) refl in
+  let rv : e.read_var x s ≡ e.base_name x = read-none s x (lookup-none g (e.State.globals s) x hs.0 ho) in
   subst (λ o. Res g t (o, s)) (psym rv) (base-sound g t s (e.base_name x) h hs)
 
 pub name-sound : (g : TyEnv) (s : e.State) (x : List ℕ) (t : Ty) → Typed g s → name_ty g x ≡ some t → Res g t (e.read_var x s, s)
@@ -1137,11 +1187,11 @@ top-assign-sound g ck ev sd (app (app (head h sp) (sym n sp2)) x) t s hc hs =
     (elim (dec (is_none t)) [
       | inl hn ↦
           subst (λ b. Res (cond b g ((n, t) ∷ g)) t (e.assign ev (app (app (head h sp) (sym n sp2)) x) s)) (psym hn)
-            (res-none g (ev x s) (ValTy g t) (λ v s1. (ok v, e.set_global n v s1)) (subst (λ u. Res g u (ev x s)) (is-none t hn) (sd x t s hc hs)))
+            (res-none g (ev x s) (ValTy g t) (e.store_var n) (subst (λ u. Res g u (ev x s)) (is-none t hn) (sd x t s hc hs)))
       | inr hn ↦
           subst (λ b. Res (cond b g ((n, t) ∷ g)) t (e.assign ev (app (app (head h sp) (sym n sp2)) x) s)) (psym hn)
-            (res-bind (ValTy g t) (ValTy ((n, t) ∷ g) t) (ev x s) (λ v s1. (ok v, e.set_global n v s1)) (sd x t s hc hs)
-              (λ v s1 q. (q.0, redecl-typed g s1 n t v q.1 q.0)))
+            (res-bind (ValTy g t) (ValTy ((n, t) ∷ g) t) (ev x s) (e.store_var n) (sd x t s hc hs)
+              (λ v s1 q. store-res (ValTy ((n, t) ∷ g) t) n v s1 (λ nm. (q.0, redecl-typed g s1 n t v q.1 q.0 nm))))
     ])
 top-assign-sound g ck ev sd other t s hc hs = absurd (none-some t hc)
 
@@ -1245,7 +1295,7 @@ abbrev pub g_n : TyEnv
 g_n = (bytes "n", tint) ∷ []
 
 pub typed-S : (w : ℕ) → Typed g_n (S w)
-typed-S w = (refl, refl, refl)
+typed-S w = (refl, refl, refl, refl)
 
 pub greater-checks : chk 4 g_n stmt ≡ some tbool
 unfolding lx.code Rattle.syntax.specs.Classes.prec Rattle.syntax.specs.Classes.is_operator Rattle.syntax.specs.Classes.is_literal lx.with_suffix lx.takes_suffix lx.operator_token lx.equals Rattle.syntax.specs.Classes.is_contextual_keyword Rattle.syntax.specs.Classes.is_error Rattle.syntax.specs.Classes.is_number Rattle.syntax.specs.Classes.is_keyword lx.less Rattle.lexer.specs.Unicode.is_operator_suffix lx.plus Rattle.eval.specs.Builtins.call Rattle.eval.specs.Builtins.printed_raw Rattle.unicode.specs.GraphemeTable.property Rattle.syntax.specs.Classes.is_takes_suffix_flag lx.greater lx.ampersand

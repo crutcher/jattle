@@ -39,8 +39,8 @@ from Rattle.base.specs use unsupported, not_callable
 use Rattle.eval.specs.Construct as ctor
 from Rattle.lexer.specs.Lex use same
 use Rattle.eval.specs.Eval as e
-from Rattle.eval.specs.Eval use Binding, State, lookup, bind, read_var, set_global
-from Rattle.eval.specs.Process use Process, Global, Event, write, stdout, find, held, assigned, assignable, assign, set_globals,
+from Rattle.eval.specs.Eval use Binding, State, lookup, bind, read_var, set_global, named_module, store_var
+from Rattle.eval.specs.Process use Process, Global, Event, write, stdout, find, held, assigned, assignable, assign, set_globals, module_globals, constant,
     printed, emit, wrote
 from Rattle.eval.specs.Process use process_dh
 from Rattle.eval.specs.Reflect use call_process, heap_args, run_builtin
@@ -83,10 +83,10 @@ abbrev pub globals_of : List Binding → List Global
 globals_of [] = []
 globals_of (g ∷ gs) = record { name = Binding.name g; kind = assigned (Binding.value g) } ∷ globals_of gs
 
--- `eval`'s state and `reval`'s agree: the same globals, each assigned, the same trace (#367, option B),
--- and the same definitions (#740).
+-- `eval`'s state and `reval`'s agree: the same globals, each assigned, after Main's module constants
+-- (#2352), the same trace (#367, option B), and the same definitions (#740).
 abbrev pub Matches : State → rv.RState → Type 0
-Matches s rs = (Process.globals (rv.RState.process rs) ≡ globals_of (State.globals s))
+Matches s rs = (Process.globals (rv.RState.process rs) ≡ module_globals ++ globals_of (State.globals s))
   × (Process.trace (rv.RState.process rs) ≡ State.trace s)
   × (Process.defs (rv.RState.process rs) ≡ State.defs s)
   × (Process.heap (rv.RState.process rs) ≡ State.heap s)
@@ -99,23 +99,37 @@ pub find-globals_of : (n : List ℕ) (gs : List Binding)
 find-globals_of n [] = refl
 find-globals_of n (g ∷ gs) = grind (find-globals_of n gs)
 
--- So a name reads alike.
+-- Main's module constants come first (#2352): a module's name finds its constant, any other name what
+-- follows them. `named_module` tests the names in `module_globals`' order.
+pub find-modules : (n : List ℕ) (g : List Global)
+    → find n (module_globals ++ g) ≡ elim (named_module n) [ | some m ↦ some (constant m) | none ↦ find n g ]
+unfolding named_module
+find-modules n g = grind_qf
+
+-- So a name reads alike: a module's name as the module, any other as before.
 pub read-agrees : (n : List ℕ) (s : State) (rs : rv.RState) → Matches s rs
     → read_global n (rv.RState.process rs) ≡ read_var n s
 read-agrees n s rs m =
+  let fm = find-modules n (globals_of (State.globals s)) in
   let f = find-globals_of n (State.globals s) in
-  elim (lookup n (State.globals s)) as (λ o. lookup n (State.globals s) ≡ o → read_global n (rv.RState.process rs) ≡ read_var n s) [
-    | some v ↦ λ eq. grind (m.0, f, eq)
-    | none ↦ λ eq. grind (m.0, f, eq)
+  elim (named_module n) as (λ o. named_module n ≡ o → read_global n (rv.RState.process rs) ≡ read_var n s) [
+    | some md ↦ λ nm. grind (m.0, fm, nm)
+    | none ↦ λ nm.
+        elim (lookup n (State.globals s)) as (λ o. lookup n (State.globals s) ≡ o → read_global n (rv.RState.process rs) ≡ read_var n s) [
+          | some v ↦ λ eq. grind (m.0, fm, nm, f, eq)
+          | none ↦ λ eq. grind (m.0, fm, nm, f, eq)
+        ] refl
   ] refl
 
--- Every global is assignable: each is assigned, or there is none.
-pub assignable-globals_of : (n : List ℕ) (gs : List Binding) → assignable (find n (globals_of gs)) ≡ true
-assignable-globals_of n gs =
+-- Every global that isn't a module's is assignable: each is assigned, or there is none.
+pub assignable-globals_of : (n : List ℕ) (gs : List Binding) → named_module n ≡ none
+    → assignable (find n (module_globals ++ globals_of gs)) ≡ true
+assignable-globals_of n gs nm =
+  let fm = find-modules n (globals_of gs) in
   let f = find-globals_of n gs in
-  elim (lookup n gs) as (λ o. lookup n gs ≡ o → assignable (find n (globals_of gs)) ≡ true) [
-    | some v ↦ λ eq. grind (f, eq)
-    | none ↦ λ eq. grind (f, eq)
+  elim (lookup n gs) as (λ o. lookup n gs ≡ o → assignable (find n (module_globals ++ globals_of gs)) ≡ true) [
+    | some v ↦ λ eq. grind (fm, nm, f, eq)
+    | none ↦ λ eq. grind (fm, nm, f, eq)
   ] refl
 
 -- Assigning a global is `eval`'s `bind`.
@@ -123,12 +137,37 @@ pub assign-globals_of : (n : List ℕ) (v : Value) (gs : List Binding) → assig
 assign-globals_of n v [] = refl
 assign-globals_of n v (g ∷ gs) = grind (assign-globals_of n v gs)
 
--- So a store is `eval`'s `set_global`, and keeps the states matched.
+-- An outcome and a flow correspond: the same value, the same exception, or `eval`'s fuel running out
+-- (`StackOverflowError`) as `reval`'s `starved`.
+abbrev pub OutRel : Outcome → rv.Flow → Type 0
+OutRel (ok v) (rv.value w) = v ≡ w
+OutRel (thrown x) (rv.threw y) = x ≡ y
+OutRel (thrown x) rv.starved = x ≡ stack_overflow
+OutRel o fl = ⊥
+
+-- Assigning a global that isn't a module's leaves the module constants first.
+pub assign-modules : (n : List ℕ) (v : Value) (g : List Global) → named_module n ≡ none
+    → assign n v (module_globals ++ g) ≡ module_globals ++ assign n v g
+unfolding named_module
+assign-modules n v g nm = grind_qf (nm)
+
+-- So a store is `eval`'s `store_var`, and keeps the states matched: a global's `set_global`, and a module's
+-- name the constant's error in both, with nothing changed (#2352).
 pub store-agrees : (n : List ℕ) (v : Value) (s : State) (rs : rv.RState) → Matches s rs
-    → ((rv.store_global n v rs).0 ≡ rv.value v) × Matches (set_global n v s) (rv.store_global n v rs).1
+    → OutRel (store_var n v s).0 (rv.store_global n v rs).0 × Matches (store_var n v s).1 (rv.store_global n v rs).1
 store-agrees n v s rs m =
-  let a = assignable-globals_of n (State.globals s) in
-  (grind (m.0, a), (grind (m.0, a, assign-globals_of n v (State.globals s)), grind (m.0, m.1, a), grind (m.2), grind (m.3)))
+  elim (named_module n) as (λ o. named_module n ≡ o
+      → OutRel (store_var n v s).0 (rv.store_global n v rs).0 × Matches (store_var n v s).1 (rv.store_global n v rs).1) [
+    | some md ↦ λ nm.
+        let fm = find-modules n (globals_of (State.globals s)) in
+        let k : find n (Process.globals (rv.RState.process rs)) ≡ some (constant md) = grind (m.0, fm, nm) in
+        (grind (k, nm), (grind (k, nm, m.0), grind (k, nm, m.1), grind (k, nm, m.2), grind (k, nm, m.3)))
+    | none ↦ λ nm.
+        let fm = find-modules n (globals_of (State.globals s)) in
+        let a = assignable-globals_of n (State.globals s) nm in
+        let am = assign-modules n v (globals_of (State.globals s)) nm in
+        (grind (m.0, a, nm), (grind (m.0, a, nm, am, assign-globals_of n v (State.globals s)), grind (m.0, m.1, a, nm), grind (m.0, m.2, a, nm), grind (m.0, m.3, a, nm)))
+  ] refl
 
 -- ---- Output
 
@@ -571,13 +610,7 @@ eval-node f h sp (x ∷ xs) s =
 
 -- ---- Outcomes, steps, and sequences (layer 4b)
 
--- An outcome and a flow correspond: the same value, the same exception, or `eval`'s fuel running out
--- (`StackOverflowError`) as `reval`'s `starved`.
-abbrev pub OutRel : Outcome → rv.Flow → Type 0
-OutRel (ok v) (rv.value w) = v ≡ w
-OutRel (thrown x) (rv.threw y) = x ≡ y
-OutRel (thrown x) rv.starved = x ≡ stack_overflow
-OutRel o fl = ⊥
+-- `OutRel`, an outcome and a flow that correspond, is above (`store-agrees` uses it).
 
 -- An `eval` step and a `reval` step correspond from every pair of matched states.
 abbrev pub StepRel : (State → Outcome × State) → (rv.RState → rv.Flow × rv.RState) → Type 0
@@ -645,13 +678,13 @@ seq-corr ev go c h sp (y ∷ y2 ∷ ys) (r ∷ []) pr = absurd pr.1
 
 -- ---- Assignments, `&&` and `||` (layer 4c)
 
--- `x = v`: the value, which the global takes (`eval`'s `assign` against `reval`'s store, `store-agrees`).
+-- `x = v`: the value, which the global takes (`eval`'s `assign` against `reval`'s store, `store-agrees`);
+-- a module's name, the constant's error in both (#2352).
 pub assign-corr : (ev : Expr → State → Outcome × State) (go : rv.RState → rv.Flow × rv.RState) (h : Head) (sp nsp : a.Span)
     (n : List ℕ) (x : Expr) → StepRel (ev x) go
     → StepRel (λ s. e.assign ev (a.app (a.app (a.head h sp) (a.sym n nsp)) x) s) (λ rs. rv.then_r (go rs) (λ w s1. rv.store_global n w s1))
 assign-corr ev go h sp nsp n x sx =
-  bind-corr (ev x) go (λ v s1. (ok v, set_global n v s1)) (λ w s1. rv.store_global n w s1) sx
-    (λ v s1 rs1 m. let st = store-agrees n v s1 rs1 m in (grind (st.0), st.1))
+  bind-corr (ev x) go (store_var n) (λ w s1. rv.store_global n w s1) sx (λ v. store-agrees n v)
 
 -- A decision on a value: a `Bool` takes its branch, any other value is a `TypeError` in both.
 pub decide-corr : (Y N : State → Outcome × State) (GY GN : rv.RState → rv.Flow × rv.RState) → StepRel Y GY → StepRel N GN
@@ -2072,7 +2105,7 @@ lower_stmt-m4 known others g k e0 fl =
 
 -- A `State` against a process: its globals and trace.
 abbrev pub MatchesGT : State → Process → Type 0
-MatchesGT s q = (Process.globals q ≡ globals_of (State.globals s)) × (Process.trace q ≡ State.trace s)
+MatchesGT s q = (Process.globals q ≡ module_globals ++ globals_of (State.globals s)) × (Process.trace q ≡ State.trace s)
   × (Process.defs q ≡ State.defs s) × (Process.heap q ≡ State.heap s)
 
 -- The same, in a run of statements: the program has defined nothing (no bodies), as M4's statements

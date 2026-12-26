@@ -131,15 +131,43 @@ fn bind(globals: &mut Vec<Binding>, n: &[u8], v: Value)
 fn read_var(n: &[u8], st: &State) -> Outcome
     ensures { result ≡ e.read_var n.now st.now }
 {
+    if let Some(m) = named_module(n) {
+        return Outcome::Ok(m);
+    }
     match lookup(&st.globals, n) {
         Some(v) => Outcome::Ok(v),
         None => base_name(n),
     }
 }
 
-/// A name that Main has no global for, as Base gives it (`e.base_name`).
+/// The modules reached by name from Main, Base and Core (`e.named_module`, #2352).
+pub fn named_module(n: &[u8]) -> Option<Value>
+    ensures { result ≡ e.named_module n.now }
+{
+    if same(b"Core", n) {
+        Some(base::values::core_module())
+    } else if same(b"Base", n) {
+        Some(base::values::base_module())
+    } else if same(b"Main", n) {
+        Some(base::values::main_module())
+    } else {
+        None
+    }
+}
+
+/// A name that Main has no global for, as Base gives it (`e.base_name`): a module, or `base_value`'s.
 pub fn base_name(n: &[u8]) -> Outcome
     ensures { result ≡ e.base_name n.now }
+{
+    match named_module(n) {
+        Some(m) => Outcome::Ok(m),
+        None => base_value(n),
+    }
+}
+
+/// A name that Main has no global for, as Base gives it, other than a module's (`e.base_value`).
+fn base_value(n: &[u8]) -> Outcome
+    ensures { result ≡ e.base_value n.now }
 {
     if same(n, b"nothing") {
         Outcome::Ok(Value::Nothing)
@@ -692,6 +720,20 @@ fn finish(c: Chain) -> Outcome
 }
 
 /// `x = e` (`e.assign`).
+/// The global `n` takes `v`, but a module's name is a constant (`e.store_var`, #2352).
+fn store_var(n: &[u8], v: Value, st: &mut State) -> Outcome
+    ensures { result ≡ (e.store_var n.now v st.old).0 }
+    ensures state { st.new ≡ (e.store_var n.now v st.old).1 }
+{
+    match named_module(n) {
+        Some(m) => Outcome::Thrown(crate::process::assign_error(n, &Some(crate::process::BindingKind::Constant(m)))),
+        None => {
+            bind(&mut st.globals, n, v.clone());
+            Outcome::Ok(v)
+        }
+    }
+}
+
 fn assign(f: u64, x: &Expr, st: &mut State) -> Outcome
     ensures { result ≡ (e.assign (e.eval f) x.now st.old).0 }
     ensures state { st.new ≡ (e.assign (e.eval f) x.now st.old).1 }
@@ -701,10 +743,7 @@ fn assign(f: u64, x: &Expr, st: &mut State) -> Outcome
             Expr::App(q) => match &q.0 {
                 Expr::Head(_, _) => match &q.1 {
                     Expr::Sym(n, _) => match eval(f, &p.1, st) {
-                        Outcome::Ok(v) => {
-                            bind(&mut st.globals, n, v.clone());
-                            Outcome::Ok(v)
-                        }
+                        Outcome::Ok(v) => store_var(n, v, st),
                         Outcome::Thrown(err) => Outcome::Thrown(err),
                     },
                     _ => Outcome::Thrown(Exception::Unsupported),
