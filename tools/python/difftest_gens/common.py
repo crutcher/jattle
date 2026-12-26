@@ -1106,8 +1106,8 @@ def gen_m5_run_program(c):
     `nothing` not at all), with one or two specs, `break` and `continue`, some `outer`, and some a
     pattern of names (#390). `print` and `println` take keyword arguments now and then (#379), inline
     or after a `;`. Implicit multiplication (`2x`, `3(…)`, #395). `^` (#940), but by no negative literal
-    (`2^-1`, which Julia gives a method of its own; not supported yet). Not yet: strings, and literals no
-    `Int64` holds."""
+    (`2^-1`, which Julia gives a method of its own; not supported yet). Now and then a call of a name or
+    of `tt`, whose value isn't callable (#1801). Not yet: strings, and literals no `Int64` holds."""
     T = template
     names = ["x", "y", "i", "zz"]
     name = lambda: atom(pick(c, names))
@@ -1300,7 +1300,11 @@ def gen_m5_run_program(c):
     # Most programs set the names first, so that fewer stop at an UndefVarError.
     first = [] if c.draw(3) == 0 else [T(t).fill() for t in (
         "(= x 1)", "(= y 2)", "(= i 0)", "(= zz true)", "(= tt (tuple-p 1 2.5 nothing))")]
-    return program(c, first + [s for _ in range(1 + c.draw(3)) for s in stmt(3, False)])
+    stmts = first + [s for _ in range(1 + c.draw(3)) for s in stmt(3, False)]
+    if c.draw(7) == 0:
+        # A value called (#1801): a number, a `Bool`, `nothing` or a tuple isn't callable.
+        stmts.append(T(pick(c, ["(call ?f:name ?a:arg)", "(call tt ?a:arg)", "(call ?f:name)"])).fill(make(1)))
+    return program(c, stmts)
 
 
 F64_EDGES = [0, 1 << 63, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000000, 0xfff8000000000000,
