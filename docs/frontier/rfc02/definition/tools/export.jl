@@ -1,6 +1,6 @@
 # Writes what one call runs in Julia 1.14.0-rc1 as an `Image` on the shapes of src/State.antt, for a checker to run.
 #
-#     JULIA="julia -O1 --startup-file=no --threads=1,0"      # 1.14.0-rc1, and no other version
+#     JULIA="julia -O1 --startup-file=no --threads=1,0 -C x86-64"      # 1.14.0-rc1, and no other version. The processor that the definition describes
 #     $JULIA tools/export.jl tools/programs/sum.jl    'f(10)' SumImage
 #     $JULIA tools/export.jl tools/programs/push.jl   'p(40)' PushImage
 #     $JULIA tools/export.jl tools/programs/length.jl 'l()'   LengthImage

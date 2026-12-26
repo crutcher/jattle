@@ -22,7 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 HERE = pathlib.Path(__file__).resolve().parent
 D = pathlib.Path(os.environ.get("DEFINITION", HERE.parent / "definition"))
 sys.path.insert(0, str(HERE.parent / "definition" / "tools"))
-JULIA = [os.environ.get("JULIA", os.path.expanduser("~/.local/opt/julia-1.14.0-rc1/bin/julia")), "-O1", "--startup-file=no", "--threads=1,0"]
+JULIA = [os.environ.get("JULIA", os.path.expanduser("~/.local/opt/julia-1.14.0-rc1/bin/julia")), "-O1", "--startup-file=no", "--threads=1,0", "-C", "x86-64"]
 QUICKLY = [JULIA[0], "-O0", *JULIA[2:]]       # the exporter spends its time compiling itself
 NPROC, MOVES = int(os.environ.get("NPROC", 6)), int(os.environ.get("MOVES", 1000000))
 stage, W = sys.argv[1], pathlib.Path(sys.argv[2]).resolve()

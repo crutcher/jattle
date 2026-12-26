@@ -82,7 +82,7 @@ def one_part(p):
     kept, log = work / f"{name}.key", work / f"{name}.log"
     if kept.exists() and kept.read_text() == key:
         code, out, err = 0, log.read_text(), ""
-    else: code, out, err = run([JULIA, "-O1", "--startup-file=no", "--threads=1,0", str(HERE / "export.jl"), "--batch", str(work / f"{name}.jl"), str(project / "src")], work, 400)
+    else: code, out, err = run([JULIA, "-O1", "--startup-file=no", "--threads=1,0", "-C", "x86-64", str(HERE / "export.jl"), "--batch", str(work / f"{name}.jl"), str(project / "src")], work, 400)
     (work / f"{name}.log").write_text(out + err)
     image = project / "src" / f"{name}Image.antt"
     if code == 0 and image.exists(): kept.write_text(key)
