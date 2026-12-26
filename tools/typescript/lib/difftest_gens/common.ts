@@ -110,6 +110,11 @@ export const OPERATORS: Record<string, string[]> = {
   m4prog: [...ARITH, ...DIVIDE, ...COMPARE, ...BITS, "⊻", ...SHIFTS, "===", "!==", ...LOGIC, "≤", "≠", "^"],
   m5run: [...ARITH, ...DIVIDE, ...COMPARE, ...BITS, ...LOGIC, "===", "^"],
 };
+/** The operators of compound assignment (`x += 1`). */
+export const ASSIGN_OPS: Record<string, string[]> = {
+  m5prog: [...ARITH, "/", "%", "^", ...BITS, "÷"],
+  m5run: [...ARITH, ...DIVIDE, ...BITS, "^"],
+};
 
 // ---- Operands
 
@@ -642,6 +647,649 @@ export function genM4Program(c: Choices): bigint {
   return program(c, statements);
 }
 
+// ---- Programs as text, for ast's conversion (#296, #332, #656): M4's expressions and M5's statements,
+// definitions, arguments, the rewrites of calls, names, generators and arrays, each built as text.
+//
+// These draw as Python does exactly, and Python builds a list's every entry before it draws the index
+// (`[name(), name() + "'"][c.draw(1)]` draws two names first), so each such list is built whole here too,
+// and indexed by `ix`, which raises where Python's indexing does.
+
+/** `list[i]` as Python indexes, raising as Python does past either end (a replayed choice can be negative). */
+export function ix<T>(list: readonly T[], i: bigint): T {
+  const n = BigInt(list.length);
+  if (i < -n || i >= n) throw new Error("IndexError: list index out of range");
+  return list[Number(i < 0n ? n + i : i)] as T;
+}
+
+/** One of `choices`, drawn, raising past either end as Python's `pick` does. */
+const choose = <T>(c: Choices, choices: readonly T[]): T => ix(choices, c.draw(choices.length - 1));
+
+/** `count` drawn values of `f`, joined by `sep`: Python's `sep.join(f() for _ in range(count))`. */
+function joined(count: bigint, sep: string, f: () => string): string {
+  const out: string[] = [];
+  for (let i = 0n; i < count; i++) out.push(f());
+  return out.join(sep);
+}
+
+/** `text * n`, as Python repeats a string (none for `n` of 0 or less). */
+const repeated = (text: string, n: bigint): string => (n > 0n ? text.repeat(Number(n)) : "");
+
+/** Python's `hex`, `oct` and `bin` of an integer: the prefix after any sign. */
+const radix = (n: bigint, prefix: string, base: number): string => (n < 0n ? `-${prefix}${(-n).toString(base)}` : `${prefix}${n.toString(base)}`);
+
+/** Text's UTF-8 bytes as one number (Python's `int.from_bytes(text, "big")`). */
+const textInt = (s: string): bigint => bytesInt(a(s));
+
+/** One of M4's expressions, nested `depth` deep. */
+export function m4Expr(c: Choices, depth: bigint): string {
+  const expr = (dd: bigint) => m4Expr(c, dd);
+  const k = depth > 0n ? c.draw(9) : c.draw(3);
+  if (k === 0n) {
+    // Decimal most often; hex, octal and binary (#308) now and then.
+    const n = c.draw(1000);
+    // Within 64 bits: Julia makes a wider one a `@uint128_str` macro call, which ast doesn't (#293).
+    return ix([String(n), String(n), String(n), radix(n, "0x", 16), radix(n, "0o", 8), radix(n, "0b", 2), radix(n * 2n ** 50n, "0x", 16)], c.draw(6));
+  }
+  if (k === 1n) return ix(["x", "y", "zz", "f"], c.draw(3));
+  if (k === 2n) return ix(["true", "false", "nothing"], c.draw(2));
+  if (k === 3n || k === 4n) {
+    const op = choose(c, OPERATORS.m4expr as string[]);
+    const sp = c.draw(1) !== 0n ? " " : "";
+    return expr(depth - 1n) + sp + op + sp + expr(depth - 1n);
+  }
+  // In parentheses: `+` then `+(x;)` would lex as the `++` operator's call.
+  if (k === 5n) return `(${ix(["-", "!", "+"], c.draw(2))}${expr(depth - 1n)})`;
+  if (k === 6n) {
+    // Parentheses, and now and then a block in them, `(a; b)`, whose parse holds a TOMBSTONE (#308).
+    const inner = joined(BigInt(ix([1, 1, 1, 2, 3], c.draw(4))), "; ", () => expr(depth - 1n));
+    return `(${inner}${c.draw(7) === 0n ? ";" : ""})`;
+  }
+  if (k === 7n) {
+    // Arguments, now and then a keyword one, bare or in parentheses (`kw` in Julia's Expr, #307).
+    const argument = (): string => {
+      if (c.draw(4) === 0n) {
+        const kw = `${ix(["x", "y"], c.draw(1))} = ${expr(depth - 1n)}`;
+        return c.draw(1) !== 0n ? `(${kw})` : kw;
+      }
+      return expr(depth - 1n);
+    };
+    const positional = joined(c.draw(3), ", ", argument);
+    if (c.draw(4) === 0n) {
+      // Parameters after a `;` (#327): Julia's Expr has them second, `kw` inside.
+      const all = [`x = ${expr(depth - 1n)}`, expr(depth - 1n), `y = ${expr(depth - 1n)}`];
+      return `f(${positional}; ${pySliceTo(all, 1n + c.draw(2)).join(", ")})`;
+    }
+    return `f(${positional})`;
+  }
+  const first = expr(depth - 1n);
+  const second = expr(depth - 1n);
+  return `${first} < ${second} <= ${expr(depth - 1n)}`;
+}
+
+/** `list[:stop]`, as Python slices: a negative `stop` counts from the end. */
+function pySliceTo<T>(list: readonly T[], stop: bigint): T[] {
+  const n = BigInt(list.length);
+  let s = stop < 0n ? stop + n : stop;
+  if (s < 0n) s = 0n;
+  if (s > n) s = n;
+  return list.slice(0, Number(s));
+}
+
+/**
+ * M4's expressions (#23, #284): integers (decimal, hex, octal, binary), names, `true`, `false`, `nothing`,
+ * arithmetic, comparisons and their chains, `!`, unary minus, `&&`, `||`, parentheses and blocks in them,
+ * calls and assignment, as statements separated by `;` or a line break. Floats wait for the evaluator's
+ * rounding (#289).
+ */
+export function genM4Expr(c: Choices): bigint {
+  let out = "";
+  for (let i = 0n, n = 1n + c.draw(2); i < n; i++) {
+    if (i !== 0n) out += ix(["; ", "\n"], c.draw(1));
+    if (c.draw(3) === 0n) out += `${ix(["x", "y"], c.draw(1))} = `;
+    out += m4Expr(c, c.draw(4));
+  }
+  return textInt(out);
+}
+
+/**
+ * M5's statements (#332) around M4's expressions: `if`/`elseif`/`else`, `?:`, `while`, `for` (with `=`,
+ * `in` or `∈`, and several iterations), `let`, `begin`, compound assignment, `local`, `global`, `break`
+ * and `continue`, nested, separated by `;` or line breaks. Half are M4's programs, as before.
+ */
+export function genM5Program(c: Choices): bigint {
+  if (c.draw(1) !== 0n) return genM4Expr(c);
+  const name = () => ix(["x", "y", "i", "zz"], c.draw(3));
+  const expr = () => m4Expr(c, c.draw(2));
+  // `[a, b][c.draw(1)]`: both are built before the draw.
+  const nameOrSet = () => {
+    const both = [name(), `${name()} = ${expr()}`];
+    return ix(both, c.draw(1));
+  };
+
+  const block = (depth: bigint): string => {
+    const sep = ix(["; ", "\n"], c.draw(1));
+    return c.draw(5) !== 0n ? joined(c.draw(2), sep, () => stmt(depth)) : "";
+  };
+
+  const stmt = (depth: bigint): string => {
+    const k = depth > 0n ? c.draw(12) : 0n;
+    if (k <= 1n) return expr();
+    if (k === 2n) {
+      let s = `if ${expr()}\n${block(depth - 1n)}`;
+      for (let i = 0n, n = c.draw(1) !== 0n ? c.draw(2) : 0n; i < n; i++) s += `\nelseif ${expr()}\n${block(depth - 1n)}`;
+      if (c.draw(1) !== 0n) s += `\nelse\n${block(depth - 1n)}`;
+      return `${s}\nend`;
+    }
+    if (k === 3n) {
+      const a = expr();
+      const b = expr();
+      return `(${a} ? ${b} : ${expr()})`;
+    }
+    if (k === 4n) {
+      const cond = expr();
+      return `while ${cond}\n${block(depth - 1n)}\nend`;
+    }
+    if (k === 5n) {
+      const spec = () => {
+        const n = name();
+        const how = ix([" = ", " in ", " \u2208 "], c.draw(2));
+        return n + how + expr();
+      };
+      const specs = joined(c.draw(3) === 0n ? 2n : 1n, ", ", spec);
+      return `for ${specs}\n${block(depth - 1n)}\nend`;
+    }
+    if (k === 6n) {
+      const binds = joined(c.draw(2), ", ", nameOrSet);
+      return `let ${binds}\n${block(depth - 1n)}\nend`;
+    }
+    if (k === 7n) return `begin\n${block(depth - 1n)}\nend`;
+    if (k === 8n) {
+      const op = choose(c, ASSIGN_OPS.m5prog as string[]);
+      const n = name();
+      return `${n} ${op}= ${expr()}`;
+    }
+    if (k === 9n) {
+      const word = ix(["local ", "global "], c.draw(1));
+      return word + joined(1n + c.draw(1), ", ", nameOrSet);
+    }
+    if (k === 10n) return ix(["break", "continue"], c.draw(1));
+    const n = name();
+    return `${n} = ${expr()}`;
+  };
+
+  const sep = ix(["; ", "\n"], c.draw(1));
+  return textInt(joined(1n + c.draw(2), sep, () => stmt(1n + c.draw(2))));
+}
+
+/**
+ * Function definitions (#656), for ast's conversion: `function f(args) body end`, the short form
+ * `f(args) = body` (whose body JuliaSyntax wraps in a block unless it is one), `function f end`, with
+ * arguments plain or annotated (`x::Int`), a return type, `return` with a value or alone (`(return
+ * nothing)`, #296 layer 6), and calls; the bodies M4's expressions or M5's statements. And type
+ * definitions (#740): `abstract type`, with and without a supertype, and `struct` and `mutable struct`,
+ * with fields plain or typed, on one line or several, some with docstrings (spliced, layer 6). A
+ * definition may have a docstring (`Core.@doc`'s call, layer 6).
+ */
+export function genDefProgram(c: Choices): bigint {
+  const fname = () => ix(["f", "g", "+", "h2"], c.draw(3));
+  const arg = () => ix(["x", "y", "x::Int", "y::Any", "z::T"], c.draw(4));
+  const expr = () => m4Expr(c, c.draw(2));
+
+  const sig = (): string => {
+    const name = fname();
+    const head = name === "+" && c.draw(1) !== 0n ? `(${name})` : name;
+    const s = `${head}(${joined(c.draw(3), ", ", arg)})`;
+    return c.draw(3) === 0n ? `${s}::Int` : s;
+  };
+
+  const body = (): string => {
+    const k = c.draw(4);
+    if (k === 4n) return ix(["return", "x; return"], c.draw(1));
+    if (k === 0n) return `return ${expr()}`;
+    if (k === 1n) {
+      const e = expr();
+      return `begin ${e}; ${expr()} end`;
+    }
+    if (k === 2n) {
+      const e = expr();
+      return `(${e}; ${expr()})`;
+    }
+    return expr();
+  };
+
+  const typedef = (): string => {
+    const t = ix(["S", "P", "Shape", "Shape"], c.draw(3));
+    const sup = ix(["", " <: Any", " <: Integer", " <: S"], c.draw(3));
+    if (c.draw(1) === 0n) return `abstract type ${t}${sup} end`;
+    const word = ix(["struct ", "mutable struct "], c.draw(1));
+    const fsep = ix(["; ", "\n"], c.draw(1));
+    // A docstring before a field needs a newline after it.
+    const doc = () => (fsep === "\n" ? ix(["", '"doc"\n', '"""\n  d\n  """\n', '"d $x"\n'], c.draw(3)) : "");
+    const field = () => {
+      const d0 = doc();
+      return d0 + ix(["a", "b::Int", "c::T", "d::Any"], c.draw(3));
+    };
+    return `${word}${t}${sup}${joined(c.draw(2), "", () => fsep + field())}${fsep}end`;
+  };
+
+  const stmt = (): string => {
+    const k = c.draw(6);
+    if (k === 6n) {
+      // A docstring before a definition: `Core.@doc`'s call on both.
+      const doc = ix(['"doc"\n', '"doc" ', '"""\ndoc\n"""\n'], c.draw(2));
+      const what = ix([typedef, () => `${sig()} = ${body()}`, () => fname()], c.draw(2));
+      return doc + what();
+    }
+    if (k === 4n) return typedef();
+    if (k === 0n) {
+      const s = sig();
+      return `function ${s}\n${body()}\nend`;
+    }
+    if (k === 1n) {
+      const s = sig();
+      return `function ${s} ${body()} end`;
+    }
+    if (k === 2n) {
+      const s = sig();
+      return `${s} = ${body()}`;
+    }
+    if (k === 3n) return `function ${fname()} end`;
+    const f = fname();
+    return `${f}(${joined(c.draw(2), ", ", expr)})`;
+  };
+
+  const sep = ix(["; ", "\n"], c.draw(1));
+  return textInt(joined(1n + c.draw(2), sep, stmt));
+}
+
+/** A name of ast's programs: `a`, `b`, `x` or `y1`. */
+const astName = (c: Choices) => ix(["a", "b", "x", "y1"], c.draw(3));
+
+/**
+ * Arguments fixed by their head's row (#296 layer 2), for ast's conversion: calls, `ref`, `curly`,
+ * `tuple`, `vect` and `braces`, with `=` arguments (bare and in parentheses), and `parameters` after one
+ * `;` or several (JuliaSyntax nests them from the end).
+ */
+export function genArgsProgram(c: Choices): bigint {
+  const name = () => astName(c);
+
+  const atom = (): string => {
+    const k = c.draw(4);
+    if (k === 4n) return `g(${name()})`;
+    return ix([name(), "1", "2.5", "(x + 1)"], k);
+  };
+
+  const arg = (): string => {
+    const k = c.draw(4);
+    if (k === 3n) {
+      const n = name();
+      return `${n} = ${atom()}`;
+    }
+    if (k === 4n) {
+      const n = name();
+      return `(${n}=${atom()})`;
+    }
+    return atom();
+  };
+
+  const params = (): string => joined(c.draw(2), "", () => `; ${joined(c.draw(2), ", ", arg)}`);
+
+  const stmt = (): string => {
+    let pos = joined(c.draw(3), ", ", arg);
+    const k = c.draw(5);
+    if (k === 0n) return `f(${pos}${params()})`;
+    // A `;` in brackets after a name makes a `typed_vcat`, so `ref` has no `parameters`.
+    if (k === 1n) return `${name()}[${pos}]`;
+    if (k === 2n) return `T{${pos}${params()}}`;
+    if (k === 3n) {
+      const comma = pos && c.draw(1) !== 0n ? "," : "";
+      return `(${pos}${comma}${params()})`;
+    }
+    // `[;]` and `[; x]` are `ncat`s (layer 5), so `vect` and `braces` have an argument first.
+    pos = pos || atom();
+    if (k === 4n) return `[${pos}${params()}]`;
+    return `{${pos}${params()}}`;
+  };
+
+  const sep = ix(["; ", "\n"], c.draw(1));
+  return textInt(joined(1n + c.draw(2), sep, stmt));
+}
+
+/**
+ * The rewrites of calls (#296 layer 3), for ast's conversion: a prefix `dotcall` (`f.(x; k=1)`) and an
+ * operator's (`x .+ y`, `.!x`), postfix `'` and `'ᵀ`, juxtaposition (`2x`), `.op=`, comparisons with
+ * dotted operators, a one-argument `.` first in a call or `curly` (in parentheses or not) and elsewhere,
+ * and `do` blocks after calls, with `parameters` and nested in another call; and `QuoteNode`s (layer 6):
+ * `a.b`'s name, also called (`f.a(x)`) or quoted already (`x.:y`), and quotes of names, literals,
+ * expressions and dotted operators, coalesced (`:(.=)`, `:.+`) or not (`:(.+)`).
+ */
+export function genCallProgram(c: Choices): bigint {
+  const name = () => astName(c);
+  const dotOp = () => ix(["+", "*", "-", "==", "<", "|>", "\\", "^"], c.draw(7));
+
+  const atom = (): string => {
+    const k = c.draw(5);
+    if (k === 4n) return `g(${name()})`;
+    if (k === 5n) return `(${name()} + 1)`;
+    const n = name();
+    return ix([n, "1", "2.5", `${name()}'`], k);
+  };
+
+  const args = (): string => {
+    const pos: string[] = [];
+    for (let i = 0n, n = c.draw(2); i < n; i++) pos.push(atom());
+    if (c.draw(2) === 0n) {
+      const n = name();
+      pos.push(`${n}=${atom()}`);
+    }
+    let text = pos.join(", ");
+    if (c.draw(2) === 0n) {
+      const n = name();
+      text += `; ${n}=${atom()}`;
+    }
+    return text;
+  };
+
+  const doBlock = (): string => {
+    const n1 = name();
+    const n2 = name();
+    const n3 = name();
+    const n4 = name();
+    const n5 = name();
+    const params = ix(["", ` ${n1}`, ` ${n2}, ${n3}`, ` (${n4}, ${n5})`], c.draw(3));
+    return ` do${params}\n ${atom()}\nend`;
+  };
+
+  const quoted = (): string => {
+    const k = c.draw(3);
+    if (k === 0n) return ix(["a.b", "a.b.c", "x.:y", "x.:(.+)", "x.:(.=)", "a.$b", 'a."b"', "A.B.y1"], c.draw(7));
+    if (k === 1n) {
+      const a1 = name();
+      const a2 = name();
+      return `${a1}.${a2}(${args()})`;
+    }
+    if (k === 2n) {
+      const n1 = name();
+      const n2 = name();
+      const n3 = name();
+      const n4 = name();
+      const at1 = atom();
+      return `:${ix([n1, "1", "2.5", "true", `(${n2})`, `(${n3}.b)`, `(:${n4})`, '"s"', "'c'", `(${at1} + 1)`], c.draw(9))}`;
+    }
+    // A dotted operator: a syntactic one's (`.=`, `.&&`) is coalesced, in parentheses too.
+    const op = ix(["=", "&&", "||", ":=", "+", "-", "~", "==", "::"], c.draw(8));
+    return ix([`:(.${op})`, `:.${op}`, `f(:(.${op}))`, `:(.${op})(1)`], c.draw(3));
+  };
+
+  const expr = (): string => {
+    const k = c.draw(13);
+    if (k === 12n) return quoted();
+    if (k === 0n) return `f.(${args()})`;
+    if (k === 1n) {
+      const x = atom();
+      const op = dotOp();
+      return `${x} .${op} ${atom()}`;
+    }
+    if (k === 2n) {
+      const op = ix([".!", ".-", ".+", ".\u221a"], c.draw(3));
+      return op + atom();
+    }
+    if (k === 3n) {
+      // `'ᵀ` is a postfix operator other than the adjoint.
+      const x = atom();
+      return x + ix(["'", "''", "'\u1d40"], c.draw(2));
+    }
+    if (k === 4n) {
+      const coef = ix(["2", "3"], c.draw(1));
+      const n1 = name();
+      const n2 = name();
+      const n3 = name();
+      const n4 = name();
+      return coef + ix([n1, `(${n2} + 1)`, `${n3}'`, `${n4}^2`], c.draw(3));
+    }
+    if (k === 5n) {
+      const n1 = name();
+      const n2 = name();
+      const lhs = ix([n1, `${n2}[1]`], c.draw(1));
+      const op = ix(["+", "*", "-", "^"], c.draw(3));
+      return `${lhs} .${op}= ${atom()}`;
+    }
+    if (k === 6n) {
+      const ops = ["<", ".<", "==", ".==", "<=", ".!="];
+      const x = atom();
+      return x + joined(1n + c.draw(2), "", () => {
+        const op = ix(ops, c.draw(5));
+        return ` ${op} ${atom()}`;
+      });
+    }
+    if (k === 7n) {
+      const op = dotOp();
+      const x = atom();
+      return `.${op}(${x}, ${atom()})`;
+    }
+    if (k === 8n) {
+      const op = dotOp();
+      const x = atom();
+      return `(.${op})(${x}, ${atom()})`;
+    }
+    if (k === 9n) return ix(["f(.+)", "T{.+}", "(.+)", ".*", "x = .-", "f.(.+)", "T{(.+)}"], c.draw(6));
+    if (k === 10n) {
+      const a1 = args();
+      return `f(${a1})${doBlock()}`;
+    }
+    if (k === 11n) {
+      const a1 = args();
+      return `h(f(${a1})${doBlock()})`;
+    }
+    // A call of no arguments but its `do` block. (`f(x, y -> y)`, whose `->` is no `do` block, waits on
+    // layer 4's `->`: ast's test has it.)
+    return `f()${doBlock()}`;
+  };
+
+  const sep = ix(["; ", "\n"], c.draw(1));
+  return textInt(joined(1n + c.draw(2), sep, expr));
+}
+
+/** An atom of ast's programs: a name, `1`, a call or a sum. Python builds the list (three names) before it draws. */
+function astAtom(c: Choices): string {
+  const n1 = astName(c);
+  const n2 = astName(c);
+  const n3 = astName(c);
+  return ix([n1, "1", `g(${n2})`, `(${n3} + 1)`], c.draw(3));
+}
+
+/**
+ * Names and definitions (#296 layer 4), for ast's conversion: macro calls (`@m`, `@.`, with and without
+ * parentheses, with a `do` block), `var"…"`, `module` and `baremodule`, `local` and `global` with `const`
+ * or a tuple, `import` and `using` paths, `where` with braces, `->` with each shape of arguments, the
+ * anonymous `function (xs...)`, and `try` with each set of clauses.
+ */
+export function genNameProgram(c: Choices): bigint {
+  const name = () => astName(c);
+  const atom = () => astAtom(c);
+  // `n` names, drawn in order (Python's list of `name()` calls, built before its index is drawn).
+  const names = (n: number) => Array.from({ length: n }, name);
+
+  const macro = (): string => {
+    // Through a dotted name, Julia quotes the macro's name: `(. A (QuoteNode @m))` (layer 6).
+    const m = ix(["@m", "@.", "@show", "@A.m", "A.@m", "@A.B.m", "A.@.", "@A.:m"], c.draw(7));
+    const k = c.draw(4);
+    if (k === 4n) {
+      // String and command macros, through a dotted name too (``A.c`a` `` keeps Julia's `Core.@cmd` call,
+      // a `GlobalRef`, layer 6), and bare commands.
+      const quote = ix(['"', "`", '"""', "```"], c.draw(3));
+      let prefix: string;
+      if (quote === "`" || quote === "```") {
+        const [n1, n2] = names(2) as [string, string];
+        prefix = ix([n1, `A.${n2}`, ""], c.draw(2));
+      } else prefix = name();
+      return prefix + quote + ix(["a", "x y", "a\\b", "", "ls $x"], c.draw(4)) + quote;
+    }
+    if (k === 0n) return m;
+    if (k === 1n) return `${m} ${joined(1n + c.draw(1), " ", atom)}`;
+    let args = joined(c.draw(2), ", ", atom);
+    if (c.draw(2) === 0n) {
+      const n = name();
+      args += `; ${n}=${atom()}`;
+    }
+    let doPart = "";
+    if (k === 3n) {
+      const n = name();
+      doPart = ` do ${n}\n ${atom()}\nend`;
+    }
+    return `${m}(${args})${doPart}`;
+  };
+
+  const path = (): string => {
+    const dots = ix(["", ".", ".."], c.draw(2));
+    return dots + joined(1n + c.draw(2), ".", () => name().toUpperCase());
+  };
+
+  const arrow = (): string => {
+    const n = names(15);
+    const p = (i: number) => n[i] as string;
+    const left = ix(
+      [p(0), `(${p(1)})`, `(${p(2)},)`, `(${p(3)}, ${p(4)})`, `(${p(5)}; ${p(6)}=1)`, `(${p(7)};)`, `(;${p(8)}=1)`, "()", `(${p(9)}...)`,
+        `(${p(10)}...; ${p(11)}=1)`, `${p(12)}::Int`, `(${p(13)}; ${p(14)})`],
+      c.draw(11),
+    );
+    const a1 = atom();
+    const a2 = atom();
+    const body = ix([a1, `begin ${a2} end`], c.draw(1));
+    const k = c.draw(2);
+    if (k === 0n) return `${left} -> ${body}`;
+    if (k === 1n) return `f(${atom()}, ${left} -> ${body})`;
+    return `g = ${left} -> ${body}`;
+  };
+
+  const tryStmt = (): string => {
+    const n1 = name();
+    const a1 = atom();
+    const a2 = atom();
+    let clauses = ix([`\ncatch ${n1}\n ${a1}`, `\ncatch\n ${a2}`, ""], c.draw(2));
+    if (clauses && c.draw(1) !== 0n) clauses += `\nelse\n ${atom()}`;
+    if (!clauses || c.draw(1) !== 0n) clauses += `\nfinally\n ${atom()}`;
+    return `try\n ${atom()}${clauses}\nend`;
+  };
+
+  const stmt = (): string => {
+    const k = c.draw(10);
+    if (k === 8n) return arrow();
+    if (k === 9n) return tryStmt();
+    if (k === 10n) {
+      const [n1, n2, n3, n4, n5, n6] = names(6) as [string, string, string, string, string, string];
+      const sig = ix([`(${n1}...)`, `(${n2}...,)`, `(${n3})`, `(${n4}, ${n5})`, `(${n6}::Int...)`], c.draw(4));
+      return `function ${sig}\n ${atom()}\nend`;
+    }
+    if (k === 7n) {
+      const n = name();
+      return `${n} where ${ix(["T", "{T}", "{T, S}"], c.draw(2))}`;
+    }
+    if (k === 0n) return macro();
+    if (k === 1n) {
+      const n = name();
+      return ix([`var"${n}"`, 'var"x y" + 1', 'f(var"a")'], c.draw(2));
+    }
+    if (k === 2n) {
+      const body = joined(c.draw(2), "; ", atom);
+      return `${ix(["module", "baremodule"], c.draw(1))} M\n${body}\nend`;
+    }
+    if (k === 3n) {
+      const scope = ix(["local", "global"], c.draw(1));
+      const j = c.draw(3);
+      if (j === 0n) {
+        const n = name();
+        return `${scope} const ${n} = ${atom()}`;
+      }
+      if (j === 1n) return `${scope} (${joined(c.draw(2), ", ", name)})`;
+      if (j === 2n) return `${scope} ${joined(1n + c.draw(1), ", ", name)}`;
+      const n = name();
+      return `${scope} ${n} = ${atom()}`;
+    }
+    if (k === 4n) {
+      const j = c.draw(3);
+      if (j === 0n) return `import ${path()}`;
+      if (j === 1n) {
+        const p = path();
+        return `using ${p}: ${joined(1n + c.draw(1), ", ", name)}`;
+      }
+      if (j === 2n) {
+        const p = path();
+        return `import ${p} as ${name()}`;
+      }
+      const p = path();
+      return `import ${p}, ${path()}`;
+    }
+    const params = ix(["T", "{T}", "{T, S}", "{T <: Int}", "{T, S; U}", "{}"], c.draw(5));
+    if (k === 5n) {
+      const n = name();
+      return `f(${n}) where ${params} = ${atom()}`;
+    }
+    if (k === 6n) {
+      const n = name();
+      return `function f(${n}::T) where ${params}\n ${atom()}\nend`;
+    }
+    return `${name()} where ${params}`;
+  };
+
+  const sep = ix(["; ", "\n"], c.draw(1));
+  return textInt(joined(1n + c.draw(2), sep, stmt));
+}
+
+/**
+ * Generators and n-d arrays (#296 layer 5), for ast's conversion: generators and comprehensions (bare,
+ * in brackets, typed, as a call's argument) with one to three `for`s of one or two specs each (`in`, `=`
+ * or `∈`, over a name or a tuple), an `if` after a `for`'s specs; and `ncat`, `nrow` and `typed_ncat`,
+ * from runs of `;` of each depth between rows, a trailing run, and the empty ones.
+ */
+export function genGenProgram(c: Choices): bigint {
+  const name = () => astName(c);
+  const atom = () => astAtom(c);
+
+  const spec = (): string => {
+    const n1 = name();
+    const n2 = name();
+    const n3 = name();
+    const lhs = ix([n1, `(${n2}, ${n3})`], c.draw(1));
+    const how = ix([" in ", " = ", " \u2208 "], c.draw(2));
+    const n4 = name().toUpperCase();
+    return lhs + how + ix([n4, "1:3"], c.draw(1));
+  };
+
+  const forPart = (): string => {
+    let text = ` for ${joined(1n + c.draw(1), ", ", spec)}`;
+    if (c.draw(2) === 0n) text += ` if ${atom()}`;
+    return text;
+  };
+
+  const generator = (): string => {
+    const first = atom();
+    const inner = first + joined(1n + c.draw(2), "", forPart);
+    return ix([`(${inner})`, `[${inner}]`, `T[${inner}]`, `f(${inner})`, `sum(${inner})`], c.draw(4));
+  };
+
+  const array = (): string => {
+    const k = c.draw(9);
+    if (k === 9n) return ix(["[;;]", "[;;;]", "[1;;]", "T[;;]", "[1 2;;;]", "[;]"], c.draw(5));
+    // A row written with spaces is along the second dimension already, so `;;` can't follow it.
+    const wide = c.draw(1) === 0n;
+    const depths = wide ? [1n, 3n, 4n] : [1n, 2n, 3n, 4n];
+    const row = () => joined(1n + (wide ? c.draw(1) : 0n), " ", atom);
+    const items = [row()];
+    for (let i = 0n, n = 1n + c.draw(3); i < n; i++) {
+      items.push(repeated(";", choose(c, depths)));
+      items.push(row());
+    }
+    const sep = ix([" ", ""], c.draw(1));
+    let text = items.join(sep);
+    if (c.draw(3) === 0n) text += repeated(";", wide ? 3n : 2n + c.draw(1));
+    return `${ix(["", "T", "Int"], c.draw(2))}[${text}]`;
+  };
+
+  const sep = ix(["; ", "\n"], c.draw(1));
+  return textInt(joined(1n + c.draw(2), sep, () => ix([generator, array], c.draw(1))()));
+}
+
 /** The generators by the names operations use, of those ported (Python's `common.GENERATORS` has the rest). */
 export const GENERATORS: Record<string, Generator> = {
   int: genInt,
@@ -664,6 +1312,14 @@ export const GENERATORS: Record<string, Generator> = {
   // check_coverage.py and difftest_test.py's ProgramsTest use M4's programs too (in Python), so they are
   // common's on both sides since eval.py went (#1989).
   m4prog: genM4Program,
+  // ast's programs (#1990): Python registers them in common's table, so the `gen` check holds each to its copy.
+  m4expr: genM4Expr,
+  m5prog: genM5Program,
+  defprog: genDefProgram,
+  argsprog: genArgsProgram,
+  callprog: genCallProgram,
+  nameprog: genNameProgram,
+  genprog: genGenProgram,
   base: genBase,
   precision: genPrecision,
 };
