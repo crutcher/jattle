@@ -1,0 +1,78 @@
+// Tests of lib/jtree.ts's templates (#1989; ported from tools/python/jtree_test.py's TemplateTest, #749).
+import { expect, test } from "bun:test";
+import { atom, Leaf, Node, oneLine, source, template, TemplateError, type Tree } from "../lib/jtree.ts";
+import { PyRandom } from "../lib/pyrandom.ts";
+import { Gen } from "./jtree_check.ts";
+
+test("a template reads as the tree it writes", () => {
+  const t = template('(call-i x + (call f 1 -2 -0.0 5.0e-5 true "a (b" ::))').fill() as Node;
+  const leaves: [string, string][] = [["1", "Integer"], ["-2", "Integer"], ["-0.0", "Float"], ["5.0e-5", "Float"], ["true", "Bool"], ['"a (b"', "String"], ["::", "Identifier"]];
+  expect(t.children[0]).toEqual(new Leaf("x", "Identifier"));
+  expect(t.children[2]).toEqual(new Node("call", [new Leaf("f", "Identifier"), ...leaves.map(([x, k]) => new Leaf(x, k))]));
+});
+
+test("random trees read back", () => {
+  // JuliaSyntax's one-line form, kinds and all, is a template with no holes. The trees are jtree_check.ts's
+  // (its generator, seed 1).
+  const gen = new Gen(new PyRandom(1n));
+  for (let i = 0; i < 300; i++) {
+    const line = oneLine(gen.program());
+    const t = template(line).fill();
+    expect(oneLine(t)).toBe(line);
+    // And with the kinds left out, which the spelling gives.
+    const bare = line.replace(/::(Identifier|Integer|Float|Bool)(?=[ )])/g, "");
+    expect(template(bare).fill()).toEqual(t);
+  }
+});
+
+test("holes by name", () => {
+  const t = template("(call-i ?a ?op ?b)");
+  expect(oneLine(t.fill(null, { a: "x", op: "+", b: atom("1") }))).toBe("(call-i x::Identifier +::Identifier 1::Integer)");
+  expect(template("(call-i ?a ?op ?b)")).toBe(t); // read once
+  expect(t.holes.map((h) => h.name)).toEqual(["a", "op", "b"]);
+  expect(template("?a:x").fill(null, { a: "y" })).toEqual(new Leaf("y", "Identifier"));
+});
+
+test("the heads that look like holes", () => {
+  const t = template("(? ?c (... ?a) b)").fill(null, { c: "x", a: "y" }) as Node;
+  expect([t.head, (t.children[1] as Node).head]).toEqual(["?", "..."]);
+});
+
+test("sorts are made from left to right", () => {
+  const seen: string[] = [];
+  const make = (sort: string) => {
+    seen.push(sort);
+    return `${sort.toLowerCase()}${seen.length}`;
+  };
+  const t = template("(? (call-i ?a:Int < ?b:Int) ?c:Bool ?d:Int)").fill(make, { b: "z" });
+  expect(seen).toEqual(["Int", "Bool", "Int"]);
+  expect(source(t)).toBe("int1 < z ? bool2 : int3");
+});
+
+test("a name twice is one tree", () => {
+  const made = ["x", "y", "z"][Symbol.iterator]();
+  const t = template("(= ?k:name (call-i ?k:name + ?a:name))").fill(() => made.next().value as string);
+  expect(source(t)).toBe("x = x + y");
+});
+
+test("holes for many", () => {
+  const t = template("(call f ?args... (parameters ?kw...))");
+  expect(source(t.fill(null, { args: ["a", atom("1")], kw: [] }))).toBe("f(a, 1; )");
+  expect(source(template("(block-p a ?rest:stmts...)").fill(() => ["b", "c"]))).toBe("(a; b; c)");
+});
+
+test("a hole left or filled wrongly is refused", () => {
+  const refused = (f: () => Tree, message: RegExp) => expect(f).toThrow(message);
+  refused(() => template("(call-i ?a + ?b)").fill(null, { a: "x" }), /nothing fills `\?b`/);
+  refused(() => template("(call-i ?a + ?b)").fill(() => "x", { a: "x" }), /nothing fills `\?b`/); // no sort, so nothing to ask for
+  refused(() => template("(call-i ?a + ?b)").fill(null, { a: "x", b: "y", c: "z" }), /no hole `\?c`/);
+  refused(() => template("(call f ?a)").fill(null, { a: ["x"] }), /takes a tree/);
+  refused(() => template("(call f ?a)").fill(null, { a: null as unknown as string }), /takes a tree/);
+  refused(() => template("(call f ?a...)").fill(null, { a: "xy" }), /takes a list/);
+});
+
+test("a template that can't be read", () => {
+  for (const text of ["", "(call f", "(call f))", "()", "((call f))", "a b", "(f ?A)", "(f ?a:b:c)", "?a...", "(f ?a ?a:Int)", "(f ?a ?a...)", "(f 0x10)", "(f 1e3)", "(f a::Int)", "(f ::Identifier)", '(f "a)']) {
+    expect(() => template(text), text).toThrow(TemplateError);
+  }
+});
