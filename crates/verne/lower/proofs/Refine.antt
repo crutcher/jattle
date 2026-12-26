@@ -1263,24 +1263,37 @@ set-slot-node n f c rc k v small ih = λ b.
 
 -- ---- Globals assigned, and sequences
 
+-- Where an assignment to a global that `assignable` refused, giving `r` (`rf.store_typed`'s outcome and
+-- process, #2351), leaves the walk: on past it, or ended with the exception; the process `r.1` either way.
+abbrev pub stored_by : List Item → Machine → Outcome × Process → Walked
+stored_by xs m r = elim r.0 [
+  | ok u ↦ at (count xs + 2) (with_process r.1 m)
+  | thrown y ↦ ended (finished (thrown y)) (with_process r.1 m)
+]
+
 -- An assignment of an operand to a global of Main, walked: if the binding's kind allows it, the global
--- set and the run going on; otherwise ended with `assign_error`'s exception, as `eval_ir`'s `store` has it.
+-- set and the run going on; otherwise as `rf.store_typed` has it (`stored_by`), as `eval_ir`'s `store` does.
 pub assign-global-walks : (lin : Linear) (xs ys : List Item) (t : ℕ) (x : List ℕ) (op : LOperand) (w : Value) (m : Machine)
     → Linear.items lin ≡ xs ++ (item t (l_assign (l_to_global main x) (l_rhs_atom op)) ∷ ys)
     → read (renumber lin) (operand (tables lin).0 op) m ≡ ok w
     → walk (renumber lin) 1 (count xs + 1) m
       ≡ cond (assignable (find x (Process.globals (Machine.process m))))
           (at (count xs + 2) (with_process (set_globals (pr.assign x w (Process.globals (Machine.process m))) (Machine.process m)) m))
-          (ended (finished (thrown (pr.assign_error x (find x (Process.globals (Machine.process m)))))) m)
+          (stored_by xs m (rf.store_typed x w (Machine.process m)))
 assign-global-walks lin xs ys t x op w m is reads =
   let found : stmt_at (renumber lin) (count xs + 1) ≡ some (assign (to_global main x) (rhs_atom (operand (tables lin).0 op))) =
     grind (is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_assign (l_to_global main x) (l_rhs_atom op))) in
   elim (assignable (find x (Process.globals (Machine.process m)))) as (λ q. assignable (find x (Process.globals (Machine.process m))) ≡ q
       → walk (renumber lin) 1 (count xs + 1) m ≡ cond q
           (at (count xs + 2) (with_process (set_globals (pr.assign x w (Process.globals (Machine.process m))) (Machine.process m)) m))
-          (ended (finished (thrown (pr.assign_error x (find x (Process.globals (Machine.process m)))))) m)) [
+          (stored_by xs m (rf.store_typed x w (Machine.process m)))) [
     | true ↦ λ e. grind (found, reads, e)
-    | false ↦ λ e. grind (found, reads, e)
+    | false ↦ λ e.
+        elim (rf.store_typed x w (Machine.process m)).0 as (λ o. (rf.store_typed x w (Machine.process m)).0 ≡ o
+            → walk (renumber lin) 1 (count xs + 1) m ≡ stored_by xs m (rf.store_typed x w (Machine.process m))) [
+          | ok u ↦ λ e2. grind (found, reads, e, e2)
+          | thrown y ↦ λ e2. grind (found, reads, e, e2)
+        ] refl
   ] refl
 
 -- An assignment to a global of Main: the value's code, then the assignment, does what `reval` does.
@@ -1328,11 +1341,25 @@ set-global-node n f c rc x v ih = λ b.
                     (sm.0 + 1, m2, wk, stable, (grind (pe), sm.4.1, sm.4.2), λ i lt. grind (sm.5 i lt), grind (sm.6), grind (sm.7)) in
                   grind (here, q)
               | false ↦ λ q.
-                  let E = pr.assign_error x (find x (Process.globals (rv.RState.process s1))) in
-                  let wk : walk (renumber lin) (sm.0 + 1) (count (lw.Build.items b) + 1) m ≡ ended (finished (thrown E)) m1 =
-                    walk-append (renumber lin) sm.0 1 (count (lw.Build.items b) + 1) m ∙ ap (then_walk (renumber lin) 1) sm.2 ∙ grind (gw, q, pe) in
-                  let here : Sim lin (lw.Ctx.loops c) (count (lw.Build.items b) + 1) (count xs + 2) r.0 m (rv.threw E) s1 = (sm.0 + 1, m1, wk, pe) in
-                  grind (here, q)
+                  let R = rf.store_typed x w (rv.RState.process s1) in
+                  let m2 = with_process R.1 m1 in
+                  let gw2 : walk (renumber lin) 1 (count xs + 1) m1 ≡ stored_by xs m1 R = grind (gw, q, pe) in
+                  elim R.0 as (λ o. R.0 ≡ o
+                      → Sim lin (lw.Ctx.loops c) (count (lw.Build.items b) + 1) (count xs + 2) r.0 m (rv.store_global x w s1).0 (rv.store_global x w s1).1) [
+                    | ok u ↦ λ e2.
+                        let wk : walk (renumber lin) (sm.0 + 1) (count (lw.Build.items b) + 1) m ≡ at (count xs + 2) m2 =
+                          walk-append (renumber lin) sm.0 1 (count (lw.Build.items b) + 1) m ∙ ap (then_walk (renumber lin) 1) sm.2 ∙ grind (gw2, e2) in
+                        let stable : Stable lin r.0 (count xs + 2 - 1) m2 w = λ m3 kept. sm.3 m3 (λ i lt. grind (kept i (grind (lt)))) in
+                        let here : Sim lin (lw.Ctx.loops c) (count (lw.Build.items b) + 1) (count xs + 2) r.0 m (rv.value w) (rv.with_process R.1 s1) =
+                          (sm.0 + 1, m2, wk, stable, (refl, sm.4.1, sm.4.2), λ i lt. grind (sm.5 i lt), grind (sm.6), grind (sm.7)) in
+                        grind (here, q, e2)
+                    | thrown y ↦ λ e2.
+                        let wk : walk (renumber lin) (sm.0 + 1) (count (lw.Build.items b) + 1) m ≡ ended (finished (thrown y)) m2 =
+                          walk-append (renumber lin) sm.0 1 (count (lw.Build.items b) + 1) m ∙ ap (then_walk (renumber lin) 1) sm.2 ∙ grind (gw2, e2) in
+                        let here : Sim lin (lw.Ctx.loops c) (count (lw.Build.items b) + 1) (count xs + 2) r.0 m (rv.threw y) (rv.with_process R.1 s1) =
+                          (sm.0 + 1, m2, wk, refl) in
+                        grind (here, q, e2)
+                  ] refl
             ] refl
         | rv.threw y ↦ λ e sm. sm
         | rv.broke ↦ λ e sm. sm
@@ -1496,6 +1523,7 @@ cmp-init-other n c k v (sc.r_fn_decl g) b nb = refl
 cmp-init-other n c k v (sc.r_type_decl g x) b nb = refl
 cmp-init-other n c k v (sc.r_const g) b nb = refl
 cmp-init-other n c k v (sc.r_top g) b nb = refl
+cmp-init-other n c k v (sc.r_gtype g) b nb = refl
 cmp-init-other n c k v (sc.r_struct_decl w g x mu ns ts dc) b nb = refl
 cmp-init-other n c k v (sc.r_new g ns cs) b nb = refl
 cmp-init-other n c k v (sc.r_method g w ns ts q) b nb = refl
@@ -3602,10 +3630,20 @@ take-global-node n f c rc x = λ b.
               (1, m2, wk, λ m3 kept. refl, (grind (pe), agree.1, agree.2), λ i lt. grind, grind, grind) in
             grind (here, q)
         | false ↦ λ q.
-            let E = pr.assign_error x (find x (Process.globals (rv.RState.process s))) in
-            let wk : walk (renumber lin) 1 (count xs + 1) m ≡ ended (finished (thrown E)) m = grind (gw, q, pe) in
-            let here : Sim lin (lw.Ctx.loops c) (count xs + 1) (count xs + 2) lw.nothing_op m (rv.threw E) s = (1, m, wk, pe) in
-            grind (here, q)
+            let R = rf.store_typed x w (rv.RState.process s) in
+            let m2 = with_process R.1 m in
+            let gw2 : walk (renumber lin) 1 (count xs + 1) m ≡ stored_by xs m R = grind (gw, q, pe) in
+            elim R.0 as (λ o. R.0 ≡ o → Sim lin (lw.Ctx.loops c) (count xs + 1) (count xs + 2) lw.nothing_op m RUN.0 RUN.1) [
+              | ok u ↦ λ e2.
+                  let wk : walk (renumber lin) 1 (count xs + 1) m ≡ at (count xs + 2) m2 = grind (gw2, e2) in
+                  let here : Sim lin (lw.Ctx.loops c) (count xs + 1) (count xs + 2) lw.nothing_op m (rv.value nothing) (rv.with_process R.1 s) =
+                    (1, m2, wk, λ m3 kept. refl, (refl, agree.1, agree.2), λ i lt. grind, grind, grind) in
+                  grind (here, q, e2)
+              | thrown y' ↦ λ e2.
+                  let wk : walk (renumber lin) 1 (count xs + 1) m ≡ ended (finished (thrown y')) m2 = grind (gw2, e2) in
+                  let here : Sim lin (lw.Ctx.loops c) (count xs + 1) (count xs + 2) lw.nothing_op m (rv.threw y') (rv.with_process R.1 s) = (1, m2, wk, refl) in
+                  grind (here, q, e2)
+            ] refl
       ] refl in
     grind (core, j2))
 
@@ -4320,10 +4358,20 @@ pat-global-sim n c y x v = λ b.
               (1, m2, wk, λ m3 kept. refl, (grind (pe), agree.1, agree.2), λ i lt. grind, grind, grind) in
             grind (here, q)
         | false ↦ λ q.
-            let E = pr.assign_error y (find y (Process.globals (rv.RState.process s))) in
-            let wk : walk (renumber lin) 1 (count xs + 1) m ≡ ended (finished (thrown E)) m = grind (gw, q, pe) in
-            let here : Sim lin (lw.Ctx.loops c) (count xs + 1) (count xs + 2) lw.nothing_op m (rv.threw E) s = (1, m, wk, pe) in
-            grind (here, q)
+            let R = rf.store_typed y v (rv.RState.process s) in
+            let m2 = with_process R.1 m in
+            let gw2 : walk (renumber lin) 1 (count xs + 1) m ≡ stored_by xs m R = grind (gw, q, pe) in
+            elim R.0 as (λ o. R.0 ≡ o → Sim lin (lw.Ctx.loops c) (count xs + 1) (count xs + 2) lw.nothing_op m RUN.0 RUN.1) [
+              | ok u ↦ λ e2.
+                  let wk : walk (renumber lin) 1 (count xs + 1) m ≡ at (count xs + 2) m2 = grind (gw2, e2) in
+                  let here : Sim lin (lw.Ctx.loops c) (count xs + 1) (count xs + 2) lw.nothing_op m (rv.value nothing) (rv.with_process R.1 s) =
+                    (1, m2, wk, λ m3 kept. refl, (refl, agree.1, agree.2), λ i lt. grind, grind, grind) in
+                  grind (here, q, e2)
+              | thrown y' ↦ λ e2.
+                  let wk : walk (renumber lin) 1 (count xs + 1) m ≡ ended (finished (thrown y')) m2 = grind (gw2, e2) in
+                  let here : Sim lin (lw.Ctx.loops c) (count xs + 1) (count xs + 2) lw.nothing_op m (rv.threw y') (rv.with_process R.1 s) = (1, m2, wk, refl) in
+                  grind (here, q, e2)
+            ] refl
       ] refl in
     grind (core, j2))
 
@@ -4773,6 +4821,8 @@ Supp (suc n) c (sc.r_type_decl t s) = ⊥
 Supp (suc n) c (sc.r_const x) = ⊥
 -- Nor a global of Base (#2351), which only a typed `const` reads (proof debt, #975).
 Supp (suc n) c (sc.r_top x) = ⊥
+-- Nor a global's declared type (#2351): `reval` doesn't declare types (proof debt, #975).
+Supp (suc n) c (sc.r_gtype x) = ⊥
 Supp (suc n) c (sc.r_struct_decl w t s m ns ts dc) = ⊥
 Supp (suc n) c (sc.r_new t ns cs) = ⊥
 Supp (suc n) c (sc.r_method f w ns ts body) = ⊥
@@ -5242,6 +5292,7 @@ pass-refines (suc n) c rc (sc.take_global x) il sup = take-global-node n n c rc 
 pass-refines (suc n) c rc (sc.r_fn_decl f) il sup = absurd sup
 pass-refines (suc n) c rc (sc.r_type_decl t s) il sup = absurd sup
 pass-refines (suc n) c rc (sc.r_const x) il sup = absurd sup
+pass-refines (suc n) c rc (sc.r_gtype x) il sup = absurd sup
 pass-refines (suc n) c rc (sc.r_top x) il sup = absurd sup
 pass-refines (suc n) c rc (sc.r_struct_decl w t s m ns ts dc) il sup = absurd sup
 pass-refines (suc n) c rc (sc.r_new t ns cs) il sup = absurd sup
