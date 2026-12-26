@@ -1,0 +1,283 @@
+#![targets("x86_64-linux")]
+
+//! Print constructor names and fields in preorder for the comparison.
+//! This printer handles the shapes in the test corpus. A new shape
+//! prints an unexpected tag and the comparison will fail.
+mod cases;
+
+use extract::rows::{Answer, Asked, Next};
+use nat::Nat;
+use transcribe::data::{Place, Ref, Ty, Val};
+use transcribe::memory::Got;
+use transcribe::names::Foreign;
+use transcribe::state::{Request, Stop, State, Decl, Defs, Kind, Obj};
+
+#[unconfined]
+fn tag(t: &str) { println!("{}", t); }
+
+#[unconfined]
+fn word(n: u64) { println!("{}", n); }
+
+#[unconfined]
+fn nat(n: &Nat) {
+    let v = n.to_text(10);
+    tag(core::str::from_utf8(&v).unwrap());
+}
+
+#[unconfined]
+fn boolean(b: bool) { tag(if b { "true" } else { "false" }); }
+
+#[unconfined]
+fn bytes(bs: &[u8]) {
+    for &b in bs { tag("cons"); word(b as u64); }
+    tag("nil");
+}
+
+#[unconfined]
+fn reference(r: &Ref) {
+    match r {
+        Ref::Start(n) => { tag("start"); word(*n); }
+        _ => tag("?ref"),
+    }
+}
+
+#[unconfined]
+fn ty(t: &Ty) {
+    match t {
+        Ty::Bottom => tag("bottom"),
+        Ty::Named(i, ps) => {
+            tag("named"); word(*i);
+            for p in ps {
+                match p { Some(v) => { tag("more"); value(v); } None => tag("gap"), }
+            }
+            tag("empty");
+        }
+        _ => tag("?ty"),
+    }
+}
+
+#[unconfined]
+fn value(v: &Val) {
+    match v {
+        Val::Bits(t, n) => { tag("bits"); ty(t); nat(n); }
+        Val::Typ(t) => { tag("typ"); ty(t); }
+        Val::Def(t, n) => { tag("def"); ty(t); word(*n); }
+        Val::Sym(x) => { tag("sym"); bytes(x); }
+        Val::Ref(t, r) => { tag("ref"); ty(t); reference(r); }
+        Val::Struct(t, vs) => {
+            tag("struct"); ty(t);
+            for v in vs {
+                match v {
+                    Some(w) => { tag("more"); value(w); }
+                    None => tag("gap"),
+                }
+            }
+            tag("empty");
+        }
+        Val::Ptr(t, p, i) => {
+            tag("ptr"); ty(t);
+            match p {
+                Place::Inside(r) => { tag("inside"); reference(r); }
+                Place::Letters(x) => { tag("letters"); bytes(x); }
+                Place::Entry(Foreign::jl_get_ptls_states) => { tag("entry"); tag("jl_get_ptls_states"); }
+                _ => tag("?place"),
+            }
+            word(*i);
+        }
+        _ => tag("?val"),
+    }
+}
+
+#[unconfined]
+fn next(n: &Next) {
+    match n {
+        Next::gives(v) => { tag("gives"); value(v); }
+        Next::calls(f, vs, w) => {
+            tag("calls"); value(f);
+            for v in vs { tag("cons"); value(v); }
+            tag("nil"); nat(w);
+        }
+        Next::chooses(r) => { tag("chooses"); reference(r); }
+        _ => tag("?next"),
+    }
+}
+
+#[unconfined]
+fn stop(w: &Stop) {
+    tag("stopped");
+    match w {
+        Stop::Undefined(x) => { tag("undefined"); bytes(x); }
+        Stop::Impossible(x) => { tag("impossible"); bytes(x); }
+        Stop::Unsupported(x) => { tag("unsupported"); bytes(x); }
+        _ => tag("?stop"),
+    }
+}
+
+#[unconfined]
+fn asked(a: &Asked) {
+    match a {
+        Asked::says(v) => { tag("says"); value(v); }
+        Asked::wonders(q) => {
+            tag("wonders");
+            match q {
+                Request::Clock => tag("clock"),
+                Request::System(f, vs) => {
+                    tag("system"); bytes(f);
+                    if vs.is_empty() { tag("nil"); } else { tag("?system"); }
+                }
+                _ => tag("?request"),
+            }
+        }
+    }
+}
+
+#[unconfined]
+fn show(a: Answer) {
+    match a {
+        Answer::arithmetic(n) => { tag("some"); nat(&n); }
+        Answer::test(b) => { tag("some"); boolean(b); }
+        Answer::lossy((n, b)) => { tag("some"); tag("pair"); nat(&n); boolean(b); }
+        Answer::checked(x) => {
+            tag("some");
+            match x {
+                Some(n) => { tag("some"); nat(&n); }
+                None => tag("none"),
+            }
+        }
+        Answer::word(Got::Got(n)) => { tag("got"); nat(&n); }
+        Answer::value(Got::Got(v)) => { tag("got"); value(&v); }
+        Answer::next(Got::Got(n)) => { tag("got"); next(&n); }
+        Answer::asked(Got::Got(a)) => { tag("got"); asked(&a); }
+        Answer::asked(Got::Stopped(w)) => stop(&w),
+        Answer::value(Got::Threw(v)) => { tag("threw"); value(&v); }
+        Answer::next(Got::Threw(v)) => { tag("threw"); value(&v); }
+        Answer::next(Got::Stopped(w)) => stop(&w),
+        Answer::value(Got::Stopped(w)) => stop(&w),
+        _ => tag("?answer"),
+    }
+}
+
+#[unconfined]
+fn main() { cases::all(); }
+
+fn example() -> State {
+    let mut cells = Vec::new();
+    cells.push(Some(Val::Bits(Ty::Bottom, Nat::from_u64(1))));
+    cells.push(None);
+    cells.push(Some(Val::Bits(Ty::Bottom, Nat::from_u64(23))));
+    cells.push(Some(Val::Bits(Ty::Bottom, Nat::from_u64(61))));
+    let mut heap = Vec::new();
+    heap.push((Ref::Start(7), Obj { type_: Ty::Bottom, at: None, bytes: 32, cells }));
+    let mut decls = Vec::new();
+    decls.push(Decl {
+        name: Vec::new(), home: 0, params: Vec::new(), super_: None, fields: Vec::new(),
+        types_: Vec::new(), consts: Vec::new(), atomics: Vec::new(), kind: Kind::Primitive(8), builtin: None,
+    });
+    let mut modules = Vec::new();
+    modules.push((b"Core".to_vec(), 9));
+    let defs = Defs { decls, modules, events: Vec::new() };
+    State { heap, makers: Vec::new(), room: 0, tasks: Vec::new(), defs, threads: Vec::new(), over: None }
+}
+
+use extract::rows::{Layout, WideMaker};
+
+fn num(n: u64) -> Nat { Nat::from_u64(n) }
+
+fn item() -> Layout {
+    Layout { size: num(4), align: num(4), inline: true, pointers: false, tagged: false }
+}
+
+fn maker() -> WideMaker {
+    WideMaker { made: num(3), low: num(0), high: num(4194304), children: num(0) }
+}
+
+#[unconfined]
+fn numbers(xs: &[Nat]) {
+    for x in xs { tag("cons"); nat(x); }
+    tag("nil");
+}
+
+#[unconfined]
+fn cells(xs: &[Option<Val>]) {
+    for x in xs {
+        match x { Some(v) => { tag("more"); value(v); } None => tag("gap"), }
+    }
+    tag("empty");
+}
+
+#[unconfined]
+fn made(m: &WideMaker) {
+    tag("record"); nat(&m.made); nat(&m.low); nat(&m.high); nat(&m.children);
+}
+
+#[unconfined]
+fn layout(l: &Layout) {
+    tag("record"); nat(&l.size); nat(&l.align); boolean(l.inline); boolean(l.pointers); boolean(l.tagged);
+}
+
+#[unconfined]
+fn optional(xs: &[Option<Ty>]) {
+    for x in xs {
+        tag("cons");
+        match x { Some(t) => { tag("some"); ty(t); } None => tag("none"), }
+    }
+    tag("nil");
+}
+
+#[unconfined]
+fn values(xs: &Got<Vec<Val>>) {
+    match xs {
+        Got::Got(vs) => {
+            tag("got");
+            for v in vs { tag("cons"); value(v); }
+            tag("nil");
+        }
+        Got::Stopped(s) => stop(s),
+        Got::Threw(v) => { tag("threw"); value(v); }
+    }
+}
+
+// Print every field of the fixture in State.antt order. A field with no
+// nonempty example still has to be empty on return.
+#[unconfined]
+fn empty<T>(xs: &[T]) {
+    tag(if xs.is_empty() { "nil" } else { "?nonempty" });
+}
+
+#[unconfined]
+fn absent<T>(x: &Option<T>) {
+    match x { None => tag("none"), Some(_) => tag("?present"), }
+}
+
+#[unconfined]
+fn state(s: &State) {
+    tag("record");
+    for (r, o) in &s.heap {
+        tag("cons"); tag("pair"); reference(r);
+        tag("record"); ty(&o.type_); absent(&o.at); word(o.bytes);
+        for cell in &o.cells {
+            tag("cons");
+            match cell { Some(v) => { tag("some"); value(v); } None => tag("none"), }
+        }
+        tag("nil");
+    }
+    tag("nil");
+    empty(&s.makers); word(s.room); empty(&s.tasks);
+    tag("record");
+    for d in &s.defs.decls {
+        tag("cons"); tag("record"); bytes(&d.name); word(d.home);
+        empty(&d.params); absent(&d.super_); empty(&d.fields); empty(&d.types_);
+        empty(&d.consts); empty(&d.atomics);
+        match &d.kind {
+            Kind::Primitive(n) => { tag("primitive"); word(*n); }
+            _ => tag("?kind"),
+        }
+        absent(&d.builtin);
+    }
+    tag("nil");
+    for (name, home) in &s.defs.modules {
+        tag("cons"); tag("pair"); bytes(name); word(*home);
+    }
+    tag("nil"); empty(&s.defs.events);
+    empty(&s.threads); absent(&s.over);
+}
