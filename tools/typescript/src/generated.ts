@@ -6,6 +6,17 @@
  *     bun tools/typescript/src/generated.ts           list each generator, its outputs, and what it needs
  *     bun tools/typescript/src/generated.ts --check   rerun each generator that can run here, and report any
  *                                                     output that differs from the checked-in file
+ *     bun tools/typescript/src/generated.ts --keys    rerun the keyed generators and record the key of each
+ *                                                     whose output is current, in tools/generated_keys.tsv
+ *
+ * A keyed generator (`keyed`: the slow Julia ones, base_methods.jl's about 13 CPU-minutes, #2330) isn't
+ * rerun by `--check` while its key matches the one recorded in tools/generated_keys.tsv. The key
+ * (`keyOf`) hashes everything its output is a function of: the scripts it loads (`juliaClosure`) and
+ * `crate_dirs.ts`, its command's words, the reference Julia's version and commit, the whole of Base's
+ * source under that install, and the checked-in outputs' own bytes. So an edit to any of them, a
+ * hand-edited output included, reruns it and a stale output still fails; a current output under a
+ * changed key fails too, until `--keys` records the new one, so the saving isn't lost silently.
+ * `PRESUBMIT_FRESH=1` reruns every generator, keys or not (as `lib/reuse.ts`).
  *
  * Every generator writes its files in place, so the check saves each output's bytes, reruns the
  * generator, compares, and always writes the saved bytes back: the working tree is left as it was,
@@ -16,14 +27,15 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cratePath } from "../lib/crate_dirs.ts";
+import { Key, juliaClosure, tsClosure } from "../lib/reuse.ts";
 import { OUTPUTS as builtinsOutputs } from "./builtins_table.ts";
-import { haveReferenceJulia, juliaCommand, referenceJulia, ROOT } from "../lib/toolkit.ts";
+import { byCodePoint, findJulia, haveReferenceJulia, juliaCommand, referenceJulia, ROOT } from "../lib/toolkit.ts";
 
 /**
  * A generator, how to run it, and its outputs; `needs` is null, "julia" (the reference Julia), or a
  * reason it can't be rerun as a check.
  */
-export type Generator = { gen: string; command: string[] | null; outputs: string[]; needs: string | null };
+export type Generator = { gen: string; command: string[] | null; outputs: string[]; needs: string | null; keyed?: boolean };
 
 export function generators(): Generator[] {
   const lexer = cratePath("lexer");
@@ -66,18 +78,21 @@ export function generators(): Generator[] {
         `${cratePath("unicode")}/specs/Width.antt`,
       ],
       needs: "julia",
+      keyed: true,
     },
     {
       gen: "tools/julia/base_names.jl",
       command: julia("tools/julia/base_names.jl"),
       outputs: [`${cratePath("eval")}/src/base_names.rt`, `${cratePath("eval")}/specs/BaseNames.antt`],
       needs: "julia",
+      keyed: true,
     },
     {
       gen: "tools/julia/base_methods.jl",
       command: julia("tools/julia/base_methods.jl"),
       outputs: [`${cratePath("eval")}/src/base_methods.rt`, `${cratePath("eval")}/specs/BaseMethods.antt`],
       needs: "julia",
+      keyed: true,
     },
     {
       gen: "tools/julia/builtin_types.jl",
@@ -96,6 +111,7 @@ export function generators(): Generator[] {
       command: julia("tools/julia/nfc_tables.jl"),
       outputs: [`${cratePath("normalize")}/src/tables.rt`, `${cratePath("normalize")}/src/samples.rt`],
       needs: "julia",
+      keyed: true,
     },
     {
       gen: "tools/typescript/src/builtins_table.ts",
@@ -113,6 +129,48 @@ export function generators(): Generator[] {
 }
 
 const read = (path: string) => (existsSync(path) ? readFileSync(path) : null);
+
+/** The recorded keys (`keyOf`), by generator. */
+export const KEYS = "tools/generated_keys.tsv";
+
+export function readKeys(path: string = join(ROOT, KEYS)): Map<string, string> {
+  const out = new Map<string, string>();
+  if (!existsSync(path)) return out;
+  for (const line of readFileSync(path, "utf8").split("\n")) {
+    const [gen, key] = line.split("\t");
+    if (gen && key && !gen.startsWith("#")) out.set(gen, key);
+  }
+  return out;
+}
+
+export function writeKeys(keys: Map<string, string>, path: string = join(ROOT, KEYS)): void {
+  const rows = [...keys].sort((a, b) => byCodePoint(a[0], b[0])).map(([g, k]) => `${g}\t${k}`);
+  writeFileSync(path, ["# generator<TAB>key: written by `bun tools/typescript/src/generated.ts --keys` (see its header)", ...rows, ""].join("\n"));
+}
+
+/**
+ * The reference Julia's identity, the same on every machine (its version and commit), and the
+ * directory of Base's source under its install; null if it doesn't run.
+ */
+export function juliaBase(julia: string = findJulia()): { id: string; base: string } | null {
+  const out = spawnSync(julia, ["--startup-file=no", "-e",
+    'print(VERSION, " ", Base.GIT_VERSION_INFO.commit, "\\n", normpath(joinpath(Sys.BINDIR, Base.DATAROOTDIR, "julia", "base")))'],
+  { cwd: ROOT, encoding: "utf8", timeout: 120_000 });
+  if (out.error !== undefined || out.status !== 0) return null;
+  const [id = "", base = ""] = out.stdout.split("\n");
+  return id && base && existsSync(base) ? { id, base } : null;
+}
+
+/** A keyed generator's key: everything its outputs are a function of (the header says what). */
+export function keyOf(g: Generator, julia: { id: string; base: string }): string {
+  return new Key()
+    .files("scripts", [...juliaClosure([g.gen]), ...tsClosure("tools/typescript/src/crate_dirs.ts")])
+    .text("command", (g.command ?? []).slice(1).join("\0"))  // the words after the binary's machine path
+    .text("julia", julia.id)
+    .tree("base", julia.base)
+    .files("outputs", g.outputs)
+    .digest();
+}
 
 /**
  * Reruns one generator in `root`: the outputs that differ from what was there, or the last line of its
@@ -144,29 +202,41 @@ export function checkOne(command: string[], outputs: string[], root: string = RO
 
 export function main(argv: string[]): number {
   let check = false;
+  let record = false;
   for (const a of argv) {
     if (a === "--check") check = true;
+    else if (a === "--keys") record = true;
     else if (a === "-h" || a === "--help") {
-      console.log("usage: generated.ts [--check]");
+      console.log("usage: generated.ts [--check | --keys]");
       return 0;
     } else {
-      console.error(`usage: generated.ts [--check]\ngenerated.ts: error: unrecognized arguments: ${a}`);
+      console.error(`usage: generated.ts [--check | --keys]\ngenerated.ts: error: unrecognized arguments: ${a}`);
       return 2;
     }
   }
+  if (record) return recordKeys();
   if (!check) {
     for (const { gen, outputs, needs } of generators()) console.log(`${gen}: ${outputs.join(", ")}` + (needs ? ` (needs ${needs})` : ""));
     return 0;
   }
   const haveJulia = haveReferenceJulia();
+  const fresh = process.env.PRESUBMIT_FRESH === "1";
+  const julia = haveJulia && !fresh ? juliaBase() : null;
+  const keys = readKeys();
   let bad = 0;
-  for (const { gen, command, outputs, needs } of generators()) {
+  for (const g of generators()) {
+    const { gen, command, outputs, needs } = g;
     if ((needs !== null && needs !== "julia") || command === null) {
       console.log(`${gen}: not rerun (${needs})`);
       continue;
     }
     if (needs === "julia" && !haveJulia) {
       console.log(`${gen}: skipped, since julia ${referenceJulia()} isn't on the path`);
+      continue;
+    }
+    const key = g.keyed && julia ? keyOf(g, julia) : null;
+    if (key !== null && keys.get(gen) === key) {
+      console.log(`${gen}: current (its inputs and outputs match its recorded key: not rerun)`);
       continue;
     }
     const { differ, err } = checkOne(command, outputs);
@@ -176,8 +246,36 @@ export function main(argv: string[]): number {
     } else if (differ?.length) {
       console.log(`${gen}: differs from its generator: ${differ.join(", ")}`);
       bad += 1;
+    } else if (key !== null) {
+      console.log(`${gen}: current, but its key in ${KEYS} is out of date: run \`bun tools/typescript/src/generated.ts --keys\` and commit it`);
+      bad += 1;
     } else console.log(`${gen}: current`);
   }
+  return bad ? 1 : 0;
+}
+
+/** `--keys`: reruns each keyed generator and records the key of each whose output is current. */
+function recordKeys(): number {
+  const julia = haveReferenceJulia() ? juliaBase() : null;
+  if (!julia) {
+    console.error(`generated.ts --keys: needs julia ${referenceJulia()}`);
+    return 1;
+  }
+  const keys = readKeys();
+  let bad = 0;
+  for (const g of generators()) {
+    if (!g.keyed || g.command === null) continue;
+    const key = keyOf(g, julia);
+    const { differ, err } = checkOne(g.command, g.outputs);
+    if (err || differ?.length) {
+      console.log(`${g.gen}: not current (${err ? err.join(" ") : differ?.join(", ")}): its key is left as it was`);
+      bad += 1;
+    } else {
+      console.log(`${g.gen}: ${keys.get(g.gen) === key ? "key unchanged" : "key recorded"}`);
+      keys.set(g.gen, key);
+    }
+  }
+  writeKeys(keys);
   return bad ? 1 : 0;
 }
 

@@ -5,7 +5,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ROOT } from "../lib/toolkit.ts";
-import { checkOne, generators } from "./generated.ts";
+import { checkOne, generators, keyOf, readKeys, writeKeys } from "./generated.ts";
 
 let root = "";
 const gen = [process.execPath, "gen.ts"];
@@ -44,4 +44,37 @@ test("every listed output exists", () => {
     expect(existsSync(join(ROOT, gen))).toBe(true);
     for (const o of outputs) expect(existsSync(join(ROOT, o))).toBe(true);
   }
+});
+
+test("a keyed generator's key follows its outputs, Base's source and the Julia, and the keys file round-trips", () => {
+  const out = join(root, "out.txt");
+  const base = join(root, "base");
+  require("node:fs").mkdirSync(base);
+  writeFileSync(out, "table\n");
+  writeFileSync(join(base, "Base.jl"), "module Base end\n");
+  const g = { gen: "tools/julia/base_methods.jl", command: ["/some/julia", "-O1", "tools/julia/base_methods.jl"], outputs: [out], needs: "julia", keyed: true };
+  const julia = { id: "1.14.0-rc1 abc", base };
+  const key = keyOf(g, julia);
+  expect(keyOf(g, julia)).toBe(key);
+  // The binary's path is the machine's: it isn't in the key.
+  expect(keyOf({ ...g, command: ["/elsewhere/julia", "-O1", "tools/julia/base_methods.jl"] }, julia)).toBe(key);
+  expect(keyOf({ ...g, command: ["/some/julia", "-O2", "tools/julia/base_methods.jl"] }, julia)).not.toBe(key);
+  expect(keyOf(g, { ...julia, id: "1.14.0 def" })).not.toBe(key);
+  writeFileSync(join(base, "Base.jl"), "module Base; end\n");
+  const baseChanged = keyOf(g, julia);
+  expect(baseChanged).not.toBe(key);
+  writeFileSync(out, "edited by hand\n");
+  expect(keyOf(g, julia)).not.toBe(baseChanged);
+
+  const path = join(root, "keys.tsv");
+  expect(readKeys(path).size).toBe(0);
+  writeKeys(new Map([["tools/julia/z.jl", "2"], ["tools/julia/a.jl", "1"]]), path);
+  expect(readFileSync(path, "utf8").split("\n").slice(1)).toEqual(["tools/julia/a.jl\t1", "tools/julia/z.jl\t2", ""]);
+  expect([...readKeys(path)]).toEqual([["tools/julia/a.jl", "1"], ["tools/julia/z.jl", "2"]]);
+});
+
+test("the slow Julia generators are keyed, and only Julia ones", () => {
+  const keyed = generators().filter((g) => g.keyed).map((g) => g.gen);
+  expect(keyed).toContain("tools/julia/base_methods.jl");
+  for (const g of generators().filter((g) => g.keyed)) expect(g.needs).toBe("julia");
 });
