@@ -365,22 +365,24 @@ noted u s = elim s.over [
       (n_of_doing th.runs s t t.doing + n_of_next g, M.settled 0 th (M.outcome th.runs t g) s')
   ] ] ]
 
--- each note is worked out at once, so that it doesn't keep the state that it's about
-abbrev follow : ℕ → ℕ → List ℕ → State → List ℕ
-follow zero k ns s = 0 ∷ ns
-follow (suc n) k ns s = elim s.over [
-    some e ↦ ns
+-- Each note is worked out at once, so that it doesn't keep the state that it's about. They come in lists of 10,000: a longer one is too deep to print.
+abbrev follow : ℕ → ℕ → List ℕ → List (List ℕ) → State → List (List ℕ)
+follow zero k ns done s = (0 ∷ ns) ∷ done
+follow (suc n) k ns done s = elim s.over [
+    some e ↦ ns ∷ done
   | none ↦ elim (asked (view s)) [
-      some q ↦ let (m, after) = noted (answers (host k q)) s in cond (eqb m 0) ns (follow n (suc k) (m ∷ ns) after)
-    | none ↦ let (m, after) = noted quiet s in cond (eqb m 0) ns (follow n k (m ∷ ns) after)
+      some q ↦ let (m, after) = noted (answers (host k q)) s in cond (eqb m 0) (ns ∷ done)
+        (cond (eqb (n % 10000) 0) (follow n (suc k) [] ((m ∷ ns) ∷ done) after) (follow n (suc k) (m ∷ ns) done after))
+    | none ↦ let (m, after) = noted quiet s in cond (eqb m 0) (ns ∷ done)
+        (cond (eqb (n % 10000) 0) (follow n k [] ((m ∷ ns) ∷ done) after) (follow n k (m ∷ ns) done after))
     ]
   ]
 
-abbrev followed : {{A : Type 0}} → Option (Val × A × List ℕ × List ℕ) → List ℕ
+abbrev followed : {{A : Type 0}} → Option (Val × A × List ℕ × List ℕ) → List (List ℕ)
 followed none = []
-followed (some (f, v, out, err)) = follow {MOVES} 0 [] (booted image f [])
+followed (some (f, v, out, err)) = follow {MOVES} 0 [] [] (booted image f [])
 
-abbrev pub notes : List ℕ
+abbrev pub notes : List (List ℕ)
 notes = followed ({text[text.rindex("(nth ") + 1:].strip().rstrip(")")})
 """
 
