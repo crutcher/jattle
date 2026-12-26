@@ -1,0 +1,79 @@
+-- The recorder and reader both take one step of the definition.
+-- The only host here is the evaluator's test host, with a byte stream
+-- on fd 0. The reader instead takes answers from the final log.
+from Prim.Native.Nat use ℕ, zero, suc, ◌-◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from julia.State use State, Datum, Input, Request, quiet, answers, read, bytes
+from julia.Lists use nth, from, upto
+from julia.Maps use get
+from julia.Verbs use Touch, touches, writes, makes
+from julia.Step use move, does
+from julia.Driven use Talk, asked
+from julia.Meaning use view
+from julia.Run use booted
+from julia.Rows use Judge
+from film.InputImage use image, without_method
+from film.Claim use host, judge
+from film.Entry use call, stdin
+
+abbrev pub J : Judge
+J = judge image without_method
+abbrev pub first : State
+first = booted image call []
+
+-- seen counts the entries of log, newest first. During inspection,
+-- changed says what this move wrote, even if the old value was equal.
+pub record Cursor : Type 0 where
+  pub done : ℕ
+  pub state : State
+  pub seen : ℕ
+  pub log : Talk
+  pub rest : List ℕ
+  pub changed : List Touch
+
+abbrev pub start : Cursor
+start = record { done = 0; state = first; seen = 0; log = []; rest = stdin; changed = [] }
+
+abbrev stores : List Touch → List Touch
+stores [] = []
+stores (writes r i ∷ ts) = writes r i ∷ stores ts
+stores (makes r b ∷ ts) = makes r b ∷ stores ts
+stores (t ∷ ts) = stores ts
+
+abbrev effects : State → Input → List Touch
+effects s u = elim (nth s.threads 0) [
+    none ↦ []
+  | some th ↦ elim (get th.runs s.tasks) [
+      none ↦ []
+    | some task ↦ stores (touches th.runs (does J th task task.doing u) s) ] ]
+
+abbrev reply : Cursor → Request → Datum
+reply c (read zero n) = bytes (upto n c.rest)
+reply c q = host c.log q
+
+abbrev consume : Request → List ℕ → List ℕ
+consume (read zero n) bs = from n bs
+consume q bs = bs
+
+abbrev logged : Option Cursor → Cursor → Request → Datum
+logged none c q = reply c q
+logged (some last) c q = elim (nth last.log (last.seen - suc c.seen)) [
+    some p ↦ p.1
+  | none ↦ bytes [] ]
+
+abbrev step : Option Cursor → Cursor → Input → Cursor
+step source c u = let s = move J 0 u c.state in record c {
+    done = elim s.over [ none ↦ 0 | some e ↦ 1 ];
+    state = s;
+    changed = elim source [ none ↦ [] | some last ↦ effects c.state u ];
+  }
+
+abbrev next : Option Cursor → Cursor → Cursor
+next source c = elim (asked (view c.state)) [
+    none ↦ step source c quiet
+  | some q ↦ let a = logged source c q in
+      step source (record c { seen = suc c.seen; log = (q, a) ∷ c.log; rest = consume q c.rest }) (answers a) ]
+
+abbrev pub machine : Cursor × (Cursor → Cursor) × (Cursor → Cursor → Cursor)
+machine = (start, λ c. next none c, λ last c. next (some last) c)

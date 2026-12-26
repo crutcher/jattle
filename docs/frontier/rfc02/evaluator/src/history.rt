@@ -1,0 +1,144 @@
+// Drive the checked one-argument functions in reopen/Flight.antt.
+// Only strict data crosses this boundary. No memo entries, closures,
+// evaluator addresses or suspended computations go in the file.
+use crate::{Machine, DATA, BIG, SIZE, NUM, ATOM};
+use std::time::Instant;
+
+fn read(bytes: &[u8], i: usize) -> u32 {
+    let p = i * 4;
+    u32::from_le_bytes([bytes[p], bytes[p + 1], bytes[p + 2], bytes[p + 3]])
+}
+
+fn emit(out: &mut Vec<u8>, word: u32) {
+    for b in word.to_le_bytes() { out.push(b); }
+}
+
+// File offsets are in words, less than NUM. Numbers below 2^30 and
+// constructors without arguments keep the evaluator's immediate tags.
+struct Graph {
+    offsets: Vec<u32>,
+    todo: Vec<u32>,
+    end: u32,
+}
+
+impl Graph {
+    fn name(&mut self, m: &Machine, x: u32) -> u32 {
+        if x >= NUM { return x; }
+        if self.offsets[x as usize] == 0 {
+            self.offsets[x as usize] = self.end;
+            self.end += 2 + (m.h.at(x) & SIZE);
+            assert!(self.end < NUM);
+            self.todo.push(x);
+        }
+        self.offsets[x as usize]
+    }
+}
+
+impl Machine {
+    // The roots are an extra suffix of globals. Collection moves them
+    // just like other roots. Copy reachable nodes once across all cuts.
+    fn save_history(&self, file: &str, first: usize, moves: u32) {
+        let count = (self.globals.len() - first) as u32;
+        let mut g = Graph { offsets: vec![0; self.h.free as usize], todo: Vec::new(), end: 2 + count };
+        let mut bytes = Vec::new();
+        emit(&mut bytes, moves);
+        emit(&mut bytes, count);
+        for x in self.globals[first..].iter() { emit(&mut bytes, g.name(self, *x)); }
+        let mut i = 0;
+        while i < g.todo.len() {
+            let x = g.todo[i];
+            let head = self.h.at(x);
+            let big = (head & !SIZE) == BIG;
+            assert!(big || head & !SIZE == DATA);
+            emit(&mut bytes, head);
+            emit(&mut bytes, self.h.at(x + 1));
+            let mut j = 0;
+            while j < head & SIZE {
+                let v = self.h.at(x + 2 + j);
+                emit(&mut bytes, if big { v } else { g.name(self, v) });
+                j += 1;
+            }
+            i += 1;
+        }
+        std::fs::write(file, &bytes).unwrap();
+    }
+
+    // Only for a trusted graph from the same program, after the reader
+    // has checked the digests, constructor table and fresh-name counters.
+    fn restore_history(&mut self, file: &str, cut: usize) -> (u32, u32) {
+        let bytes = std::fs::read(file).unwrap();
+        let count = read(&bytes, 1) as usize;
+        let start = count + 2;
+        let base = self.h.free;
+        assert!(cut < count && bytes.len() % 4 == 0);
+        let needed = bytes.len() / 4 - start + base as usize;
+        while needed >= self.h.limit as usize {
+            let cap = self.h.words.len() * 2;
+            assert!(cap <= 67108864, "checkpoint graph exceeds configured space");
+            self.h.words.resize(cap, 0);
+            self.h.limit = cap as u32 - 32768;
+        }
+        let mut i = start;
+        while i < bytes.len() / 4 {
+            let h = read(&bytes, i);
+            let tag = h & !SIZE;
+            assert!(tag == BIG || tag == DATA);
+            let id = read(&bytes, i + 1);
+            if tag == DATA { assert!(id < self.code[3] && self.read(self.meta(id) + 1) == (h & SIZE)); }
+            let x = self.h.alloc(tag, id, h & SIZE);
+            let mut j = 0;
+            while j < h & SIZE {
+                let v = read(&bytes, i + 2 + j as usize);
+                let p = if tag == BIG || v >= NUM { v } else { v - start as u32 + base };
+                self.h.put(x + 2 + j, p);
+                j += 1;
+            }
+            i += (h & SIZE) as usize + 2;
+        }
+        (read(&bytes, 2 + cut) - start as u32 + base, read(&bytes, 1 + count) - start as u32 + base)
+    }
+
+    pub fn history(&mut self, args: &[String]) {
+        let limit = args[4].parse::<u32>().unwrap();
+        let stride = args[5].parse::<u32>().unwrap();
+        let begin = Instant::now();
+        assert!(stride > 0 && self.run(begin, 0));
+        let root = self.v;
+        let replay = args.len() == 8;
+        let (initial, last) = if replay {
+            if args[7] == "boot" {
+                let (_, log) = self.restore_history(&args[6], 0);
+                (self.h.at(root + 2), log)
+            } else { self.restore_history(&args[6], args[7].parse::<usize>().unwrap()) }
+        } else { (self.h.at(root + 2), 0) };
+        // Apply through the ordinary evaluator. These two synthetic
+        // argument expressions look up the saved log and current cursor.
+        let arg = self.code.len() as u32;
+        let fun = self.globals.len();
+        self.globals.push(self.h.at(root + if replay { 4 } else { 3 }));
+        self.globals.push(last);
+        self.globals.push(initial);
+        self.code.push(ATOM | (fun as u32 + 1));
+        self.code.push(ATOM | (fun as u32 + 2));
+        let first = self.globals.len();
+        self.globals.push(initial);
+        let mut moves = 0;
+        loop {
+            let now = self.globals[fun + 2];
+            if moves == limit || self.h.at(now + 2) != NUM { break; }
+            if self.h.free >= self.h.limit { self.collect(); }
+            self.v = self.globals[fun];
+            self.pc = 0;
+            if replay { self.apply(arg, 2, 0); }
+            else { self.apply(arg + 1, 1, 0); }
+            assert!(self.run(begin, 0));
+            self.globals[fun + 2] = self.v;
+            moves += 1;
+            if moves % stride == 0 { self.globals.push(self.v); }
+        }
+        if moves % stride != 0 { self.globals.push(self.globals[fun + 2]); }
+        let ns = begin.elapsed().as_nanos() as u64;
+        self.save_history(&args[3], first, moves);
+        println!("{} {} {}", moves, ns, self.h.collections);
+    }
+}
