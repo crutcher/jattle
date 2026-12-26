@@ -454,8 +454,10 @@ program can write) around `const_decl x`; scope resolution resolves `x` as an as
 local is 1.14's `unsupported `const` declaration on local variable`, and a `const` anywhere in a function
 is its validation's `unsupported `const` inside function` (`fn_const`, after `&` and before desugaring's
 errors); a global is `r_const x`, which `cmp` lowers to `declare_const x o` and `latestworld`, `o` the
-operand bound to `#const` and the statement's value (`const_node`). Any other `const` (typed, a tuple, a
-curly's alias, `const global`) isn't supported yet. Like the other declarations it is outside the
+operand bound to `#const` and the statement's value (`const_node`). `const x::T = v` (#2351) binds
+`Base.convert(T, v)` instead, `T` first (`top_ref`, JuliaLowering's `top`: `r_top`, called by `top_call`
+with its callee in the call; outside the refinement theorem too). Any other `const` (a tuple, a curly's
+alias, `const global`) isn't supported yet (#2373). Like the other declarations it is outside the
 refinement theorem (`Supp … = ⊥`).
 
 **Definitions (#656).** `cmp` lowers `abstract type t <: s end` to `declare_type t Main.s` (`Core.Any`
