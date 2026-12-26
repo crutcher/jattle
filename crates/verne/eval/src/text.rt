@@ -3,7 +3,7 @@
 
 use lexer::scan::same;
 use base::print;
-use base::values::Value;
+use base::values::{string, Exception, Outcome, Value};
 use lexer::widths::text_width;
 use syntax::messages::push_escaped_char;
 use syntax::escapes::{hex_digits, oct_digits, c_escape};
@@ -407,8 +407,30 @@ fn unesc_one(bs: &[u8], i: usize) -> Option<(Vec<u8>, usize)>
     }
 }
 
-/// Julia's `unescape_string(s)` (`tx.unescape`, #2120), or none for its `ArgumentError`.
-pub fn unescape(bs: &[u8]) -> Option<Vec<u8>>
+/// The message of Julia's `ArgumentError` for the escape `unesc_one` refuses at `i` (`tx.unesc_bad`, #2341).
+fn unesc_bad(bs: &[u8], i: usize) -> Vec<u8>
+    requires { i + 1 < length bs.now }
+    ensures { result ≡ tx.unesc_bad bs.now i }
+{
+    let c = bs[i + 1];
+    let mut m: Vec<u8> = Vec::new();
+    if c == 120 {
+        print::append(&mut m, b"invalid hex (\\x) escape sequence");
+    } else if c == 117 {
+        print::append(&mut m, b"invalid unicode (\\u) escape sequence");
+    } else if c == 85 {
+        print::append(&mut m, b"invalid unicode (\\U) escape sequence");
+    } else if (48 <= c) & (c <= 55) {
+        print::append(&mut m, b"octal escape sequence out of range");
+    } else {
+        print::append(&mut m, b"invalid escape sequence \\");
+        print::print_char(&mut m, iterate_in(bs, (i + 2) as u64).0);
+    }
+    m
+}
+
+/// Julia's `unescape_string(s)` (`tx.unescape`, #2120): the string, or its `ArgumentError` (#2341).
+pub fn unescape(bs: &[u8]) -> Outcome
     ensures { result ≡ tx.unescape bs.now }
 {
     let mut out: Vec<u8> = Vec::new();
@@ -416,10 +438,10 @@ pub fn unescape(bs: &[u8]) -> Option<Vec<u8>>
     let mut fuel = bs.len();
     while fuel > 0 {
         if bs.len() <= i {
-            return Some(out);
+            return Outcome::Ok(string(out));
         }
         match unesc_one(bs, i) {
-            None => return None,
+            None => return Outcome::Thrown(Exception::ArgumentError(unesc_bad(bs, i))),
             Some((w, j)) => {
                 out.extend_from_slice(&w);
                 i = j;
@@ -427,7 +449,7 @@ pub fn unescape(bs: &[u8]) -> Option<Vec<u8>>
         }
         fuel -= 1;
     }
-    Some(out)
+    Outcome::Ok(string(out))
 }
 
 /// Where `lstrip` starts (`tx.first_kept`, #2199): the first character that isn't dropped (`dropped`: white

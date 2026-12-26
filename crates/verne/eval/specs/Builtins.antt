@@ -567,9 +567,15 @@ fixed_unary o name v = elim (typed v) [
   | none ↦ thrown (method_error name [])
 ]
 
+-- A builtin `nm` of `k` arguments (below 10) called with too few (`few`) or too many (#2341): Julia's
+-- `ArgumentError`, `isa: too few arguments (expected 2)`.
+abbrev pub arity_thrown : List ℕ → Bool → ℕ → Outcome
+arity_thrown nm few k = thrown (argument_error (nm ++ bytes ": too " ++ cond few (bytes "few") (bytes "many") ++ bytes " arguments (expected "
+  ++ ((48 + k) ∷ []) ++ bytes ")"))
+
 -- `===` of any but two arguments (#2341): Julia's `ArgumentError`, too few (`few`) or too many.
 abbrev pub egal_arity : Bool → Outcome
-egal_arity few = thrown (argument_error (bytes "===: too " ++ cond few (bytes "few") (bytes "many") ++ bytes " arguments (expected 2)"))
+egal_arity few = arity_thrown (bytes "===") few 2
 
 -- An operation on one value: `+` and `-` give an Int64; `*`, `&`, `|` and `⊻` give the number back;
 -- `!` and `~` negate. A comparison of one argument is a function, which isn't supported, and `===`
@@ -1252,9 +1258,9 @@ cmp_of l g = cond l (int 18446744073709551615) (cond g (int 1) (int 0))
 abbrev pub REPEAT_MAX : ℕ
 REPEAT_MAX = 16777216
 
--- `s ^ r` of a string's bytes `b`: `substring.jl`'s `repeat(s, r)`. A negative `r` is Julia's
--- `ArgumentError`, which verne has no value for yet, so refused; an empty `b` gives an empty string
--- whatever `r`; a result past `REPEAT_MAX` is refused.
+-- `s ^ r` of a string's bytes `b`: `substring.jl`'s `repeat(s, r)`. A negative `r` is Julia's `MethodError`
+-- for `inv(::String)` (`^` takes the inverse first), whose candidates aren't modelled: refused; an empty
+-- `b` gives an empty string whatever `r`; a result past `REPEAT_MAX` is refused.
 abbrev pub str_repeat : List ℕ → ℕ → Outcome
 str_repeat b k = cond (leb 9223372036854775808 k) (thrown unsupported) (cond (eqb (length b) 0) (ok (str []))
   (cond (ltb REPEAT_MAX (length b * k)) (thrown unsupported) (ok (str (tx.rep b k)))))
@@ -1315,9 +1321,19 @@ str_slice b a z = cond (i.less z a) (ok (str [])) (cond (not (int_index b a && i
   (cond (not (tx.isvalid b a)) (thrown (string_index_error (str b) a)) (cond (not (tx.isvalid b z)) (thrown (string_index_error (str b) z))
   (ok (str (take (tx.nextind_in b z - a) (drop (a - 1) b)))))))
 
--- `Symbol(s)`: the symbol; a name with a zero byte is Julia's `ArgumentError`, refused.
+-- `Symbol(s)`: the symbol; a name with a zero byte is Julia's `ArgumentError` (#2341).
 abbrev pub symbol_of : List ℕ → Outcome
-symbol_of b = cond (tx.no_zero b) (ok (symbol b)) (thrown unsupported)
+symbol_of b = cond (tx.no_zero b) (ok (symbol b)) (thrown (argument_error (bytes "Symbol name may not contain " ++ (92 ∷ 48 ∷ []))))
+
+-- `lpad(s, n, p)` (`left`) or `rpad` with a fill `p` of no width, `pv`, its bytes `pb` (#2341): Julia's
+-- `ArgumentError`, `p` as `repr` writes it, and for a `p` of one code unit how to pad by code units. It
+-- is unfoldable so that `pad`'s proof doesn't unfold `show_elem`.
+unfoldable pub zero_fill : Bool → List ℕ → Value → Outcome
+zero_fill left pb pv = thrown (argument_error (show_elem pv ++ bytes " has zero textwidth"
+  ++ cond (eqb (length pb) 1)
+    (bytes "; maybe you want " ++ cond left (bytes "pad^max(0, npad - ncodeunits(str)) * str") (bytes "str * pad^max(0, npad - ncodeunits(str))")
+      ++ bytes " to pad by codeunits (bytes)?")
+    []))
 
 -- `lpad`'s and `rpad`'s fill (`util.jl`): `p`, `q` times, then `_pad_remainder(p, r)`: a character whole,
 -- a string through the character that reaches `r` columns.
@@ -1326,10 +1342,11 @@ pad_fill pb q r pchar = tx.rep pb q ++ cond (eqb r 0) [] (cond pchar pb (tx.pad_
 
 -- `lpad(s, n, p)` (`left`) and `rpad(s, n, p)` of a string's or a character's bytes `s`, with `p`'s bytes
 -- (`pchar`: `p` is a character): `s` when it is `n` columns already (`m ≤ 0`); else filled with `p` to
--- `n` columns. A `p` of no width is Julia's `ArgumentError`, and a fill past `REPEAT_MAX`, refused.
-abbrev pub pad : Bool → List ℕ → ℕ → List ℕ → Bool → Outcome
-pad left s n pb pchar = cond (not (i.less 0 (i.sub n (text_width s)))) (ok (str s))
-  (cond (eqb (text_width pb) 0) (thrown unsupported)
+-- `n` columns. A `p` of no width is Julia's `ArgumentError` (`zero_fill`), and a fill past `REPEAT_MAX`
+-- is refused. `pv` is `p` itself, which the error shows.
+abbrev pub pad : Bool → List ℕ → ℕ → List ℕ → Bool → Value → Outcome
+pad left s n pb pchar pv = cond (not (i.less 0 (i.sub n (text_width s)))) (ok (str s))
+  (cond (eqb (text_width pb) 0) (zero_fill left pb pv)
   (cond (ltb REPEAT_MAX (length pb * (i.sub n (text_width s) / text_width pb))) (thrown unsupported)
   (ok (str (cond left (pad_fill pb (i.sub n (text_width s) / text_width pb) (i.sub n (text_width s) % text_width pb) pchar ++ s)
     (s ++ pad_fill pb (i.sub n (text_width s) / text_width pb) (i.sub n (text_width s) % text_width pb) pchar))))))
@@ -1367,7 +1384,7 @@ char_number o c = elim (ch.codepoint c) [
 -- one is `===`).
 abbrev pub text_call2 : ℕ → Value → Value → Outcome
 text_call2 o (str b) (int k) = cond (eqb o 55) (ok (bool (identical (str b) (int k)))) (cond (eqb o 49) (str_repeat b k)
-  (cond (eqb o 79 || eqb o 80) (pad (eqb o 79) b k (32 ∷ []) true) (cond (eqb o 33) (str_index b k) (cond (eqb o 39) (str_iterate b k)
+  (cond (eqb o 79 || eqb o 80) (pad (eqb o 79) b k (32 ∷ []) true (chr 536870912)) (cond (eqb o 33) (str_index b k) (cond (eqb o 39) (str_iterate b k)
   (cond (eqb o 53) (str_thisind b k) (cond (eqb o 69) (str_prevind b k) (cond (eqb o 70) (ok (bool (tx.isvalid b k)))
   (str_nextind b k))))))))
 text_call2 o (str b) (range a z) = cond (eqb o 33) (str_slice b a z) (ok (bool (identical (str b) (range a z))))
@@ -1382,7 +1399,7 @@ text_call2 o (chr c) (str b) = cond (eqb o 74) (ok (bool (tx.has_char b c))) (co
 text_call2 o (chr a) (chr b) = cond (eqb o 55) (ok (bool (identical (chr a) (chr b))))
   (cond (eqb o 2) (char_diff a b) (cond (eqb o 71) (ok (cmp_of (ltb a b) (ltb b a))) (ok (bool (ordered_by o (ltb a b) (ltb b a))))))
 text_call2 o (chr c) (int k) = cond (eqb o 55) (ok (bool (identical (chr c) (int k))))
-  (cond (eqb o 49) (str_repeat (p.char_bytes c) k) (cond (eqb o 79 || eqb o 80) (pad (eqb o 79) (p.char_bytes c) k (32 ∷ []) true)
+  (cond (eqb o 49) (str_repeat (p.char_bytes c) k) (cond (eqb o 79 || eqb o 80) (pad (eqb o 79) (p.char_bytes c) k (32 ∷ []) true (chr 536870912))
   (char_shift_out (eqb o 2) false c k)))
 text_call2 o (chr c) (bool k) = cond (eqb o 55) (ok (bool (identical (chr c) (bool k)))) (char_shift_out (eqb o 2) true c (cond k 1 0))
 text_call2 o (int k) (chr c) = cond (eqb o 55) (ok (bool (identical (int k) (chr c)))) (char_shift_out false false c k)
@@ -1475,17 +1492,17 @@ widths_call o other = thrown unsupported
 abbrev pub text_call3 : ℕ → Value → Value → Value → Outcome
 text_call3 o (str t) (str h) (int k) = str_find t h k
 text_call3 o (chr c) (str h) (int k) = str_find_char h c k
-text_call3 o (str s) (int n) (str q) = pad (eqb o 79) s n q false
-text_call3 o (str s) (int n) (chr q) = pad (eqb o 79) s n (p.char_bytes q) true
-text_call3 o (chr s) (int n) (str q) = pad (eqb o 79) (p.char_bytes s) n q false
-text_call3 o (chr s) (int n) (chr q) = pad (eqb o 79) (p.char_bytes s) n (p.char_bytes q) true
+text_call3 o (str s) (int n) (str q) = pad (eqb o 79) s n q false (str q)
+text_call3 o (str s) (int n) (chr q) = pad (eqb o 79) s n (p.char_bytes q) true (chr q)
+text_call3 o (chr s) (int n) (str q) = pad (eqb o 79) (p.char_bytes s) n q false (str q)
+text_call3 o (chr s) (int n) (chr q) = pad (eqb o 79) (p.char_bytes s) n (p.char_bytes q) true (chr q)
 text_call3 o x y z = thrown unsupported
 
 abbrev pub text_call : ℕ → List Value → Outcome
 text_call o (x ∷ y ∷ []) = text_call2 o x y
 text_call o (x ∷ y ∷ z ∷ []) = text_call3 o x y z
 text_call o (str b ∷ []) = cond (eqb o 77) (ok (str (tx.rev_upto b (length b)))) (cond (eqb o 78) (symbol_of b) (cond (eqb o 81) (ok (str (tx.escape_str (length b) b)))
-  (cond (eqb o 82) (elim (tx.unescape b) [ | none ↦ thrown unsupported | some r ↦ ok (str r) ])
+  (cond (eqb o 82) (tx.unescape b)
   (cond (eqb o 32) (ok (int (char_count b))) (cond (eqb o 39) (str_iterate b 1)
   (cond (eqb o 40) (ok (int (tx.last_index b))) (cond (eqb o 41) (ok (int 1)) (ok (int (length b))))))))))
 text_call o (chr c ∷ []) = cond (eqb o 32) (ok (int 1)) (cond (eqb o 28 || eqb o 29) (char_number o c) (ok (int (length (p.char_bytes c)))))

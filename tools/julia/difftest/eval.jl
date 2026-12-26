@@ -208,9 +208,9 @@ function str_arg(a)
     nothing
 end
 
-# Julia's exceptions that Verne's string builtins name; any other is refused there (`Unsupported`): an
-# `ArgumentError`, or a `MethodError` whose closest candidates list Base's methods, which Verne doesn't model
-# for strings.
+# Julia's exceptions that Verne's string builtins name, and an `ArgumentError` with its message in hex
+# (#2341); any other is refused there (`Unsupported`), such as a `MethodError` whose closest candidates list
+# Base's methods, which Verne doesn't model for strings.
 const STR_ERRORS = (StringIndexError = :StringIndexError, BoundsError = :BoundsError,
     InvalidCharError = :InvalidCharError, InexactError = :InexactError, MethodError = :MethodError,
     DomainError = :DomainError, DivideError = :DivideError)
@@ -228,7 +228,8 @@ function str(k, n, a1, a2, a3)
     catch e
         threw = true
         name = nameof(typeof(e))
-        haskey(STR_ERRORS, name) ? STR_ERRORS[name] : :Unsupported
+        e isa ArgumentError ? Symbol("ArgumentError:" * bytes2hex(codeunits(e.msg))) :
+            haskey(STR_ERRORS, name) ? STR_ERRORS[name] : :Unsupported
     end
     printed = take!(io)
     shown = threw ? string(result) : show_value(result)
