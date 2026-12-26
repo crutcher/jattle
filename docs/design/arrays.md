@@ -506,7 +506,7 @@ Each layer is one stack. All are sub-issues of #27, in Backlog, with blocked-by 
    - `Base.iterate(c::C, s = 1) = …` and `function Base.getindex(…)`: for `iterate`, `getindex`, `setindex!`, `length`, `firstindex`, `lastindex`, `eltype`, `isempty`. The builtin's operation becomes the function's fallback method, so `for`, destructuring and `a[i]` on a program's type dispatch.
    - Rule 2 of §4 holds for each function it opens.
    - Crates: `lower`, `eval`, `dispatch`. Checks: conformance programs for a program's own iterator and its own indexable type, from §1.6's probes.
-   - *Blocked by* #1766 (the builtins' table, held exclusively). `import Base: f` is #1998's.
+   - *Blocked by* none: the builtins' table (#1766) is on main and its hold released. #1766's remaining renaming touches the same `call_inner` chain, so the two don't run at once. Destructuring a program's iterator is layer 9's (the general `indexed_iterate`). `import Base: f` is #1998's.
 9. **eval: the small prelude, Base methods given as Julia source (#2065).**
    - §4's rule 2: a file of Julia source in the binary, lowered at process start into Base's method table; the first methods are the general `indexed_iterate`, `in` and `first`.
    - A switch per function between its host transcription and its source, and the difftest between the two.
@@ -544,7 +544,7 @@ Each layer is one stack. All are sub-issues of #27, in Backlog, with blocked-by 
     - §1.9's `text/plain` form with its alignment rules.
     - *Blocked by* layer 6 and M10's `IO` and `MIME` values (#1997).
 
-**Startable now:** layers 1 and 10's first part; layer 8 once #1766 lands. **The critical path** is #1702 → 2 → 3 → 4 → 5 → 7, with printing (6) beside it from layer 4. The first comprehension that runs is the typed one (13), four layers after `Vector{T}`. Untyped comprehensions wait for closures, parametric structs and the small prelude.
+**Startable now:** layers 1 and 10's first part; layer 8. **The critical path** is #1702 → 2 → 3 → 4 → 5 → 7, with printing (6) beside it from layer 4. The first comprehension that runs is the typed one (13), four layers after `Vector{T}`. Untyped comprehensions wait for closures, parametric structs and the small prelude.
 
 ## 9. Later work
 
