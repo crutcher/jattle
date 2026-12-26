@@ -14,13 +14,20 @@ says when.
 | Each issue's kind (budget share) | The project's **Kind** field: Feature, Meta or Introspection |
 | What state an item is in | The project's **Status** field (below) |
 | What blocks what | GitHub's blocked-by links |
-| Dates | Iterations, refit from the measured close rate at each plan step |
+| Dates | Day iterations, refit from the estimates and the measured room at each plan step: a forecast, never a gate ([below](#day-iterations-are-a-forecast)) |
 | The history of the plan | One comment per plan step on the planning log, #1340 |
 | Questions for the maintainer | Issues labelled `decision`, or asked directly |
 | Reports against Julia or Rattle | Issues labelled `upstream-julia` or `upstream-rattle`: in the project, but in their own view, never in the ranked queue or the trajectory |
 
 No plan data goes in git-tracked files or only in the dashboard's datasets. The dashboard is derived
 from issues and the project, and can be rebuilt from them at any time.
+
+### Day iterations are a forecast
+
+The Day iterations are a forecast for modeling, relative cost and visibility, not a quota or a
+gate: an agent never stops, waits or holds back because today's items are done or taken (the
+maintainer, 2026-12-25). Work is picked by rank and by what can start (`schedule.py next`, which
+never reads the Iteration field); a Day running out of room only moves the forecast.
 
 ## Who decides
 

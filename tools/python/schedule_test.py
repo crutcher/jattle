@@ -967,6 +967,20 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual(schedule.next_item(rows, "Meta")["number"], 4)  # #2 is an epic
         self.assertIsNone(schedule.next_item(rows, "Introspection"))     # #5 is closed
 
+    def test_next_takes_a_later_day_when_today_is_all_claimed(self):
+        # The Day iterations are a forecast, not a gate (the maintainer, 2026-12-25): with today's
+        # items all claimed or in review, the next item is the first that can start, whatever its day.
+        fake, proj = self.use([(1, 10, "OPEN", {"status": "In progress", "iteration": "it1"}),
+                               (2, 20, "OPEN", {"status": "In review", "iteration": "it1"}),
+                               (3, 30, "OPEN", {"status": "Ready", "iteration": "it2"}),
+                               (4, 40, "OPEN", {"status": "Ready", "iteration": None})],
+                              iterations=2, statuses=FakeProject.QUEUE)
+        rows = schedule.scheduled(proj)
+        self.assertEqual([r["iteration"] for r in rows], ["Iteration 1", "Iteration 1", "Iteration 2", None])
+        self.assertEqual(schedule.next_item(rows, ready=True)["number"], 3)
+        rows[2]["queue"] = "progress"
+        self.assertEqual(schedule.next_item(rows, ready=True)["number"], 4)  # no day at all: still next
+
     def test_an_unknown_kind_is_refused(self):
         fake, proj = self.use([(1, 10, "OPEN")])
         with self.assertRaises(SystemExit):

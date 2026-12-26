@@ -82,14 +82,16 @@ old, or there is none, run a pass (below) before picking feature work.
 
 ### Pick: choose the next item
 
-- Take the current iteration's highest-ranked open item whose blockers are closed, under the work in
-  progress: `tools/python/schedule.py list` prints the open issues in schedule order, first to last, each
+- Take the highest-ranked open item that can start (its blockers closed), whatever its Day, under the
+  work in progress: `tools/python/schedule.py list` prints the open issues in schedule order, first to last, each
   with its iteration. The order is the "Verne schedule" project
   (https://github.com/users/crutcher/projects/4), which an agent re-ranks at each plan step
   ([PLANNING.md](PLANNING.md)); it is
   separate from the "blocked by" links, which still say what can start (the tracker's Dependencies
-  view, leftmost column, "Can start now"). If nothing in the current iteration can start, take the
-  next iteration's highest-ranked item that can.
+  view, leftmost column, "Can start now"). The Day iterations are a forecast for modeling, relative
+  cost and visibility, not a quota or a gate: an agent never stops, waits or holds back because
+  today's items are done or taken (the maintainer, 2026-12-25;
+  [PLANNING.md](PLANNING.md#day-iterations-are-a-forecast)).
 - The iterations are derived from the order (`schedule.py sync --apply`; without `--apply` it only
   prints the plan). An issue ranked above an issue it
   waits on can land in an earlier iteration than its blocker: `sync` names it, and the tracker's

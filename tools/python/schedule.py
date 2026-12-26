@@ -87,7 +87,10 @@ right even before a sync.
 
 The Iteration field (one-day iterations, GitHub's shortest, since `sync --reset-iterations`; two-week
 ones before) is derived from the order too, by `derive`: rescheduling is dragging, and the iterations
-follow on the next sync. Tasks are walked in order, and each takes the earliest iteration that has
+follow on the next sync. The Day iterations are a forecast for modeling, relative cost and
+visibility, not a quota or a gate: an agent never stops, waits or holds back because today's items
+are done or taken (the maintainer, 2026-12-25; docs/PLANNING.md); `next` and `claim` never read the
+Iteration. Tasks are walked in order, and each takes the earliest iteration that has
 room and is later than those of its open blockers. The room is measured, not fixed (`capacity`), so the
 roadmap stretches as far as the work does at today's pace: two budgets a day, the agent-hours closed
 (the `Actual (h)` of the non-epic issues closed over the last three days) and the layers merged (pull
