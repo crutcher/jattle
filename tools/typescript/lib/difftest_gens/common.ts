@@ -1675,6 +1675,16 @@ export const DEF_ANNOTATION_MACROS = [
 export const BODY_HINTS = ["(macrocall (macro_name inline))", "(macrocall (macro_name noinline))", "(macrocall (. Base (macro_name _propagate_inbounds_meta)))"];
 
 /** Docstrings' texts (#2076): any, since lowering drops them. */
+// Declared return types (#2085), by the sort a body gives: the type, and the sort of what the call then
+// gives. Its own type, a wider one, or one it converts to: `Int` from a `Bool`, and `Bool` from an `Int`,
+// which throws an `InexactError` but for 0 and 1.
+export const DEF_RETURN_TYPES: Record<string, [string, string][]> = {
+  Int: [["Int", "Int"], ["Integer", "Int"], ["Any", "Int"], ["Bool", "Bool"]],
+  Bool: [["Bool", "Bool"], ["Int", "Int"], ["Any", "Bool"]],
+  Type: [["DataType", "Type"], ["Type", "Type"], ["Any", "Type"]],
+  Tuple: [["Tuple", "Tuple"], ["Any", "Tuple"]],
+};
+
 export const DOC_TEXTS = ['"Doc."', '"Adds `x`."', '"f(x)\\n\\nTwice."'];
 
 /** Python's `list(zip(a, b))`. */
@@ -1698,7 +1708,8 @@ const zip = <A, B>(a: readonly A[], b: readonly B[]): [A, B][] => a.slice(0, Mat
  * (`b...`, `b::Int...`), called with one argument fewer or more (#739). A body or a `let` may call through
  * a local that holds a function (#745), now and then one that an argument assigns, or that is undefined.
  * Annotation macros and docstrings now and then (#2076, #2077), and an unnamed typed parameter (#2078).
- * Ends with `nothing`, so that no function is the outcome.
+ * Now and then a declared return type (`f(a)::Integer = …`, #2085), the body's sort's own type, a wider
+ * one, or one it converts to. Ends with `nothing`, so that no function is the outcome.
  *
  * Expressions are typed (#752): each is made for a sort, from forms whose holes have the sorts their
  * places need, and a call passes what the callee's signature takes. Now and then one is of any sort
@@ -1773,16 +1784,20 @@ export function genDefRunProgram(c: Choices): bigint {
     const me = choose(c, ["f", "g", "h"]);
     const called = new Set<string>();
 
-    /** An expression of a sort, over the parameters in `scope` (each a name and its sort). */
-    const expr = (want: string, depth: bigint, scope: [string, string][]): Tree => {
-      const sort = astray(want);
+    /**
+     * An expression of a sort, over the parameters in `scope` (each a name and its sort). An `exact` one's
+     * value is of that sort whenever it has one (#2085): never astray, nor a call or a parameter, whose
+     * value may be astray, though an operator's operands may be.
+     */
+    const expr = (want: string, depth: bigint, scope: [string, string][], exact = false): Tree => {
+      const sort = exact ? want : astray(want);
       const make = (s: string): Tree => expr(s, depth - 1n, scope);
       const k = depth > 0n ? c.draw(4) : 0n;
       if (k === 1n || k === 2n) {
         const forms = Object.hasOwn(DEF_FORMS, sort) ? DEF_FORMS[sort] : undefined;
         if (forms?.length) return T(choose(c, forms)).fill(make);
       }
-      if (k === 3n) {
+      if (k === 3n && !exact) {
         const some = able(me, scope).filter((x) => fits(x[2], sort));
         if (some.length) {
           const [f, takes] = choose(c, some);
@@ -1791,11 +1806,11 @@ export function genDefRunProgram(c: Choices): bigint {
         }
       }
       if (k === 4n) {
-        const a = make(sort);
-        const b = make(sort);
+        const a = expr(sort, depth - 1n, scope, exact);
+        const b = expr(sort, depth - 1n, scope, exact);
         return T("(? ?c:Bool ?a ?b)").fill(make, { a, b });
       }
-      const near = scope.filter(([, s]) => fits(s, sort)).map(([p]) => p);
+      const near = scope.filter(([, s]) => fits(s, sort) && !exact).map(([p]) => p);
       return near.length && c.draw(3) !== 0n ? atom(choose(c, near)) : value(sort);
     };
 
@@ -1875,7 +1890,11 @@ export function genDefRunProgram(c: Choices): bigint {
     let gives = choose(c, ["Int", "Bool", "Int", "Bool", "Type", "Tuple"]);
     const k = c.draw(3);
     let body: Tree | Tree[];
-    if (k < 3n) body = expr(gives, 2n + c.draw(1), scope);
+    // Now and then a declared return type (#2085), which converts each value the method returns: then the
+    // values returned are of the sort asked for, never astray, so that none fails to convert, a
+    // `MethodError` that eval doesn't write yet (#836).
+    const typedReturn = k < 3n && Object.hasOwn(DEF_RETURN_TYPES, gives) && c.draw(5) === 5n;
+    if (k < 3n) body = expr(gives, 2n + c.draw(1), scope, typedReturn);
     // Mostly plain values, so that more calls have a method.
     else [body, gives] = throughLocal(me, called, (s) => (c.draw(3) !== 0n ? value(astray(s)) : expr(s, 1n, scope)), scope);
     let tree: Tree;
@@ -1887,8 +1906,13 @@ export function genDefRunProgram(c: Choices): bigint {
     else if (k === 1n) tree = T("(function ?sig (block (local (= t ?body)) t))").fill(null, { sig, body: body as Tree });
     else {
       const cond = expr("Bool", 1n, scope);
-      const early = expr(gives, 1n, scope);
+      const early = expr(gives, 1n, scope, typedReturn);
       tree = T("(function ?sig (block (if ?c (block (return ?early))) ?body))").fill(null, { sig, body: body as Tree, c: cond, early });
+    }
+    if (typedReturn) {
+      const [rt, sort] = choose(c, DEF_RETURN_TYPES[gives] as [string, string][]);
+      gives = sort;
+      tree = swap(tree, sig, T("(::-i ?s ?t)").fill(null, { s: sig, t: atom(rt) }));
     }
     // Now and then a typed parameter that nothing reads is unnamed, `::T` (#2078).
     for (const x of params) {
