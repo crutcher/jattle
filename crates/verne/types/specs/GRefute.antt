@@ -1,5 +1,5 @@
 -- Refuting `a <: b` for an open `a` by an instance of `a` (#1233 layer 1; rules 1 and 2, #2227; rule 3,
--- #2259).
+-- #2259; rule 4 and a closed `a`, #1487).
 --
 -- Specificity with variables asks `<:` questions whose answer is no (`(Tuple{T} where T) <: Tuple{Int64}`
 -- for a method on `Int64` against a `where` method), and `search_open` never says no. One instance of
@@ -14,7 +14,11 @@
 -- `c` not below that closing (`is_sub`, which is complete) is enough; a closed `b` is its own. Rule 3:
 -- `Type{T}`, `T` a binder with upper bound `u`, holds only type objects of types below `u`, so a type
 -- object of `c`'s whose type isn't below `u` is enough (`obj_out`: `Type{x}`'s own, or a kind's object
--- for `Any`); and a tuple with an element so refuted, the other elements inhabited (`tup_out`). Rule 2,
+-- for `Any`); and a tuple with an element so refuted, the other elements inhabited (`tup_out`). Rule 4
+-- (#1487), by shape: a type name's part `W{…}` holds only instances of declarations whose chain has an
+-- instance of `W`, so a value of `c`'s outside every such chain is enough (`app_out`); a tuple part holds
+-- only tuples as long as it, and a `Vararg` one only tuples at least as long as its fixed elements, so a
+-- tuple of another length, or a value that isn't a tuple, is enough (`tup_out`, `var_out`). Rule 2,
 -- the left side: a diagonal binder above a leaf lower bound can't take `Any`, so where `a` has one, up
 -- to `leaf_tries` more instances give each diagonal binder a leaf: a concrete declaration with no
 -- parameters below its upper bound (`pick`).
@@ -24,6 +28,8 @@
 -- read where its meaning is proved (`reads_ok`). Any instance that passes them refutes soundly.
 --
 -- `sub_open` is the `<:` that specificity asks: `search_open`, and where that gives up, `refute`.
+-- `sub_closed` is the `<:` that dispatch asks of a call's closed type: `search`, and where that gives up,
+-- `refute_closed`, for which the closed side is its own instance.
 from Prim.Native.Nat use ℕ, suc, zero, ◌-◌, ◌%◌
 from RattleGenerated.Prelude use ⊤
 from native.Bool use eqb, ltb
@@ -32,7 +38,7 @@ from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, some, none
 from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret, bind
-from Rattle.types.types use Node, Any, Nominal, Tuple, TypeOf, Decl, gstore-GNode, Closed, BVar, Free, All, GUnion, GTuple, GVararg,
+from Rattle.types.types use Node, Any, Nominal, Tuple, TypeOf, Decl, gstore-GNode, Closed, BVar, Free, App, All, GUnion, GTuple, GVararg,
     GTypeOf, Intern, gsets-Verdict, Yes, No, GaveUp, builtins-TYPEOFBOTTOM
 from Rattle.types.specs use find
 from Rattle.types.specs.Kinds use member_kinds
@@ -40,6 +46,7 @@ from Rattle.types.specs use nominal_le
 from Rattle.types.specs.GSets use close_at, found_at, lb_ok, ub_ok, diag_ok, diagonal, put_a, intern_pass, reads_ok
 from Rattle.types.specs.Atoms use is_sub
 use Rattle.types.specs.GSearch as sse
+use Rattle.types.specs.GMatch as sm
 from Rattle.facts.specs.Lemmas.Lists use every
 
 -- ---- One instance of `a`'s run of binders
@@ -136,18 +143,55 @@ some_out R [] xs = false
 some_out R (y ∷ ys) [] = false
 some_out R (y ∷ ys) (x ∷ xs) = R y x || some_out R ys xs
 
--- A tuple part: `c` a tuple as long, whose elements are inhabited, one of them refuted against its element.
+-- ---- Rule 4: a type name's part, and a tuple's shape (#1487)
+
+-- A value of the closed `c` that isn't a tuple: `Any`'s foreign value, a declaration's instance, a type
+-- object (`inh`'s witnesses).
+abbrev pub lone_node : List Node → List Decl → Node → Bool
+lone_node st ds Any = true
+lone_node st ds (Nominal d) = kind_ok ds d
+lone_node st ds (TypeOf x) = elim (kind_pick ds (member_kinds st x)) [ | some k ↦ true | none ↦ false ]
+lone_node st ds n = false
+
+-- No declaration on `d`'s chain of supertypes is an instance of type name `w`.
+abbrev pub clear_of : List Decl → ℕ → ℕ → Bool
+clear_of ds w d = elim (sm.ancestor_of (suc (length ds)) ds w d) [ | some e ↦ false | none ↦ true ]
+
+-- A value of the closed `c` that no instance of type name `w` has: `Any`'s foreign value; a
+-- declaration's instance, or a type object of a kind, whose chain has no instance of `w`; a tuple of
+-- inhabited elements.
+abbrev pub app_node : List Node → List Decl → ℕ → Node → Bool
+app_node st ds w Any = true
+app_node st ds w (Nominal d) = kind_ok ds d && clear_of ds w d
+app_node st ds w (TypeOf x) = elim (kind_pick ds (member_kinds st x)) [ | some k ↦ clear_of ds w k | none ↦ false ]
+app_node st ds w (Tuple ys) = every (inh (length st) st ds) ys
+app_node st ds w n = false
+
+abbrev pub app_out : List Node → List Decl → ℕ → ℕ → Bool
+app_out st ds w c = elim (get_elem? st c) [ | some n ↦ app_node st ds w n | none ↦ false ]
+
+-- A tuple part: `c` a tuple whose elements are inhabited, of another length, or as long with one of
+-- them refuted against its element (rule 3); or `c` with a value that isn't a tuple.
 abbrev pub tup_out : (ℕ → ℕ → Bool) → List Node → List Decl → List ℕ → Node → Bool
-tup_out R st ds xs (Tuple ys) = eqb (length ys) (length xs) && every (inh (length st) st ds) ys && some_out R ys xs
-tup_out R st ds xs n = false
+tup_out R st ds xs (Tuple ys) = every (inh (length st) st ds) ys && cond (eqb (length ys) (length xs)) (some_out R ys xs) true
+tup_out R st ds xs n = lone_node st ds n
+
+-- A `Vararg` tuple part with fixed elements `xs`: `c` a tuple of inhabited elements, shorter than `xs`;
+-- or `c` with a value that isn't a tuple.
+abbrev pub var_out : List Node → List Decl → List ℕ → Node → Bool
+var_out st ds xs (Tuple ys) = every (inh (length st) st ds) ys && ltb (length ys) (length xs)
+var_out st ds xs n = lone_node st ds n
 
 abbrev pub out_node : (ℕ → ℕ → Bool) → List Node → List Decl → List gstore-GNode → List ℕ → ℕ → gstore-GNode → Bool
 out_node R st ds g τ c (GTypeOf a) = ty_out st ds g τ c a
 out_node R st ds g τ c (GTuple xs) = elim (get_elem? st c) [ | some m ↦ tup_out R st ds xs m | none ↦ false ]
+out_node R st ds g τ c (GVararg xs t) = elim (get_elem? st c) [ | some m ↦ var_out st ds xs m | none ↦ false ]
+out_node R st ds g τ c (App w xs) = app_out st ds w c
 out_node R st ds g τ c n = false
 
 -- Whether the closed `c` has a value that part `h` has under no binder values below `τ`'s, in at most
--- `f` steps: a covariant part by its closing under `τ` (rule 1); else `Type{T}` and tuples (rule 3).
+-- `f` steps: a covariant part by its closing under `τ` (rule 1); else `Type{T}` and tuples (rule 3), and
+-- type names and `Vararg` tuples by their shape (rule 4).
 abbrev pub out_part : ℕ → List Node → List Decl → List gstore-GNode → List ℕ → ℕ → ℕ → Bool
 out_part zero st ds g τ c h = false
 out_part (suc f) st ds g τ c h = cond (cov_ok (suc f) g h)
@@ -170,7 +214,8 @@ out_run (suc f) st ds g τ c h = elim (get_elem? g h) [
 ]
 
 -- Whether `out_run` may hold for `b`, so that `refute` builds an instance: each upper bound of the run
--- covariant, and the body a covariant part, `Type{T}`, or a tuple of such parts.
+-- covariant, and the body a covariant part, `Type{T}`, a type name's part, a `Vararg` tuple, or a tuple
+-- of such parts.
 -- Whether `a` is a binder.
 abbrev pub bv_node : gstore-GNode → Bool
 bv_node (BVar k) = true
@@ -182,6 +227,8 @@ bv_at g a = elim (get_elem? g a) [ | some n ↦ bv_node n | none ↦ false ]
 abbrev pub part_node : (ℕ → Bool) → List gstore-GNode → gstore-GNode → Bool
 part_node R g (GTypeOf a) = bv_at g a
 part_node R g (GTuple xs) = every R xs
+part_node R g (GVararg xs t) = true
+part_node R g (App w xs) = true
 part_node R g n = false
 
 abbrev pub part_ok : ℕ → List gstore-GNode → ℕ → Bool
@@ -338,3 +385,22 @@ after_search ds g a b r = r
 
 abbrev pub sub_open : List Node → List Decl → List gstore-GNode → ℕ → ℕ → gsets-Verdict × List Node
 sub_open st ds g a b = after_search ds g a b (sse.search_open 256 st ds g a b)
+
+-- ---- A closed left side (#1487)
+
+-- `c <: b` for a closed `c`, as dispatch asks it of a call's type and a `where` signature: `c` is its own
+-- instance, so no left run is walked, and `out_run` refutes it directly in the store `prep_b` leaves.
+abbrev pub rc_prepped : List Decl → List gstore-GNode → ℕ → ℕ → Bool × List Node → gsets-Verdict × List Node
+rc_prepped ds g c b (true, s) = (cond (out_run (length g) s ds g [] c b) No GaveUp, s)
+rc_prepped ds g c b (false, s) = (GaveUp, s)
+
+abbrev pub refute_closed : List Node → List Decl → List gstore-GNode → ℕ → ℕ → gsets-Verdict × List Node
+refute_closed st ds g c b = cond (run_ok (length g) g b) (rc_prepped ds g c b (prep_b st ds g b)) (GaveUp, st)
+
+-- `search`'s verdict, and where it gives up, `refute_closed`'s, in the store the search left.
+abbrev pub after_closed : List Decl → List gstore-GNode → ℕ → ℕ → gsets-Verdict × List Node → gsets-Verdict × List Node
+after_closed ds g c b (GaveUp, st) = refute_closed st ds g c b
+after_closed ds g c b r = r
+
+abbrev pub sub_closed : List Node → List Decl → List gstore-GNode → ℕ → ℕ → gsets-Verdict × List Node
+sub_closed st ds g c b = after_closed ds g c b (sse.search 256 st ds g c b)

@@ -28,8 +28,9 @@ printf 'normal %s\n' 000111 | bazel-bin/crates/verne/types/driver/types_driver_u
   the body of `b`: leaves, `80 + k` for binder `k` (outermost is 0), unions (`16 + m`, m from 2 to
   4), tuples (`32 + m`), `Vararg` tuples (`48 + m`), `Type{top}` (64, #1240) and `AbstractVector{top}`
   (96). It prints `yes` and the binders' values that
-  `gmatch::sub_env` finds, outermost first, each in hex; `refused` where it gives up; `error` for a
-  program it can't read. Julia's side gives the static parameters of a method with signature `b`
+  `grefute::sub_closed` finds (`gsearch::search`), outermost first, each in hex; `no` where its
+  refutation shows `a <: b` false (#1487); `refused` where it gives up; `error` for a program it can't
+  read. Julia's side gives the static parameters of a method with signature `b`
   called at `a` (`jl_type_intersection_with_env`), `no` where `a <: b` is false, and `open` where Julia
   leaves a parameter undefined (`f(::Tuple{T,T}) where T>:Integer` at `(1, true)`), which any answer
   agrees with: `sub_env`'s values are checked by `try_env`, so any it gives shows `a <: b`.
@@ -69,6 +70,6 @@ printf 'normal %s\n' 000111 | bazel-bin/crates/verne/types/driver/types_driver_u
   whole input, and the tests check `respond` on cases from the regression file, against what the driver
   wrote for them when the difftest agreed with Julia.
 - **Unproved:** it only parses the programs and writes the answers. What it prints comes from
-  `sub_env` (for `subenv`), `search_open` (for `subopen`), `apply_g`, `apply_tuple_g`, `union_g` and `show_open` (for `gnorm`), `union_of`, `tuple_of`, `show_type`, `is_subtype_fast` (for `sub`), `more_specific` (for `ms`), `dispatch::dispatch` (for `dispatch`), the flags and `isbits`, the type-hash rule (for `thash`), values' `objectid` and `hash` (for `vhash`), `UnionAll`s' (for `gthash`), each proved to its spec.
+  `sub_closed` (for `subenv`), `search_open` (for `subopen`), `apply_g`, `apply_tuple_g`, `union_g` and `show_open` (for `gnorm`), `union_of`, `tuple_of`, `show_type`, `is_subtype_fast` (for `sub`), `more_specific` (for `ms`), `dispatch::dispatch` (for `dispatch`), the flags and `isbits`, the type-hash rule (for `thash`), values' `objectid` and `hash` (for `vhash`), `UnionAll`s' (for `gthash`), each proved to its spec.
 - **Against Julia:** `tools/typescript/src/difftest.ts types` compares every answer with Julia's. A driver that
   mapped `Real` to `Integer` made 181 of 1,000 cases differ.
