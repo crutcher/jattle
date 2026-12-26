@@ -40,12 +40,17 @@ each file's record as current, stale or missing. `--record` keeps the whys of th
 listed, drops the entries killed now, and writes each new survivor with the why UNREAD, which
 `--check-known` (and so presubmit) refuses until someone reads it. A crate keeps one kind of record.
 
-`--changed BASE` is the full presubmit's sample (#117): the crates with a file changed since BASE's
-merge base (under the crate's directory, or its known-survivors file), `--count` mutants of each (4 by
+`--changed BASE` is the full presubmit's sample (#117): the crates with a file the head itself changes
+against BASE (under the crate's directory, or its known-survivors file): a file that differs between
+BASE's tree and the head's and also changed since their merge base, so that layers `main` has
+squash-merged since, or files `main` gained since, are not the head's (#2014). `--count` mutants of each (4 by
 default here), seeded from the commit so that a rerun draws the same ones, one build at a time, and no
 new mutant started past `--budget` seconds. It fails only on a survivor that the crate's file doesn't
-list; a listed mutant that is killed now, or one that timed out, is a note. Then each changed crate
-with no record for every file (records per file, or none yet; #1710), in an order the seed draws:
+list, and that `main` doesn't have too (a survivor in a file the head leaves as it is, when nothing else
+the head changes in the crate is a spec, a record, a BUILD file or a test, is `main`'s: it is reported,
+to be filed or recorded, and doesn't fail). A listed mutant that is killed now, or one that timed out,
+is a note. Then each changed crate with no record for every file (records per file, or none yet;
+#1710), in an order the seed draws:
 `--rate-count` mutants (2) drawn from the whole crate, within `--rate-budget` seconds (180) of their
 own, reported as a kill rate. Of those, only a survivor in a file whose current record doesn't list it
 fails; one in a file with no current record is counted in the rate and noted. Each crate's sample is
@@ -395,11 +400,46 @@ def changed_crates(paths, dirs):
     return sorted(out)
 
 
-def changed_paths(base):
-    """The files changed between BASE's merge base with HEAD and HEAD."""
-    merge_base = subprocess.run(["git", "merge-base", base, "HEAD"], cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip()
-    done = subprocess.run(["git", "diff", "--name-only", merge_base, "HEAD"], cwd=ROOT, capture_output=True, text=True, check=True)
-    return done.stdout.split()
+def changed_paths(base, head="HEAD"):
+    """The files HEAD itself changes against BASE (#2014): those that differ between BASE's tree and
+    HEAD's (two dots) and also changed since their merge base. Either diff alone is wrong somewhere.
+    Since the merge base, a head built on layers that `main` has since squash-merged counts all of them
+    as its own (B30 and B31 sampled `bigint`, which neither touched). Two dots alone, a head behind
+    `main` counts every file `main` gained since as its own. Under a rebase the two agree.
+    presubmit.sh's `--smoke` computes the same set in shell."""
+    def names(*revs):
+        done = subprocess.run(["git", "diff", "--no-renames", "--name-only", *revs], cwd=ROOT, capture_output=True,
+                              text=True, check=True)
+        return set(done.stdout.split())
+    merge_base = subprocess.run(["git", "merge-base", base, head], cwd=ROOT, capture_output=True, text=True, check=True).stdout.strip()
+    return sorted(names(merge_base, head) & names(base, head))
+
+
+def blames_the_head(path, text_of):
+    """Whether HEAD's change to `path`, a file of the crate being sampled, can let a mutant elsewhere in
+    the crate survive: a spec (what a contract means), a known-survivors record, a BUILD file (which
+    tests run), or a file with tests in it, on either side. `text_of(path)` is the file's text on each
+    side, as a pair; a side that has no such file is None. A change elsewhere (a proof, a lemma, another
+    function's body) can't weaken the contract around the mutant."""
+    p = pathlib.PurePosixPath(path)
+    if "specs" in p.parts or p.parts[:2] == ("tests", "mutants") or p.name in ("BUILD.bazel", "BUILD"):
+        return True
+    if "test" in p.name:
+        return True
+    return any(t is not None and ("#[test]" in t or "cfg(test)" in t) for t in text_of(path))
+
+
+def mains_survivor(survivor_path, crate_changed, text_of):
+    """Whether a survivor is `main`'s too, not HEAD's (#2014): its file is the same on both sides, and
+    nothing else HEAD changes in the crate (`crate_changed`, paths relative to the root) blames it.
+    `main` then makes the same mutant, under the same contract and tests, so it survives there too."""
+    return survivor_path not in crate_changed and not any(blames_the_head(f, text_of) for f in crate_changed)
+
+
+def text_at(rev, path):
+    """A file's text at a git revision, or None if it has none there."""
+    done = subprocess.run(["git", "show", f"{rev}:{path}"], cwd=ROOT, capture_output=True)
+    return done.stdout.decode("utf-8", "replace") if done.returncode == 0 else None
 
 
 def crate_path(name):
@@ -569,7 +609,11 @@ def sample_changed(args):
     commit = head_commit()
     seed = args.seed if args.seed is not None else commit_seed(commit)
     count = args.count if args.count is not None else 4
-    names = changed_crates(changed_paths(args.changed), sampled_dirs(library_dirs()))
+    dirs = sampled_dirs(library_dirs())
+    paths = changed_paths(args.changed)
+    names = changed_crates(paths, dirs)
+    crate_changed = {name: {f for f in paths if changed_crates([f], dirs) == [name]} for name in names}
+    sides = functools.lru_cache(maxsize=None)(lambda path: (text_at(args.changed, path), text_at("HEAD", path)))
     if not names:
         print(f"no crate changed since {args.changed}")
         return 0
@@ -578,7 +622,7 @@ def sample_changed(args):
     random.Random(seed).shuffle(rated)
     started = time.monotonic()
     deadline = started + args.budget
-    new, notes, sampled, rates = [], [], 0, []
+    new, mains, notes, sampled, rates = [], [], [], 0, []
     rate_started = None  # the kill rates' own budget starts with the first of those crates
     for name in gated + rated:
         whole = name in gated
@@ -616,7 +660,12 @@ def sample_changed(args):
         # whose record is current.
         failing = [m for m in run.survivors if whole or current_record(known, m[0])]
         uncovered = [m for m in run.survivors if m not in failing]
-        new += [(run, m) for m in failing]
+        # A survivor `main` has too isn't this head's to fix: it is reported, for the merge coordinator
+        # to file or record, and doesn't fail the run (#2014).
+        theirs = [m for m in failing
+                  if mains_survivor(str(m[0].relative_to(ROOT)), crate_changed[name], sides)]
+        new += [(run, m) for m in failing if m not in theirs]
+        mains += [(run, m) for m in theirs]
         built = len(run.verdicts)
         c = run.counts
         row = {"date": time.strftime("%Y-%m-%dT%H:%M:%S"), "commit": commit[:12], "crate": name, "kind": kind,
@@ -639,6 +688,13 @@ def sample_changed(args):
               + ("" if row["kind"] == "whole" else f", from the whole crate ({'per-file records' if row['kind'] == 'files' else 'no record yet'})"))
     for note in notes:
         print(f"  note: {note}")
+    if mains:
+        print(f"\n{len(mains)} survivor(s) that {args.changed} has too, in a file this head doesn't change, so not "
+              "failed; file each, or record it:")
+        for run, (p, i, op, line) in mains:
+            where = run.known.path_for(p) or record_path_of(run.name, ROOT / crate_path(run.name), p)
+            print(f"  {run.name}: {p.relative_to(ROOT)}:{i + 1}: {op}: {line.strip()}\n    would be listed in "
+                  f"{where.relative_to(ROOT)} as: {op} | {line.strip()} | WHY")
     if new:
         print(f"\n{len(new)} new survivor(s), not listed as equivalent:")
         for run, (p, i, op, line) in new:
@@ -780,7 +836,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("crate", nargs="?", help="the crate's name, as in crates/GROUP/NAME")
     ap.add_argument("--changed", metavar="BASE",
-                    help="sample the crates changed since BASE's merge base, in place of one crate (presubmit)")
+                    help="sample the crates the head itself changes against BASE, in place of one crate (presubmit)")
     ap.add_argument("--budget", type=int, default=900,
                     help="with --changed: start no mutant after this many seconds (default 900)")
     ap.add_argument("--rate-count", type=int, default=2,

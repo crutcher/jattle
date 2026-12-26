@@ -267,8 +267,12 @@ if [ $static = yes ]; then
 fi
 
 if [ $smoke = yes ]; then
-  step "What changed since $base"
-  changed=$(git diff --name-only "$(git merge-base "$base" HEAD)" HEAD)
+  step "What changed against $base"
+  # The head's own changes, as mutants.py's changed_paths takes them (#2014): files that differ from
+  # $base's tree and also changed since the merge base, so that neither layers $base has squash-merged
+  # since nor files it gained since count as this head's.
+  changed=$(comm -12 <(git diff --no-renames --name-only "$(git merge-base "$base" HEAD)" HEAD | sort) \
+                     <(git diff --no-renames --name-only "$base" HEAD | sort))
   echo "$changed" | sed 's/^/  /'
   [ -n "$changed" ] || { echo "nothing"; exit 0; }
 
@@ -322,6 +326,30 @@ PY
 fi
 
 if [ $build = yes ]; then
+  step "A sample of the changed crates' mutants: no new survivor (#117)"
+  # First of the Bazel stages, so that a survivor fails a batch in minutes, not after them (#2014: B30
+  # and B31 each failed here when it ran last, 20 and 27 minutes in; run first, about 8 and 11 minutes
+  # sooner). Each mutant rebuilds its crate's outputs in bazel-bin and puts its file back after;
+  # `bazel build //...` below then rebuilds that crate from the restored source, so the steps after it
+  # run on the real outputs.
+  # A few mutants of each crate the head itself changes against origin/main (mutants.py's
+  # changed_paths: not a layer main has squash-merged since; PRESUBMIT_MUTANTS, default 4; 0 skips the
+  # step), seeded from the commit, built one at a time, and none started past PRESUBMIT_MUTANTS_BUDGET
+  # seconds (default 900); only a survivor that its tests/mutants/NAME.txt doesn't list fails, and not
+  # one that main has too, which is reported for the merge coordinator to file or record. A changed
+  # crate with no such file (a big one recorded a file at a time, or none yet, #1710) gets a kill rate:
+  # PRESUBMIT_MUTANTS_RATE mutants (default 2) of the whole crate, within PRESUBMIT_MUTANTS_RATE_BUDGET
+  # seconds of their own (default 180), failing only on a survivor in a file whose current record
+  # doesn't list it. The rates go to build/mutants/rates.tsv; `mutants.py --rates` sums them.
+  if [ "${PRESUBMIT_MUTANTS:-4}" -gt 0 ] && git rev-parse --verify -q origin/main > /dev/null; then
+    tools/python/mutants.py --changed origin/main --count "${PRESUBMIT_MUTANTS:-4}" --budget "${PRESUBMIT_MUTANTS_BUDGET:-900}" \
+      --rate-count "${PRESUBMIT_MUTANTS_RATE:-2}" --rate-budget "${PRESUBMIT_MUTANTS_RATE_BUDGET:-180}" ||
+      fail "a mutant of a changed crate survived, and tests/mutants/ doesn't list it, or the crate doesn't build or pass its tests as it is: see above"
+    [ -z "$(git status --porcelain)" ] || fail "the mutants left the tree changed: bun tools/typescript/src/plant.ts --restore puts it back"
+  else
+    echo "warning: skipped, since PRESUBMIT_MUTANTS is 0, or there is no origin/main" >&2
+  fi
+
   step "Everything builds, and every proof checks"
   bazel build //...
 
@@ -427,24 +455,6 @@ if have_julia; then
   echo "unchanged"
 else
   echo "warning: skipped, since tools/shell/julia_probe.sh finds no Julia $reference_julia" >&2
-fi
-
-step "A sample of the changed crates' mutants: no new survivor (#117)"
-# Last, since each mutant rebuilds its crate's outputs in bazel-bin, which the steps above run. A few
-# mutants of each crate changed since origin/main (PRESUBMIT_MUTANTS, default 4; 0 skips the step),
-# seeded from the commit, built one at a time, and none started past PRESUBMIT_MUTANTS_BUDGET seconds
-# (default 900); only a survivor that its tests/mutants/NAME.txt doesn't list fails. A changed crate
-# with no such file (a big one recorded a file at a time, or none yet, #1710) gets a kill rate:
-# PRESUBMIT_MUTANTS_RATE mutants (default 2) of the whole crate, within PRESUBMIT_MUTANTS_RATE_BUDGET
-# seconds of their own (default 180), failing only on a survivor in a file whose current record
-# doesn't list it. The rates go to build/mutants/rates.tsv; `mutants.py --rates` sums them.
-if [ $build = yes ] && [ "${PRESUBMIT_MUTANTS:-4}" -gt 0 ] && git rev-parse --verify -q origin/main > /dev/null; then
-  tools/python/mutants.py --changed origin/main --count "${PRESUBMIT_MUTANTS:-4}" --budget "${PRESUBMIT_MUTANTS_BUDGET:-900}" \
-    --rate-count "${PRESUBMIT_MUTANTS_RATE:-2}" --rate-budget "${PRESUBMIT_MUTANTS_RATE_BUDGET:-180}" ||
-    fail "a mutant of a changed crate survived, and tests/mutants/ doesn't list it: see above for how to kill or record it"
-  [ -z "$(git status --porcelain)" ] || fail "the mutants left the tree changed: bun tools/typescript/src/plant.ts --restore puts it back"
-else
-  echo "warning: skipped, since Bazel was skipped, PRESUBMIT_MUTANTS is 0, or there is no origin/main" >&2
 fi
 
 echo
