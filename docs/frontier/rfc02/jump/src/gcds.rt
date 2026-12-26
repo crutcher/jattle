@@ -1,0 +1,111 @@
+//! The two subtraction sites leave different SSA cells behind. Remember
+//! only their last operands and which one ran last.
+use stackless::data::Word;
+use Word::Int;
+use transcribe::bits::slt64;
+ghost { use Rattle.jump.specs.Gcds as G };
+ghost { from basis.Frames use frame };
+ghost { from basis.Dispatch use fun_gcds };
+
+fn left(vs: &mut [Option<Word>], pair: Option<(u64, u64)>)
+    requires { length vs.old ≡ 24 }
+    ensures { vs.new ≡ G.left vs.old pair }
+{
+    if let Some((a, b)) = pair {
+        vs[12] = Some(Word::Minus);
+        vs[13] = Some(Int(a));
+        vs[14] = Some(Int(b));
+    }
+}
+
+fn right(vs: &mut [Option<Word>], pair: Option<(u64, u64)>)
+    requires { length vs.old ≡ 24 }
+    ensures { vs.new ≡ G.right vs.old pair }
+{
+    if let Some((a, b)) = pair {
+        vs[17] = Some(Word::Minus);
+        vs[18] = Some(Int(b));
+        vs[19] = Some(Int(a));
+    }
+}
+
+fn test(vs: &mut [Option<Word>], a: u64, b: u64, different: bool)
+    requires { length vs.old ≡ 24 }
+    ensures { vs.new ≡ G.test vs.old a b different }
+{
+    vs[2] = Some(Word::Different);
+    vs[3] = Some(Int(a));
+    vs[4] = Some(Int(b));
+    vs[5] = Some(Word::Bool(different));
+}
+
+fn latest(vs: &mut [Option<Word>], pair: Option<(u64, u64)>, greater: bool)
+    requires { length vs.old ≡ 24 }
+    ensures { vs.new ≡ G.latest vs.old pair greater }
+{
+    if let Some((a, b)) = pair {
+        test(vs, a, b, true);
+        vs[7] = Some(Word::Greater);
+        vs[8] = Some(Int(a));
+        vs[9] = Some(Int(b));
+        vs[10] = Some(Word::Bool(greater));
+    }
+}
+
+fn spill(vs: &mut [Option<Word>], l: Option<(u64, u64)>, r: Option<(u64, u64)>, d: bool)
+    requires { length vs.old ≡ 24 }
+    ensures { vs.new ≡ G.spill vs.old l r d }
+{
+    left(vs, l);
+    right(vs, r);
+    latest(vs, if d { l } else { r }, d);
+}
+
+fn kernel(x: u64, y: u64, budget: usize)
+    -> (usize, u64, u64, Option<(u64, u64)>, Option<(u64, u64)>, bool)
+    ensures { (result.0 ≤ budget) × G.Walk x y result.0 result.1 result.2 result.3 result.4 result.5 }
+{
+    let mut k = 0;
+    let mut a = x;
+    let mut b = y;
+    let mut l = None;
+    let mut r = None;
+    let mut d = false;
+    'round: while a != b && budget - k >= 36 {
+        d = slt64(b, a);
+        if d {
+            l = Some((a, b));
+            a = a.wrapping_sub(b);
+            k += 36;
+        } else {
+            r = Some((a, b));
+            b = b.wrapping_sub(a);
+            k += 35;
+        }
+    }
+    (k, a, b, l, r, d)
+}
+
+pub fn enter(sl: &mut [Option<Word>], vs: &mut [Option<Word>], pc: &mut usize, budget: usize)
+    -> (usize, Option<Word>)
+    requires { pc.old ≡ 3 }
+    ensures {
+        specs.Action (frame fun_gcds pc.old sl.old vs.old) budget
+          (frame fun_gcds pc.new sl.new vs.new) result
+    }
+{
+    if sl.len() != 5 || vs.len() != 24 { return (0, None); }
+    let Some(Int(x)) = sl[3] else { return (0, None); };
+    let Some(Int(y)) = sl[4] else { return (0, None); };
+    let (k, a, b, l, r, d) = kernel(x, y, budget);
+    spill(vs, l, r, d);
+    sl[3] = Some(Int(a));
+    sl[4] = Some(Int(b));
+    if a == b && budget - k >= 18 {
+        test(vs, a, a, false);
+        vs[22] = Some(Int(a));
+        *pc = 24;
+        return (k + 17, Some(Int(a)));
+    }
+    (k, None)
+}

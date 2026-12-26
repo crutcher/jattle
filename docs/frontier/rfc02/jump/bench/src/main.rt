@@ -1,0 +1,91 @@
+//! Time complete runs including the handoff, then repeated one-round jumps.
+//! Print the count and returned word so the timing driver can check both.
+#![targets("x86_64-linux")]
+use core::hint::black_box;
+use stackless::{first, pair, run, Reason};
+use stackless::data::{Machine, Word};
+use std::{env, time::Instant};
+
+fn answer(s: &Machine, reason: Reason) -> u64 {
+    if let Reason::Over = reason {
+        if let Some(Word::Int(v)) = s.over { return v; }
+    }
+    0
+}
+
+fn sum() -> Machine {
+    first(false, Word::Sum, Word::Int(black_box(10000000)))
+}
+
+#[unconfined]
+fn main() {
+    let mut args = env::args();
+    args.next_bytes();
+    if args.next_bytes().is_some() {
+        let mut s = sum();
+        let start = Instant::now();
+        let (moves, why) = run(&mut s, &[], usize::MAX);
+        let elapsed = start.elapsed().as_nanos();
+        println!("interpreted 0 {} {} {}", moves, elapsed, answer(&s, why));
+        return;
+    }
+    for trial in 0u64..6 {
+        let start = Instant::now();
+        let control = black_box(unmetered(black_box(1000003), black_box(1)));
+        let elapsed = start.elapsed().as_nanos();
+        println!("unmetered {} 0 {} {}", trial, elapsed, control.0);
+
+        let mut g = pair(false, Word::Gcds, Word::Int(black_box(1000003)), Word::Int(black_box(1)));
+        let start = Instant::now();
+        let (moves, why) = jump::run(&mut g, &[], usize::MAX);
+        let elapsed = start.elapsed().as_nanos();
+        println!("gcds {} {} {} {}", trial, moves, elapsed, answer(&g, why));
+
+        let mut s = sum();
+        let start = Instant::now();
+        let (moves, why) = jump::run(&mut s, &[], usize::MAX);
+        let elapsed = start.elapsed().as_nanos();
+        println!("jump {} {} {} {}", trial, moves, elapsed, answer(&s, why));
+
+        let mut s = sum();
+        let start = Instant::now();
+        let (prefix, _) = run(&mut s, &[], 24003);
+        let (tail, why) = jump::run(&mut s, &[], usize::MAX - prefix);
+        let elapsed = start.elapsed().as_nanos();
+        println!("osr {} {} {} {}", trial, prefix.wrapping_add(tail), elapsed, answer(&s, why));
+
+        let mut s = sum();
+        run(&mut s, &[], 3);
+        let mut count = 0usize;
+        let start = Instant::now();
+        for _ in 0u64..1000000 {
+            count = count.wrapping_add(black_box(jump::jump(&mut s, 24)));
+        }
+        let elapsed = start.elapsed().as_nanos();
+        let (_, why) = jump::run(&mut s, &[], usize::MAX);
+        println!("round {} {} {} {}", trial, count, elapsed, answer(&s, why));
+    }
+}
+
+// Timing control for the move counter. Keep the same exit data as
+// gcds::kernel. Only use this partial loop with the terminating inputs above.
+fn unmetered(x: u64, y: u64)
+    -> (u64, u64, Option<(u64, u64)>, Option<(u64, u64)>, bool)
+{
+    let mut a = x;
+    let mut b = y;
+    let mut l = None;
+    let mut r = None;
+    let mut d = false;
+    while a != b {
+        d = transcribe::bits::slt64(b, a);
+        if d {
+            l = Some((a, b));
+            a = a.wrapping_sub(b);
+        } else {
+            r = Some((a, b));
+            b = b.wrapping_sub(a);
+        }
+    }
+    (a, b, l, r, d)
+}

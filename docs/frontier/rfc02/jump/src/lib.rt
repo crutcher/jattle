@@ -1,0 +1,86 @@
+#![targets("x86_64-linux")]
+#![total]
+#![never_panics]
+
+//! A driver for stackless. A zero-length block hands control to tick.
+use stackless::{Input, Reason, tick};
+use stackless::data::{Change, Frame, Machine, Method, Mode, Word};
+mod sum;
+mod gcds;
+ghost { use basis.Frames as B };
+ghost { use julia.State as S };
+ghost { use basis.Prefix as P };
+ghost { use basis.Effect as E };
+ghost { from std.List use reverse };
+
+pub fn run(s: &mut Machine, log: &[(usize, Input)], budget: usize) -> (usize, Reason)
+    ensures { P.Report s.old log.now budget s.new result }
+{
+    let mut n = 0;
+    while n < budget {
+        let k = dispatch(s, log, n, budget - n);
+        if k == 0 {
+            if let Some(reason) = tick(s, log, n, budget) {
+                return (n, reason);
+            }
+            n += 1;
+        } else {
+            n += k;
+        }
+    }
+    if s.over.is_some() { return (n, Reason::Over); }
+    (n, Reason::Budget)
+}
+
+// Replace this adapter to install a compiler that can also consume
+// explicit input. Segment is the only contract used by the run loop.
+fn dispatch(s: &mut Machine, log: &[(usize, Input)], n: usize, left: usize) -> usize
+    ensures { specs.Segment s.old log.now n left s.new result }
+{
+    if n < log.len() { return 0; }
+    jump(s, left)
+}
+
+/// Try one compiled block with quiet input on thread zero.
+pub fn jump(s: &mut Machine, left: usize) -> usize
+    ensures { specs.Block s.old left s.new result }
+{
+    if s.deep || s.over.is_some() { return 0; }
+    if let Mode::Going = &s.mode {
+        return top(&mut s.stack, &mut s.over, left);
+    }
+    0
+}
+
+fn top(xs: &mut Vec<Frame>, over: &mut Option<Word>, left: usize) -> usize
+    requires { over.old ≡ None }
+    ensures {
+        specs.Block (E.active false (reverse xs.old)) left
+          (B.state false S.statement (reverse xs.new) over.new) result
+    }
+{
+    let Some(mut f) = xs.pop() else { return 0; };
+    let (k, back) = compiled(&mut f, left);
+    if let Some(value) = back {
+        if stackless::apply(false, xs, f, Change::Back(value), over) {
+            return k + 1;
+        }
+        return k;
+    }
+    xs.push(f);
+    k
+}
+
+fn compiled(f: &mut Frame, left: usize) -> (usize, Option<Word>)
+    ensures { specs.Action f.old left f.new result }
+{
+    if f.pc != 3 { return (0, None); }
+    match f.method {
+        Method::Sum => (sum::enter(&mut f.slots, &mut f.vals, left), None),
+        Method::Gcds => gcds::enter(&mut f.slots, &mut f.vals, &mut f.pc, left),
+        _ => (0, None),
+    }
+}
+
+#[cfg(test)]
+mod tests;

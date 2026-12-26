@@ -1,0 +1,189 @@
+use super::{jump, run};
+use checkpoint::{snapshot, unpack};
+use show::bytes::same;
+use stackless::{first, pair, Input, Reason};
+use stackless::data::{Frame, Machine, Method, Mode, Word};
+use testkit::{Env, Failure, Log, Rng};
+
+fn sum(n: u64) -> Machine {
+    first(false, Word::Sum, Word::Int(n))
+}
+
+fn equal(s: &Machine, t: &Machine) -> bool {
+    let Some(a) = snapshot(s) else { return false; };
+    let Some(b) = snapshot(t) else { return false; };
+    same(&a, &b)
+}
+
+fn compare(mut s: Machine, mut t: Machine, budget: usize) -> bool {
+    let (a, ra) = run(&mut s, &[], budget);
+    let (b, rb) = stackless::run(&mut t, &[], budget);
+    let reasons = matches!((ra, rb), (Reason::Over, Reason::Over) | (Reason::Budget, Reason::Budget));
+    a == b && reasons && equal(&s, &t)
+}
+
+#[test]
+#[partial]
+fn every_pause_pure() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        for budget in 0usize..512 {
+            log.expect(compare(sum(20), sum(20), budget), b"s including all partial rounds");
+        }
+        log.expect(compare(sum(u64::MAX), sum(u64::MAX), 15), b"negative Int64");
+        log.expect(compare(sum(0), sum(0), 15), b"empty loop");
+        log.expect(compare(sum((1 << 63) - 1), sum((1 << 63) - 1), 213), b"wrapped accumulator");
+        Ok(())
+    }).finish()
+}
+
+#[test]
+#[partial]
+fn enter_pause_and_exit_pure() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut s = sum(1020);
+        let mut t = sum(1020);
+        log.expect(matches!(stackless::run(&mut s, &[], 24003), (24003, Reason::Budget)), b"1000 rounds");
+        log.expect(jump(&mut s, 247) == 240, b"ten compiled rounds");
+        stackless::run(&mut t, &[], 24243);
+        log.expect(equal(&s, &t), b"exact loop head");
+        let Some(bytes) = snapshot(&s) else { return Err(Failure::message(b"save")); };
+        let Some(mut s) = unpack(&bytes) else { return Err(Failure::message(b"load")); };
+        log.expect(matches!(run(&mut s, &[], 31), (31, Reason::Budget)), b"one round and seven moves");
+        stackless::run(&mut t, &[], 31);
+        log.expect(equal(&s, &t), b"paused in comparison");
+        stackless::run(&mut s, &[], 17);
+        log.expect(jump(&mut s, 1000) == 192, b"eight rounds to the false test");
+        log.expect(jump(&mut s, 808) == 0, b"no compiled exit path");
+        stackless::run(&mut t, &[], 209);
+        log.expect(equal(&s, &t), b"exit guard restored the head");
+        log.expect(matches!(stackless::run(&mut s, &[], 12), (12, Reason::Over)), b"ordinary return");
+        log.expect(matches!(s.over, Some(Word::Int(520710))), b"sum through 1020");
+        Ok(())
+    }).finish()
+}
+
+#[test]
+#[partial]
+fn log_boundary_pure() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut s = sum(10);
+        let mut t = sum(10);
+        let l = [(0, Input::Quiet), (0, Input::Quiet), (0, Input::Quiet), (0, Input::Quiet), (0, Input::Event(1))];
+        log.expect(matches!(run(&mut s, &l, 300), (4, Reason::NotCovered)), b"do not skip an event");
+        stackless::run(&mut t, &[], 4);
+        log.expect(compare(s, t, 300), b"resume with quiet");
+        Ok(())
+    }).finish()
+}
+
+fn gcds(x: u64, y: u64) -> Machine {
+    pair(false, Word::Gcds, Word::Int(x), Word::Int(y))
+}
+
+// Pair mode has no checkpoint tag. At budget zero check it directly.
+fn untouched(s: &Machine) -> bool {
+    !s.deep && s.over.is_none() && s.stack.is_empty() &&
+        matches!(&s.mode, Mode::Pair(false, Word::Gcds, Word::Int(89), Word::Int(55)))
+}
+
+#[test]
+#[partial]
+fn gcds_budgets_pure() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut s = gcds(89, 55);
+        let mut t = gcds(89, 55);
+        log.expect(matches!(run(&mut s, &[], 0), (0, Reason::Budget)), b"zero jump budget");
+        log.expect(matches!(stackless::run(&mut t, &[], 0), (0, Reason::Budget)), b"zero interpreter budget");
+        log.expect(untouched(&s) && untouched(&t), b"unchanged call");
+        for budget in 1usize..512 {
+            log.expect(compare(gcds(89, 55), gcds(89, 55), budget), b"alternating branches");
+            log.expect(compare(gcds(0, 5), gcds(0, 5), budget), b"nonterminating call");
+        }
+        stackless::run(&mut s, &[], 3);
+        log.expect(jump(&mut s, 338) == 338, b"both branches and the last return");
+        log.expect(matches!(s.over, Some(Word::Int(1))), b"gcds result");
+        stackless::run(&mut t, &[], 341);
+        log.expect(equal(&s, &t), b"even the final SSA vector");
+        log.expect(compare(gcds(12, 12), gcds(12, 12), 21), b"no subtractions");
+        log.expect(compare(gcds(u64::MAX, 3), gcds(u64::MAX, 3), 251), b"signed comparison");
+        Ok(())
+    }).finish()
+}
+
+// An explicit resume point. Its SSA 1 selects gcds at a binary call
+// site, so the same compiled block has a caller to return to.
+fn caller() -> Machine {
+    let f = Frame {
+        method: Method::Plus, pc: 2,
+        slots: vec![Some(Word::Plus), Some(Word::Int(12)), Some(Word::Int(18))],
+        vals: vec![Some(Word::Gcds), None, None],
+    };
+    Machine { deep: false, mode: Mode::Going, stack: vec![f], over: None }
+}
+
+#[test]
+#[partial]
+fn suspended_caller_pure() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut s = caller();
+        let mut t = caller();
+        stackless::run(&mut s, &[], 3);
+        log.expect(s.stack.len() == 2, b"caller suspended");
+        log.expect(jump(&mut s, 89) == 89, b"compiled return");
+        log.expect(s.stack.len() == 1 && s.over.is_none(), b"caller resumed");
+        stackless::run(&mut t, &[], 92);
+        log.expect(equal(&s, &t), b"pc and destination");
+        log.expect(matches!(run(&mut s, &[], 1), (1, Reason::Over)), b"caller returns");
+        log.expect(matches!(s.over, Some(Word::Int(6))), b"caller saw gcds result");
+        Ok(())
+    }).finish()
+}
+
+// A second explicit resume point. The accumulator is a Bool and the
+// loop exits immediately, so the interpreter can still return it.
+fn bool_result() -> Machine {
+    let f = Frame {
+        method: Method::Sum, pc: 3,
+        slots: vec![Some(Word::Sum), Some(Word::Int(0)), Some(Word::Bool(true)), Some(Word::Int(0))],
+        vals: vec![None, None, None, None, None, None, None, None,
+                   None, None, None, None, None, None, None, None],
+    };
+    Machine { deep: false, mode: Mode::Going, stack: vec![f], over: None }
+}
+
+#[test]
+#[partial]
+fn type_guard_pure() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut s = bool_result();
+        log.expect(jump(&mut s, 200) == 0, b"slot three is not an Int64");
+        log.expect(equal(&s, &bool_result()), b"no changes on refusal");
+        log.expect(matches!(run(&mut s, &[], 200), (12, Reason::Over)), b"ordinary exit path");
+        log.expect(matches!(s.over, Some(Word::Bool(true))), b"result keeps its type");
+        Ok(())
+    }).finish()
+}

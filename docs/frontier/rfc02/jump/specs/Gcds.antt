@@ -1,0 +1,167 @@
+from Prim.Native.Nat use ℕ, ◌+◌
+from native.Bool use eqb
+from native.List use set, length, get_elem?
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, ◌≡◌, ◌∙◌
+from julia.State use Frame, Cell, State
+from julia.Rows use int, bool
+from basis.Frames use frame, fn
+from basis.Dispatch use fun_gcds
+from unknown.Common use moved, less, sub
+from unknown.Local use Cells, cells, uncells
+from unknown.Reads use after_test
+from Rattle.jump.specs.Rule use here, Path, chain, expand, Return
+
+-- One pair of operands per subtraction site, and which site ran last.
+-- A site that was never reached must leave its SSA cells untouched.
+abbrev pub Seen : Type 0
+Seen = Option (ℕ × ℕ)
+
+abbrev pub left : List Cell → Seen → List Cell
+left c none = c
+left c (some (a, b)) = set (set (set c 12 (some (fn 147))) 13 (some (int a))) 14 (some (int b))
+
+abbrev pub right : List Cell → Seen → List Cell
+right c none = c
+right c (some (a, b)) = set (set (set c 17 (some (fn 147))) 18 (some (int b))) 19 (some (int a))
+
+abbrev pub test : List Cell → ℕ → ℕ → Bool → List Cell
+test c a b d =
+  set (set (set (set c 2 (some (fn 190))) 3 (some (int a))) 4 (some (int b))) 5 (some (bool d))
+
+abbrev pub latest : List Cell → Seen → Bool → List Cell
+latest c none d = c
+latest c (some (a, b)) d =
+  let t = test c a b true in
+  set (set (set (set t 7 (some (fn 114))) 8 (some (int a))) 9 (some (int b))) 10 (some (bool d))
+
+abbrev pub spill : List Cell → Seen → Seen → Bool → List Cell
+spill c l r d = latest (right (left c l) r) (cond d l r) d
+
+abbrev pub final : List Cell → ℕ → List Cell
+final c a = set (test c a a false) 22 (some (int a))
+
+mod _ (u v w : Cell) where
+  abbrev pub head : ℕ → ℕ → List Cell → Frame
+  head a b c = frame fun_gcds 3 [ u, v, w, some (int a), some (int b) ] c
+
+  abbrev pub ret : ℕ → List Cell → Frame
+  ret a c = frame fun_gcds 24 [ u, v, w, some (int a), some (int a) ] (final c a)
+
+  -- The first test below is inside !=, in the body of ==.
+  mod _ (c : Cells 24) (a b : ℕ) where
+    abbrev first : State → State
+    first s = after_test (moved 8 s) false
+
+    abbrev second : State → Bool → State
+    second s = after_test (moved 14 (first s))
+
+    take_left : eqb a b ≡ false → less b a ≡ true →
+        Path (head a b (cells 24 c)) 36
+          (head (sub a b) b (spill (cells 24 c) (some (a, b)) none true))
+    take_left e p fs h =
+      let s = here (head a b (cells 24 c)) fs h in
+      let q : cond (eqb a b) true false ≡ false = rw e refl in
+      ap (moved 27) (ap (after_test (moved 8 s)) q) ∙ ap (moved 12) (ap (second s) p)
+
+    take_right : eqb a b ≡ false → less b a ≡ false →
+        Path (head a b (cells 24 c)) 35
+          (head a (sub b a) (spill (cells 24 c) none (some (a, b)) false))
+    take_right e p fs h =
+      let s = here (head a b (cells 24 c)) fs h in
+      let q : cond (eqb a b) true false ≡ false = rw e refl in
+      ap (moved 26) (ap (after_test (moved 8 s)) q) ∙ ap (moved 11) (ap (second s) p)
+
+  exit : (c : Cells 24) (a : ℕ) → Path (head a a (cells 24 c)) 17 (ret a (cells 24 c))
+  exit c a fs h =
+    let s = here (head a a (cells 24 c)) fs h in
+    let q : cond (eqb a a) true false ≡ true = grind in
+    ap (moved 8) (ap (after_test (moved 8 s)) q)
+
+-- Every head has 24 SSA cells. Overwriting a site twice erases its
+-- earlier visit, leaving the other site alone.
+abbrev painted : Cells 24 → Seen → Seen → Bool → Cells 24
+painted c l r d = uncells 24 (spill (cells 24 c) l r d)
+
+abbrev Last : Cells 24 → Seen → Seen → Bool → Type 0
+Last c l r d =
+  let t = cells 24 (painted c l r d) in
+  (spill (cells 24 c) l r d ≡ t) ×
+  ((p : ℕ × ℕ) → spill t (some p) none true ≡ spill (cells 24 c) (some p) r true) ×
+  ((p : ℕ × ℕ) → spill t none (some p) false ≡ spill (cells 24 c) l (some p) false)
+
+last : (c : Cells 24) (l r : Seen) (d : Bool) → Last c l r d
+last c none none false = (refl, λ p. refl, λ p. refl)
+last c none none true = (refl, λ p. refl, λ p. refl)
+last c (some x) none false = (refl, λ p. refl, λ p. refl)
+last c (some x) none true = (refl, λ p. refl, λ p. refl)
+last c none (some y) false = (refl, λ p. refl, λ p. refl)
+last c none (some y) true = (refl, λ p. refl, λ p. refl)
+last c (some x) (some y) false = (refl, λ p. refl, λ p. refl)
+last c (some x) (some y) true = (refl, λ p. refl, λ p. refl)
+
+abbrev pub Walk : ℕ → ℕ → ℕ → ℕ → ℕ → Seen → Seen → Bool → Type 0
+Walk x y k a b l r d = (u v w : Cell) (c : Cells 24) →
+    Path (head u v w x y (cells 24 c)) k (head u v w a b (spill (cells 24 c) l r d))
+
+pub start : (x y : ℕ) → Walk x y 0 x y none none false
+start x y u v w c fs h = refl
+
+mod _ (x y k a b : ℕ) (l r : Seen) (d : Bool) (walk : Walk x y k a b l r d) where
+  pub on_left : eqb a b ≡ false → less b a ≡ true →
+      Walk x y (k + 36) (sub a b) b (some (a, b)) r true
+  on_left e p u v w c =
+    let old = head u v w x y (cells 24 c) in
+    let (shape, update, _) = last c l r d in
+    let path = rw shape at (walk u v w c) in
+    let step = take_left u v w (painted c l r d) a b e p in
+    chain {f = old} {a = k} {b = 36} path (rw (update (a, b)) at step)
+
+  pub on_right : eqb a b ≡ false → less b a ≡ false →
+      Walk x y (k + 35) a (sub b a) l (some (a, b)) false
+  on_right e p u v w c =
+    let old = head u v w x y (cells 24 c) in
+    let (shape, _, update) = last c l r d in
+    let path = rw shape at (walk u v w c) in
+    let step = take_right u v w (painted c l r d) a b e p in
+    chain {f = old} {a = k} {b = 35} path (rw (update (a, b)) at step)
+
+abbrev pub slots : List Cell → ℕ → ℕ → List Cell
+slots sl a b = set (set sl 3 (some (int a))) 4 (some (int b))
+
+-- The definition retains the frame on top-level return. In a nested
+-- call it removes the frame and writes the result into the caller.
+back : (u v w : Cell) (a : ℕ) (c : Cells 24) → Return (ret u v w a (cells 24 c)) (int a)
+back u v w a c [] h = refl
+back u v w a c (f ∷ fs) h = refl
+
+mod _ (sl vs : List Cell) (x y : ℕ) (size : length sl ≡ 5) (rows : length vs ≡ 24)
+      (ex : get_elem? sl 3 ≡ some (some (int x))) (ey : get_elem? sl 4 ≡ some (some (int y))) where
+  abbrev s : Cells 5
+  s = uncells 5 sl
+
+  shape : sl ≡ [ s.0, s.1.0, s.1.1.0, some (int x), some (int y) ]
+  shape =
+    let l = expand 5 sl size in
+    let i : s.1.1.1.0 ≡ some (int x) = cc (rw l at ex) in
+    let j : s.1.1.1.1.0 ≡ some (int y) = cc (rw l at ey) in
+    l ∙ rw (i, j) refl
+
+  pub pause : (k a b : ℕ) (l r : Seen) (d : Bool) → Walk x y k a b l r d →
+      Path (frame fun_gcds 3 sl vs) k (frame fun_gcds 3 (slots sl a b) (spill vs l r d))
+  pause k a b l r d walk = rw (shape, expand 24 vs rows) (walk s.0 s.1.0 s.1.1.0 (uncells 24 vs))
+
+  pub finish : (k a : ℕ) (l r : Seen) (d : Bool) → Walk x y k a a l r d →
+      let f = frame fun_gcds 24 (slots sl a a) (final (spill vs l r d) a) in
+      Path (frame fun_gcds 3 sl vs) (k + 17) f × Return f (int a)
+  finish k a l r d walk =
+    let c = uncells 24 vs in
+    let m = painted c l r d in
+    let p = walk s.0 s.1.0 s.1.1.0 c in
+    let eq = (last c l r d).0 in
+    let old = head s.0 s.1.0 s.1.1.0 x y (cells 24 c) in
+    rw (shape, expand 24 vs rows, eq)
+      (chain {f = old} {a = k} {b = 17} (rw eq at p) (exit s.0 s.1.0 s.1.1.0 m a),
+       back s.0 s.1.0 s.1.1.0 a m)

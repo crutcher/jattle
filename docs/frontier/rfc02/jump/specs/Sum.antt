@@ -1,0 +1,80 @@
+from Prim.Native.Nat use ℕ, ◌*◌, ◌-◌, ◌+◌, ◌<◌, ◌≤◌, ◌^◌
+from native.List use set, length, get_elem?
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use refl, ap, ◌≡◌, ◌∙◌
+from julia.State use Frame, Cell
+from julia.Rows use int, bool
+from basis.Frames use frame, fn
+from basis.Dispatch use fun_s
+from unknown.Local use Cells, cells, uncells
+from unknown.Common use moved, add, less, sub
+from unknown.Reads use after_test
+from Rattle.jump.specs.Rule use here, Path, chain, expand
+
+abbrev pub head : Cell → Cell → ℕ → ℕ → Cells 16 → Frame
+head u v r n c = frame fun_s 3 [ u, v, some (int r), some (int n) ] (cells 16 c)
+
+-- Values left in SSA cells by the last complete trip around the loop.
+abbrev pub spill : List Cell → ℕ → ℕ → List Cell
+spill vs r n =
+  let a = set (set (set vs 2 (some (fn 114))) 3 (some (int n))) 4 (some (bool true)) in
+  let b = set (set (set a 6 (some (fn 116))) 7 (some (int r))) 8 (some (int n)) in
+  set (set b 10 (some (fn 147))) 11 (some (int n))
+
+abbrev next : Cells 16 → ℕ → ℕ → Cells 16
+next c r n = uncells 16 (spill (cells 16 c) r n)
+
+-- Seven moves reach the result of the signed comparison. Seventeen
+-- more finish the round. Reduction checks these counts against the definition.
+round : (u v : Cell) (c : Cells 16) (r n : ℕ) → 0 < n → n < 2 ^ 63 →
+    Path (head u v r n c) 24 (head u v (add r n) (n - 1) (next c r n))
+round u v c r n lo hi fs h =
+  let s = here (head u v r n c) fs h in
+  let p : less 0 n ≡ true = grind in
+  let q : sub n 1 ≡ n - 1 = grind in
+  ap (moved 17) (ap (after_test (moved 6 s)) p)
+    ∙ ap (λ j. here (head u v (add r n) j (next c r n)) fs h) q
+
+-- After some rounds, a,x are live. Whatever was in the SSA vector,
+-- the next spill will erase every difference made by those rounds.
+abbrev pub Walk : ℕ → ℕ → ℕ → ℕ → Type 0
+Walk r n a x = (x ≤ n) × ((u v : Cell) (c : Cells 16) → (d : Cells 16) ×
+  Path (head u v r n c) (24 * (n - x)) (head u v a x d) ×
+  ((p q : ℕ) → next d p q ≡ next c p q))
+
+pub start : (r n : ℕ) → Walk r n r n
+start r n = (omega, λ u v c. (c, rw z (λ fs h. refl), λ p q. refl))
+  where
+    z : 24 * (n - n) ≡ 0
+    z = omega
+
+pub advance : (r n a x : ℕ) → Walk r n a x → 0 < x → x < 2 ^ 63 → Walk r n (add a x) (x - 1)
+advance r n a x w lo hi = (omega, λ u v c.
+  let (d, p, same) = w.1 u v c in
+  let k : 24 * (n - (x - 1)) ≡ 24 * (n - x) + 24 = omega in
+  (next d a x, rw k (chain {f = head u v r n c} {a = 24 * (n - x)} {b = 24} p (round u v d a x lo hi)), λ i j. same i j))
+
+abbrev pub slots : List Cell → ℕ → ℕ → List Cell
+slots sl a x = set (set sl 2 (some (int (add a x)))) 3 (some (int (x - 1)))
+
+-- Take the final round and write the frame just once.
+pub finish : (sl vs : List Cell) (r n a x : ℕ) → length sl ≡ 4 → length vs ≡ 16 →
+    get_elem? sl 2 ≡ some (some (int r)) → get_elem? sl 3 ≡ some (some (int n)) →
+    Walk r n a x → 0 < x → x < 2 ^ 63 →
+    Path (frame fun_s 3 sl vs) (24 * (n - x + 1)) (frame fun_s 3 (slots sl a x) (spill vs a x))
+finish sl vs r n a x size rows ea ex w lo hi =
+  let c = uncells 16 vs in
+  let s = uncells 4 sl in
+  let u = s.0 in
+  let v = s.1.0 in
+  let sl' : sl ≡ [ u, v, some (int r), some (int n) ] =
+        let l = expand 4 sl size in
+        let i : s.1.1.0 ≡ some (int r) = cc (rw l at ea) in
+        let j : s.1.1.1.0 ≡ some (int n) = cc (rw l at ex) in
+        l ∙ rw (i, j) refl in
+  let (d, p, same) = w.1 u v c in
+  let k : 24 * (n - x + 1) ≡ 24 * (n - x) + 24 = omega in
+  let end = chain {f = head u v r n c} {a = 24 * (n - x)} {b = 24} p (round u v d a x lo hi) in
+  rw (sl', expand 16 vs rows, k) (λ fs h. end fs h ∙ ap (λ l. here (head u v (add a x) (x - 1) l) fs h) (same a x))
