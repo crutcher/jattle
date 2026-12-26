@@ -29,6 +29,7 @@ printf 'frombig 3 2 0\nsqrt -4 35 0 35 0\n' | bazel-bin/tests/drivers/bigfloat/b
   - `pi p mode fuel` (#1449): π, as `mpfr_const_pi`, with `fuel` rounds.
   - `atan a pa ka p mode` (#1449): atan x, as `mpfr_atan`, with 12 rounds; `none` for an x of exponent past ±2^14, for now.
   - `sin a pa ka p mode` and `cos a pa ka p mode` (#1449): sin x and cos x, as `mpfr_sin` and `mpfr_cos`, with 12 rounds; `none` for an x of exponent above 2^12 or below -2^14, for now.
+  - `tan a pa ka p mode` (#1449): tan x, as `mpfr_tan`, with 12 rounds; `none` for an x of exponent above 2^12 or below -2^14, for now.
   - `add`, `sub`, `div`: `a pa ka b pb kb p mode`
 - **Output:** one line for each operation: `nan`, `inf`, `-inf`, `0`, `-0`, or `[-]M:E` for
   `± 0.M × 2^E`, with `M` in hex and `E` in decimal. `error` for a precision of 0 or of 2^62 and past

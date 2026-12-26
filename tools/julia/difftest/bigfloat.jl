@@ -36,7 +36,7 @@ function toint(x, m)
     round(BigInt, x, MODES[Int(m) + 1])
 end
 
-# sin or cos of x = a·2^k at pa bits, rounded to p bits by mode m: `none` where the crate gives none.
+# sin, cos or tan of x = a·2^k at pa bits, rounded to p bits by mode m: `none` where the crate gives none.
 function trig_case(f, a, pa, k, p, m)
     (pa < 1 || p < 1) && return :error
     x = scaled(a, pa, k)
@@ -121,9 +121,10 @@ OPS = Dict(
     end,
     # log2 p mode fuel: the crate's fuel is always enough here.
     "log2" => (p, m, fuel) -> p < 1 ? :error : show_float(under(() -> log(BigFloat(2)), p, m)),
-    # sin and cos (#1449): the crate gives `none` for an x of MPFR exponent above 2^12 or below -2^14, for now.
+    # sin, cos and tan (#1449): the crate gives `none` for an x of MPFR exponent above 2^12 or below -2^14, for now.
     "sin" => (a, pa, k, p, m) -> trig_case(sin, a, pa, k, p, m),
     "cos" => (a, pa, k, p, m) -> trig_case(cos, a, pa, k, p, m),
+    "tan" => (a, pa, k, p, m) -> trig_case(tan, a, pa, k, p, m),
     # atan (#1449): the crate gives `none` for an x of MPFR exponent past ±2^14, for now.
     "atan" => (a, pa, k, p, m) -> (pa < 1 || p < 1) ? :error : begin
         x = scaled(a, pa, k)
