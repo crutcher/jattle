@@ -209,11 +209,51 @@ fn dsg(n: u64, e: Expr) -> Core
     if n == 0 {
         return Core::Bad;
     }
-    // `x^-1` is `Base.literal_pow`'s in Julia: not supported yet (#940). Scope analysis still reads its parts.
-    let refused = literal_power(&e);
+    // `x^-1` is `Base.literal_pow(^, x, Val(-1))` in Julia (#940).
+    if literal_power(&e) {
+        return power_of(n - 1, e);
+    }
     let (h, rev) = spine(e);
-    let s = shape(n - 1, h, rev);
-    if refused { app(Core::Bad, s) } else { s }
+    shape(n - 1, h, rev)
+}
+
+/// A power by a negative literal (`ds.power_of`, #940): `Core.literal_pow(^, x, p)`, `^` as the scope has it.
+fn power_of(n: u64, e: Expr) -> Core
+    ensures { result ≡ ds.power_of (ds.dsg n) e }
+{
+    if let Expr::App(b1) = &e {
+        if let Expr::App(b2) = &b1.0 {
+            if let Expr::App(b3) = &b2.0 {
+                if let (Expr::Head(_, _), Expr::Sym(t, _)) = (&b3.0, &b3.1) {
+                    let call = app(app(Core::Head(Head::Call), Core::CoreRef(b"literal_pow".to_vec())), Core::Ref(t.clone()));
+                    let Expr::App(o1) = e else { return Core::Bad };
+                    let (fx, r) = *o1;
+                    let Expr::App(o2) = fx else { return Core::Bad };
+                    let (_, x) = *o2;
+                    return app(app(call, dsg(n, x)), dsg(n, r));
+                }
+            }
+        }
+    }
+    let (h, rev) = spine(e);
+    shape(n, h, rev)
+}
+
+/// `l op v`, an update's call (`ds.op_call`), with `v` desugared: for `^=` by a negative literal,
+/// `Core.literal_pow(^, l, v)` (#940).
+fn op_call(n: u64, t: Vec<u8>, l: Core, r: Expr) -> Core
+    ensures { result ≡ ds.op_call t l r (ds.dsg n r) }
+{
+    let lit = same(&t, b"^=") & negative(&r);
+    let mut op = t;
+    op.pop();
+    let dr = dsg(n, r);
+    if lit {
+        let call = app(app(Core::Head(Head::Call), Core::CoreRef(b"literal_pow".to_vec())), Core::Ref(op));
+        app(app(call, l), dr)
+    } else {
+        app(app(app(Core::Head(Head::Call), Core::Ref(op)), l), dr)
+    }
 }
 
 /// `f` applied to the arguments, given the latest first, each desugared (`ds.capply` of their
@@ -300,9 +340,7 @@ fn named_of(n: u64, t: Vec<u8>, sp: Span, rev: Vec<Expr>) -> Core
     match rest.pop() {
         Some(Expr::Sym(x, _)) => match rest.pop() {
             Some(r) => {
-                let mut op = t;
-                op.pop();
-                let call = app(app(app(Core::Head(Head::Call), Core::Ref(op)), Core::Ref(x.clone())), dsg(n, r));
+                let call = op_call(n, t, Core::Ref(x.clone()), r);
                 Core::Assign(x, sp, Box::new(call))
             }
             None => Core::Bad,
@@ -310,11 +348,9 @@ fn named_of(n: u64, t: Vec<u8>, sp: Span, rev: Vec<Expr>) -> Core
         Some(l) => match rest.pop() {
             Some(r) => match name_getter(dsg(n, l)) {
                 Some((a, x)) => {
-                    let mut op = t;
-                    op.pop();
                     let dot = Core::Head(Head::Token(TokenKind::Dot));
                     let get = app(app(dot, Core::Ref(a.clone())), Core::Quoted(x.clone()));
-                    let call = app(app(app(Core::Head(Head::Call), Core::Ref(op)), get), dsg(n, r));
+                    let call = op_call(n, t, get, r);
                     let dot2 = Core::Head(Head::Token(TokenKind::Dot));
                     app(app(app(dot2, Core::Ref(a)), Core::Quoted(x)), call)
                 }
@@ -519,10 +555,6 @@ fn decl1(n: u64, global: bool, e: Expr) -> Core
                         // `global x += v`: the declaration, then the compound assignment.
                         Expr::Named(t, sp) => match lhs {
                             Expr::Sym(x, xs) => {
-                                // `global x ^= -1`: `x` declared and assigned, its value refused (#940).
-                                if same(&t, b"^=") & negative(&v) {
-                                    return Core::Seq(Box::new((decl(global, x.clone()), Core::Assign(x, sp, Box::new(Core::Bad)))));
-                                }
                                 let mut rev: Vec<Expr> = Vec::new();
                                 rev.push(v);
                                 rev.push(Expr::Sym(x.clone(), xs));

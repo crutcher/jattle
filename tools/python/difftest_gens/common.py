@@ -329,7 +329,8 @@ def comparison(c, parts):
 
 def exponent(c, name, operand):
     """A power's right side (#940): a number, a name, or a sum. Never a negative literal, bare or in
-    brackets: Julia gives `x^-1` a method of its own, which Verne refuses."""
+    brackets: Julia gives `x^-1` a method of its own, `Base.literal_pow`, which Verne runs only for some
+    powers yet (#940, #793)."""
     k = c.draw(2)
     return atom(str(c.draw(70))) if k == 0 else name() if k == 1 else template("(call-i 0 + ?a)").fill(a=operand())
 

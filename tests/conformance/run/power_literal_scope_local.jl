@@ -1,4 +1,4 @@
-# As `power_refused_scope.jl`, the update declared local (#940).
+# As `power_literal_scope.jl`, the update declared local (#940).
 x = 2
 let
     if false

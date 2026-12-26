@@ -138,6 +138,14 @@ capply f (a ∷ rest) = capply (app f a) rest
 abbrev pub op_of : List ℕ → List ℕ
 op_of t = take (length t - 1) t
 
+-- `l op v`, the call an update `l op= v` makes (`op` is `t` without its `=`). For `^=` by a negative literal
+-- (`x ^= -1`), Julia's `Base.literal_pow(^, l, Val(v))` (#940): `Core.literal_pow` of `^` as the scope has it.
+-- Opaque to tactics, so that `named_of`'s branches meet it whole, as `op_call`'s `ensures` gives it.
+unfoldable pub op_call : List ℕ → Core → Expr → Core → Core
+op_call t l r dr = cond (same t (bytes "^=") && negative r)
+  (capply (head Call) (core_ref (bytes "literal_pow") ∷ ref (op_of t) ∷ l ∷ dr ∷ []))
+  (capply (head Call) (ref (op_of t) ∷ l ∷ dr ∷ []))
+
 -- `for`'s variable, from its spec `x = xs`.
 abbrev pub spec_var : Expr → List ℕ
 spec_var (e_app (e_app (e_head h _) (e_sym x _)) it) = x
@@ -201,7 +209,7 @@ abbrev pub decl1 : (Expr → Core) → (List ℕ → Core) → Expr → Core
 decl1 d mk (e_sym x _) = mk x
 decl1 d mk (e_app (e_app (e_head h sp) (e_sym x _)) v) = cond (same_head h (HeadToken Eq)) (seq (mk x) (assign x sp (d v))) bad
 decl1 d mk (e_app (e_app (e_named t sp) (e_sym x _)) v) =
-  seq (mk x) (assign x sp (cond (same t (bytes "^=") && negative v) bad (capply (head Call) (ref (op_of t) ∷ ref x ∷ d v ∷ []))))
+  seq (mk x) (assign x sp (op_call t (ref x) v (d v)))
 decl1 d mk (e_app (e_app (e_head h sp) l) v) =
   cond (same_head h (HeadToken Eq) && pat (d l)) (seq (decl_all mk (pnames (d l))) (destructure (d l) sp (d v))) bad
 decl1 d mk other = bad
@@ -1190,9 +1198,9 @@ name_getter other = none
 
 -- `a.x op= v` (#740): `a.x = a.x op v`, the `.` nodes over the name `a`, which Julia reads once; a name
 -- read twice before `v` reads the same value.
-abbrev pub field_update : List ℕ → List ℕ → List ℕ → Core → Core
-field_update t a x v = capply (head (HeadToken Dot)) (ref a ∷ quoted x
-  ∷ capply (head Call) (ref (op_of t) ∷ capply (head (HeadToken Dot)) (ref a ∷ quoted x ∷ []) ∷ v ∷ []) ∷ [])
+abbrev pub field_update : List ℕ → List ℕ → List ℕ → Expr → Core → Core
+field_update t a x r v = capply (head (HeadToken Dot)) (ref a ∷ quoted x
+  ∷ op_call t (capply (head (HeadToken Dot)) (ref a ∷ quoted x ∷ [])) r v ∷ [])
 
 -- A node from its spine: a literal, a name, a quoted name (`:x`), a head over its arguments, a keyword
 -- argument (its name quoted), `x op= v`, or `a.x op= v` for a name `a`.
@@ -1202,21 +1210,22 @@ shape d (e_sym t _) [] = ref t
 shape d (e_quoted (e_sym x _)) [] = quoted x
 shape d (e_head h sp) args = by_head d h sp args
 shape d e_kw (e_sym k _ ∷ rest) = capply kw (quoted k ∷ map d rest)
-shape d (e_named t sp) (e_sym x _ ∷ r ∷ []) = assign x sp (capply (head Call) (ref (op_of t) ∷ ref x ∷ d r ∷ []))
-shape d (e_named t sp) (l ∷ r ∷ []) = elim (name_getter (d l)) [ | some ax ↦ field_update t ax.0 ax.1 (d r) | none ↦ bad ]
+shape d (e_named t sp) (e_sym x _ ∷ r ∷ []) = assign x sp (op_call t (ref x) r (d r))
+shape d (e_named t sp) (l ∷ r ∷ []) = elim (name_getter (d l)) [ | some ax ↦ field_update t ax.0 ax.1 r (d r) | none ↦ bad ]
 shape d other args = bad
 
--- An expression that isn't supported yet, `b`: `bad` applied to its translation. It throws `Unsupported` when it
--- runs, and scope analysis still reads its parts: what they assign, declare and get wrong.
-abbrev pub refuse_if : Bool → Core → Core
-refuse_if b s = cond b (app bad s) s
+-- A power by a negative literal, `x^-1` (also `^(x, -1)` and `x^(-1)`), as Julia expands it here (#940):
+-- `Base.literal_pow(^, x, Val(-1))`, whose value isn't the call's (`2^-1` is 0.5, where `^(2, n)` with `n = -1`
+-- throws). `Core.literal_pow` of `^` as the scope has it, `x` and the literal. An update by one, `x ^= -1`, is
+-- `shape`'s (`op_call`).
+abbrev pub power_of : (Expr → Core) → Expr → Core
+power_of d (e_app (e_app (e_app (e_head h _) (e_sym f _)) x) r) = capply (head Call) (core_ref (bytes "literal_pow") ∷ ref f ∷ d x ∷ d r ∷ [])
+power_of d e = let (h, args) = spine e in shape d h args
 
--- `desugar`, with `n` levels of nesting left. A power by a negative literal (`x^-1`, `x ^= -1`) isn't
--- supported yet (#940): Julia expands it here, to `Base.literal_pow(^, x, Val(-1))`, whose value isn't the
--- call's (`2^-1` is 0.5, and `^(2, n)` with `n = -1` throws).
+-- `desugar`, with `n` levels of nesting left.
 abbrev pub dsg : ℕ → Expr → Core
 dsg zero e = bad
-dsg (suc n) e = refuse_if (literal_power e) (let (h, args) = spine e in shape (dsg n) h args)
+dsg (suc n) e = cond (literal_power e) (power_of (dsg n) e) (let (h, args) = spine e in shape (dsg n) h args)
 
 -- Enough fuel for any expression that fits in memory.
 abbrev pub fuel : ℕ

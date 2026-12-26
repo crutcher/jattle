@@ -39,9 +39,10 @@ the conformance run (#292) will use it.
   - `/` always gives a float, `Int64`s included.
   - Comparisons with a float are exact (`9007199254740993 > 9007199254740992.0`).
   - `^` (#940) is base's `int_power`: an `Int64`'s power wraps, a `Bool`'s is a `Bool`, and a negative power of
-    anything but 1, -1 and `true` is a `DomainError`. Not yet: a power of a float or by one (#793), and a literal
-    negative exponent, however written (`2^-1`, `x ^= -1`), which is `Base.literal_pow`'s in Julia (`2^-1` is `0.5`):
-    both evaluators refuse it (`ast::literal_power`) until lowering calls the builtin below.
+    anything but 1, -1 and `true` is a `DomainError`. Not yet: a power of a float or by one (#793). A literal
+    negative exponent, however written (`2^-1`, `^(2, -1)`, `2^(-1)`: `ast::literal_power`), is
+    `Base.literal_pow`'s in Julia (`2^-1` is `0.5`): `eval` calls the builtin below on `^`'s value, `x`'s and the
+    exponent's (`lit_call`), as lowering does.
   - `literal_pow(f, x, p)` (#940) is `Base.literal_pow(^, x, Val(p))` for Base's `^` (`literal_pow_of`): -1 is
     `inv(x)` (`1/x`) and -2 its square on an `Int64` or a `Float64`; any negative power of a `Bool` is `inv(x)`,
     1.0 or Inf (`false^-1` is Inf). `/` and `*` run under the name it was called by, so a `MethodError` keeps
