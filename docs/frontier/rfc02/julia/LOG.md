@@ -99,3 +99,5 @@ napes decided that all six go into the batch, and asked for ports, notes on the 
 - **Two mistakes of mine.** I had missed that #2234 is crutcher/verne#1138, found the day before. And I nearly wrote that 5380d51b68 isn't on the 1.14 line: it's there as a merge under another name, which showed only because the example was right where I expected it to be wrong.
 - **Filed:** crutcher/verne#2283, #2284, #2285.
 
+- **Ran, the whole suite, all six together on master:** 70,844,557 pass. 14 fail, in `Pkg` and `REPL`, in the same places as on plain master on the same machine. 32 minutes with 12 workers.
+- **Posted (2026-12-26):** a comment on each of the six issues and on crutcher/verne#1138, and the master issue crutcher/verne#245 has a table "Bigger impacts". The texts for upstream are in the workbench, each with a place for the line about AI use, which napes words.
