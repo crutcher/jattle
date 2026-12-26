@@ -12,7 +12,8 @@ use Rattle.base.specs.Print as p
 from Rattle.lexer.specs.Widths use text_width
 from Rattle.syntax.specs.Validate use escape_char, hex_digits, oct_digits, c_escape, Digits
 use Rattle.eval.specs.Chars as ch
-from Rattle.base.specs use ok, thrown, Value
+from Rattle.base.specs use ok, thrown, Value, Outcome, str, argument_error
+from text.TextBytes use bytes
 from Rattle.utf8.specs use decode
 
 -- Byte `i` (1-based), or 0 outside the bytes.
@@ -214,14 +215,26 @@ unesc_one bs i =
   (cond (eqb (get_or bs (i + 1) 0) 39 || eqb (get_or bs (i + 1) 0) 36 || eqb (get_or bs (i + 1) 0) 96) none
      (elim (c_escape (get_or bs (i + 1) 0)) [ | none ↦ none | some v ↦ some (v ∷ [], i + 2) ]))))
 
--- `unescape_string(s)`'s steps from `i`, after `out`, with `f` as fuel (one step reads a byte at least).
-abbrev pub unesc_go : ℕ → List ℕ → ℕ → List ℕ → Option (List ℕ)
-unesc_go zero bs i out = some out
-unesc_go (suc f) bs i out = cond (leb (length bs) i) (some out)
-  (elim (unesc_one bs i) [ | none ↦ none | some q ↦ unesc_go f bs q.1 (out ++ q.0) ])
+-- The message of Julia's `ArgumentError` for the escape that `unesc_one` refuses at `i` (#2341): a
+-- `\x`, `\u` or `\U` without digits or past U+10FFFF, an octal one past 255, or another character (`'`,
+-- `$`, a backquote or one `c_escape` doesn't know) after the `\`, written whole. `unesc_one` refuses
+-- only with a character after the `\`, which `iterate_in` reads from its index (from 1).
+abbrev pub unesc_bad : List ℕ → ℕ → List ℕ
+unesc_bad bs i =
+  cond (eqb (get_or bs (i + 1) 0) 120) (bytes "invalid hex (" ++ (92 ∷ 120 ∷ []) ++ bytes ") escape sequence")
+  (cond (eqb (get_or bs (i + 1) 0) 117) (bytes "invalid unicode (" ++ (92 ∷ 117 ∷ []) ++ bytes ") escape sequence")
+  (cond (eqb (get_or bs (i + 1) 0) 85) (bytes "invalid unicode (" ++ (92 ∷ 85 ∷ []) ++ bytes ") escape sequence")
+  (cond (leb 48 (get_or bs (i + 1) 0) && leb (get_or bs (i + 1) 0) 55) (bytes "octal escape sequence out of range")
+  (bytes "invalid escape sequence " ++ (92 ∷ p.char_bytes (iterate_in bs (i + 2)).0)))))
 
--- Julia's `unescape_string(s)`, or none for its `ArgumentError`.
-abbrev pub unescape : List ℕ → Option (List ℕ)
+-- `unescape_string(s)`'s steps from `i`, after `out`, with `f` as fuel (one step reads a byte at least).
+abbrev pub unesc_go : ℕ → List ℕ → ℕ → List ℕ → Outcome
+unesc_go zero bs i out = ok (str out)
+unesc_go (suc f) bs i out = cond (leb (length bs) i) (ok (str out))
+  (elim (unesc_one bs i) [ | none ↦ thrown (argument_error (unesc_bad bs i)) | some q ↦ unesc_go f bs q.1 (out ++ q.0) ])
+
+-- Julia's `unescape_string(s)`: the string, or its `ArgumentError`.
+abbrev pub unescape : List ℕ → Outcome
 unescape bs = unesc_go (length bs) bs 0 []
 
 -- ---- `strip`, `lstrip`, `rstrip` and `chomp` (#2199, layer 4), as `base/strings/util.jl` reads a string

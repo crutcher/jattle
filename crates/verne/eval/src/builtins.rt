@@ -1059,7 +1059,7 @@ fn text_call2(o: u64, x: &Value, y: &Value) -> Outcome
                     return str_repeat(bs, *k);
                 }
                 if (o == 79) | (o == 80) {
-                    return pad(o == 79, bs, *k, b" ", true);
+                    return pad(o == 79, bs, *k, b" ", true, &Value::Char(536870912));
                 }
                 if o == 33 {
                     return str_index(bs, *k);
@@ -1150,7 +1150,7 @@ fn text_call2(o: u64, x: &Value, y: &Value) -> Outcome
                 if (o == 79) | (o == 80) {
                     let mut cb: Vec<u8> = Vec::new();
                     print::print_char(&mut cb, *c);
-                    return pad(o == 79, &cb, *k, b" ", true);
+                    return pad(o == 79, &cb, *k, b" ", true, &Value::Char(536870912));
                 }
                 char_shift_out(o == 2, false, *c, *k)
             }
@@ -1596,9 +1596,28 @@ fn pad_fill(pb: &[u8], q: u64, r: u64, pchar: bool) -> Vec<u8>
     fill
 }
 
+/// `lpad` (`left`) or `rpad` with a fill of no width: Julia's `ArgumentError` (`b.zero_fill`, #2341).
+fn zero_fill(left: bool, pb: &[u8], pv: &Value) -> Outcome
+    ensures { result ≡ b.zero_fill left pb.now pv.now }
+{
+    let mut m: Vec<u8> = Vec::new();
+    show_value(&mut m, pv);
+    print::append(&mut m, b" has zero textwidth");
+    if pb.len() == 1 {
+        print::append(&mut m, b"; maybe you want ");
+        if left {
+            print::append(&mut m, b"pad^max(0, npad - ncodeunits(str)) * str");
+        } else {
+            print::append(&mut m, b"str * pad^max(0, npad - ncodeunits(str))");
+        }
+        print::append(&mut m, b" to pad by codeunits (bytes)?");
+    }
+    Outcome::Thrown(Exception::ArgumentError(m))
+}
+
 /// `lpad(s, n, p)` (`left`) and `rpad(s, n, p)` (`b.pad`, #2120).
-fn pad(left: bool, s: &[u8], n: u64, pb: &[u8], pchar: bool) -> Outcome
-    ensures { result ≡ b.pad left s.now n pb.now pchar }
+fn pad(left: bool, s: &[u8], n: u64, pb: &[u8], pchar: bool, pv: &Value) -> Outcome
+    ensures { result ≡ b.pad left s.now n pb.now pchar pv.now }
 {
     let m = int64::sub(n, text_width(s) as u64);
     if !int64::less(0, m) {
@@ -1606,7 +1625,7 @@ fn pad(left: bool, s: &[u8], n: u64, pb: &[u8], pchar: bool) -> Outcome
     }
     let l = text_width(pb) as u64;
     if l == 0 {
-        return Outcome::Thrown(Exception::Unsupported);
+        return zero_fill(left, pb, pv);
     }
     if 16777216 < (pb.len() as u128) * ((m / l) as u128) {
         return Outcome::Thrown(Exception::Unsupported);
@@ -1659,7 +1678,9 @@ fn symbol_of(bs: &[u8]) -> Outcome
     if text::no_zero(bs) {
         return Outcome::Ok(Value::Symbol(Box::new(bs.to_vec())));
     }
-    Outcome::Thrown(Exception::Unsupported)
+    let mut m: Vec<u8> = Vec::new();
+    print::append(&mut m, b"Symbol name may not contain \\0");
+    Outcome::Thrown(Exception::ArgumentError(m))
 }
 
 /// `findnext`'s three arguments (`b.text_triple`, #2120): a string or a character, a string, an index.
@@ -1706,11 +1727,11 @@ fn text_call3(o: u64, x: &Value, y: &Value, z: &Value) -> Outcome
                 _ => Outcome::Thrown(Exception::Unsupported),
             },
             Value::Int(n) => match z {
-                Value::Str(q) => pad(o == 79, t, *n, q, false),
+                Value::Str(q) => pad(o == 79, t, *n, q, false, z),
                 Value::Char(q) => {
                     let mut qb: Vec<u8> = Vec::new();
                     print::print_char(&mut qb, *q);
-                    pad(o == 79, t, *n, &qb, true)
+                    pad(o == 79, t, *n, &qb, true, z)
                 }
                 _ => Outcome::Thrown(Exception::Unsupported),
             },
@@ -1725,11 +1746,11 @@ fn text_call3(o: u64, x: &Value, y: &Value, z: &Value) -> Outcome
                 let mut sb: Vec<u8> = Vec::new();
                 print::print_char(&mut sb, *c);
                 match z {
-                    Value::Str(q) => pad(o == 79, &sb, *n, q, false),
+                    Value::Str(q) => pad(o == 79, &sb, *n, q, false, z),
                     Value::Char(q) => {
                         let mut qb: Vec<u8> = Vec::new();
                         print::print_char(&mut qb, *q);
-                        pad(o == 79, &sb, *n, &qb, true)
+                        pad(o == 79, &sb, *n, &qb, true, z)
                     }
                     _ => Outcome::Thrown(Exception::Unsupported),
                 }
@@ -1836,10 +1857,7 @@ fn text_call(o: u64, vs: &[Value]) -> Outcome
                     return Outcome::Ok(string(text::escape_str(bs)));
                 }
                 if o == 82 {
-                    return match text::unescape(bs) {
-                        Some(r) => Outcome::Ok(string(r)),
-                        None => Outcome::Thrown(Exception::Unsupported),
-                    };
+                    return text::unescape(bs);
                 }
                 if o == 32 {
                     return Outcome::Ok(Value::Int(char_count(bs) as u64));
@@ -2261,14 +2279,26 @@ fn unary(o: u64, name: &[u8], a: &Value) -> Outcome
 fn egal_arity(few: bool) -> Outcome
     ensures { result ≡ b.egal_arity few }
 {
+    arity_thrown(b"===", few, 2)
+}
+
+/// A builtin `nm` of `k` arguments called with too few (`few`) or too many: Julia's `ArgumentError`
+/// (`b.arity_thrown`, #2341).
+pub(crate) fn arity_thrown(nm: &[u8], few: bool, k: u8) -> Outcome
+    requires { k < 10 }
+    ensures { result ≡ b.arity_thrown nm.now few k }
+{
     let mut m: Vec<u8> = Vec::new();
-    print::append(&mut m, b"===: too ");
+    print::append(&mut m, nm);
+    print::append(&mut m, b": too ");
     if few {
         print::append(&mut m, b"few");
     } else {
         print::append(&mut m, b"many");
     }
-    print::append(&mut m, b" arguments (expected 2)");
+    print::append(&mut m, b" arguments (expected ");
+    m.push(48 + k);
+    print::append(&mut m, b")");
     Outcome::Thrown(Exception::ArgumentError(m))
 }
 
