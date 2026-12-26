@@ -19,6 +19,16 @@ OPS = Dict(
     "ispunct" => point(ispunct),
     "isassigned" => point(Base.Unicode.isassigned),
     "textwidth" => point(textwidth),
+    "uppercase" => point(c -> Int(codepoint(uppercase(c)))),
+    "lowercase" => point(c -> Int(codepoint(lowercase(c)))),
+    "titlecase" => point(c -> Int(codepoint(titlecase(c)))),
+    # What each mapping adds to the code point, as a 32-bit word: the sweep compares these, whose runs are
+    # few, where the code points themselves change at every one (#2000).
+    "uppershift" => point(c -> Int((UInt32(codepoint(uppercase(c))) - codepoint(c)) % UInt32)),
+    "lowershift" => point(c -> Int((UInt32(codepoint(lowercase(c))) - codepoint(c)) % UInt32)),
+    "titleshift" => point(c -> Int((UInt32(codepoint(titlecase(c))) - codepoint(c)) % UInt32)),
+    "isuppercase" => point(isuppercase),
+    "islowercase" => point(islowercase),
 )
 
 hex(x::Bool) = x ? "1" : "0"
