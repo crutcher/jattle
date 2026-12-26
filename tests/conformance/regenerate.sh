@@ -151,8 +151,8 @@ done
 
 # How each program is compared (#1535; docs/design/fidelity.md, "Comparing output"): its `# compare:`
 # header, or its folder's default in compare_defaults.txt, names its modes, and
-# tools/typescript/src/compare.ts applies them; binary_check.py applies them to verne's side. `normal
-# FILE [--merged]` is a run of FILE's output, normalised by FILE's modes.
+# tools/typescript/src/compare.ts applies them; tools/typescript/src/binary_check.ts applies them to
+# verne's side. `normal FILE [--merged]` is a run of FILE's output, normalised by FILE's modes.
 compare=(bun ../../tools/typescript/src/compare.ts)
 "${compare[@]}" modes run/*.jl syntax_errors/*.jl reports/*.jl > "$work/modes"
 normal() { "${compare[@]}" normalize "$@"; }
@@ -224,7 +224,7 @@ done
 
 # Programs that end in a syntax error (#533), and programs that end in an error at run time (#642): all
 # that `julia FILE` writes to stderr, by their modes (by default, the path written FILE, which
-# binary_check.py puts back, #487; and for `reports/`, the stack trace cut, which Verne doesn't write).
+# binary_check.ts puts back, #487; and for `reports/`, the stack trace cut, which Verne doesn't write).
 for source in syntax_errors/*.jl reports/*.jl; do
   { jl split "$source" 2>&1 > /dev/null || true; } | normal "$source" | record "$source" "${source%.jl}.err"
   if merged "$source"; then

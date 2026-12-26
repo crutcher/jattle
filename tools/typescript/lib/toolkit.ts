@@ -74,11 +74,15 @@ export function juliaVersion(julia: string = findJulia()): string | null {
  * Why a tool that compares with Julia can't run, or null if the Julia that would run is the reference
  * one: the message Python's `require_reference_julia` stops with.
  */
-export function referenceJuliaProblem(julia: string = JULIA): string | null {
+export function referenceJuliaProblem(julia: string = findJulia()): string | null {
   const have = juliaVersion(julia);
   const want = referenceJulia();
   if (have === want) return null;
-  return `error: this needs Julia ${want} (tools/reference_julia), and \`${julia}\` ` + (have ? `is ${have}` : "doesn't run") + ": put it on the path, or set JULIA";
+  return (
+    `error: this needs Julia ${want} (tools/reference_julia), and \`${julia}\` ` +
+    (have ? `is ${have}` : "doesn't run") +
+    ": tools/shell/julia_probe.sh --bindir says where it looked; or set JULIA"
+  );
 }
 
 /** A tool's way out, as Python's `sys.exit(message)`: its `main` prints the message to stderr and returns the status. */

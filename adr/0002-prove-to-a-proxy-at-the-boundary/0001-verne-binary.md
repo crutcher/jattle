@@ -8,7 +8,7 @@
   `cli.wanted_file`: proved.
 - **Host:** `crates/verne/cli/verne/src/main.rt`'s `main`: it reads its arguments and that file, then
   performs the effects in order. Accepted by inspection.
-- **Tests:** `tools/python/binary_check.py`, in presubmit: every conformance program through the binary,
+- **Tests:** `tools/typescript/src/binary_check.ts`, in presubmit: every conformance program through the binary,
   byte for byte against the proxy's meaning. A planted wrapper bug made 24 of 47 differ. Ledger row
   `cli.binary`: checked.
 - **Upstream gap:** Rattle's std has no confined stderr, so the host can't also be claimed with `Kept`
