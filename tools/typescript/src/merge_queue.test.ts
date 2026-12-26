@@ -4,7 +4,7 @@ import { afterAll, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { definedName, deletedButImported, strayFiles, duplicateImports, duplicateTsImports, git, importedButUndefined, moduleFiles, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Runner, type Stack } from "../lib/merge_queue.ts";
+import { definedName, deletedButImported, strayFiles, duplicateImports, duplicateTsImports, git, importedButUndefined, moduleFiles, unbalancedAntt, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Runner, type Stack } from "../lib/merge_queue.ts";
 import { otherCheckout } from "./merge_queue.ts";
 
 const run = spawnRunner;
@@ -461,4 +461,24 @@ test("a lemma module's file is its crate's lemmas/, and a private import doesn't
   ]);
   commit("crates/v/types/lemmas/Sub.antt", "from Rattle.types.specs.Lemmas.Atoms use below-l\nfrom Rattle.facts.specs.Lemmas.Cases use and-l\n", "fixed too");
   expect(importedButUndefined(run, work, "origin/main")).toEqual([]);
+});
+
+test("a definition whose brackets don't balance, as two layers' arms in one cond chain leave it (B60's call)", () => {
+  const text = [
+    "-- a comment (with an open bracket",
+    "pub call : ℕ → ℕ",
+    "call n = cond (eqb n 1) (bytes \"(\")",
+    "  (cond (eqb n 2) b",
+    "  (cond (eqb n 3) c",
+    "  d)",
+    "pub ok : List ℕ",
+    "ok = [",
+    "  1, 2",
+    "]",
+    "rec = record {",
+    "  a = (b)",
+    "}",
+  ].join("\n");
+  expect(unbalancedAntt(text)).toEqual([{ line: 3, name: "call n =", open: 1 }]);
+  expect(unbalancedAntt(text.replace("  d)", "  d))"))).toEqual([]);
 });
