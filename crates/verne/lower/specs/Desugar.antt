@@ -85,16 +85,18 @@ pub data Core : Type 0 where
   -- A name that isn't a variable: a keyword argument's.
   quoted : List ℕ → Core
   -- A global of Core, which no program can rebind (#1235): `where`'s `Core.TypeVar`, `Core.UnionAll` and
-  -- `Core.Any`, as JuliaLowering's `core` names them. Also an intrinsic, by its name (#1595): what
-  -- `Core.Intrinsics.x` and `Base.x` read when no local `Core` or `Base` hides the module (`intrinsic_path`);
-  -- and `Core.IntrinsicFunction` and `Core.Builtin`, which Core doesn't export (#1650, `core_type_path`).
+  -- `Core.Any`, as JuliaLowering's `core` names them. Also the static side of a module's path (`path_ref`):
+  -- an intrinsic, by its name (#1595), for `Core.Intrinsics.x` and `Base.x` (`intrinsic_path`); and
+  -- `Core.IntrinsicFunction` and `Core.Builtin`, which Core doesn't export (#1650, `core_type_path`).
   core_ref : List ℕ → Core
   -- A global of Base that no program can rebind (#2351): JuliaLowering's `top`, as `Base.convert` in a typed
   -- `const`.
   top_ref : List ℕ → Core
-  -- `Base.x`, a global of Base by its path (#2064), for a name eval's Base binds (`base_path`): Base's
-  -- binding, read as `top_ref`'s is, unless a local `Base` hides the module (scopes' `base_res`).
-  base_ref : List ℕ → Core
+  -- A path through the module `Core` or `Base` (#1859): the module's name, the global it names when that
+  -- name is the module's (`core_ref` or `top_ref`), and the `.` nodes it is written as. Scopes read the
+  -- static side, unless a local of the module's name hides the module; then the path is that local's
+  -- properties, as Julia reads it (`getproperty`, #1859).
+  path_ref : List ℕ → Core → Core → Core
   -- A value bound to a name for `body` alone, as a statement's value is (#1235): what JuliaLowering binds to
   -- an SSA variable, with no scope and no local. A curly's `<:X` (`Vector{<:X}`) binds its `Core.TypeVar`
   -- so, to a name no program can write (`#T1`).
@@ -174,6 +176,7 @@ csize (typed_decl x t) = csize t + 1
 csize (scope k b) = csize b + 1
 csize (let_in k x v b) = csize v + csize b + 1
 csize (ssa_let x v b) = csize v + csize b + 1
+csize (path_ref m s d) = csize s + csize d + 1
 csize (loop_for l it b) = csize it + csize b + 1
 csize (seq a b) = csize a + csize b + 1
 csize (destructure p sp v) = csize p + csize v + 1
@@ -1103,8 +1106,8 @@ is_intrinsic x = eops.is_intrinsic_name x
 
 -- Whether `m.x`, with `m` desugared, names an intrinsic as Julia binds it (#1595): `Core.Intrinsics.x`, or
 -- `Base.x` (Base imports `Core.Intrinsics`' names, unexported: the same functions). Julia lowers either to
--- `getproperty` of the module; Verne has no module values, so it reads the intrinsic by its name, a global
--- of Core called as builtins are (scopes refuse it under a local `Core` or `Base`, `core_res`).
+-- `getproperty` of the module; Verne reads the intrinsic by its name, a global of Core called as builtins
+-- are, unless a local hides the module (`path_ref`).
 abbrev pub intrinsic_path : Core → List ℕ → Bool
 intrinsic_path (app (app (head h) (ref m)) (quoted k)) x =
   same_head h (HeadToken Dot) && same m (bytes "Core") && same k (bytes "Intrinsics") && is_intrinsic x
@@ -1112,24 +1115,32 @@ intrinsic_path (ref m) x = same m (bytes "Base") && is_intrinsic x
 intrinsic_path other x = false
 
 -- Whether `m.x`, with `m` desugared, is `Core.X` for such a type (#1650). Julia lowers it to `getproperty`
--- of the module; Verne reads the type as a global of Core, as an intrinsic's path (scopes refuse it under a
--- local `Core`, `core_res`).
+-- of the module; Verne reads the type as a global of Core, as an intrinsic's path (`path_ref`).
 abbrev pub core_type_path : Core → List ℕ → Bool
 core_type_path (ref m) x = same m (bytes "Core") && core_type_name x
 core_type_path other x = false
 
 -- Whether `m.x`, with `m` desugared, is `Base.x` for such a name (#2064). Julia lowers it to `getproperty`
--- of the module; Verne has no module values, so it reads Base's binding (`base_ref`), as JuliaLowering's
--- `top` does (scopes refuse it under a local `Base`, `base_res`).
+-- of the module; Verne reads Base's binding, as JuliaLowering's `top` does (`path_ref`).
 abbrev pub base_path : Core → List ℕ → Bool
 base_path (ref m) x = same m (bytes "Base") && is_base_value x
 base_path other x = false
 
+-- The module a path that `intrinsic_path`, `core_type_path` or `base_path` accepts starts at (#1859): the
+-- name `m` in `m.x` or `m.k.x`.
+abbrev pub path_root : Core → List ℕ
+path_root (app (app (head h) (ref m)) (quoted k)) = m
+path_root (ref m) = m
+path_root other = []
+
 -- `m.x`, with `m` desugared: an intrinsic's path or a Core type's, its name (#1595, #1650); a Base value's,
--- Base's binding (#2064); else the `.` node over `m` and `:x`.
+-- Base's binding (#2064), each beside the `.` node it is written as, for a local that hides the module
+-- (#1859); else the `.` node over `m` and `:x`.
 abbrev pub dot_name : Core → List ℕ → Core
-dot_name m x = cond (intrinsic_path m x || core_type_path m x) (core_ref x)
-  (cond (base_path m x) (base_ref x) (capply (head (HeadToken Dot)) (m ∷ quoted x ∷ [])))
+dot_name m x =
+  let dot = capply (head (HeadToken Dot)) (m ∷ quoted x ∷ []) in
+  cond (intrinsic_path m x || core_type_path m x) (path_ref (path_root m) (core_ref x) dot)
+    (cond (base_path m x) (path_ref (path_root m) (top_ref x) dot) dot)
 
 -- `x -> body` (#1578), as ast gives it (Julia's `Expr`): one parameter alone (`x`, `x::Int`), more in
 -- a tuple (`(x, y)`, `(x,)`), and a block for keyword parameters (`(a; b=1)`), which aren't supported.
@@ -1515,11 +1526,19 @@ abbrev pub callee_name : List ℕ
 callee_name = bytes "#callee"
 
 -- Whether a desugared callee stands in its call as it is: a name, or a name of Core's (an intrinsic's path,
--- `Core.Intrinsics.add_int`, which lowering calls directly at the top, #1648).
+-- `Core.Intrinsics.add_int`, which lowering calls directly at the top, #1648), also as a path's static side.
 abbrev pub stands_as_callee : Core → Bool
 stands_as_callee (ref x) = true
 stands_as_callee (core_ref x) = true
+stands_as_callee (path_ref m (core_ref x) d) = true
 stands_as_callee other = false
+
+-- A callee that stands in its call (#1859): a path through a module, its static side; under a local that
+-- hides the module, the local's property would be the callee, which isn't supported (a callee that stands
+-- is a name, #1659).
+abbrev pub standing_callee : Core → Core
+standing_callee (path_ref m s d) = path_ref m s bad
+standing_callee other = other
 
 -- A call (#1659): a callee that `stands_as_callee`, its spine as it is; any other (`(x -> x)(1)`,
 -- `k(1)(5)`, `pair[2](1)`) evaluated first and bound to `callee_name`, which the call reads, as
@@ -1529,7 +1548,7 @@ call_of d h [] = head h
 call_of d h (g ∷ rest) = cond (named_form (bytes "ccall") g) (ccall_of d rest)
   (cond (named_form (bytes "cglobal") g) (cglobal_of d rest)
   (cond (any_splat rest) (splat_call d h (d g) rest)
-  (cond (stands_as_callee (d g)) (capply (app (head h) (d g)) (map d rest))
+  (cond (stands_as_callee (d g)) (capply (app (head h) (standing_callee (d g))) (map d rest))
     (ssa_let callee_name (d g) (capply (app (head h) (ssa_ref callee_name)) (map d rest))))))
 
 -- `a.x`, a name after a dot, which ast quotes (#740, #296 layer 6): `getproperty(a, :x)`, as Julia

@@ -396,8 +396,8 @@ fn reval_runs_calls_through_locals() -> u8
 }
 
 /// Calls of the intrinsics by their paths (#1595): `Core.Intrinsics.x` and `Base.x` are eval's float
-/// intrinsics, called by name. A local `Core` or `Base` hides the module, as in Julia (whose answer is then the
-/// local's property): not supported. An intrinsic as a value is eval's `Core.IntrinsicFunction` (#1607), and a
+/// intrinsics, called by name. A local `Core` or `Base` hides the module, as in Julia (#1859): a call through
+/// the local's property isn't supported, though reading it is (`lowers_paths_through_locals`). An intrinsic as a value is eval's `Core.IntrinsicFunction` (#1607), and a
 /// call through it the intrinsic's.
 const INTRINSIC_CALLS: [&[u8]; 15] = [
     b"Core.Intrinsics.add_float(1.5, 2.25)",
@@ -459,7 +459,7 @@ fn lowers_intrinsic_calls() -> u8
 }
 
 /// `Core.IntrinsicFunction` and `Core.Builtin` (#1650), by their paths: their values, `isa`, a local `Core`
-/// that hides the module (refused), and a local `Base` that doesn't.
+/// that hides the module (its property read, #1859: Julia's `FieldError`), and a local `Base` that doesn't.
 const CORE_TYPES: [&[u8]; 9] = [
     b"Core.Intrinsics.add_float isa Core.IntrinsicFunction",
     b"Core.Intrinsics.add_float isa Core.Builtin",
@@ -488,12 +488,55 @@ fn lowers_core_types() -> u8
         runs_as(log, CORE_TYPES[2], Run::returned(Value::Bool(false)), b"");
         runs_as(log, CORE_TYPES[3], Run::returned(intrinsic), b"");
         runs_as(log, CORE_TYPES[4], Run::returned(builtin.clone()), b"");
-        runs_as(log, CORE_TYPES[5], Run::threw(Exception::Unsupported), b"");
+        runs_as(log, CORE_TYPES[5], Run::threw(no_field(b"Builtin")), b"");
         runs_as(log, CORE_TYPES[6], Run::returned(builtin), b"");
         runs_as(log, CORE_TYPES[7], Run::returned(Value::Bool(true)), b"");
         // The handle `typeof` interns is the seeded one.
         runs_as(log, CORE_TYPES[8], Run::returned(Value::Bool(true)), b"");
         for src in CORE_TYPES {
+            let mut why = Text::new();
+            let agrees = reval_agrees_on(src, &mut why);
+            expect_that_pure!(log, agrees, eq(true));
+        }
+        Ok(())
+    }).finish()
+}
+
+/// A path through a local named `Core` or `Base` (#1859) reads the local's properties, as Julia does; one
+/// through the other module still reads that module. A call through such a property isn't supported.
+const LOCAL_MODULE_PATHS: [&[u8]; 6] = [
+    b"let Core = 1; Core.Intrinsics.add_float end",
+    b"let Base = 2; Base.length end",
+    b"let Core = 1; Core.IntrinsicFunction end",
+    b"let Core = 1; Base.add_float(1.0, 2.0) end",
+    b"let Base = 1; Core.Intrinsics.add_float(1.0, 2.0) end",
+    b"let Core = 1; Core.Intrinsics.add_float(1.0, 2.0) end",
+];
+
+/// Julia's `FieldError` for an `Int64`'s property `f`.
+fn no_field(f: &[u8]) -> Exception {
+    Exception::FieldError(Box::new(b"Int64".to_vec()), Box::new(f.to_vec()), Box::new(Vec::new()))
+}
+
+#[test]
+#[partial]
+fn lowers_paths_through_locals() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        runs_as(log, LOCAL_MODULE_PATHS[0], Run::threw(no_field(b"Intrinsics")), b"");
+        runs_as(log, LOCAL_MODULE_PATHS[1], Run::threw(no_field(b"length")), b"");
+        runs_as(log, LOCAL_MODULE_PATHS[2], Run::threw(no_field(b"IntrinsicFunction")), b"");
+        runs_as(log, LOCAL_MODULE_PATHS[3], Run::returned(Value::Float(3.0)), b"");
+        runs_as(log, LOCAL_MODULE_PATHS[4], Run::returned(Value::Float(3.0)), b"");
+        runs_as(log, LOCAL_MODULE_PATHS[5], Run::threw(Exception::Unsupported), b"");
+        // Base's own path under a local `Core`; `reval` doesn't run a global of Base (`r_top`), so it isn't
+        // compared with it.
+        runs_as(log, b"let Core = 1; Base.length((1, 2)) end", Run::returned(Value::Int(2)), b"");
+        for src in LOCAL_MODULE_PATHS {
             let mut why = Text::new();
             let agrees = reval_agrees_on(src, &mut why);
             expect_that_pure!(log, agrees, eq(true));
