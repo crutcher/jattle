@@ -23,6 +23,8 @@ from Rattle.syntax.specs.Classes use same_head
 from Rattle.base.specs.Print use decimal
 from RattleGenerated.Prelude use min
 use Rattle.eval.specs.Ops as eops
+use Rattle.eval.specs.Eval as ev
+from Rattle.base.specs use ok, thrown
 
 -- A scope block's kind: `let`'s are hard; a loop's body is neutral (soft only in the REPL).
 pub data Kind : Type 0 where
@@ -58,6 +60,9 @@ pub data Core : Type 0 where
   -- A global of Base that no program can rebind (#2351): JuliaLowering's `top`, as `Base.convert` in a typed
   -- `const`.
   top_ref : List ℕ → Core
+  -- `Base.x`, a global of Base by its path (#2064), for a name eval's Base binds (`base_path`): Base's
+  -- binding, read as `top_ref`'s is, unless a local `Base` hides the module (scopes' `base_res`).
+  base_ref : List ℕ → Core
   -- A value bound to a name for `body` alone, as a statement's value is (#1235): what JuliaLowering binds to
   -- an SSA variable, with no scope and no local. A curly's `<:X` (`Vector{<:X}`) binds its `Core.TypeVar`
   -- so, to a name no program can write (`#T1`).
@@ -951,10 +956,23 @@ abbrev pub core_type_path : Core → List ℕ → Bool
 core_type_path (ref m) x = same m (bytes "Core") && core_type_name x
 core_type_path other x = false
 
--- `m.x`, with `m` desugared: an intrinsic's path or a Core type's, its name (#1595, #1650); else the `.`
--- node over `m` and `:x`.
+-- Whether eval's Base binds `x` to a value (#2064): a builtin's function, a type, `nothing`, `Inf` or `NaN`
+-- (`Eval.base_name` answers one). Every such name is Base's in Julia 1.14 too (`isdefined(Base, x)`).
+abbrev pub is_base_value : List ℕ → Bool
+is_base_value x = elim (ev.base_name x) [ | ok v ↦ true | thrown y ↦ false ]
+
+-- Whether `m.x`, with `m` desugared, is `Base.x` for such a name (#2064). Julia lowers it to `getproperty`
+-- of the module; Verne has no module values, so it reads Base's binding (`base_ref`), as JuliaLowering's
+-- `top` does (scopes refuse it under a local `Base`, `base_res`).
+abbrev pub base_path : Core → List ℕ → Bool
+base_path (ref m) x = same m (bytes "Base") && is_base_value x
+base_path other x = false
+
+-- `m.x`, with `m` desugared: an intrinsic's path or a Core type's, its name (#1595, #1650); a Base value's,
+-- Base's binding (#2064); else the `.` node over `m` and `:x`.
 abbrev pub dot_name : Core → List ℕ → Core
-dot_name m x = cond (intrinsic_path m x || core_type_path m x) (core_ref x) (capply (head (HeadToken Dot)) (m ∷ quoted x ∷ []))
+dot_name m x = cond (intrinsic_path m x || core_type_path m x) (core_ref x)
+  (cond (base_path m x) (base_ref x) (capply (head (HeadToken Dot)) (m ∷ quoted x ∷ [])))
 
 -- `x -> body` (#1578), as ast gives it (Julia's `Expr`): one parameter alone (`x`, `x::Int`), more in
 -- a tuple (`(x, y)`, `(x,)`), and a block for keyword parameters (`(a; b=1)`), which aren't supported.
