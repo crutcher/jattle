@@ -1,0 +1,116 @@
+-- filter always writes. It advances the destination index only for a
+-- match. So the suffix may contain a rejected candidate.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌*◌, ◌≤◌, ◌<◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, true, false
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, inl, inr, ◌≢◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
+from julia.Bits use srem
+from julia.Lists use all_of, from, join, len, nth, set, upto
+from julia.Maps use get, get-put_other
+from julia.State use Frame, Ref
+from unknown.Arrays use same_size
+from unknown.Builder use still_live
+from unknown.Capacity use valid
+from unknown.Common use fn, i
+from unknown.Growth use Back, Free, Live, after_new, after_write, away, ticket, unused
+from unknown.Local use Rest, calls_in, with_heap
+from unknown.Memories use memory_of
+from unknown.Plus use write_next
+from unknown.Prepare use blank, reserve
+from unknown.PushImage use image
+use unknown.RangeFacts as A
+use unknown.Resize as R
+from unknown.Index use setindex
+from unknown.Vector use length, one_longer, shift, vector_at, vector_of
+from unknown.Windows use Apart, Holds, Same, capacity
+
+abbrev pub even : ℕ → Bool
+even x = eqb (srem 64 x 2) 0
+abbrev pub take_if : List ℕ → ℕ → List ℕ
+take_if ys x = cond (even x) (join ys [ x ]) ys
+abbrev pub select : List ℕ → List ℕ → List ℕ
+select ys [] = ys
+select ys (x ∷ xs) = select (take_if ys x) xs
+
+pub progress : (ys : List ℕ) (x : ℕ) → len (take_if ys x) ≤ suc (len ys)
+progress ys x = go (even x)
+  where
+    go : (b : Bool) → len (cond b (join ys [ x ]) ys) ≤ suc (len ys)
+    go true = omega (one_longer ys x)
+    go false = omega
+
+pub front : (xs : List ℕ) (k x : ℕ) (tail : List ℕ) → from k xs ≡ x ∷ tail
+    → (nth xs k ≡ some x) × (from (suc k) xs ≡ tail)
+front [] zero x tail e = absurd cc
+front [] (suc k) x tail e = absurd cc
+front (a ∷ xs) zero x tail e = (ap some (by_head e), by_tail e)
+  where
+    by_head : a ∷ xs ≡ x ∷ tail → a ≡ x
+    by_head d = cc
+    by_tail : a ∷ xs ≡ x ∷ tail → xs ≡ tail
+    by_tail d = cc
+front (a ∷ xs) (suc k) x tail e = front xs k x tail e
+
+-- The full buffer has length n. The part after ys can change on every
+-- visit. Only ys survives the final resize.
+abbrev pub Buffer : Rest → Ref → List ℕ → ℕ → (Ref → Type 0) → Type 0
+Buffer w p ys n keep = (rest : List ℕ) × (len ys + len rest ≡ n) × Holds p (join ys rest) keep w.heap × Free w
+
+pub begin : (w : Rest) (n : ℕ) (keep : Ref → Type 0) → valid n → Free w → Live keep w
+    → Buffer (A.initial w n) (A.view w n).front.p [] n keep × Same keep w.heap (A.initial w n).heap
+begin w n keep fit free live =
+  let v = A.view w n in let base = reserve w n in
+  let memory = memory_of v.mem.at (n * 8) (blank n) in
+  let obj = vector_of v.front.at 24 v.mem.p n in
+  let a = after_new w (n * 8) memory free in
+  let no_mem : (q : Ref) → keep q → q ≢ v.mem.p = λ q k. away w q (live q k) (ticket w) free (omega) in
+  let kept : Same keep w.heap base.heap = λ q k. get-put_other q v.mem.p memory w.heap (no_mem q k) in
+  let here = still_live keep w base live kept in
+  let no_header : (q : Ref) → keep q → q ≢ v.front.p = λ q k. away base q (here q k) (ticket base) a (omega) in
+  let apart : Apart v keep = λ q k. (no_header q k, no_mem q k) in
+  ((all_of n 0, omega (A.zeros n), (v, refl, (A.begin w n).0, apart,
+    omega (capacity v (all_of n 0), A.zeros n)), after_new base 24 obj a),
+    λ q k. get-put_other q v.front.p obj base.heap (no_header q k) ∙ kept q k)
+
+split : (ys : List ℕ) (a x : ℕ) (tail : List ℕ)
+    → (rest : List ℕ) × (join (take_if ys x) rest ≡ set (join ys (a ∷ tail)) (len ys) x)
+split ys a x tail = go (even x)
+  where
+    go : (b : Bool) → (rest : List ℕ) × (join (cond b (join ys [ x ]) ys) rest ≡ set (join ys (a ∷ tail)) (len ys) x)
+    go true = (tail, sym (write_next ys a tail x))
+    go false = (x ∷ tail, sym (write_next ys a tail x ∙ shift ys tail x))
+
+pub store : (w : Rest) (g : Frame) (p : Ref) (ys : List ℕ) (x n : ℕ) (keep : Ref → Type 0)
+    → Buffer w p ys n keep → len ys < n
+    → (u : Rest) × Buffer u p (take_if ys x) n keep × Same keep w.heap u.heap
+      × Back w u g (vector_at p) (calls_in image w g (fn 194) [ vector_at p, i x, i (suc (len ys)) ])
+store w g p ys x n keep ([], size, h, free) room = absurd omega
+store w g p ys x n keep (a ∷ tail, size, h, free) room =
+  let xs = join ys (a ∷ tail) in let k = len ys in
+  let (rest, e) = split ys a x tail in
+  let inside : k < len xs = omega (length ys (a ∷ tail)) in
+  let (heap, held, kept, available, run) = setindex w g p xs k keep x h inside in
+  (with_heap heap w, (rest, omega (length (take_if ys x) rest, ap len e, same_size xs k x, length ys (a ∷ tail)),
+    subst (λ l. Holds p l keep heap) (sym e) held, available free), kept, run)
+
+prefix : (ys rest : List ℕ) → upto (len ys) (join ys rest) ≡ ys
+prefix [] rest = refl
+prefix (y ∷ ys) rest = ap (λ l. y ∷ l) (prefix ys rest)
+
+pub shrink : (w : Rest) (g : Frame) (p : Ref) (ys : List ℕ) (n : ℕ) (keep : Ref → Type 0)
+    → Buffer w p ys n keep
+    → (u : Rest) × Free u × Holds p ys keep u.heap × Same keep w.heap u.heap
+      × Back w u g (vector_at p) (R.call w g p (len ys))
+shrink w g p ys n keep (rest, size, (v, eq, h, apart, fit), free) =
+  let xs = join ys rest in
+  let more : Ref → Type 0 = λ q. keep q ⊎ (get q w.heap ≡ none) in
+  let sep : Apart v more = λ q t. elim t [ inl k ↦ apart q k | inr e ↦ unused w v xs h q e ] in
+  let (heap, (a, name, has, separate, valid_), same, run) =
+        R.resize w g p xs (len ys) more (v, eq, h, sep, fit) (omega (length ys rest)) in
+  let u = with_heap heap w in
+  (u, after_write w u free refl (λ q t. same q (inr t)),
+   rw (← prefix ys rest) (a, name, has, (λ q t. separate q (inl t)), valid_),
+   (λ q t. same q (inl t)), run)

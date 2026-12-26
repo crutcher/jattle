@@ -1,0 +1,68 @@
+-- Induction for a counted loop which makes an empty vector and pushes
+-- one word on each visit. The client gives the list after k visits.
+from Prim.Native.Nat use ℕ, suc, ◌<◌, ◌≤◌
+from native.Bool use leb
+from native.Decide use dec_le
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ◌∙◌, ◌≡◌
+use julia.Known as K
+from julia.Lists use join, len
+from julia.State use Frame, Ref, State, Val, empty, more, named, struct, typ
+from unknown.Append use call
+from unknown.BaseCalls use Reaches, hop
+from unknown.Builder use Building, append, exhausted, last, name, still_live
+from unknown.Common use i, moved
+from unknown.Growth use Free, Live
+from unknown.History use resources
+from unknown.Local use Rest, got_back_in
+from unknown.Prepare use Refused
+from unknown.PushImage use image
+from unknown.Vector use vector_at
+from unknown.Windows use Holds, Same
+
+-- The range and the two values that Julia's iterator carries.
+abbrev pub range : ℕ → Val
+range n = struct (named 119 (more (typ K.Int64) empty)) (more (i 1) (more (i n) empty))
+abbrev pub pair : ℕ → Val
+pair j = struct (named 10 (more (typ K.Int64) (more (typ K.Int64) empty))) (more (i j) (more (i j) empty))
+
+-- Return to this frame, or reach the allocation that throws. In the latter
+-- case the result up through the last successful push is still in the heap.
+mod _ (prefix : ℕ → List ℕ) (w : Rest) (g : Frame) (keep : Ref → Type 0) where
+  abbrev pub Result : ℕ → State → Type 0
+  Result n s = elim (leb n last) [
+      true ↦ (u : Rest) × Free u × Holds (name w) (prefix n) keep u.heap × Same keep w.heap u.heap
+        × (s ≡ got_back_in image (resources w u) g (vector_at (name w)))
+    | false ↦ (u : Rest) × Holds (name w) (prefix last) keep u.heap × Same keep w.heap u.heap × Refused u s ]
+
+  pub done : (n : ℕ) (u : Rest) (s : State)
+      → Building (name w) (prefix n) keep u → Same keep w.heap u.heap → n ≤ last
+      → s ≡ got_back_in image (resources w u) g (vector_at (name w)) → Result n s
+  done n u s built same small e =
+    let ok : leb n last ≡ true = grind in rw ok (u, built.3, built.0, same, e)
+
+  -- At the push statement. The equality about one move checks the method,
+  -- both arguments, the previous state and the receiving frame.
+  pub visit : (n k y : ℕ) (u : Rest) (f : Frame) (s : State)
+      → k < n → k ≤ last → len (prefix k) ≡ k → join (prefix k) [ y ] ≡ prefix (suc k)
+      → Building (name w) (prefix k) keep u → Live keep w → Same keep w.heap u.heap
+      → moved 1 s ≡ moved 1 (call u f (name w) y)
+      → ((r : Rest) → Building (name w) (prefix (suc k)) keep r → Same keep w.heap r.heap
+        → suc k ≤ last → Reaches (got_back_in image (resources u r) f (vector_at (name w))) (Result n))
+      → Reaches s (Result n)
+  visit n k y u f s lt fits size step built live same entry cont =
+    let p = name w in let xs = prefix k in
+    let t = moved 1 (call u f p y) in
+    hop 1 s t (Result n) entry
+      (elim (dec_le last k) [
+        no small ↦
+          let (r, new, kept, run) = append u f p xs y keep built (still_live keep w u live same) (omega small) in
+          let next = got_back_in image (resources u r) f (vector_at p) in
+          hop run.0 t next (Result n) run.1
+            (cont r (rw step at new) (λ q z. kept q z ∙ same q z) (omega small))
+      | yes full ↦
+          let (a, fail) = exhausted u f p xs y keep built (omega) in
+          let e : k ≡ last = omega in
+          let too_many : leb n last ≡ false = grind in
+          (a, rw too_many (u, (rw e at built.0), same, fail)) ])

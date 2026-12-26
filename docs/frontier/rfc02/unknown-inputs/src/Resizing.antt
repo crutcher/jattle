@@ -1,0 +1,120 @@
+-- When resize! makes a vector longer, the old list remains at the front.
+-- The added slots are arbitrary cells. The wrapper does not write them.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌<◌, ◌≤◌, ◌^◌
+from native.Bool use ltb
+from native.Decide use dec_le
+from std.Bool use true, false
+from unknown.Flat use Back_in
+from unknown.Local use with_heap
+use unknown.Overflow as O
+from unknown.Paths use Throws
+from unknown.PushImage use image
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use subst, ◌≡◌
+from julia.Lists use len, upto
+from julia.State use Frame, Map, Obj, Ref
+from unknown.BaseCalls use Reaches
+use unknown.Capacity as C
+from unknown.Growth use Back, Free, Live, split_at
+from unknown.Local use Rest
+from unknown.Prepare use Refused
+from unknown.Resize use call, through
+use unknown.Resize as R
+from unknown.Room use Blocked, decide, failure, free_after, result, same_after, success
+from unknown.Vector use vector_at
+from unknown.Windows use Apart, Holds, Same, View, With_size, cap, capacity, offset, resized
+
+-- n is the size in the header. The prefix xs has known values. At least
+-- n - len xs more cells exist in this Memory, including unassigned cells.
+abbrev pub Prefix : Ref → List ℕ → ℕ → (Ref → Type 0) → Map Obj → Type 0
+Prefix p xs n keep h = (v : View) × (v.front.p ≡ p) × With_size v xs n h
+  × Apart v keep × C.valid (cap v xs) × (len xs ≤ n) × (n ≤ len xs + len v.spare)
+
+abbrev pub Grown : Rest → Frame → Ref → List ℕ → ℕ → (Ref → Type 0) → Type 0
+Grown w g p xs n keep = (u : Rest) × Free u × Prefix p xs n keep u.heap × Same keep w.heap u.heap
+  × Back w u g (vector_at p) (call w g p n)
+
+-- Enough for the intermediate sum in checked_add even if the prefix
+-- starts at the largest possible offset in a valid Memory.
+abbrev pub No_wrap : List ℕ → ℕ → Type 0
+No_wrap xs n = (2 ^ 63 - 1) / 9 + (n - len xs) < 2 ^ 63
+
+mod _ (w : Rest) (g : Frame) (p : Ref) (xs : List ℕ) (n : ℕ) (keep : Ref → Type 0) where
+  pub refused_if : (a : Holds p xs keep w.heap) → len xs < n → offset a.0 + n < 2 ^ 63
+      → Blocked a.0 xs (n - len xs) → Reaches (call w g p n) (Refused w)
+  refused_if (v, eq, has, apart, valid) longer bound blocked =
+    rw (← eq) (through w g v xs n (Refused w) has valid longer (omega)
+      (failure w v xs (n - len xs) has valid (omega) blocked))
+
+  -- No vector with a valid Int64 Memory can accommodate n slots.
+  pub too_large_at : (a : Holds p xs keep w.heap) → offset a.0 + n < 2 ^ 63 → 2 ^ 63 ≤ n * 9
+      → Reaches (call w g p n) (Refused w)
+  too_large_at a bound large =
+    let size = capacity a.0 xs in let fit = a.4 in
+    refused_if a (omega) bound (omega, omega, omega)
+
+  pub too_large : Holds p xs keep w.heap → No_wrap xs n → 2 ^ 63 ≤ n * 9
+      → Reaches (call w g p n) (Refused w)
+  too_large a bound large = too_large_at a (omega (a.4, capacity a.0 xs)) large
+
+  mod _ (free : Free w) (live : Live keep w) where
+    pub grow_if : (a : Holds p xs keep w.heap) → len xs < n → offset a.0 + n < 2 ^ 63
+        → ¬ Blocked a.0 xs (n - len xs) → Grown w g p xs n keep
+    grow_if (v, eq, has, apart, valid) longer bound ok =
+      let d = n - len xs in
+      let ready = success w v xs d keep has apart valid (omega) free live ok in
+      let end_ = result ready in
+      let length : len xs + d ≡ n = omega in
+      let view = resized ready.out xs ready.u.heap (len xs + d) ready.holds in
+      rw (← eq) (end_, free_after ready,
+        (ready.out, ready.eq, subst (λ z. With_size ready.out xs z end_.heap) length view,
+         ready.separate, ready.valid, omega, omega ready.room),
+        same_after ready, R.grow w end_ g v xs n has valid longer (omega) ready.run)
+
+    pub all : (a : Holds p xs keep w.heap) → len xs < n → offset a.0 + n < 2 ^ 63
+        → Grown w g p xs n keep ⊎ Reaches (call w g p n) (Refused w)
+    all a longer bound = elim (decide a.0 xs (n - len xs)) [
+        inl bad ↦ inr (refused_if a longer bound bad)
+      | inr ok ↦ inl (grow_if a longer bound ok) ]
+
+    pub bounded : Holds p xs keep w.heap → len xs < n → No_wrap xs n
+        → Grown w g p xs n keep ⊎ Reaches (call w g p n) (Refused w)
+    bounded a longer bound = all a longer (omega (a.4, capacity a.0 xs))
+
+    -- A size bound alone guarantees success. If Julia needs new storage,
+    -- the offset is at most split_at n, and the current capacity is strictly
+    -- below offset + n. Both arguments to max then give a valid request.
+    pub grow : Holds p xs keep w.heap → len xs < n → n + split_at n ≤ C.limit
+        → Grown w g p xs n keep
+    grow a longer small =
+      let fit = a.4 in let size = capacity a.0 xs in
+      grow_if a longer (omega) (λ bad.
+        let short : cap a.0 xs < C.limit = omega (bad.0, bad.1) in
+        absurd (omega (C.below (cap a.0 xs) fit short, bad.1, bad.2)))
+
+-- One public result for all Int64 words. The overflow case records
+-- the two operands carried by the message. No input layout is needed.
+abbrev pub Result : Rest → Frame → Ref → List ℕ → ℕ → (Ref → Type 0) → Type 0
+Result w g p xs n keep = elim (ltb n (2 ^ 63)) [
+    false ↦ Reaches (call w g p n) (Throws image w g R.error)
+  | true ↦ elim (ltb (len xs) n) [
+      false ↦ (h : Map Obj) × Holds p (upto n xs) keep h × Same keep w.heap h
+        × Back_in image (with_heap h w) g (vector_at p) (call w g p n)
+    | true ↦ (Grown w g p xs n keep ⊎ Reaches (call w g p n) (Refused w))
+        ⊎ ((o : ℕ) × (2 ^ 63 ≤ o + n) × Reaches (call w g p n) (O.At_error w o n)) ] ]
+
+pub whole : (w : Rest) (g : Frame) (p : Ref) (xs : List ℕ) (n : ℕ) (keep : Ref → Type 0)
+    → Holds p xs keep w.heap → Free w → Live keep w → n < 2 ^ 64 → Result w g p xs n keep
+whole w g p xs n keep a free live word = elim (dec_le (2 ^ 63) n) [
+    yes neg ↦ let sign : ltb n (2 ^ 63) ≡ false = grind in
+      rw sign (R.negative w g p xs n keep a neg word)
+  | no pos ↦ let small : n < 2 ^ 63 = omega pos in
+      let sign : ltb n (2 ^ 63) ≡ true = grind in
+      elim (dec_le n (len xs)) [
+        yes le ↦ let short : ltb (len xs) n ≡ false = grind in
+          rw (sign, short) (R.resize w g p xs n keep a le)
+      | no gt ↦ let longer : ltb (len xs) n ≡ true = grind gt in
+          rw (sign, longer) (elim (dec_le (2 ^ 63) (offset a.0 + n)) [
+              yes big ↦ inr (offset a.0, big, O.resize w g p xs n keep a small big)
+            | no ok ↦ inl (all w g p xs n keep free live a (omega gt) (omega ok)) ]) ] ]

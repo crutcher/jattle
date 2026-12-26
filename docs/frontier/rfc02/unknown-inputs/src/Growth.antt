@@ -1,0 +1,186 @@
+-- Rules shared by paths through growing vectors. Every allocation uses
+-- the real maker. No restriction is placed on available address space.
+from Prim.Native.Nat use ℕ, max, suc, zero, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use eqb, ltb
+from native.Decide use dec_le
+from std.Bool use Bool, cond, false, true, not, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from julia.Intrinsics use DIVIDE
+from julia.Names use sdiv_int
+from unknown.BaseDivide use dividing
+from julia.Bits use negative, sdiv, fits_checked, xor
+from julia.Calls use value
+from julia.Fields use memory_field
+from julia.Lists use len, or_else, same
+from julia.Maps use get, get-put, get-put_other, put
+from julia.State use Frame, Obj, Ref, State, Val, calling, made, start, ref
+from julia.Types use same_val
+from julia.Verbs use give, nobody, one_more, stretched
+from julia.Written use written_val
+from unknown.Common use add, at_most, fn, i, less, more_moves, moved, sub
+from unknown.Flat use Back_in
+from unknown.History use resources, serial
+from unknown.Local use Rest, calls_in, task_of, with_heap
+from unknown.Memories use element_at, memory_type
+from unknown.Objects use fresh, grown
+from unknown.PushImage use image
+from unknown.Reads use after_value, doing, giving
+from unknown.Windows use Apart, Has, Same, View, cap, capacity, offset
+use unknown.Capacity as C
+
+-- Preserve the caller's frame, stack, caught exceptions and other tasks.
+abbrev pub Back : Rest → Rest → Frame → Val → State → Type 0
+Back w u g y = Back_in image (resources w u) g y
+
+abbrev waiting : State → Type 0
+waiting s = elim (task_of s).doing [ calling f vs k ↦ Unit {0} | _ ↦ ⊥ ]
+
+-- Starting the callee from an actual statement takes the same first move.
+pub entered : (w u : Rest) (g : Frame) (f : ℕ) (vs : List Val) (y : Val)
+    → Back w u g y (calls_in image w g (fn f) vs)
+    → Back w u g y (moved 1 (calls_in image w g (fn f) vs))
+entered w u g f vs y (zero, e) = absurd (subst waiting e tt)
+entered w u g f vs y (suc k, e) =
+  let s = calls_in image w g (fn f) vs in
+  let count : 1 + k ≡ suc k = omega in
+  (k, sym (more_moves 1 k s) ∙ ap (λ n. moved n s) count ∙ e)
+
+-- A maker must not overwrite an existing object. The invariant is closed
+-- under allocation. The caller can protect any collection of live objects.
+abbrev pub ticket : Rest → ℕ
+ticket w = (or_else (get (start 0) w.makers) nobody).made
+abbrev pub Free : Rest → Type 0
+Free w = (j : ℕ) → ticket w ≤ j → get (made (start 0) j) w.heap ≡ none
+abbrev pub Live : (Ref → Type 0) → Rest → Type 0
+Live keep w = (q : Ref) → keep q → get q w.heap ≢ none
+
+pub increment : (w : Rest) (bytes : ℕ) → ticket (grown w bytes) ≡ suc (ticket w)
+increment w bytes =
+  let m = or_else (get (start 0) w.makers) nobody in
+  let a = one_more (stretched m bytes w.room).0 bytes in
+  ap (λ x. (or_else x nobody).made) (get-put (start 0) a w.makers) ∙ ap suc (serial m bytes w.room)
+
+pub away : (w : Rest) (q : Ref) → get q w.heap ≢ none → (j : ℕ)
+    → Free w → ticket w ≤ j → q ≢ made (start 0) j
+away w q live j free le e = live (ap (λ p. get p w.heap) e ∙ free j le)
+
+pub unused : (w : Rest) (v : View) (xs : List ℕ) → Has v xs w.heap
+    → Apart v (λ p. get p w.heap ≡ none)
+unused w v xs has q e =
+  (λ d. absurd (clash (sym e ∙ ap (λ p. get p w.heap) d ∙ has.0)),
+   λ d. absurd (clash (sym e ∙ ap (λ p. get p w.heap) d ∙ has.1)))
+  where
+    clash : {o : Obj} → none ≢ some o
+    clash h = absurd cc
+
+pub after_write : (w u : Rest) → Free w → ticket w ≡ ticket u
+    → Same (λ p. get p w.heap ≡ none) w.heap u.heap → Free u
+after_write w u free e h j le =
+  let a = free j (omega) in h (made (start 0) j) a ∙ a
+
+abbrev pub allocate : Rest → ℕ → Obj → Rest
+allocate w b o = with_heap (put (fresh w b).p o w.heap) (grown w b)
+
+pub after_new : (w : Rest) (b : ℕ) (o : Obj) → Free w → Free (allocate w b o)
+after_new w b o free j le =
+  let inc = increment w b in
+  let d : made (start 0) j ≢ (fresh w b).p = λ e. absurd (grind e) in
+  get-put_other (made (start 0) j) (fresh w b).p o w.heap d ∙ free j (omega)
+
+abbrev pub mem : Ref → Val
+mem r = ref (memory_type 32) r
+
+pub measure : (v : View) (xs : List ℕ) (s : State) → Has v xs s.heap
+    → doing s (value (memory_field v.mem.p 0)) ≡ after_value s (i (cap v xs))
+measure v xs s h = giving s (value (memory_field v.mem.p 0)) (i (cap v xs)) (rw h.1 refl)
+
+-- Equality on these values is equality of their prefix codes.
+same_self : (xs : List ℕ) → same xs xs ≡ true
+same_self [] = refl
+same_self (x ∷ xs) = let e : eqb x x ≡ true = grind in rw e (same_self xs)
+
+pub same_item : (r : Ref) (k : ℕ) → same_val (element_at r k) (element_at r k) ≡ true
+same_item r k = same_self (written_val [] [] (element_at r k))
+
+pub same_mem : (r : Ref) → same_val (mem r) (mem r) ≡ true
+same_mem r = same_self (written_val [] [] (mem r))
+
+
+-- The allocator is that of the running task. Only its own names have
+-- prefix [1,0,0]. Among these, compare the allocation numbers.
+pub other_mem : (j : ℕ) (q : Ref) → q ≢ made (start 0) j
+    → same_val (mem (made (start 0) j)) (mem q) ≡ false
+other_mem j (start n) d = refl
+other_mem j (made (start m) n) d = grind
+other_mem j (made (made r k) n) d = refl
+
+-- Checked addition returns a pair. Its Bool is extracted by getfield.
+abbrev pub overflow : ℕ → ℕ → Bool
+overflow a b = not (xor (negative 64 a) (negative 64 b)) && xor (negative 64 a) (negative 64 (add a b))
+
+-- A checked divide can throw within its move. Both growth divisors are
+-- positive constants. The test still has to be discharged.
+pub divide : (s : State) (x y z : ℕ) → fits_checked sdiv_int 64 x y ≡ true → sdiv 64 x y ≡ z
+    → dividing s x y ≡ after_value s (i z)
+divide s x y z ok answer =
+  ap (λ b. doing s (value (cond b (give (i (sdiv 64 x y))) DIVIDE))) ok
+  ∙ ap (λ n. after_value s (i n)) answer
+
+pub four : (x : ℕ) → fits_checked sdiv_int 64 x 4 ≡ true
+four x = grind
+
+-- A request for d cells. The complete new interval, including the offset,
+-- must fit in the signed arithmetic of _growend_internal!.
+abbrev pub fits : View → List ℕ → ℕ → Type 0
+fits v xs d = offset v + (len xs + d) < 2 ^ 63
+
+abbrev pub split_at : ℕ → ℕ
+split_at n = n + n / 4
+abbrev pub to_front : ℕ → ℕ
+to_front n = n / 8
+abbrev pub request : View → List ℕ → ℕ → ℕ
+request v xs d = max (C.capacity (cap v xs)) (offset v + (len xs + d))
+
+abbrev pub shortage : View → List ℕ → ℕ → Bool
+shortage v xs d = less (sub (sub (cap v xs) (sub (offset v + 1) 1)) (len xs)) d
+
+pub need : (v : View) (xs : List ℕ) (d : ℕ) → C.valid (cap v xs) → fits v xs d
+    → shortage v xs d ≡ ltb (len v.spare) d
+need v xs d h ok = grind (capacity v xs)
+
+pub record Tests (o n m d : ℕ) : Type 0 where
+  pub nonnegative : at_most 0 d ≡ true
+  pub more : add n d ≡ n + d
+  pub first_sum : overflow n d ≡ false
+  pub positive : less (o + 1) 1 ≡ false
+  pub first : less m (sub (o + 1) 1) ≡ false
+  pub last : less (sub m (sub (o + 1) 1)) n ≡ false
+  pub full : add (sub (o + 1) 1) (n + d) ≡ o + (n + d)
+  pub second_sum : overflow (sub (o + 1) 1) (n + d) ≡ false
+  pub short : o ≤ n + d → less (n + d) (sub (o + 1) 1) ≡ false
+  pub long : n + d < o → less (n + d) (sub (o + 1) 1) ≡ true
+  pub close : n + d < o → o ≤ split_at (n + d)
+      → less (sdiv 64 (n + d) 4) (sub (sub (o + 1) 1) (n + d)) ≡ false
+  pub far : split_at (n + d) < o
+      → less (sdiv 64 (n + d) 4) (sub (sub (o + 1) 1) (n + d)) ≡ true
+  pub new_offset : add (sdiv 64 (n + d) 8) 1 ≡ to_front (n + d) + 1
+
+pub tests : (v : View) (xs : List ℕ) (d : ℕ) → C.valid (cap v xs) → fits v xs d
+    → Tests (offset v) (len xs) (cap v xs) d
+tests v xs d valid ok =
+  let bound = capacity v xs in
+  record {
+    nonnegative = grind; more = omega; first_sum = grind; positive = grind; first = grind;
+    last = grind; full = omega; second_sum = grind; short = λ a. grind; long = λ a. grind;
+    close = λ a b. grind; far = λ a. grind; new_offset = grind;
+  }
+
+-- max evaluates both arguments. ifelse tests the word encoding the Bool.
+pub choose : (a b : ℕ) → a < 2 ^ 63 → b < 2 ^ 63
+    → cond (eqb (cond (less a b) 1 0) 0) (i a) (i b) ≡ i (max a b)
+choose a b x y = elim (dec_le b a) [
+    yes e ↦ grind
+  | no d ↦ grind d ]

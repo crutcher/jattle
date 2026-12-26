@@ -1,0 +1,129 @@
+-- collect(1:n) reserves its whole output before the first iteration.
+-- After k stores it holds 1 through k followed by the untouched cells.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌*◌, ◌^◌, ◌≤◌
+from native.Bool use ltb
+from std.Bool use true, false
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use none
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from julia.Lists use all_of, join, len, set
+from julia.Maps use get, get-put, get-put_other
+from julia.State use Frame, Map, Obj, Ref, State, made, start
+from unknown.Arrays use Vec, Tracks, contents, set_word, word
+from unknown.Capacity use valid
+from unknown.Exchange use empty_right
+from unknown.Growth use Free, Live, after_new, allocate, away, ticket
+from unknown.History use consecutive, resources
+from unknown.Local use Rest, got_back_in, with_heap
+from unknown.Memories use memory_of
+from unknown.Objects use fresh, write
+from unknown.Plus use write_next
+from unknown.Prepare use Refused, ask, blank, failed, making, reserve
+from unknown.RangeImage use image
+from unknown.Reads use acting, doing, peeled
+from unknown.Vector use length, one_longer, vector_at, vector_of
+from unknown.Windows use Apart, Holds, Same, View, capacity
+
+abbrev pub prefix : ℕ → List ℕ
+prefix zero = []
+prefix (suc k) = join (prefix k) [ suc k ]
+abbrev pub part : ℕ → ℕ → List ℕ
+part k left = join (prefix k) (all_of left 0)
+
+size : (k : ℕ) → len (prefix k) ≡ k
+size zero = refl
+size (suc k) = one_longer (prefix k) (suc k) ∙ ap suc (size k)
+
+pub zeros : (n : ℕ) → len {A = ℕ} (all_of n 0) ≡ n
+zeros zero = refl
+zeros (suc n) = ap suc (zeros n)
+
+pub remaining : (k left : ℕ) → len (part k left) ≡ k + left
+remaining k left = omega (length (prefix k) (all_of left 0), size k, zeros left)
+
+next : (k left : ℕ) → set (part k (suc left)) k (suc k) ≡ part (suc k) left
+next k left = ap (λ r. set (part k (suc left)) r (suc k)) (sym (size k))
+              ∙ write_next (prefix k) 0 (all_of left 0) (suc k)
+
+unused : (n : ℕ) → contents (all_of n 0) [] ≡ blank n
+unused zero = refl
+unused (suc n) = ap (λ l. word 0 ∷ l) (unused n)
+
+mod _ (w : Rest) (n : ℕ) where
+  abbrev base : Rest
+  base = reserve w n
+  abbrev pub v : Vec
+  v = record { front = fresh base 24; mem = fresh w (n * 8); spare = [];
+               apart = λ e. consecutive w (n * 8) 24 (sym e) }
+  abbrev obj : Obj
+  obj = vector_of v.front.at 24 v.mem.p n
+  abbrev pub initial : Rest
+  initial = allocate base 24 obj
+
+  abbrev pub Filled : ℕ → ℕ → Map Obj → Type 0
+  Filled k left = Tracks v (part k left) initial.heap
+
+  pub begin : Filled 0 n initial.heap
+  begin =
+    let front = get-put v.front.p obj base.heap in
+    let back = get-put_other v.mem.p v.front.p obj base.heap (consecutive w (n * 8) 24)
+          ∙ get-put v.mem.p (memory_of v.mem.at v.mem.bytes (blank n)) w.heap in
+    ((rw (zeros n) front, rw (unused n) back), λ _ _. refl)
+
+  pub advance : (k left : ℕ) (h : Map Obj) → Filled k (suc left) h
+      → Filled (suc k) left (write v.mem.p k (suc k) h)
+  advance k left h current =
+    rw (← next k left) (set_word v (part k (suc left)) initial.heap h k (suc k) current (grind (remaining k (suc left))))
+
+  abbrev pub view : View
+  view = record { front = v.front; mem = v.mem; before = []; spare = []; apart = v.apart }
+
+  mod _ (g : Frame) (keep : Ref → Type 0) where
+    abbrev pub Result : State → Type 0
+    Result s = elim (ltb (n * 9) (2 ^ 63)) [
+        true ↦ (u : Rest) × Free u × Holds v.front.p (prefix n) keep u.heap × Same keep w.heap u.heap
+          × (s ≡ got_back_in image (resources w u) g (vector_at v.front.p))
+      | false ↦ Refused w s ]
+
+    pub done : (h : Map Obj) (s : State)
+        → Free w → Live keep w → valid n → Filled n 0 h
+        → s ≡ got_back_in image (with_heap h initial) g (vector_at v.front.p) → Result s
+    done h s free live fit (has, rest) back =
+      let memory = memory_of v.mem.at v.mem.bytes (blank n) in
+      let fresh_base = after_new w (n * 8) memory free in
+      let fresh_both = after_new base 24 obj fresh_base in
+      let safe_mem : (q : Ref) → keep q → q ≢ v.mem.p = λ q k. away w q (live q k) (ticket w) free (omega) in
+      let kept : Same keep w.heap base.heap = λ q k. get-put_other q v.mem.p memory w.heap (safe_mem q k) in
+      let safe_front : (q : Ref) → keep q → q ≢ v.front.p =
+            λ q k. away base q (λ e. live q k (sym (kept q k) ∙ e)) (ticket base) fresh_base (omega) in
+      let apart : Apart view keep = λ q k. (safe_front q k, safe_mem q k) in
+      let same : Same keep w.heap h = λ q k. rest q (safe_mem q k) ∙ get-put_other q v.front.p obj base.heap (safe_front q k) ∙ kept q k in
+      let a : Holds v.front.p (prefix n) keep h =
+            (view, refl, rw (empty_right (prefix n)) at has, apart, omega (capacity view (prefix n), size n)) in
+      let success : ltb (n * 9) (2 ^ 63) ≡ true = grind in
+      let fresh_h : Free (with_heap h initial) = λ j le. rest (made (start 0) j) (apart_mem j (fresh_both j le)) ∙ fresh_both j le in
+      rw success (with_heap h initial, fresh_h, a, same, back)
+      where
+        apart_mem : (j : ℕ) → get (made (start 0) j) initial.heap ≡ none → made (start 0) j ≢ v.mem.p
+        apart_mem j free_at same =
+          let a = sym free_at ∙ ap (λ q. get q initial.heap) same ∙ begin.0.1 in absurd cc
+
+-- The table's allocation guard uses one plus the eight-byte stride.
+pub reserving : (s : State) (n : ℕ) → s.defs ≡ image.defs → valid n
+    → doing s (ask n) ≡ doing s (making n)
+reserving s n defs fit =
+  let test : ltb (n * 9) (2 ^ 63) ≡ true = grind in
+  acting s (ask n) (making n) (rw (defs, test) refl)
+
+pub rejected : (w : Rest) (n : ℕ) (g : Frame) (keep : Ref → Type 0) (s : State)
+    → 2 ^ 63 ≤ n * 9 → Refused w s → Result w n g keep s
+rejected w n g keep s large refusal =
+  let test : ltb (n * 9) (2 ^ 63) ≡ false = grind in
+  rw test refusal
+
+pub denied : (s : State) (n : ℕ) → s.defs ≡ image.defs → 2 ^ 63 ≤ n * 9
+    → (peeled s.defs (ask n) ≡ failed) × (doing s (ask n) ≡ doing s failed)
+denied s n defs large =
+  let test : ltb (n * 9) (2 ^ 63) ≡ false = grind in
+  (rw (defs, test) refl, acting s (ask n) failed (rw (defs, test) refl))

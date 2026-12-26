@@ -1,0 +1,246 @@
+-- A vector sees one interval of a Memory. Neither unused interval has to
+-- contain words. Even the next cell may be unassigned.
+from Prim.Native.Nat use ℕ, suc, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from native.Bool use eqb, ltb
+from native.Nat use zero-add, suc-add
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from julia.Calls use Next, gives, value
+from julia.Choice use ours
+from julia.Fields use loaded
+from julia.Lists use from, join, len, nth, set
+from julia.Maps use get, put, get-put, get-put_other
+from julia.Memory use memoryrefget_row, memoryrefnew_row, memoryrefset_row
+from julia.State use Cell, Map, Obj, Ref, State, Val
+from julia.Verbs use Do, change, give, got, load, obj_set, perform, stored, ◌>>=◌
+from unknown.Arrays use contents, get_word, located, off, order, replace, same_size, storing, tuple, word
+from unknown.Capacity use valid
+from unknown.Common use i, sub
+from unknown.Memories use element_at, memory_of, ref_get, ref_set
+from unknown.Objects use Loc, write
+from unknown.Reads use acting, after_value, doing, giving, me
+from unknown.Vector use one_longer, vector_of
+
+pub record View : Type 0 where
+  pub front : Loc
+  pub mem : Loc
+  pub before : List Cell
+  pub spare : List Cell
+  pub apart : front.p ≢ mem.p
+
+abbrev pub offset : View → ℕ
+offset v = len v.before
+abbrev pub slot : View → ℕ → ℕ
+slot v k = offset v + k
+abbrev pub cells : View → List ℕ → List Cell
+cells v xs = join v.before (contents xs v.spare)
+abbrev pub cap : View → List ℕ → ℕ
+cap v xs = len (cells v xs)
+abbrev pub header : View → ℕ → Obj
+header v n = record (vector_of v.front.at v.front.bytes v.mem.p n) {
+  cells = [ some (element_at v.mem.p (offset v)), some (tuple n) ] }
+
+-- During growth the header may already have its new length.
+abbrev pub With_size : View → List ℕ → ℕ → Map Obj → Type 0
+With_size v xs n h = (get v.front.p h ≡ some (header v n))
+  × (get v.mem.p h ≡ some (memory_of v.mem.at v.mem.bytes (cells v xs)))
+abbrev pub Has : View → List ℕ → Map Obj → Type 0
+Has v xs h = With_size v xs (len xs) h
+
+-- A caller names the other objects to protect. Both the header and the
+-- backing store must be separate from them. The layout is existential.
+abbrev pub Apart : View → (Ref → Type 0) → Type 0
+Apart v keep = (q : Ref) → keep q → (q ≢ v.front.p) × (q ≢ v.mem.p)
+abbrev pub Same : (Ref → Type 0) → Map Obj → Map Obj → Type 0
+Same keep orig h = (q : Ref) → keep q → get q h ≡ get q orig
+-- The capacity must be representable by memorynew for Int64.
+abbrev pub Holds : Ref → List ℕ → (Ref → Type 0) → Map Obj → Type 0
+Holds p xs keep h = (v : View) × (v.front.p ≡ p) × Has v xs h × Apart v keep × valid (cap v xs)
+
+-- Index in the vector from zero. Shift by the prefix to index in Memory.
+pub joined : (bs cs : List Cell) → len (join bs cs) ≡ len bs + len cs
+joined [] cs = sym (zero-add (len cs))
+joined (b ∷ bs) cs = ap suc (joined bs cs) ∙ sym (suc-add (len bs) (len cs))
+
+counted : (xs : List ℕ) (rest : List Cell) → len (contents xs rest) ≡ len xs + len rest
+counted [] rest = sym (zero-add (len rest))
+counted (x ∷ xs) rest = ap suc (counted xs rest) ∙ sym (suc-add (len xs) (len rest))
+
+pub capacity : (v : View) (xs : List ℕ) → cap v xs ≡ offset v + len xs + len v.spare
+capacity v xs = omega (joined v.before (contents xs v.spare), counted xs v.spare)
+
+pub shift_nth : (bs cs : List Cell) (k : ℕ) → nth (join bs cs) (len bs + k) ≡ nth cs k
+shift_nth [] cs k = rw (zero-add k) refl
+shift_nth (b ∷ bs) cs k = rw (suc-add (len bs) k) (shift_nth bs cs k)
+
+shift_set : (bs cs : List Cell) (k : ℕ) (c : Cell) → set (join bs cs) (len bs + k) c ≡ join bs (set cs k c)
+shift_set [] cs k c = rw (zero-add k) refl
+shift_set (b ∷ bs) cs k c = rw (suc-add (len bs) k) (ap (λ l. b ∷ l) (shift_set bs cs k c))
+
+mod _ (v : View) (xs : List ℕ) (h : Map Obj) where
+  pub size_at : (n : ℕ) → With_size v xs n h
+      → elim (get v.front.p h) [ none ↦ none | some o ↦ nth o.cells 1 ] ≡ some (some (tuple n))
+  size_at n has = rw has.0 refl
+  pub mem_at : (n : ℕ) → With_size v xs n h
+      → elim (get v.front.p h) [ none ↦ none | some o ↦ nth o.cells 0 ] ≡ some (some (element_at v.mem.p (offset v)))
+  mem_at n has = rw has.0 refl
+  pub size_is : Has v xs h
+      → elim (get v.front.p h) [ none ↦ none | some o ↦ nth o.cells 1 ] ≡ some (some (tuple (len xs)))
+  size_is = size_at (len xs)
+  pub mem_is : Has v xs h
+      → elim (get v.front.p h) [ none ↦ none | some o ↦ nth o.cells 0 ] ≡ some (some (element_at v.mem.p (offset v)))
+  mem_is = mem_at (len xs)
+
+-- Consume the first spare cell, retaining the rest, the entire prefix,
+-- both object identities, and their addresses.
+abbrev pub advance : View → View
+advance v = record v { spare = from 1 v.spare }
+abbrev pub sized : View → ℕ → Map Obj → Map Obj
+sized v n h = change v.front.p (obj_set 1 (some (tuple n))) h
+abbrev pub pushed : View → List ℕ → ℕ → Map Obj → Map Obj
+pushed v xs y h = write v.mem.p (slot v (len xs)) y (sized v (suc (len xs)) h)
+
+pub resized : (v : View) (xs : List ℕ) (h : Map Obj) (n : ℕ) → Has v xs h → With_size v xs n (sized v n h)
+resized v xs h n has = rw has.0 (get-put v.front.p _ h, get-put_other v.mem.p v.front.p _ h (λ e. v.apart (sym e)) ∙ has.1)
+
+at_end : (xs : List ℕ) (rest : List Cell) → 0 < len rest → (c : Cell) × (nth (contents xs rest) (len xs) ≡ some c)
+at_end [] [] room = absurd omega
+at_end [] (c ∷ cs) room = (c, refl)
+at_end (x ∷ xs) rest room = at_end xs rest room
+
+replace_end : (xs : List ℕ) (rest : List Cell) (y : ℕ) → 0 < len rest
+    → set (contents xs rest) (len xs) (word y) ≡ contents (join xs [ y ]) (from 1 rest)
+replace_end [] [] y room = absurd omega
+replace_end [] (c ∷ cs) y room = refl
+replace_end (x ∷ xs) rest y room = ap (λ l. word x ∷ l) (replace_end xs rest y room)
+
+pub capacity_after : (v : View) (xs : List ℕ) (y : ℕ) → 0 < len v.spare
+    → cap (advance v) (join xs [ y ]) ≡ cap v xs
+capacity_after v xs y room = omega (capacity v xs, capacity (advance v) (join xs [ y ]), one_longer xs y, used v.spare room)
+  where
+    used : (rest : List Cell) → 0 < len rest → suc (len (from 1 rest)) ≡ len rest
+    used [] h = absurd omega
+    used (c ∷ cs) h = refl
+
+-- Both a write in the window and a push finish with the same Memory store.
+mod _ (v : View) (xs : List ℕ) (h : Map Obj) (k y : ℕ) where
+  finish : (rest : List Cell) (ys : List ℕ) → With_size v xs (len ys) h
+      → set (contents xs v.spare) k (word y) ≡ contents ys rest
+      → Has (record v { spare = rest }) ys (write v.mem.p (slot v k) y h)
+  finish rest ys (head, data_) replaced =
+    rw data_
+      (get-put_other v.front.p v.mem.p _ h v.apart ∙ head,
+       get-put v.mem.p _ h ∙ ap (λ l. some (memory_of v.mem.at v.mem.bytes l))
+         (shift_set v.before (contents xs v.spare) k (word y) ∙ ap (join v.before) replaced))
+
+pub extend : (v : View) (xs : List ℕ) (h : Map Obj) (y : ℕ) → Has v xs h → 0 < len v.spare
+    → Has (advance v) (join xs [ y ]) (pushed v xs y h)
+extend v xs h y has room =
+  finish v xs (sized v (suc (len xs)) h) (len xs) y (from 1 v.spare) (join xs [ y ])
+    (rw (one_longer xs y) (resized v xs h (suc (len xs)) has)) (replace_end xs v.spare y room)
+
+pub set_word : (v : View) (xs : List ℕ) (h : Map Obj) (k y : ℕ) → Has v xs h → k < len xs
+    → Has v (set xs k y) (write v.mem.p (slot v k) y h)
+set_word v xs h k y has inside =
+  finish v xs h k y v.spare (set xs k y) (rw (same_size xs k y) has) (replace xs v.spare k y inside)
+
+-- This frame law also works on a malformed heap with a missing target.
+pub elsewhere : (q p : Ref) (f : Obj → Obj) (h : Map Obj) → q ≢ p → get q (change p f h) ≡ get q h
+elsewhere q p f h d = go (get p h)
+  where
+    go : (o : Option Obj) → get q (elim o [ none ↦ h | some a ↦ put p (f a) h ]) ≡ get q h
+    go none = refl
+    go (some a) = get-put_other q p _ h d
+
+pub framed : (v : View) (xs : List ℕ) (h : Map Obj) (y : ℕ) (keep : Ref → Type 0)
+    → Has v xs h → 0 < len v.spare → Apart v keep → Same keep h (pushed v xs y h)
+framed v xs h y keep has room apart q live =
+  let d = apart q live in
+  elsewhere q v.mem.p (obj_set (slot v (len xs)) (word y)) (sized v (suc (len xs)) h) d.1
+  ∙ elsewhere q v.front.p (obj_set 1 (some (tuple (suc (len xs))))) h d.0
+
+-- The row checks its result even when the caller turns bounds checks off.
+-- The bound rules out wrapping when adding the prefix to an index.
+shifted : (a j k : ℕ) → sub j 1 ≡ k → a + k < 2 ^ 63
+    → (a + j + (2 ^ 64 - 1)) % 2 ^ 64 ≡ a + k
+shifted a j k eq small = grind
+
+mod _ (v : View) (xs : List ℕ) (s : State)
+    (mem : get v.mem.p s.heap ≡ some (memory_of v.mem.at v.mem.bytes (cells v xs))) where
+  point_with : (actor : Ref) (j k : ℕ) (next : Val → Do Next) → cap v xs < 2 ^ 63
+      → sub j 1 ≡ k → slot v k < cap v xs
+      → perform actor (memoryrefnew_row [ element_at v.mem.p (offset v), i j, off ] >>= next) s
+        ≡ perform actor (next (element_at v.mem.p (slot v k))) s
+  point_with actor j k next fit eq inside =
+    let valid : ltb (slot v k) (cap v xs) ≡ true = grind in
+    rw (mem, shifted (offset v) j k eq (omega), valid) refl
+
+  pub point_at : (j k : ℕ) → cap v xs < 2 ^ 63 → sub j 1 ≡ k → slot v k < cap v xs
+      → doing s (value (memoryrefnew_row [ element_at v.mem.p (offset v), i j, off ]))
+        ≡ after_value s (element_at v.mem.p (slot v k))
+  point_at j k fit eq inside = giving s (value (memoryrefnew_row [ element_at v.mem.p (offset v), i j, off ]))
+    (element_at v.mem.p (slot v k)) (point_with (me s) j k (λ z. give (gives z)) fit eq inside)
+
+  -- put_cell checks that a cell exists. It need not already hold a value.
+  pub save_end : (y : ℕ) → 0 < len v.spare
+      → doing s (value (memoryrefset_row ours (element_at v.mem.p (slot v (len xs))) (i y) order off))
+        ≡ doing s (storing v.mem.p (slot v (len xs)) y)
+  save_end y room =
+    let (c, end_) = at_end xs v.spare room in
+    let pos = shift_nth v.before (contents xs v.spare) (len xs) ∙ end_ in
+    acting s (value (memoryrefset_row ours (element_at v.mem.p (slot v (len xs))) (i y) order off))
+      (storing v.mem.p (slot v (len xs)) y) (store_at c (grind (capacity v xs)) pos)
+    where
+      store_at : (old : Cell) → eqb (cap v xs) 0 ≡ false → nth (cells v xs) (slot v (len xs)) ≡ some old
+          → perform (me s) (value (memoryrefset_row ours (element_at v.mem.p (slot v (len xs))) (i y) order off)) s
+            ≡ (got (gives (i y)), stored v.mem.p (slot v (len xs)) (word y) s)
+      store_at old nonempty inside = rw (mem, nonempty, perform, mem, inside, perform, mem) refl
+
+-- A client uses just the vector reference and a zero-based list index.
+-- Load the reference from the header. Pass the one-based index to Julia.
+abbrev pub access : Ref → ℕ → (Val → Do Next) → Do Next
+access p k next = load p 0 (λ c. loaded c >>= λ r. memoryrefnew_row [ r, i (suc k), off ] >>= next)
+abbrev pub reading : Ref → ℕ → Do Next
+reading p k = access p k (λ r. value (memoryrefget_row r order off))
+abbrev pub writing : Ref → ℕ → ℕ → Do Next
+writing p k y = access p k (λ r. value (memoryrefset_row ours r (i y) order off))
+
+mod _ (v : View) (xs : List ℕ) (s : State) (k : ℕ) (has : Has v xs s.heap)
+    (fit : cap v xs < 2 ^ 63) (inside : k < len xs) where
+  positioned : (actor : Ref) (next : Val → Do Next)
+      → perform actor (access v.front.p k next) s ≡ perform actor (next (element_at v.mem.p (slot v k))) s
+  positioned actor next = rw has.0 (point_with v xs s has.1 actor (suc k) k next fit
+    (grind (capacity v xs)) (omega (capacity v xs)))
+
+  fetched : (actor : Ref) → perform actor (reading v.front.p k) s ≡ (got (gives (i (get_word xs k))), s)
+  fetched actor =
+    positioned actor (λ r. value (memoryrefget_row r order off))
+    ∙ ref_get actor v.mem.p s v.mem.at v.mem.bytes (cells v xs) (slot v k) (i (get_word xs k)) has.1
+      (grind (capacity v xs)) (shift_nth v.before (contents xs v.spare) k ∙ located xs v.spare k inside)
+
+  saved : (actor : Ref) (y : ℕ) → perform actor (writing v.front.p k y) s
+      ≡ (got (gives (i y)), stored v.mem.p (slot v k) (word y) s)
+  saved actor y =
+    positioned actor (λ r. value (memoryrefset_row ours r (i y) order off))
+    ∙ ref_set actor v.mem.p s v.mem.at v.mem.bytes (cells v xs) (slot v k) (get_word xs k) y has.1
+      (grind (capacity v xs)) (shift_nth v.before (contents xs v.spare) k ∙ located xs v.spare k inside)
+
+-- A read leaves the entire state in place. A write returns the new state
+-- with the same separation and the old object at each protected name.
+mod _ (p : Ref) (xs : List ℕ) (keep : Ref → Type 0) (s : State) (k : ℕ) where
+  pub read_at : (actor : Ref) → Holds p xs keep s.heap → k < len xs
+      → perform actor (reading p k) s ≡ (got (gives (i (get_word xs k))), s)
+  read_at actor (v, same, has, apart, fit) inside = rw (← same) (fetched v xs s k has (omega) inside actor)
+
+  pub write_at : (actor : Ref) (y : ℕ) → Holds p xs keep s.heap → k < len xs
+      → (h : Map Obj) × Holds p (set xs k y) keep h × Same keep s.heap h
+        × (perform actor (writing p k y) s ≡ (got (gives (i y)), record s { heap = h }))
+  write_at actor y (v, same, has, apart, fit) inside =
+    (write v.mem.p (slot v k) y s.heap,
+     (v, same, set_word v xs s.heap k y has inside, apart,
+       omega (capacity v xs, capacity v (set xs k y), same_size xs k y)),
+     λ q live. elsewhere q v.mem.p (obj_set (slot v k) (word y)) s.heap (apart q live).1,
+     rw (← same) (saved v xs s k has (omega) inside actor y))

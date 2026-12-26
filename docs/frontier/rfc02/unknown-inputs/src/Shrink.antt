@@ -1,0 +1,82 @@
+-- Resizing down moves a suffix into the spare cells. For Int64 even the
+-- unset calls inside _deleteend! leave those cells in place.
+from Prim.Native.Nat use bit_and, zero, suc, ℕ, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
+from native.Bits use bit_and-two-pow-sub-one
+from native.Bool use eqb, ltb
+from std.Bool use cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+use julia.Known as K
+from julia.Bytes use fresh
+from julia.Calls use value
+from julia.Lists use from, len, upto
+from julia.Maps use get-put_other
+from julia.Memory use memoryrefunset_row
+from julia.Rows use bool, unit
+from julia.State use Cell, Map, Obj, Ref, State, Val, empty, more, named, struct, typ
+from unknown.Arrays use contents, order, word
+from unknown.Capacity use valid
+from unknown.Common use add, at_most, i, less, sub
+from unknown.Memories use element_at
+from unknown.Reads use after_value, doing, giving
+from unknown.Windows use Apart, Has, Holds, Same, View, cap, capacity, resized, sized, slot
+
+pub all : (xs : List ℕ) → upto (len xs) xs ≡ xs
+all [] = refl
+all (x ∷ xs) = ap (λ l. x ∷ l) (all xs)
+
+length : (n : ℕ) (xs : List ℕ) → n ≤ len xs → len (upto n xs) ≡ n
+length zero xs ok = refl
+length (suc k) [] ok = absurd omega
+length (suc k) (x ∷ xs) ok = ap suc (length k xs (omega))
+
+split : (n : ℕ) (xs : List ℕ) (cs : List Cell)
+    → contents (upto n xs) (contents (from n xs) cs) ≡ contents xs cs
+split zero xs cs = refl
+split (suc k) [] cs = refl
+split (suc k) (x ∷ xs) cs = ap (λ l. word x ∷ l) (split k xs cs)
+
+pub keep_prefix : (v : View) (xs : List ℕ) (n : ℕ) (keep : Ref → Type 0) (h : Map Obj)
+    → Has v xs h → Apart v keep → valid (cap v xs) → n ≤ len xs
+    → Holds v.front.p (upto n xs) keep (sized v n h) × Same keep h (sized v n h)
+keep_prefix v xs n keep h has apart fit ok =
+  let u = record v { spare = contents (from n xs) v.spare } in
+  let e = resized v xs h n has in
+  ((u, refl, (rw (length n xs ok) e.0, rw (split n xs v.spare) e.1), apart, rw (split n xs v.spare) fit),
+    λ q live. rw has.0 (get-put_other q v.front.p _ h (apart q live).0))
+
+-- The range starts at new length + 1 and ends at the old length.
+abbrev pub range : ℕ → ℕ → Val
+range n m = struct (named 119 (more (typ K.Int64) empty)) (more (i (suc n)) (more (i m) empty))
+abbrev pub pair : ℕ → Val
+pair j = struct (named 10 (more (typ K.Int64) (more (typ K.Int64) empty))) (more (i j) (more (i j) empty))
+
+pub unset : (v : View) (xs : List ℕ) (k : ℕ) (s : State)
+    → Has v xs s.heap → k < len xs → fresh s.defs K.Int64 ≡ some (i 0)
+    → doing s (value (memoryrefunset_row (element_at v.mem.p (slot v k)) order (bool true))) ≡ after_value s unit
+unset v xs k s has inside plain =
+  let nz : eqb (cap v xs) 0 ≡ false = grind (capacity v xs) in
+  giving s (value (memoryrefunset_row (element_at v.mem.p (slot v k)) order (bool true))) unit
+    (rw (has.1, nz, plain) refl)
+
+pub record Tests (m n : ℕ) : Type 0 where
+  pub no_grow : less m n ≡ false
+  pub differs : cond (eqb n m) true false ≡ false
+  pub sign : less n 0 ≡ false
+  pub delta : sub m n ≡ m - n
+  pub enough : ltb m (m - n) ≡ false
+  pub new_size : sub m (m - n) ≡ n
+  pub next : add n 1 ≡ suc n
+  pub ge : at_most (suc n) m ≡ true
+  pub lt : less m (suc n) ≡ false
+
+pub tests : (m n : ℕ) → n < m → m < 2 ^ 63 → Tests m n
+tests m n shorter fit = record {
+  no_grow = grind; differs = grind; sign = grind; delta = grind; enough = grind;
+  new_size = grind; next = grind; ge = grind; lt = grind
+}
+
+-- The wrapper masks the sign bit of a positive growth request.
+pub delta : (m n : ℕ) → m < n → n < 2 ^ 63 → bit_and (sub n m) (2 ^ 63 - 1) ≡ n - m
+delta m n gt fit = bit_and-two-pow-sub-one 63 (sub n m) ∙ grind

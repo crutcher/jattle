@@ -6,7 +6,7 @@ import { fail } from "./terms";
 export type Job = {
   module: string; image?: string; source?: string; line?: number;
   compact?: boolean; calls?: string[]; cuts?: number[]; errors?: boolean;
-  compile?: boolean; loopLine?: number; types?: string[]; invariant?: string;
+  proof?: "grow" | "pop" | "builder" | "collect" | "resize" | "push" | "append" | "filter"; compile?: boolean; loopLine?: number; types?: string[]; invariant?: string;
 };
 const base = { image: "BaseImage", source: "intfuncs.jl", compact: true };
 const extra = { image: "ExtrasImage", source: "extras.jl" };
@@ -46,16 +46,20 @@ export const roots: Record<string, string> = {
 for (const file of readdirSync(import.meta.dir + "/base").sort()) {
   if (!/^[a-z][a-z0-9]*(?:_[a-z0-9]+)*\.jl$/.test(file)) continue;
   const text = readFileSync(import.meta.dir + "/base/" + file, "utf8");
-  const block = /^#= flatten\n([^\n]+)\n([\s\S]*?)^=#$/m.exec(text);
-  if (!block) continue;
-  const job: Job & { function: string } = JSON.parse(block[1]!);
-  const name = job.function;
   const image = file.slice(0, -3).split("_").map(s => s[0]!.toUpperCase() + s.slice(1)).join("") + "Image";
-  if (!name || !/^[A-Z]\w*$/.test(job.module) || !Array.isArray(job.types) || Object.hasOwn(jobs, name)
-    || ["Lib", "Fuel", "Return"].includes(job.module)
-    || image === job.module || Object.hasOwn(roots, image) || Object.hasOwn(roots, job.module)
-    || Object.values(jobs).some(j => j.module === job.module || j.module === image))
-    fail("invalid or duplicate selection in base/" + file);
-  roots[image] = "base/" + file;
-  jobs[name] = { ...job, source: job.source ?? file, image, invariant: block[2]!.trim() };
+  for (const block of text.matchAll(/^#= flatten\n([^\n]+)\n([\s\S]*?)^=#$/gm)) {
+    const job: Job & { function: string } = JSON.parse(block[1]!);
+    const name = job.function;
+    // The shared call rules are about these particular exported images.
+    if (job.proof && image !== (job.proof === "collect" ? "RangeImage" : "PushImage"))
+      fail("put this proof selection in " + (job.proof === "collect" ? "base/range.jl" : "base/push.jl"));
+    const path = "base/" + file;
+    if (!name || !/^[A-Z]\w*$/.test(job.module) || !Array.isArray(job.types) || Object.hasOwn(jobs, name)
+      || ["Lib", "Fuel", "Return"].includes(job.module)
+      || image === job.module || (Object.hasOwn(roots, image) && roots[image] !== path) || Object.hasOwn(roots, job.module)
+      || Object.values(jobs).some(j => j.module === job.module || j.module === image))
+      fail("invalid or duplicate selection in " + path);
+    roots[image] = path;
+    jobs[name] = { ...job, source: job.source ?? file, image, invariant: block[2]!.trim() };
+  }
 }

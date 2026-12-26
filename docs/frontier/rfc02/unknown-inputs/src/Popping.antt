@@ -1,0 +1,90 @@
+-- Rules for shortening a Vector{Int64}. The old value becomes a spare
+-- cell. Only the size field changes.
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from native.Bool use eqb, ltb
+from std.Bool use cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+use julia.Known as K
+from julia.Bytes use fresh
+from julia.Calls use value
+from julia.Lists use join, len, nth
+from julia.Maps use get-put_other
+from julia.Memory use memoryrefget_row, memoryrefunset_row
+from julia.Rows use bool, unit
+from julia.State use Cell, Map, Obj, Ref, State
+from unknown.Arrays use contents, off, order, word
+from unknown.Capacity use valid
+from unknown.Common use add, at_most, i, less, sub
+from unknown.Memories use element_at, ref_get
+from unknown.Reads use after_value, doing, giving, me
+from unknown.Vector use one_longer
+from unknown.Windows use Apart, Has, Holds, Same, View, cap, capacity, cells, resized, shift_nth, sized, slot
+
+tail : (ys : List ℕ) (x : ℕ) (spare : List Cell)
+    → contents (join ys [ x ]) spare ≡ contents ys (word x ∷ spare)
+tail [] x spare = refl
+tail (y ∷ ys) x spare = ap (λ cs. word y ∷ cs) (tail ys x spare)
+
+last : (ys : List ℕ) (x : ℕ) (spare : List Cell)
+    → nth (contents (join ys [ x ]) spare) (len ys) ≡ some (word x)
+last [] x spare = refl
+last (y ∷ ys) x spare = last ys x spare
+
+pub shorten : (v : View) (ys : List ℕ) (x : ℕ) (keep : Ref → Type 0) (h : Map Obj)
+    → Has v (join ys [ x ]) h → Apart v keep → valid (cap v (join ys [ x ]))
+    → Holds v.front.p ys keep (sized v (len ys) h) × Same keep h (sized v (len ys) h)
+shorten v ys x keep h has apart fit =
+  let xs = join ys [ x ] in
+  let out = record v { spare = word x ∷ v.spare } in
+  let e = resized v xs h (len ys) has in
+  let size : valid (cap out ys) = omega (capacity v xs, capacity out ys, one_longer ys x) in
+  ((out, refl, (e.0, rw (tail ys x v.spare) at e.1), apart, size),
+   λ q live. rw has.0 (get-put_other q v.front.p _ h (apart q live).0))
+
+-- The one-element range n:n in _deleteend! starts at n and ends
+-- immediately after the first visit.
+pub record Tests (v : View) (xs : List ℕ) (n k : ℕ) : Type 0 where
+  pub nonempty : cond (eqb n 0) true false ≡ false
+  pub within : ltb (sub n 1) n ≡ true
+  pub prev : sub n 1 ≡ k
+  pub inside : slot v k < cap v xs
+  pub enough : ltb n 1 ≡ false
+  pub next : add k 1 ≡ n
+  pub ge : at_most n n ≡ true
+  pub lt : less n n ≡ false
+  pub done : cond (eqb n n) true false ≡ true
+
+pub tests : (v : View) (ys : List ℕ) (x : ℕ)
+    → valid (cap v (join ys [ x ]))
+    → Tests v (join ys [ x ]) (len (join ys [ x ])) (len ys)
+tests v ys x fit =
+  let xs = join ys [ x ] in
+  let smaller = one_longer ys x in
+  let size = capacity v xs in
+  let bounded : len xs < 2 ^ 63 = omega in
+  let prev : sub (len xs) 1 ≡ len ys = grind in
+  record {
+    nonempty = grind; within = grind; prev = prev; inside = omega; enough = grind;
+    next = grind; ge = grind; lt = grind; done = grind
+  }
+
+pub fetch : (v : View) (ys : List ℕ) (x : ℕ) (s : State)
+    → Has v (join ys [ x ]) s.heap
+    → doing s (value (memoryrefget_row (element_at v.mem.p (slot v (len ys))) order off)) ≡ after_value s (i x)
+fetch v ys x s has =
+  let xs = join ys [ x ] in
+  giving s (value (memoryrefget_row (element_at v.mem.p (slot v (len ys))) order off)) (i x)
+    (ref_get (me s) v.mem.p s v.mem.at v.mem.bytes (cells v xs) (slot v (len ys)) (i x) has.1
+      (grind (capacity v xs, one_longer ys x)) (shift_nth v.before (contents xs v.spare) (len ys) ∙ last ys x v.spare))
+
+-- Julia only clears references. The image gives Int64 a plain layout.
+pub unset : (v : View) (ys : List ℕ) (x : ℕ) (s : State)
+    → Has v (join ys [ x ]) s.heap → fresh s.defs K.Int64 ≡ some (i 0)
+    → doing s (value (memoryrefunset_row (element_at v.mem.p (slot v (len ys))) order (bool true))) ≡ after_value s unit
+unset v ys x s has plain =
+  let xs = join ys [ x ] in
+  let nz : eqb (cap v xs) 0 ≡ false = grind (capacity v xs, one_longer ys x) in
+  giving s (value (memoryrefunset_row (element_at v.mem.p (slot v (len ys))) order (bool true))) unit
+    (rw (has.1, nz, plain) refl)

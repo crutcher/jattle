@@ -1,0 +1,104 @@
+-- Two vectors with disjoint storage. Protect both source objects from
+-- the growth and from the final copy. Neither layout escapes the rule.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from julia.Lists use len, join
+from julia.Maps use get
+from julia.Rows use unit
+from julia.State use Cell, Frame, Map, Obj, Ref
+from unknown.AppendMany use append, call, through
+from unknown.BaseCalls use Reaches
+use unknown.Capacity as C
+from unknown.CopyTail use waiting, out, other, has
+from unknown.Growth use Back, Free, Live, after_write, fits, split_at
+from unknown.History use resources
+from unknown.Local use Rest, with_heap
+from unknown.Prepare use Refused
+from unknown.Relocate use split
+use unknown.Room as R
+from unknown.Vector use length, vector_at
+from unknown.Windows use Has, Holds, Same, View, With_size, cap, capacity, resized
+
+abbrev pub protect : View → (Ref → Type 0) → Ref → Type 0
+protect u keep q = (q ≡ u.front.p) ⊎ ((q ≡ u.mem.p) ⊎ keep q)
+
+abbrev pub Pair : Ref → Ref → List ℕ → List ℕ → (Ref → Type 0) → Map Obj → Type 0
+Pair p q xs ys keep h = (source : Holds q ys keep h) × Holds p xs (protect source.0 keep) h
+
+abbrev pub Copied : Rest → Frame → Ref → Ref → List ℕ → List ℕ → (Ref → Type 0) → Type 0
+Copied w g p q xs ys keep = (a : Rest) × Free a × Pair p q (join xs ys) ys keep a.heap
+  × Same keep w.heap a.heap × Back w a g (vector_at p) (call w g p q)
+
+occupied : {o : Obj} → none ≢ some o
+occupied h = absurd cc
+
+mod _ (u : View) (ys : List ℕ) (keep : Ref → Type 0) (w : Rest) (src : Has u ys w.heap) where
+  pub added : Live keep w → Live (protect u keep) w
+  added live q (inl eq) e = occupied (sym e ∙ ap (λ p. get p w.heap) eq ∙ src.0)
+  added live q (inr (inl eq)) e = occupied (sym e ∙ ap (λ p. get p w.heap) eq ∙ src.1)
+  added live q (inr (inr k)) e = live q k e
+
+  pub intact : (h : Map Obj) → Same (protect u keep) w.heap h → Has u ys h
+  intact h e = (e u.front.p (inl refl) ∙ src.0, e u.mem.p (inr (inl refl)) ∙ src.1)
+
+-- Split exactly the requested number of cells off the new spare area.
+partition : (a : View) (xs ys : List ℕ) → len ys ≤ len a.spare
+    → (v : View) × (old : List Cell) × (len old ≡ len ys) × (waiting v old ≡ a)
+      × (cap v (join xs ys) ≡ cap a xs)
+partition a xs ys room =
+  let (old, right, count, n, e) = split a.spare (len ys) room in
+  let v = record a { spare = right } in
+  (v, old, count, ap (λ cs. record a { spare = cs }) e,
+    omega (capacity v (join xs ys), capacity a xs, length xs ys))
+
+mod _ (w : Rest) (g : Frame) (p q : Ref) (xs ys : List ℕ) (keep : Ref → Type 0)
+    (free : Free w) (live : Live keep w) where
+  pub success : (pair : Pair p q xs ys keep w.heap)
+      → ¬ R.Blocked pair.1.0 xs (len ys) → Copied w g p q xs ys keep
+  success ((u, eu, src, au, su), (v, ev, dst, av, sv)) ok =
+    let names = protect u keep in
+    let prepare : fits v xs (len ys) = omega (capacity v xs, capacity u ys) in
+    let r = R.success w v xs (len ys) names dst av sv prepare free (added u ys keep w src live) ok in
+    let a = R.result r in
+    let (z, old, count, e, size) = partition r.out xs ys r.room in
+    let eq = ap (λ t. t.front.p) e ∙ r.eq in
+    let d : With_size (waiting z old) xs (len xs + len ys) a.heap =
+          subst (λ j. With_size j xs (len xs + len ys) a.heap) (sym e) (resized r.out xs r.u.heap (len xs + len ys) r.holds) in
+    let valid : C.valid (cap z (join xs ys)) = subst C.valid (sym size) r.valid in
+    let cont = λ (b : Rest) (f : Frame).
+          subst (λ k. Back b a f unit (R.call (resources b w) f k (len ys))) (sym eq) (r.run b f) in
+    let after = intact u ys keep w src a.heap (R.same_after r) in
+    let run = append w a g z u xs ys old count d src after valid su cont in
+    let b = with_heap (out z xs ys a.heap) a in
+    let unused : Same (λ k. get k a.heap ≡ none) a.heap b.heap =
+          λ k empty. other z xs ys a.heap k (λ f. occupied (sym empty ∙ ap (λ j. get j a.heap) f ∙ d.1)) in
+    let sep = λ (k : Ref) (t : names k). r.separate k t in
+    let same : Same names w.heap b.heap = λ k t.
+          other z xs ys a.heap k (λ f. (sep k t).1 (f ∙ ap (λ j. j.mem.p) e)) ∙ R.same_after r k t in
+    rw (← ev, ← eu) (b, after_write a b (R.free_after r) refl unused,
+      ((u, refl, intact u ys keep w src b.heap same, au, su),
+       (z, eq, has z xs ys old a.heap count d,
+        λ k t. (λ f. (sep k t).0 (f ∙ ap (λ j. j.front.p) e),
+                λ f. (sep k t).1 (f ∙ ap (λ j. j.mem.p) e)), valid)),
+      (λ k t. same k (inr (inr t))), rw (← eq) run)
+
+  pub failure : (pair : Pair p q xs ys keep w.heap)
+      → R.Blocked pair.1.0 xs (len ys) → Reaches (call w g p q) (Refused w)
+  failure ((u, eu, src, au, su), (v, ev, dst, av, sv)) bad =
+    rw (← ev, ← eu) (through w g v u ys (Refused w) src
+      (R.failure w v xs (len ys) dst sv (omega (capacity v xs, capacity u ys)) bad))
+
+  pub all : Pair p q xs ys keep w.heap → Copied w g p q xs ys keep ⊎ Reaches (call w g p q) (Refused w)
+  all pair = elim (R.decide pair.1.0 xs (len ys)) [
+      inl bad ↦ inr (failure pair bad)
+    | inr ok ↦ inl (success pair ok) ]
+
+  pub concat : Pair p q xs ys keep w.heap → len xs + len ys + split_at (len xs + len ys) ≤ C.limit
+      → Copied w g p q xs ys keep
+  concat pair small = success pair (λ bad.
+    let v = pair.1.0 in
+    let short : cap v xs < C.limit = omega (capacity v xs, bad.0, bad.1) in
+    absurd (omega (C.below (cap v xs) pair.1.4 short, bad.1, bad.2)))

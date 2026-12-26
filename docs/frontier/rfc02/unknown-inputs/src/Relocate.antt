@@ -1,0 +1,108 @@
+-- Moving the live part of a vector. The destination can be a new
+-- Memory or a different interval of the same Memory.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌<◌, ◌≤◌, ◌^◌
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from julia.Lists use each, join, len
+from julia.Maps use get, get-put, get-put_other, put
+from julia.State use Cell, Map, Obj, Ref
+from julia.Verbs use change, obj_set
+from unknown.Arrays use word
+from unknown.Memories use element_at, memory_of
+from unknown.Objects use Loc
+from unknown.Windows use Apart, Has, Same, View, cap, capacity, cells, header, offset
+
+-- The destination's existing cells need only have the right count.
+-- The prefix and spare cells are kept even if they were never assigned.
+pub record Target (v : View) (xs : List ℕ) (h : Map Obj) : Type 0 where
+  pub out : View
+  pub front : out.front ≡ v.front
+  pub old : List Cell
+  pub old_len : len old ≡ len xs
+  pub room : 0 < len out.spare
+  pub fits : cap out xs < 2 ^ 63
+  pub dst : get out.mem.p h ≡ some (memory_of out.mem.at out.mem.bytes (join out.before (join old out.spare)))
+  pub src : Has v xs h
+
+-- Julia's copy of an empty range does not touch the heap.
+mod _ (v : View) (xs : List ℕ) (h : Map Obj) (t : Target v xs h) where
+  abbrev pub copied : Map Obj
+  copied = cond (eqb (len xs) 0) h (put t.out.mem.p (memory_of t.out.mem.at t.out.mem.bytes (cells t.out xs)) h)
+
+  abbrev pub linked : Map Obj
+  linked = change v.front.p (obj_set 0 (some (element_at t.out.mem.p (offset t.out)))) copied
+
+  pub copied_empty : len xs ≡ 0 → copied ≡ h
+  copied_empty e = rw e refl
+
+  pub copied_some : 0 < len xs
+      → copied ≡ put t.out.mem.p (memory_of t.out.mem.at t.out.mem.bytes (cells t.out xs)) h
+  copied_some pos =
+    let n : eqb (len xs) 0 ≡ false = grind in
+    rw n refl
+
+  apart : v.front.p ≢ t.out.mem.p
+  apart e = t.out.apart (ap (λ m. m.p) t.front ∙ e)
+
+  untouched : (q : Ref) → q ≢ t.out.mem.p → get q copied ≡ get q h
+  untouched q d = go (eqb (len xs) 0)
+    where
+      go : (b : Bool) → get q (cond b h (put t.out.mem.p (memory_of t.out.mem.at t.out.mem.bytes (cells t.out xs)) h)) ≡ get q h
+      go true = refl
+      go false = get-put_other q t.out.mem.p _ h d
+
+  pub old_header : get v.front.p copied ≡ some (header v (len xs))
+  old_header = untouched v.front.p apart ∙ t.src.0
+
+pub word_count : (xs : List ℕ) → len (each word xs) ≡ len xs
+word_count [] = refl
+word_count (x ∷ xs) = ap suc (word_count xs)
+
+empty : (cs : List Cell) → len cs ≡ 0 → cs ≡ []
+empty [] e = refl
+empty (c ∷ cs) e = absurd omega
+
+pub new_memory : (v : View) (xs : List ℕ) (h : Map Obj) (t : Target v xs h)
+    → get t.out.mem.p (copied v xs h t) ≡ some (memory_of t.out.mem.at t.out.mem.bytes (cells t.out xs))
+new_memory v [] h t = rw (empty t.old t.old_len) at t.dst
+new_memory v (x ∷ xs) h t = rw (copied_some v (x ∷ xs) h t (omega)) (get-put t.out.mem.p _ h)
+
+mod _ (v : View) (xs : List ℕ) (h : Map Obj) (t : Target v xs h) where
+  pub has : Has t.out xs (linked v xs h t)
+  has = rw (old_header v xs h t, t.front)
+    (get-put v.front.p _ (copied v xs h t),
+     get-put_other t.out.mem.p v.front.p _ (copied v xs h t) (λ e. apart v xs h t (sym e)) ∙ new_memory v xs h t)
+
+  pub frame : (keep : Ref → Type 0) → Apart v keep → Apart t.out keep → Same keep h (linked v xs h t)
+  frame keep av ao q k = rw (old_header v xs h t)
+    (get-put_other q v.front.p _ (copied v xs h t) (av q k).0 ∙ untouched v xs h t q (ao q k).1)
+
+
+-- Cut the destination at its requested offset, then at the end of the
+-- range that will be overwritten. A push needs at least one cell after it.
+pub split : (cs : List Cell) (k : ℕ) → k ≤ len cs
+    → (p : List Cell) × (q : List Cell) × (len p ≡ k) × (k + len q ≡ len cs) × (join p q ≡ cs)
+split cs zero le = ([], cs, refl, omega, refl)
+split [] (suc k) le = absurd omega
+split (c ∷ cs) (suc k) le =
+  let (p, q, a, b, e) = split cs k (omega) in
+  (c ∷ p, q, ap suc a, omega, ap (λ l. c ∷ l) e)
+
+pub target : (v : View) (xs : List ℕ) (h : Map Obj) (m : Loc) (cs : List Cell) (k : ℕ)
+    → Has v xs h → v.front.p ≢ m.p → get m.p h ≡ some (memory_of m.at m.bytes cs)
+    → len cs < 2 ^ 63 → k + len xs < len cs
+    → (t : Target v xs h) × (t.out.mem ≡ m) × (offset t.out ≡ k) × (cap t.out xs ≡ len cs)
+target v xs h m cs k src sep dst fits room =
+  let (left, tail, pre, n, full) = split cs k (omega) in
+  let (old, right, size, n', rest) = split tail (len xs) (omega) in
+  let out : View = record { front = v.front; mem = m; before = left; spare = right; apart = sep } in
+  let count : cap out xs ≡ len cs = omega (capacity out xs) in
+  let t : Target v xs h = record {
+    out = out; front = refl; old = old; old_len = size;
+    room = omega; fits = omega; dst = rw (rest, full) dst; src = src
+  } in
+  (t, refl, pre, count)
