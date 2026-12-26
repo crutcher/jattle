@@ -38,12 +38,12 @@ statement does.
 
 | Module | What it holds |
 |---|---|
-| `Lists` | Facts about lists; `same_by eq` (two lists the same element by element, by a comparison of the caller's) with `same_by-lengths`, `-step`, `-end` (a loop over both), `-eq` and `-refl` (from `eq`'s); `every p` (each element passes) with `every-step`, `every-end`, `-at`, `-imp`, `-both`, `-true`, `-snoc` and `-drop-false`; `same_by-flip`; `some_by p` (some element passes) (#1762). |
+| `Lists` | Facts about lists; `same_by eq` (two lists the same element by element, by a comparison of the caller's) with `same_by-lengths`, `-step`, `-end` (a loop over both), `-eq` and `-refl` (from `eq`'s); `every p` (each element passes) with `every-step`, `every-end`, `-at`, `-imp`, `-both`, `-true`, `-snoc` and `-drop-false`; `same_by-flip`; `some_by p` (some element passes) (#1762); `at-drop`, `cons-of`, `rev-nonempty` (#134). |
 | `Arith` | Powers, the greatest common divisor, and division with remainders. |
 | `Bits` | Single bits, counting ones, and logic on bits. |
 | `Floats` | binary64 as RattleIeee defines it: what `odd` builds, a pattern's fields, `units`. |
 | `Fuel` | Fuel stability: a fuelled recursion whose step reads only handles below its own gives one answer at any fuel above the handle. |
-| `Cases` | Case splits proofs go by: `dec` for a `Bool`, `dec_opt` for an `Option`, each with its equation; `elim-some` and `elim-none`, an `elim` of an `Option` whose case is known, and `elim-some1`/`elim-none1` for one into `Type 0`. |
+| `Cases` | Case splits proofs go by: `dec` for a `Bool`, `dec_opt` for an `Option`, each with its equation; `elim-some` and `elim-none`, an `elim` of an `Option` whose case is known, and `elim-some1`/`elim-none1` for one into `Type 0`; `and-l`, `and-r`, `and-both` for a `&&`. |
 | `Bytes` | `same_bytes`, the crates' one equality of byte strings as a `Bool`, its law by length, and that it is equality (AnTT alone checks it). |
 | `BytesLaws` | `same_bytes`' laws that need Rattle's core library: a step from `i`, the end, symmetry, transitivity. |
 | `State` | State with a short circuit (`St S E A` is `S → Step E A × S`, Haskell's `ExceptT E (State S) A`: a stop keeps the state, as an imperative language keeps what ran before a throw; the file's header says why, and why the parameters come in this order): `Step`, `St`, `ret`/`bind`/`each`/`fmap`, `get`/`put`/`modify`/`throw`, the monad laws, invariants kept through `bind` and `each`, and binding through a view (`bind_view`, `each_view`) (#838). Loops over an `each`: `each_rest` with `-start`, `-step` (a stop ends the whole) and `-end`. |
@@ -80,6 +80,9 @@ statement does.
     `every-drop-false`: an element that fails at `j` fails `every p (drop j xs)`.
   - `same_by-flip`: the lists swapped and the comparison's arguments too. `same_by-lengths`, above,
     is the one for lists of different lengths.
+- `at-drop l s k`: `get_elem? (drop s l) k ≡ get_elem? l (s + k)`, an element of a tail by its index in the list.
+- `cons-of xs pos`: a list with `0 < length xs` is `h ∷ t`, with the equation. `rev-nonempty x xs`: `reverse (x ∷ xs)`
+  is a cons too.
 - **Already in the libraries, so not here:** an element at an index below the length is Rattle core's `has_some`, and
   an empty list from its length is `native.List`'s `length-eq-zero_iff`.
 
@@ -145,6 +148,7 @@ For converting numbers to and from binary64 (RattleIeee's `Float`, with RattleSe
   (`≡ d`, for `at : o ≡ none`): one step of a function that looks something up and branches, such as
   `types`' `atoms (suc f) L store h` at a handle that holds `n` (#712). `s` and `d` are read off the
   goal, so there is no need to write the branches, or a step lemma for each function.
+- `and-l a b h`, `and-r a b h`: each half of `(a && b) ≡ true`; `and-both a b ha hb`, the `&&` from its halves (#134).
 - `elim-some1 at` and `elim-none1 at`: the same for an `elim` whose branches are types (`s : A → Type 0`,
   `d : Type 0`), as a fuelled walk into `Type 0` is, such as `types`' `memG (suc f) … h` (#1761); `elim-some`'s
   result lives in `Type 0` and can't hold them. Read off the goal too, so they need a typed `let` or a
