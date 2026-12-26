@@ -464,6 +464,7 @@ from [crates/README.md](crates/README.md).
 | Page | What it says |
 |---|---|
 | [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md) | Building the Rattle compiler from source, and the pinned version |
+| [docs/RESEARCH_WATCH.md](docs/RESEARCH_WATCH.md) | Outside work to search and re-check (Rattle ecosystem, Wasm, pre-built toolchains, Julia), with the issue each feeds |
 | [tools/README.md](tools/README.md) | The programs that build, check and track Verne, and when to reach for each |
 | [tools/typescript/README.md](tools/typescript/README.md) | The TypeScript tools, run by Bun, where the Python tools are moving |
 
