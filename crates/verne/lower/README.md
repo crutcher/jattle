@@ -10,7 +10,8 @@ Lowering in JuliaLowering's order (#24, #102): desugaring to a small core, then 
 - `linearize::lower(names, res)` lowers a resolved expression to `ir`'s labelled linear form, which
   `ir::linear::renumber` makes `CodeInfo`; `lower_first(src)` does all four to a program's first
   statement, and `tree_run(src)` runs a program on `eval`'s tree evaluator, for tests and drivers
-  that compare the two;
+  that compare the two. These entries take a source of any length (#1209): past 2^60 bytes it
+  doesn't parse, as `ast::from_source` says;
 - `run::run_program_by(root, fuel, top)` and `run_program_at_by` run it by either evaluator (`eval`'s
   `Root`, #921): `Recursion`, which `run_program` and `run_program_at` use, or `Machine`, the callers as
   data. The contract is the same for both, as `eval` proves they agree; the driver's `mrun` runs the
