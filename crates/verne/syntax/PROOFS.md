@@ -5,7 +5,7 @@ What `syntax` claims, and how each claim stands (#369; the format is `tools/type
 | Id | Claim | Status | Rests on |
 |---|---|---|---|
 | `syntax.parse_all` | `parse_all` is the spec's `parse_all`, JuliaSyntax's parser | proved: `parse_all` | `lexer.tokenize` |
-| `syntax.parse_validated` | `parse_validated` is the spec's parse and `validate` | proved: `parse_validated` | `syntax.parse_all` |
+| `syntax.parse_validated` | `parse_validated` is the spec's parse and `validate`; a parse that reaches its end (`parse_ends`) is one tree over the whole source (`ends`, #702) | proved: `parse_validated` | `syntax.parse_all`, `syntax.tree-well_formed`, `lexer.no_end`, `lexer.lossless` |
 | `syntax.well_formed` | the checker `well_formed` is the spec's `well_formed` | proved: `well_formed` | |
 | `syntax.tree-well_formed` | every parse's nodes are whole trees (`whole`); a parse whose last node is over all the others is one tree over the tokens' bytes (`one`), which `lexer.lossless` makes the source's; and a parse that reaches its end within its depth and steps (`parse_ends`), over tokens none of which is `EndMarker` (`no_end`), has such a last node (`ends`, #633) | proved: `parse_all` | `lexer.lossless`, `syntax.forest`, `syntax.good_marks` |
 | `syntax.good_marks` | a leaf keeps every good mark good, and `emit` at a good mark keeps every good mark at or below it good: what follows them stays whole trees (`lemmas/Marks.antt`, with `steal-keeps`); every parser function keeps the marks it was given good, and emits only at good marks | proved: `good-emit` | `syntax.forest` |

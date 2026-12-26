@@ -11,18 +11,24 @@ use Rattle.syntax.specs.Model as m
 from Rattle.syntax.crate.needs use
     stream-reset_node-returns-clause-leaves-goal, parser-steal-returns-clause-leaves-goal,
     parser-parse_all-returns-clause-leaves-goal, validate-parse_validated-parse_all-state-requires-goal,
-    validate-parse_validated-returns-clause-leaves-goal
+    validate-parse_validated-returns-clause-leaves-goal, validate-parse_validated-returns-clause-ends-goal
 from Rattle.syntax.specs.Validate use check, leaf_check, validate, kind_of, float_check, token_error, unescape_range
 from Rattle.syntax.types use stream-Diagnostic as Diagnostic
 from Rattle.syntax.specs.Stream use same
 from Rattle.lexer.types use Float, Float32, Char, String
-from native.List use take, drop
+from native.List use take, drop, length
 from std.Bool use not, ◌&&◌, ◌||◌
 from Prim.Native.Nat use ◌/◌, ◌%◌
 from native.Bool use eqb
 from std.Option use Option
 from RattleGenerated.Prelude use ◌⊎◌
-from std.List use ◌++◌, reverse, reverse-cons
+from std.List use ◌++◌, reverse, reverse-cons, map, map-append, append-nil, append_assoc
+from Rattle.syntax.specs.Lemmas.Tree use shape, well_formed-shape
+from Rattle.syntax.specs.Tree use well_formed
+from Rattle.syntax.specs.Parse use parse_ends
+from Rattle.lexer.specs.Lex use lex, total
+from Rattle.lexer.specs.Lemmas.End use lex-no_end
+from Rattle.syntax.specs.Stream use no_end
 from Rattle.lexer.specs.Lemmas.Lex use lex-total
 from Rattle.syntax.specs.Validate use leaf_span, leaf_bytes, checked_span, checked
 from Rattle.syntax.specs.Stream use Stream, modify, node_at, reset_at
@@ -35,7 +41,7 @@ from std.List use List, [], ◌∷◌
 from std.Option use some, none
 from std.Bool use Bool, cond, true, false
 from RattleGenerated.Prelude use inl, inr
-from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from std.Path use ap, refl, subst, sym, ◌≡◌, ◌∙◌
 
 -- Changing the node at `i` changes the leaves' bytes by the difference of its own.
 pub modify-span : (f : Node → Node) (xs : List Node) (i : ℕ) {x : Node} → get_elem? xs i ≡ some x
@@ -172,8 +178,70 @@ check-span src (n ∷ rest) at done ds =
         grind only (step, check-span src rest at (n ∷ done) ds, after n)
   ]
 
+-- `validate` keeps every node's shape (`shape`, lemmas/Tree.antt), so it keeps a tree a tree (#702).
+pub leaf_check-shape : (src : List ℕ) (n : Node) (at : ℕ) → shape (leaf_check src n at).0 ≡ shape n
+leaf_check-shape src n at =
+  let k = kind_of (Node.head n) in
+  let text = take (Node.span n) (drop at src) in
+  elim (dec (same k Float || same k Float32)) [
+    | inl fl ↦ elim (dec_opt (float_check (same k Float32) text)) [
+        | inl w ↦ grind (fl, w.1)
+        | inr nf ↦ grind (fl, nf)
+      ]
+    | inr fl ↦ elim (dec (same k Char)) [
+        | inl ch ↦ grind (fl, ch)
+        | inr ch ↦ elim (dec (same k String && not (eqb (Node.flags n / 512 % 2) 1))) [
+            | inl st ↦ grind (fl, ch, st)
+            | inr st ↦ elim (dec_opt (token_error k text)) [
+                | inl m ↦ grind (fl, ch, st, m.1)
+                | inr nf ↦ grind (fl, ch, st, nf)
+              ]
+          ]
+      ]
+  ]
+
+pub check-shape : (src : List ℕ) (ns : List Node) (at : ℕ) (done : List Node) (ds : List Diagnostic)
+  → map shape (check src ns at done ds).0 ≡ map shape (reverse done) ++ map shape ns
+check-shape src [] at done ds = grind (append-nil (map shape (reverse done)))
+check-shape src (n ∷ rest) at done ds =
+  let after : (x : Node) → shape x ≡ shape n
+        → map shape (reverse (x ∷ done)) ++ map shape rest ≡ map shape (reverse done) ++ map shape (n ∷ rest) =
+        λ x e. grind (reverse-cons x done, map-append shape (reverse done) (x ∷ []),
+          append_assoc (map shape (reverse done)) (shape x ∷ []) (map shape rest), e) in
+  elim (dec (checked n)) [
+    | inl c ↦
+        let r = leaf_check src n at in
+        let step : check src (n ∷ rest) at done ds ≡ check src rest (at + Node.span n) (r.0 ∷ done) (r.1 ++ ds) =
+          grind only (c) in
+        ap (λ z. map shape z.0) step ∙ check-shape src rest (at + Node.span n) (r.0 ∷ done) (r.1 ++ ds)
+          ∙ after r.0 (leaf_check-shape src n at)
+    | inr c ↦
+        let step : check src (n ∷ rest) at done ds ≡ check src rest at (n ∷ done) ds = grind only (c) in
+        ap (λ z. map shape z.0) step ∙ check-shape src rest at (n ∷ done) ds ∙ after n refl
+  ]
+
 pub validate-parse_validated-returns-clause-leaves {𝓁} : validate-parse_validated-returns-clause-leaves-goal {𝓁}
 validate-parse_validated-returns-clause-leaves known =
   let s = m.model known.args.src.now known.deref-2.result.now known.parse_all-state.result in
   grind (known.validate.ensures.value, check-span s.src s.out 0 [] [], known.parse_all-state.ensures.covers,
     known.deref.ensures.value, known.deref-2.ensures.value, known.tokenize-tokens.ensures.value, lex-total known.args.src.now)
+
+-- A parse that ends is one tree over the source (#702): the lexer's tokens are never the end marker,
+-- and `validate` keeps each node's shape.
+pub validate-parse_validated-returns-clause-ends {𝓁} : validate-parse_validated-returns-clause-ends-goal {𝓁}
+validate-parse_validated-returns-clause-ends known pe =
+  let src = known.args.src.now in
+  let st = known.parse_all-state.result in
+  let toks : known.deref.result.now ≡ lex src =
+    grind only (known.deref.ensures.value, known.tokenize-tokens.ensures.value) in
+  let ended : parse_ends known.args.depth src known.deref.result.now ≡ true = rw toks pe in
+  let real : no_end known.deref.result.now ≡ true = rw toks (lex-no_end src) in
+  let wf : well_formed st.out (total known.deref.result.now) ≡ true =
+    known.parse_all-state.ensures.one (known.parse_all-state.ensures.ends ended real) in
+  let bytes : total known.deref.result.now ≡ length src = ap total toks ∙ lex-total src in
+  let wf-src : well_formed st.out (length src) ≡ true = subst (λ k. well_formed st.out k ≡ true) bytes wf in
+  let out : known.validate.result.0 ≡ (check src st.out 0 [] []).0 =
+    ap (λ r. r.0) known.validate.ensures.value in
+  let shapes : map shape known.validate.result.0 ≡ map shape st.out =
+    ap (map shape) out ∙ check-shape src st.out 0 [] [] in
+  well_formed-shape known.validate.result.0 st.out (length src) shapes ∙ wf-src

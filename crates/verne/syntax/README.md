@@ -70,6 +70,11 @@ leaf keeps them good (`good-leaf`), and so does `emit` at a good mark, for the m
   (`covers_from`, `emit-last`) and every token has been read (`at_end`, `trivia-ends`), so
   `bump_rest` adds nothing. A parse that ran out of depth or steps ends in error leaves after its
   trees (#108).
+- **`parse_validated`:** lexes for itself, so its `ends` needs no premise on the tokens (#702): a
+  parse that reaches its end is one tree over the whole source. The lexer's tokens are never the end
+  marker (`lex-no_end`), `lex-total` makes their bytes the source's, and `validate` keeps each node's
+  `shape` (leaf, descendants, span; `check-shape` in `proofs/Leaves.antt`), on which alone reading
+  trees depends (`well_formed-shape`, `lemmas/Tree.antt`).
 [`proofs/`](proofs) holds the loop invariants and the answers for `stream`, `literal` (`Literal.antt`),
 `validate` (`Validate.antt`), `escapes` (`Escapes.antt`), the pass (`Pass.antt`), the leaves' bytes (`Leaves.antt`) and `shape` (`Shape.antt`); `align`'s answers are all the tactic's.
 
