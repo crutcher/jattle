@@ -20,7 +20,7 @@ use Rattle.semantics.specs as lim
 from Rattle.semantics.types use Limits
 from Rattle.ir.specs use
     CodeInfo, Operand, slot, ssa, global, literal, main, base, core, Stmt, call, atom, assign, goto, gotoifnot, ret,
-    unreachable, newvar, isdefined, declare_function, define_method, latestworld, declare_type, declare_struct, new_struct, declare_const, Target, to_slot, to_global, Rhs, rhs_call, rhs_atom
+    unreachable, newvar, isdefined, declare_function, define_method, latestworld, declare_type, declare_struct, new_struct, reserve_struct, fill_struct, declare_const, Target, to_slot, to_global, Rhs, rhs_call, rhs_atom
 from Rattle.eval.specs.Process use Process, Event, quiet_p, find, held, is_imported, assignable, set_globals, emit, printed, start, uncaught, BindingKind, imported, declared, assigned, constant
 from Rattle.types.specs.Typeof use type_value
 from Rattle.eval.specs.Monad use Step, MS, pure, bind, throw, traverse
@@ -610,6 +610,108 @@ declare_struct_v t mu fs v vs m =
     | none ↦ (stop (d.bad_super t), m)
   ]
 
+-- ---- A struct whose field types name it (#1008)
+--
+-- Julia's structs are nominal and iso-recursive: a field type names the struct by its declaration, which
+-- is the binder the recursion goes through, and a type's node never holds itself (`Nominal` has no
+-- parts). So the declaration is made first, with no field types (`reserve_struct`, 1.14's `_structtype`;
+-- the binder of `resolve_typegroup`'s placeholder), the field types are evaluated naming it, and then it
+-- is filled and its name bound (`fill_struct`, 1.14's `_typebody!` and `declare_const`).
+
+-- The definitions with these declarations.
+abbrev pub with_decls : List Node → List Decl → pr.Defs → pr.Defs
+with_decls st ds defs = record { store = st; decls = ds; table = pr.Defs.table defs; world = pr.Defs.world defs;
+  g = pr.Defs.g defs; tvars = pr.Defs.tvars defs; names = pr.Defs.names defs; wrappers = pr.Defs.wrappers defs }
+
+-- The struct `t` declared by `dc`, its field types not set: the declaration added, its node interned and
+-- its type kept as statement `i`'s value; `t` isn't bound. Past a 32-bit declaration index nothing
+-- changes; past a 32-bit handle there is no value. Neither is supported.
+abbrev pub reserved_type : ℕ → List ℕ → Decl → MS Machine Control
+reserved_type i t dc m =
+  let p = Machine.process m in
+  let defs = Process.defs p in
+  cond (ltb (length (pr.Defs.decls defs)) (2 ^ 32))
+    (cond (ltb (intern (pr.Defs.store defs) (Nominal (length (pr.Defs.decls defs)))).1 (2 ^ 32))
+      (stored i (typ (ty_a (intern (pr.Defs.store defs) (Nominal (length (pr.Defs.decls defs)))).1) (decl_name_shown t))
+        (with_process (pr.set_defs (with_decls (intern (pr.Defs.store defs) (Nominal (length (pr.Defs.decls defs)))).0
+          (pr.Defs.decls defs ++ (dc ∷ [])) defs) p) m))
+      (stop unsupported, with_process (pr.set_defs (with_decls (intern (pr.Defs.store defs) (Nominal (length (pr.Defs.decls defs)))).0
+          (pr.Defs.decls defs ++ (dc ∷ [])) defs) p) m))
+    (stop unsupported, m)
+
+-- `reserve_struct t s mu fs`, given the value of `s`, kept as statement `i`'s: the struct `t` under it,
+-- mutable if `mu`, its fields named `fs`. A struct with no fields has none to name it, so it isn't
+-- reserved (nor is a name that isn't valid).
+abbrev pub reserve_struct_v : ℕ → List ℕ → Bool → List (List ℕ) → Value → MS Machine Control
+reserve_struct_v i t mu fs v m =
+  let defs = Process.defs (Machine.process m) in
+  elim (d.super_of (pr.Defs.store defs) (pr.Defs.decls defs) v) [
+    | some sup ↦ cond (valid_name t && not (eqb (length fs) 0))
+        (reserved_type i t (d.struct_decl t sup mu fs []) m) (stop unsupported, m)
+    | none ↦ (stop (d.bad_super t), m)
+  ]
+
+-- Whether a declaration is reserved and not filled: it has fields and no field types yet.
+abbrev pub unfilled : Decl → Bool
+unfilled dc = eqb (length (Decl.ftypes dc)) 0 && not (eqb (length (Decl.fields dc)) 0)
+
+-- The index of the struct the value `v` is, if it is reserved and not filled.
+abbrev pub reserved_of : List Node → List Decl → Value → Option ℕ
+reserved_of store ds (typ (ty_a h) n) = elim (get_elem? store h) [
+  | some (Nominal k) ↦ elim (get_elem? ds k) [
+      | some dc ↦ cond (unfilled dc) (some k) none
+      | none ↦ none ]
+  | some other ↦ none
+  | none ↦ none
+]
+reserved_of store ds v = none
+
+-- The declaration `dc` with the field types `hs`.
+abbrev pub with_ftypes : Decl → List ℕ → Decl
+with_ftypes dc hs = record { name = Decl.name dc; sup = Decl.sup dc; flags = Decl.flags dc; size = Decl.size dc;
+  fields = Decl.fields dc; ftypes = hs; wrapper = Decl.wrapper dc; params = Decl.params dc;
+  name_module = Decl.name_module dc; name_init = Decl.name_init dc }
+
+-- The declaration at index `k` filled with the field types `hs`, and its name bound to `x`, its type, as a
+-- new type's is (`new_type`): 1.14 rebinds a redefined type. A name holding another kind of value isn't
+-- supported yet, and nothing changes.
+abbrev pub filled : Value → ℕ → List ℕ → MS Machine Control
+filled x k hs m =
+  let p = Machine.process m in
+  let defs = Process.defs p in
+  elim (get_elem? (pr.Defs.decls defs) k) [
+    | some dc ↦ cond (d.type_bindable (find (Decl.name dc) (Process.globals p)))
+        (done next, with_process (set_globals (pr.define_const (Decl.name dc) x (Process.globals p))
+          (pr.set_defs (with_decls (pr.Defs.store defs) (set (pr.Defs.decls defs) k (with_ftypes dc hs)) defs) p)) m)
+        (stop unsupported, m)
+    | none ↦ (stop unsupported, m)
+  ]
+
+-- The struct at index `k`, reserved as `x`, given the field types `vs`, one per field. A field type that
+-- isn't a type is Julia's `TypeError` (#768), as `declare_struct_v`'s; the wrong number of them isn't
+-- supported.
+abbrev pub fill_at : Value → ℕ → List Value → MS Machine Control
+fill_at x k vs m = elim (get_elem? (pr.Defs.decls (Process.defs (Machine.process m))) k) [
+  | some dc ↦ elim (d.type_handles vs []) [
+      | some hs ↦ cond (eqb (length hs) (length (Decl.fields dc))) (filled x k hs m) (stop unsupported, m)
+      | none ↦ elim (d.non_type vs) [
+          | some y ↦ (stop (type_error_in (Decl.name dc) (bytes "type definition") (bytes "Type") y), m)
+          | none ↦ (stop unsupported, m)
+        ]
+    ]
+  | none ↦ (stop unsupported, m)
+]
+
+-- `fill_struct x ts`, given their values: the struct reserved as `x` gets the field types `ts`. A value
+-- that isn't a reserved struct not filled yet isn't supported.
+abbrev pub fill_struct_v : Value → List Value → MS Machine Control
+fill_struct_v x vs m =
+  let defs = Process.defs (Machine.process m) in
+  elim (reserved_of (pr.Defs.store defs) (pr.Defs.decls defs) x) [
+    | some k ↦ fill_at x k vs m
+    | none ↦ (stop unsupported, m)
+  ]
+
 -- A mutable instance (#740): a new cell at the heap's end holding the fields `fs`, its value a `ref` to
 -- it, kept as statement `i`'s; past 32-bit cells, not supported.
 abbrev pub new_cell : ℕ → ℕ × List ℕ → List Value → MS Machine Control
@@ -652,6 +754,8 @@ step_with r bs ci i (declare_const x v) = bind (read_m ci v) (λ w. declare_cons
 step_with r bs ci i (declare_struct t s mu fs ts ps) =
   bind (read_m ci s) (λ v. bind (traverse (read_m ci) ts) (λ vs. bind (traverse (read_m ci) ps) (λ pvs.
     cond (eqb (length pvs) 0) (declare_struct_v t mu fs v vs) (declare_param_v t mu fs v vs pvs))))
+step_with r bs ci i (reserve_struct t s mu fs) = bind (read_m ci s) (λ v. reserve_struct_v i t mu fs v)
+step_with r bs ci i (fill_struct x ts) = bind (read_m ci x) (λ v. bind (traverse (read_m ci) ts) (λ vs. fill_struct_v v vs))
 step_with r bs ci i latestworld = λ m. (done next, with_world (pr.Defs.world (Process.defs (Machine.process m))) m)
 
 -- ---- Running
