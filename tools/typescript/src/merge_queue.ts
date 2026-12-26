@@ -40,7 +40,8 @@
  *   the merge base, so a stale base samples crates the batch never touched), then runs
  *   `tools/shell/presubmit_snapshot.sh REV` to `build/merge_queue/NAME.log`, ending with
  *   a line `PRESUBMIT-EXIT STATUS` of its own (a bare `exit 0` also appears inside the log, and once fooled
- *   a wait loop). `wait` prints PASS with the mutant sample's `warning:` lines under it (a changed crate the
+ *   a wait loop). `start` prints the lane's (`$MERGE_LANE`) last fresh pass, a run with `PRESUBMIT_FRESH=1`, and
+ *   says to run one when there is none in 24 h (#2253); `wait` records a fresh run's pass in `fresh.tsv`. `wait` prints PASS with the mutant sample's `warning:` lines under it (a changed crate the
  *   budget skipped, or a sample that built no mutant; #2366), for the lane to post with the batch.
  * - **land** first fills in each PR's tested commits from the batch (#2427): those whose patch id or origin key
  *   its recording holds, and the fixups that sit on them, so `PR=TOP` is enough; it says what it filled in,
@@ -59,16 +60,17 @@
  *
  * State lives in `build/merge_queue/` (git-ignored): the ledger, the recorded picks, the presubmit logs.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, appendFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, appendFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { ensureBatchLabel, ghHub, git, hold, knownSubjects, land, ownCommits, patchId, pickAll, quickChecks, liftedWarnings, removedButUsed, stalePorts, commitKey, fillPlan, importedButUndefined, deletedButImported, strayFiles, spawnRunner } from "../lib/merge_queue.ts";
+import { ensureBatchLabel, ghHub, git, hold, knownSubjects, land, ownCommits, patchId, pickAll, quickChecks, liftedWarnings, removedButUsed, stalePorts, commitKey, fillPlan, freshNote, importedButUndefined, deletedButImported, strayFiles, spawnRunner } from "../lib/merge_queue.ts";
 import { ROOT, referenceJulia } from "../lib/toolkit.ts";
 
 const REPO = "crutcher/verne";
 const STATE = join(ROOT, "build", "merge_queue");
 const LEDGER = join(STATE, "landed_subjects.txt");
+const FRESH = join(STATE, "fresh.tsv");  // each passing fresh presubmit: time, lane, name, commit (#2253)
 const run = spawnRunner;
 const out = (s: string) => console.log(s);
 
@@ -206,6 +208,12 @@ function main(argv: string[]): number {
         out("another snapshot presubmit is running: start this one after it ends"); return 1;
       }
       writeFileSync(join(STATE, `${b}.sha`), sha + "\n");
+      // One fresh run per merge lane per day (#2253): this run's freshness and lane, for `wait` to record its pass.
+      const lane = process.env.MERGE_LANE ?? "unnamed", fresh = process.env.PRESUBMIT_FRESH === "1";
+      const freshFile = join(STATE, `${b}.fresh`);
+      if (fresh) writeFileSync(freshFile, lane + "\n");
+      else if (existsSync(freshFile)) rmSync(freshFile);
+      out(freshNote(existsSync(FRESH) ? readFileSync(FRESH, "utf8") : "", lane, new Date(), fresh));
       const log = join(STATE, `${b}.log`);
       const child = spawn("bash", ["-c", `tools/shell/presubmit_snapshot.sh ${sha} > '${log}' 2>&1; s=$?; printf '\\nPRESUBMIT-EXIT %s\\n' $s >> '${log}'`],
         { cwd: ROOT, env: withJulia(), detached: true, stdio: "ignore" });
@@ -223,6 +231,13 @@ function main(argv: string[]): number {
         if (last.startsWith("PRESUBMIT-EXIT ")) {
           if (last === "PRESUBMIT-EXIT 0" && text.includes(`Presubmit passed for ${sha}`)) {
             out(`PASS ${sha}`);
+            const freshFile = join(STATE, `${a}.fresh`);
+            if (existsSync(freshFile)) {
+              const lane = readFileSync(freshFile, "utf8").trim();
+              appendFileSync(FRESH, `${new Date().toISOString()}\t${lane}\t${a}\t${sha}\n`);
+              rmSync(freshFile);
+              out(`  a fresh pass (PRESUBMIT_FRESH=1), recorded for lane ${lane}: say so in the batch's #39 post`);
+            }
             for (const w of liftedWarnings(text)) out(`  ${w}`);
             return 0;
           }
