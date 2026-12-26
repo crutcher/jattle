@@ -460,6 +460,15 @@ with its callee in the call; outside the refinement theorem too). Any other `con
 alias, `const global`) isn't supported yet (#2373). Like the other declarations it is outside the
 refinement theorem (`Supp … = ⊥`).
 
+**Typed globals (#2351).** `x::T = v`, `global x::T` and `local x::T`, each with or without `= v`, desugar to
+`typed_decl x T` (`T` unevaluated) before any assignment. A global's, inside a method (`in_method`: `#self#`
+is bound), is 1.14's `type declarations for global variables must be at top level, not inside a function`
+(`global_type_fn`); elsewhere scope resolution binds `T`'s value to `#gtype` (`gtype_ssa`) around
+`r_gtype x`, which `cmp` lowers to `declare_global x o` and `latestworld`, its value `nothing`
+(`gtype_node`). A typed local is refused until #2080. Eval converts each later assignment to the global's
+type (`store_typed`), and `reval`'s `store_global` does the same, so the refinement theorem covers an
+assignment to a typed global; the declaration itself is outside it (`Supp … = ⊥`, #975).
+
 **Definitions (#656).** `cmp` lowers `abstract type t <: s end` to `declare_type t Main.s` (`Core.Any`
 without `s`, `sup_operand`), its value `nothing` (`type_decl_node`, #740); a struct to its fields' types
 as a method's parameters' (`type_ops`), `declare_struct` and `latestworld`, then its default constructor,
