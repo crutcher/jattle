@@ -49,8 +49,9 @@ printf 'add -ff 1\ndiv 7 0\n' | bazel-bin/tests/drivers/bigint/bigint_driver
     A line's reply is read from its words: the first is the operation, and the others are operands in
     signed hex; `malformed` if one doesn't read, and otherwise `Answer` of the first two, 0 for one
     that is missing. The lines and words are `testfiles`' `line_spans` and `word_spans`, so this says
-    which line each answer is for. The proofs are in `proofs/Respond.antt`: each loop keeps what is
-    written (or read) so far in front of what the rest will give.
+    which line each answer is for. `Respond` is [`driver`](../../driver)'s, given bigint's reply
+    (#2418). The proofs are in `proofs/Respond.antt`: each loop keeps what is written (or read) so far in
+    front of what the rest will give, and each step is one of driver's lemmas.
 - **The ledger** ([`PROOFS.md`](PROOFS.md)) is in the usual format, but `proof_ledger.py` reads only the
   crates under `crates/` today (#1096).
 - **Tests** (`src/tests.rt`, #1189): the tests check `respond` on each kind of operation, against what

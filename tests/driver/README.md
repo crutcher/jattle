@@ -42,12 +42,25 @@ fresh `Vec` with an `ensures` against its operation table, a `When` chain over `
 ([`bigint`](../drivers/bigint), [`unicode`](../drivers/unicode)) build theirs from these. `is` is a byte
 comparison of its own until #1769 gives byte equality one home.
 
+**Whole output** (`specs/Respond.antt`, `lemmas/Respond.antt`, #2418): what a driver writes for its
+whole input, `Respond R src out`, given its reply to one line as the relation `R`: for each line of
+`src` (`testfiles`' `line_spans`), in order, the reply and a `\n`, and nothing for a line with no reply.
+`Reply read A` is the usual `R`: the line's first word (`word_spans`) is the operation, the others are
+operands read by `read`, and the reply is `malformed` if one doesn't read, and otherwise a text the
+answer relation `A` allows for the operands (`operand d vs i` is the one at `i`, `d` past the last). The
+lemmas are one turn or the end of a driver's two loops: `written-step` and `written-end` for the loop
+over lines, which keeps `Written` (what is written, then what the lines left write, is what the input
+writes), and `operands-step`, `operands-end`, `operand-at` and `operand-past` for the loop that reads a
+line's operands. [`bigint`](../drivers/bigint)'s `proofs/Respond.antt` shows how a driver matches its
+generated facts to them.
+
 The evaluators' outcomes are written by [`driver_outcome`](outcome), a package of its own so that only the
 drivers that evaluate depend on `eval` (#1098).
 
 ## How it is checked
 
-- **Proofs:** `is` is `same_bytes`, `flag`, `word` and `hex` are what `Answers` says (#1883); `write_all` gives true only when all of the bytes were written, in order, to fd 1. Reading a
+- **Proofs:** `is` is `same_bytes`, `flag`, `word` and `hex` are what `Answers` says (#1883); the
+  lemmas of `lemmas/Respond.antt` hold for every reply relation, reader and answer relation (#2418); `write_all` gives true only when all of the bytes were written, in order, to fd 1. Reading a
   number gives the one its text stands for (`Nat`'s `specs.read`), and writing one appends a text that
   reads back as it. Nothing panics but `hex_nat`, `hex_word` and `hex_text`, and those only on a text
   that isn't a number in hex (`panics_only_if`). `read_all` and `write_all` are `#[partial]`, since they do
