@@ -1,8 +1,8 @@
-//! `refute` and `sub_open` against Julia 1.14.0-rc1's `<:` (#1233 layer 1; #2227; #2259).
+//! `refute`, `sub_open` and `sub_closed` against Julia 1.14.0-rc1's `<:` (#1233 layer 1; #2227; #2259; #1487).
 
-use super::{refute, sub_open};
+use super::{refute, refute_closed, sub_closed, sub_open};
 use crate::builtins;
-use crate::builtins::{ABSTRACTARRAY_INT64_1, DATATYPE, INT64, INTEGER, SIGNED, TYPENAME_ABSTRACTARRAY};
+use crate::builtins::{ABSTRACTARRAY_INT64_1, ABSTRACTFLOAT, DATATYPE, INT64, INTEGER, SIGNED, TYPENAME_ABSTRACTARRAY, UNITRANGE_INT64};
 use crate::gstore::{GArg, GNode};
 use crate::testing::{all_g, closed, gave_up, gput, put, said_no, yes_env};
 use crate::Node;
@@ -128,10 +128,11 @@ fn an_instance_of_a_covariant_right_side_refutes() -> u8
         let tt = gput(&mut g, GNode::GTuple(vec![t, t]))?;
         let tt_w = all_g(&mut g, b"T", bottom, any, tt)?;
         expect_that_pure!(log, gave_up(refute(&mut s, &ds, &g, t_integer_int, tt_w)), eq(true));
-        // and (Tuple{T} where T) <: (AbstractVector{S} where S), whose S is a type name's parameter.
+        // Rule 4 (#1487): (Tuple{T} where T) <: (AbstractVector{S} where S) is false. S is a type name's
+        // parameter, but the instance Tuple{Any} is a tuple, which no instance of AbstractArray is.
         let vec_t = gput(&mut g, GNode::App(TYPENAME_ABSTRACTARRAY, vec![GArg::GTy(t), GArg::GInt(1)]))?;
         let vec_t_w = all_g(&mut g, b"T", bottom, any, vec_t)?;
-        expect_that_pure!(log, gave_up(refute(&mut s, &ds, &g, any_t, vec_t_w)), eq(true));
+        expect_that_pure!(log, said_no(refute(&mut s, &ds, &g, any_t, vec_t_w)), eq(true));
         Ok(())
     }).finish()
 }
@@ -188,6 +189,65 @@ fn a_type_object_outside_the_bound_refutes() -> u8
         // Where the bound is Any, no type object is outside it: DataType <: Type is true.
         let ty_any = all_g(&mut g, b"T", bottom, any, ty_t)?;
         expect_that_pure!(log, gave_up(refute(&mut s, &ds, &g, datatype, ty_any)), eq(true));
+        Ok(())
+    }).finish()
+}
+
+#[test]
+#[partial]
+fn a_closed_call_type_is_refuted_by_shape() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let ds = builtins();
+        let mut s: Vec<Node> = Vec::new();
+        let any_s = put(&mut s, Node::Any)?;
+        let bottom_s = put(&mut s, Node::Bottom)?;
+        let int_s = put(&mut s, Node::Nominal(INT64))?;
+        let float_s = put(&mut s, Node::Nominal(ABSTRACTFLOAT))?;
+        let range_s = put(&mut s, Node::Nominal(UNITRANGE_INT64))?;
+        let ty_int_s = put(&mut s, Node::TypeOf(int_s))?;
+        let t_int = put(&mut s, Node::Tuple(vec![int_s]))?;
+        let t_int_int = put(&mut s, Node::Tuple(vec![int_s, int_s]))?;
+        let t_range = put(&mut s, Node::Tuple(vec![range_s]))?;
+        let t_ty_int = put(&mut s, Node::Tuple(vec![ty_int_s]))?;
+        let t_none = put(&mut s, Node::Tuple(vec![]))?;
+        let mut g: Vec<GNode> = Vec::new();
+        let any = closed(&mut g, any_s)?;
+        let bottom = closed(&mut g, bottom_s)?;
+        let int = closed(&mut g, int_s)?;
+        let float = closed(&mut g, float_s)?;
+        let t = gput(&mut g, GNode::BVar(0))?;
+        let vec_t = gput(&mut g, GNode::App(TYPENAME_ABSTRACTARRAY, vec![GArg::GTy(t), GArg::GInt(1)]))?;
+        let tup_vec_t = gput(&mut g, GNode::GTuple(vec![vec_t]))?;
+        // f(x::AbstractVector{T}) where T, as a signature: Tuple{AbstractVector{T}} where T.
+        let sig = all_g(&mut g, b"T", bottom, any, tup_vec_t)?;
+        // Each of these is false in Julia 1.14.0-rc1; the search gives up, and the shape says no.
+        // Int64's chain has no instance of AbstractArray.
+        expect_that_pure!(log, said_no(sub_closed(&mut s, &ds, &g, t_int, sig)), eq(true));
+        // Nor has DataType's, the kind of Type{Int64}'s object.
+        expect_that_pure!(log, said_no(sub_closed(&mut s, &ds, &g, t_ty_int, sig)), eq(true));
+        // A tuple of two elements isn't one of one; Int64 isn't a tuple.
+        expect_that_pure!(log, said_no(sub_closed(&mut s, &ds, &g, t_int_int, sig)), eq(true));
+        expect_that_pure!(log, said_no(sub_closed(&mut s, &ds, &g, int_s, sig)), eq(true));
+        // Tuple{} is shorter than Tuple{AbstractVector{T}, Vararg{Int64}}'s fixed elements.
+        let var_vec_t = gput(&mut g, GNode::GVararg(vec![vec_t], int))?;
+        let sig_var = all_g(&mut g, b"T", bottom, any, var_vec_t)?;
+        expect_that_pure!(log, said_no(refute_closed(&mut s, &ds, &g, t_none, sig_var)), eq(true));
+        // Tuple{UnitRange{Int64}} <: (Tuple{AbstractVector{T}} where T) is true, with T = Int64: the search
+        // says yes, and the refutation doesn't say no.
+        expect_that_pure!(log, yes_env(sub_closed(&mut s, &ds, &g, t_range, sig)), eq(Some(vec![int_s])));
+        expect_that_pure!(log, gave_up(refute_closed(&mut s, &ds, &g, t_range, sig)), eq(true));
+        // Tuple{Int64} <: (Tuple{T, Vararg{AbstractVector{T}}} where T) is true (no repeats); not refuted.
+        let var_t = gput(&mut g, GNode::GVararg(vec![t], vec_t))?;
+        let sig_t_var = all_g(&mut g, b"T", bottom, any, var_t)?;
+        expect_that_pure!(log, gave_up(refute_closed(&mut s, &ds, &g, t_int, sig_t_var)), eq(true));
+        // Julia says false, but UnitRange{Int64} is an AbstractVector, so the shape can't tell, and the
+        // answer is GaveUp: Tuple{UnitRange{Int64}} <: (Tuple{AbstractVector{T}} where T<:AbstractFloat).
+        let sig_float = all_g(&mut g, b"T", bottom, float, tup_vec_t)?;
+        expect_that_pure!(log, gave_up(sub_closed(&mut s, &ds, &g, t_range, sig_float)), eq(true));
         Ok(())
     }).finish()
 }

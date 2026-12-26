@@ -17,9 +17,9 @@
 -- the bound denies it; a tuple's, element by element, the others filled with values of `c`'s elements
 -- (`inh-sound`, `some_out-sound`). `refute-ok` and `sub_open-ok` give the verdicts' promises in the form
 -- `search_open-ok` gives them (`Keeps_open`).
-from Prim.Native.Nat use ℕ, suc, zero, ◌<◌
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌
 from RattleGenerated.Prelude use ⊤, ◌⊎◌, inl, inr
-from native.Bool use ltb
+from native.Bool use ltb, eqb
 from native.List use get_elem?, length
 from std.Bool use Bool, cond, true, false, not, ◌&&◌
 from std.List use List, [], ◌∷◌
@@ -28,9 +28,10 @@ from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
 from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt, elim-some1, and-l, and-r
 from Rattle.facts.specs.Lemmas.State use Step, done, stop
 from Rattle.types.types use Node, Decl, gstore-GNode, All, Closed, BVar, Free, App, GUnion, GTuple, GVararg, GTypeOf,
-    gsets-Verdict, Yes, No, GaveUp, Any, Nominal, Tuple, TypeOf
-from Rattle.types.specs.Sets use Value, Values, vnil, vcons, tuple, tval, inst, foreign, valid, valid_all, WellFormed, subtype, has,
-    each, member_node
+    gsets-Verdict, Yes, No, GaveUp, Any, Nominal, Tuple, TypeOf, gstore-GArg, builtins-NO_SUPER
+from Rattle.types.specs.Sets use Value, Values, vnil, vcons, tuple, tval, inst, foreign, vbot, valid, valid_all, WellFormed, subtype, has,
+    each, each_then, member_node
+from Rattle.types.specs use reaches
 from Rattle.types.specs.Kinds use member_kinds
 from Rattle.types.specs.Lemmas.Sets use mem-at, reaches-self
 from Rattle.types.specs.Lemmas.Equal use teq-members, teq-refl
@@ -41,7 +42,7 @@ from Rattle.types.specs use find
 from Rattle.types.specs.Atoms use teq, is_sub, Declared as DeclaredIn
 from Rattle.types.specs.Lemmas.Sets use DeclsOk
 from Rattle.types.specs.Lemmas.Equal use is_sub-complete
-from Rattle.types.specs.GSets use memA, memG, memG_node, in_all, in_typeof, eachG, memOpen, found_at, lb_ok, ub_ok, diag_ok, tfree, tfree_node, tcov,
+from Rattle.types.specs.GSets use memA, memG, memG_node, in_all, in_typeof, in_app, in_decl, eachG, each_thenG, memOpen, subG, found_at, lb_ok, ub_ok, diag_ok, tfree, tfree_node, tcov,
     reads_node, reads_ok, UniqueInstances, intern_pass
 from Rattle.types.specs.Lemmas.GSets use lb-sound, ub-sound, close-back, close-means, found-done, mem-node, mem-unf, mem-none, find-at,
     any-rel, each-rel, then-rel, all_by-moves, valid-allv
@@ -49,8 +50,12 @@ from Rattle.types.specs.Lemmas.GUpper use Keeps_open, gave_up-open
 from Rattle.types.specs.Lemmas.GArms use search_open-ok
 from Rattle.types.specs.GRefute use upper_env, refute_node, refute_find, cov_node, cov_ok, ty_bv, kind_ok, kind_pick, obj_node,
     obj_out, ty_out, inh_node, inh, some_out, tup_out, out_node, out_part, out_run_node, out_run, run_ok, prep_b, refute_in, refute_step,
-    leaf_env, has_diag, or_next, refute_leaf, leaf_tries, leaf_or, refute_go, refute_prepped, refute, after_search, sub_open
+    leaf_env, has_diag, or_next, refute_leaf, leaf_tries, leaf_or, refute_go, refute_prepped, refute, after_search, sub_open,
+    lone_node, clear_of, app_node, app_out, var_out, rc_prepped, refute_closed, after_closed, sub_closed
 use Rattle.types.specs.GSearch as sse
+use Rattle.types.specs.GMatch as sm
+from Rattle.types.specs.Lemmas.GMatch use Keeps_promise, gave_up-keeps
+from Rattle.types.specs.Lemmas.GSearch use search-ok
 from Rattle.facts.specs.Lemmas.Lists use every-imp
 from Rattle.facts.specs.Lemmas.Lists use every
 
@@ -325,6 +330,121 @@ abbrev pub OutSound : List Node → List Decl → List gstore-GNode → (ℕ →
 OutSound st ds g ρ f = (τ : List ℕ) (c h : ℕ) → out_part f st ds g τ c h ≡ true
   → ((v : Value) → valid ds v ≡ true → memA st ds v c ≡ true → Tgt st ds g ρ f τ h v) → ⊥
 
+-- ---- Rule 4: a type name's part, and a tuple's shape (#1487)
+
+-- A value that isn't a tuple.
+abbrev pub not_tuple : Value → Bool
+not_tuple (tuple us) = false
+not_tuple v = true
+
+-- `lone_node`'s witness: a value of `c` that isn't a tuple (`inh-node`'s, for the nodes it covers).
+pub lone-wit : (st : List Node) (ds : List Decl) → WellFormed st → DeclaredIn st ds → (c : ℕ) (n : Node) → get_elem? st c ≡ some n
+    → lone_node st ds n ≡ true → (v : Value) × (valid ds v ≡ true) × (memA st ds v c ≡ true) × (not_tuple v ≡ true)
+lone-wit st ds wf dc c Any at e = (foreign, refl, mem-at (teq st ds) st ds foreign c Any at, refl)
+lone-wit st ds wf dc c (Nominal d) at e =
+  (inst d, grind (e), mem-at (teq st ds) st ds (inst d) c (Nominal d) at ∙ reaches-self (length ds) ds d, refl)
+lone-wit st ds wf dc c (TypeOf x) at e = elim (dec_opt (kind_pick ds (member_kinds st x))) [
+  | inl y ↦
+    let kh = kind_pick-has ds (member_kinds st x) y.0 y.1 in
+    (tval y.0 x, grind (kh.1), typeof-obj st ds wf dc c x y.0 at kh.0, refl)
+  | inr n0 ↦ absurd (grind (e, n0))
+]
+lone-wit st ds wf dc c n at e = absurd (grind (e))
+
+-- A value that isn't a tuple is no tuple part's, nor a `Vararg` tuple part's.
+pub lone-tuple : (M : List ℕ → Value → ℕ → Type 0) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ)
+    (σ : List ℕ) (v : Value) → not_tuple v ≡ true → (xs : List ℕ) → memG_node M st ds g ρ σ v (GTuple xs) → ⊥
+lone-tuple M st ds g ρ σ (tuple us) e xs m = absurd (grind (e))
+lone-tuple M st ds g ρ σ v e xs m = m
+
+pub lone-vararg : (M : List ℕ → Value → ℕ → Type 0) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ)
+    (σ : List ℕ) (v : Value) → not_tuple v ≡ true → (xs : List ℕ) (r : ℕ) → memG_node M st ds g ρ σ v (GVararg xs r) → ⊥
+lone-vararg M st ds g ρ σ (tuple us) e xs r m = absurd (grind (e))
+lone-vararg M st ds g ρ σ v e xs r m = m
+
+-- Values of a tuple's elements are as many as its elements, and as many as a tuple part's.
+pub each-len : (m : Value → ℕ → Bool) (M : List ℕ → Value → ℕ → Type 0) (σ : List ℕ) (us : Values) (ys xs : List ℕ)
+    → each m us ys ≡ true → eachG M σ us xs → length ys ≡ length xs
+each-len m M σ vnil [] [] e q = refl
+each-len m M σ vnil [] (x ∷ xs) e q = absurd q
+each-len m M σ vnil (y ∷ ys) xs e q = absurd (grind (e))
+each-len m M σ (vcons u us) [] xs e q = absurd (grind (e))
+each-len m M σ (vcons u us) (y ∷ ys) [] e q = absurd q
+each-len m M σ (vcons u us) (y ∷ ys) (x ∷ xs) e q =
+  grind (each-len m M σ us ys xs (and-r (m u y) (each m us ys) e) q.1)
+
+-- And at least as many as a `Vararg` tuple part's fixed elements.
+pub each_then-len : (m : Value → ℕ → Bool) (M : List ℕ → Value → ℕ → Type 0) (σ : List ℕ) (us : Values) (ys xs : List ℕ) (r : ℕ)
+    → each m us ys ≡ true → each_thenG M σ us xs r → length xs ≤ length ys
+each_then-len m M σ us ys [] r e q = omega
+each_then-len m M σ vnil ys (x ∷ xs) r e q = absurd q
+each_then-len m M σ (vcons u us) [] (x ∷ xs) r e q = absurd (grind (e))
+each_then-len m M σ (vcons u us) (y ∷ ys) (x ∷ xs) r e q =
+  grind (each_then-len m M σ us ys xs r (and-r (m u y) (each m us ys) e) q.1)
+
+-- Where `ancestor_of` finds nothing, no declaration on the chain is an instance of `w`.
+pub ancestor_of-none : (f : ℕ) (ds : List Decl) (w d e : ℕ) (de : Decl) → sm.ancestor_of (suc f) ds w d ≡ none
+    → reaches f ds d e ≡ true → get_elem? ds e ≡ some de → Decl.wrapper de ≡ w → ⊥
+ancestor_of-none zero ds w d e de h r at wr =
+  let q : d ≡ e = grind (r) in
+  let at2 : get_elem? ds d ≡ some de = ap (λ x. get_elem? ds x) q ∙ at in
+  absurd (grind (h, at2, wr))
+ancestor_of-none (suc f) ds w d e de h r at wr = elim (dec (eqb d e)) [
+  | inl y ↦
+    let q : d ≡ e = grind (y) in
+    let at2 : get_elem? ds d ≡ some de = ap (λ x. get_elem? ds x) q ∙ at in
+    absurd (grind (h, at2, wr))
+  | inr n0 ↦ elim (dec_opt (get_elem? ds d)) [
+    | inl yd ↦ elim (dec (eqb (Decl.wrapper yd.0) w)) [
+      | inl yw ↦ absurd (grind (h, yd.1, yw))
+      | inr nw ↦ elim (dec (eqb (Decl.sup yd.0) builtins-NO_SUPER)) [
+        | inl ys ↦ absurd (grind (r, n0, yd.1, ys))
+        | inr ns ↦
+          ancestor_of-none f ds w (Decl.sup yd.0) e de (grind (h, yd.1, nw, ns)) (grind (r, n0, yd.1, ns)) at wr
+      ]
+    ]
+    | inr nd ↦ absurd (grind (r, n0, nd))
+  ]
+]
+
+-- `clear_of`'s `true`: no declaration that `d` reaches is an instance of `w`.
+pub clear-sound : (ds : List Decl) (w d e : ℕ) (de : Decl) → clear_of ds w d ≡ true → reaches (length ds) ds d e ≡ true
+    → get_elem? ds e ≡ some de → Decl.wrapper de ≡ w → ⊥
+clear-sound ds w d e de c r at wr = elim (dec_opt (sm.ancestor_of (suc (length ds)) ds w d)) [
+  | inl y ↦ absurd (grind (c, y.1))
+  | inr n0 ↦ ancestor_of-none (length ds) ds w d e de n0 r at wr
+]
+
+-- Rule 4 at a type name's part: the witness is no instance of `w`'s.
+pub app-sound : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ)
+    → WellFormed st → DeclaredIn st ds → (f : ℕ) (τ : List ℕ) (c w : ℕ) (xs : List gstore-GArg) (n : Node)
+    → get_elem? st c ≡ some n → app_node st ds w n ≡ true
+    → ((v : Value) → valid ds v ≡ true → memA st ds v c ≡ true
+        → (σ : List ℕ) × LeEnv st ds σ τ × memG_node (λ s w2 k. memG f st ds g ρ s w2 k) st ds g ρ σ v (App w xs))
+    → ⊥
+app-sound st ds g ρ wf dc f τ c w xs Any at e H =
+  let t = H foreign refl (mem-at (teq st ds) st ds foreign c Any at) in
+  absurd (grind (t.2.5))
+app-sound st ds g ρ wf dc f τ c w xs (Nominal d) at e H =
+  let t = H (inst d) (grind (e)) (mem-at (teq st ds) st ds (inst d) c (Nominal d) at ∙ reaches-self (length ds) ds d) in
+  let ia = t.2 in
+  let cl : clear_of ds w d ≡ true = grind (e) in
+  clear-sound ds w d ia.0 ia.1 cl (grind (ia.5)) ia.2 ia.3
+app-sound st ds g ρ wf dc f τ c w xs (TypeOf x) at e H = elim (dec_opt (kind_pick ds (member_kinds st x))) [
+  | inl y ↦
+    let kh = kind_pick-has ds (member_kinds st x) y.0 y.1 in
+    let t = H (tval y.0 x) (grind (kh.1)) (typeof-obj st ds wf dc c x y.0 at kh.0) in
+    let ia = t.2 in
+    let cl : clear_of ds w y.0 ≡ true = grind (e, y.1) in
+    clear-sound ds w y.0 ia.0 ia.1 cl (grind (ia.5)) ia.2 ia.3
+  | inr n0 ↦ absurd (grind (e, n0))
+]
+app-sound st ds g ρ wf dc f τ c w xs (Tuple ys) at e H =
+  let r = inhabited-all st ds (inh (length st) st ds) (inh-sound st ds wf dc (length st)) ys e in
+  let t = H (tuple r.0) r.1 (tuple-intro st ds wf c ys at r.0 r.2) in
+  absurd (grind (t.2.5))
+app-sound st ds g ρ wf dc f τ c w xs n at e H = absurd (grind (e))
+
 pub tup-sound : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ)
     → WellFormed st → DeclsOk ds → DeclaredIn st ds → UniqueInstances st ds → (f : ℕ) → OutSound st ds g ρ f
     → (τ : List ℕ) (c : ℕ) (xs : List ℕ) (m : Node) → get_elem? st c ≡ some m
@@ -334,11 +454,42 @@ pub tup-sound : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : 
     → ⊥
 tup-sound st ds g ρ wf ok dc ui f ih τ c xs (Tuple ys) at e H =
   let ia : every (inh (length st) st ds) ys ≡ true = grind (e) in
-  let so : some_out (λ c2 h2. out_part f st ds g τ c2 h2) ys xs ≡ true = grind (e) in
   let r = inhabited-all st ds (inh (length st) st ds) (inh-sound st ds wf dc (length st)) ys ia in
-  some_out-sound st ds g ρ f τ (λ c2 h2. out_part f st ds g τ c2 h2) (λ y x ro Hy. ih τ y x ro Hy) ys xs r.0 r.1 r.2 so
-    (λ ws vws ews. H (tuple ws) vws (tuple-intro st ds wf c ys at ws ews))
-tup-sound st ds g ρ wf ok dc ui f ih τ c xs m at e H = absurd (grind (e))
+  elim (dec (eqb (length ys) (length xs))) [
+    | inl q ↦
+      let so : some_out (λ c2 h2. out_part f st ds g τ c2 h2) ys xs ≡ true = grind (e, q) in
+      some_out-sound st ds g ρ f τ (λ c2 h2. out_part f st ds g τ c2 h2) (λ y x ro Hy. ih τ y x ro Hy) ys xs r.0 r.1 r.2 so
+        (λ ws vws ews. H (tuple ws) vws (tuple-intro st ds wf c ys at ws ews))
+    | inr nq ↦
+      let t = H (tuple r.0) r.1 (tuple-intro st ds wf c ys at r.0 r.2) in
+      let M : List ℕ → Value → ℕ → Type 0 = λ s w k. memG f st ds g ρ s w k in
+      let ln : length ys ≡ length xs = each-len (λ w k. memA st ds w k) M t.0 r.0 ys xs r.2 t.2 in
+      absurd (grind (nq, ln))
+  ]
+tup-sound st ds g ρ wf ok dc ui f ih τ c xs m at e H =
+  let lw = lone-wit st ds wf dc c m at e in
+  let t = H lw.0 lw.1 lw.2 in
+  lone-tuple (λ s w k. memG f st ds g ρ s w k) st ds g ρ t.0 lw.0 lw.3 xs t.2
+
+-- Rule 4 at a `Vararg` tuple part.
+pub var-sound : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ)
+    → WellFormed st → DeclaredIn st ds → (f : ℕ) (τ : List ℕ) (c : ℕ) (xs : List ℕ) (r : ℕ) (m : Node) → get_elem? st c ≡ some m
+    → var_out st ds xs m ≡ true
+    → ((v : Value) → valid ds v ≡ true → memA st ds v c ≡ true
+        → (σ : List ℕ) × LeEnv st ds σ τ × memG_node (λ s w k. memG f st ds g ρ s w k) st ds g ρ σ v (GVararg xs r))
+    → ⊥
+var-sound st ds g ρ wf dc f τ c xs r (Tuple ys) at e H =
+  let ia : every (inh (length st) st ds) ys ≡ true = grind (e) in
+  let lt : ltb (length ys) (length xs) ≡ true = grind (e) in
+  let r0 = inhabited-all st ds (inh (length st) st ds) (inh-sound st ds wf dc (length st)) ys ia in
+  let t = H (tuple r0.0) r0.1 (tuple-intro st ds wf c ys at r0.0 r0.2) in
+  let M : List ℕ → Value → ℕ → Type 0 = λ s w k. memG f st ds g ρ s w k in
+  let le : length xs ≤ length ys = each_then-len (λ w k. memA st ds w k) M t.0 r0.0 ys xs r r0.2 t.2 in
+  absurd (grind (lt, le))
+var-sound st ds g ρ wf dc f τ c xs r m at e H =
+  let lw = lone-wit st ds wf dc c m at e in
+  let t = H lw.0 lw.1 lw.2 in
+  lone-vararg (λ s w k. memG f st ds g ρ s w k) st ds g ρ t.0 lw.0 lw.3 xs r t.2
 
 pub out-node-sound : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ)
     → WellFormed st → DeclsOk ds → DeclaredIn st ds → UniqueInstances st ds → (f : ℕ) → OutSound st ds g ρ f
@@ -352,6 +503,18 @@ out-node-sound st ds g ρ wf ok dc ui f ih τ c (GTuple xs) e H = elim (dec_opt 
   | inl y ↦
     let to : tup_out (λ c2 h2. out_part f st ds g τ c2 h2) st ds xs y.0 ≡ true = sym (elim-some y.1) ∙ e in
     tup-sound st ds g ρ wf ok dc ui f ih τ c xs y.0 y.1 to H
+  | inr n0 ↦ absurd (grind (e, n0))
+]
+out-node-sound st ds g ρ wf ok dc ui f ih τ c (GVararg xs r) e H = elim (dec_opt (get_elem? st c)) [
+  | inl y ↦
+    let vo : var_out st ds xs y.0 ≡ true = sym (elim-some y.1) ∙ e in
+    var-sound st ds g ρ wf dc f τ c xs r y.0 y.1 vo H
+  | inr n0 ↦ absurd (grind (e, n0))
+]
+out-node-sound st ds g ρ wf ok dc ui f ih τ c (App w xs) e H = elim (dec_opt (get_elem? st c)) [
+  | inl y ↦
+    let ao : app_node st ds w y.0 ≡ true = sym (elim-some y.1) ∙ e in
+    app-sound st ds g ρ wf dc f τ c w xs y.0 y.1 ao H
   | inr n0 ↦ absurd (grind (e, n0))
 ]
 out-node-sound st ds g ρ wf ok dc ui f ih τ c n e H = absurd (grind (e))
@@ -538,3 +701,40 @@ after_search-ok ds g ρ a b (GaveUp, s) k = refute-ok s ds g ρ a b
 pub sub_open-ok : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a b : ℕ)
     → Keeps_open ds g ρ a b (sub_open st ds g a b)
 sub_open-ok st ds g ρ a b = after_search-ok ds g ρ a b (sse.search_open 256 st ds g a b) (search_open-ok 256 st ds g ρ a b)
+
+-- ---- A closed left side (#1487)
+
+pub cond-keeps : (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (a b : ℕ) (c : Bool) (x y : gsets-Verdict × List Node)
+    → (c ≡ true → Keeps_promise ds g ρ a b x) → Keeps_promise ds g ρ a b y → Keeps_promise ds g ρ a b (cond c x y)
+cond-keeps ds g ρ a b true x y kx ky = kx refl
+cond-keeps ds g ρ a b false x y kx ky = ky
+
+-- `c` is its own instance: where `out_run` holds, `c` isn't below `b`.
+pub rc_prepped-ok : (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (c b : ℕ) (p : Bool × List Node)
+    → Keeps_promise ds g ρ c b (rc_prepped ds g c b p)
+rc_prepped-ok ds g ρ c b (true, s) wf ok dc ui = elim (dec (out_run (length g) s ds g [] c b)) [
+  | inl o ↦
+    let no : subG s ds g ρ c b → ⊥ = λ sg.
+      out-run-sound s ds g ρ wf ok dc ui (length g) [] c b o (λ v vv mc. ([], tt, sg v vv mc)) in
+    grind (o, no)
+  | inr n0 ↦ grind (n0)
+]
+rc_prepped-ok ds g ρ c b (false, s) wf ok dc ui = gave_up-keeps ds g ρ c b s wf ok dc ui
+
+-- `refute_closed`'s verdict keeps its promise in the store it leaves.
+pub refute_closed-ok : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (c b : ℕ)
+    → Keeps_promise ds g ρ c b (refute_closed st ds g c b)
+refute_closed-ok st ds g ρ c b =
+  cond-keeps ds g ρ c b (run_ok (length g) g b) (rc_prepped ds g c b (prep_b st ds g b)) (GaveUp, st)
+    (λ cr. rc_prepped-ok ds g ρ c b (prep_b st ds g b)) (gave_up-keeps ds g ρ c b st)
+
+pub after_closed-ok : (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (c b : ℕ) (r : gsets-Verdict × List Node)
+    → Keeps_promise ds g ρ c b r → Keeps_promise ds g ρ c b (after_closed ds g c b r)
+after_closed-ok ds g ρ c b (Yes env, s) k = k
+after_closed-ok ds g ρ c b (No, s) k = k
+after_closed-ok ds g ρ c b (GaveUp, s) k = refute_closed-ok s ds g ρ c b
+
+-- `sub_closed`'s verdict keeps its promise for the closed `c`, in the store it leaves.
+pub sub_closed-ok : (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (c b : ℕ)
+    → Keeps_promise ds g ρ c b (sub_closed st ds g c b)
+sub_closed-ok st ds g ρ c b = after_closed-ok ds g ρ c b (sse.search 256 st ds g c b) (search-ok 256 st ds g ρ c b)

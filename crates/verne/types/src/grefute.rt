@@ -5,15 +5,18 @@
 //! bounds (rule 1; a closed `b` is its own), `Type{T}` by a type object outside `T`'s bound, and tuples
 //! element by element (rule 3). Where `a` has a diagonal binder, which can't take `Any`, up to `LEAF_TRIES`
 //! more instances give it a leaf (`pick`). The instance's values are `a`'s, so `a` isn't below `b` either
-//! (`lgr.refute-ok`). `sub_open` is the `<:` specificity asks: `gsearch::search_open`, then this where that
-//! gives up.
+//! (`lgr.refute-ok`). Rule 4 (#1487) refutes by shape: a type name's part by a value whose declaration's
+//! chain has no instance of the name, a tuple part by a tuple of another length or a value that isn't a
+//! tuple. `sub_open` is the `<:` specificity asks: `gsearch::search_open`, then this where that gives up.
+//! `sub_closed` is the one dispatch asks of a call's closed type: `gsearch::search`, then `refute_closed`.
 
 use crate::gsets::{close_at, diag_ok, diagonal, found_at, intern_pass, lb_ok, put_a, reads_ok, ub_ok, Put, Verdict};
-use crate::gsearch::search_open;
+use crate::gsearch::{search, search_open};
+use crate::gmatch::ancestor_of;
 use crate::gstore::GNode;
 use crate::subtype::is_subtype;
 use crate::kinds::member_kinds;
-use crate::builtins::TYPEOFBOTTOM;
+use crate::builtins::{NO_SUPER, TYPEOFBOTTOM};
 use crate::{find, nominal_le, Decl, Node};
 
 ghost { use Rattle.types.specs.GRefute as sr };
@@ -21,7 +24,7 @@ ghost { use Rattle.types.specs.GStore as sgst };
 ghost { use Rattle.types.specs.GSets as sg };
 ghost { use Rattle.types.specs.Atoms as sa };
 ghost { use Rattle.types.specs.Order as so };
-ghost { from native.List use length };
+ghost { from native.List use length, get_elem? };
 ghost { from Rattle.facts.specs.Lemmas.Lists use every };
 
 /// The values of `h`'s run of binders under `sigma`, outermost first (`sr.upper_env`): each binder's
@@ -290,8 +293,91 @@ fn out_list(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], tau: &[u3
     acc
 }
 
+// ---- Rule 4: a type name's part, and a tuple's shape (#1487)
+
+/// Whether a closed type's node has a value that isn't a tuple (`sr.lone_node`): `Any`'s foreign value, a
+/// declaration's instance, a type object.
+fn lone_node(store: &[Node], ds: &[Decl], n: &Node) -> bool
+    ensures { result ≡ sr.lone_node store.now ds.now n.now }
+{
+    match n {
+        Node::Any => true,
+        Node::Nominal(d) => kind_ok(ds, *d),
+        Node::TypeOf(x) => {
+            let ks = member_kinds(store, *x);
+            match kind_pick(ds, &ks) {
+                Some(_) => true,
+                None => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Whether no declaration on `d`'s chain of supertypes is an instance of type name `w` (`sr.clear_of`).
+fn clear_of(ds: &[Decl], w: u32, d: u32) -> bool
+    ensures { result ≡ sr.clear_of ds.now w d }
+{
+    // `ancestor_of`'s first step, taken here, so its fuel is `ds.len()` for the rest of the chain.
+    let i = d as usize;
+    if i >= ds.len() {
+        return true;
+    }
+    if ds[i].wrapper == w {
+        return false;
+    }
+    let up = ds[i].sup;
+    if up == NO_SUPER {
+        return true;
+    }
+    match ancestor_of(ds.len(), ds, w, up) {
+        Some(_) => false,
+        None => true,
+    }
+}
+
+/// Whether the closed `c` has a value that no instance of type name `w` has (`sr.app_out`): `Any`'s
+/// foreign value; an instance, or a kind's type object, whose chain has no instance of `w`; a tuple.
+fn app_out(store: &[Node], ds: &[Decl], w: u32, c: u32) -> bool
+    ensures { result ≡ sr.app_out store.now ds.now w c }
+{
+    let ci = c as usize;
+    if ci >= store.len() {
+        return false;
+    }
+    match &store[ci] {
+        Node::Any => true,
+        Node::Nominal(d) => kind_ok(ds, *d) & clear_of(ds, w, *d),
+        Node::TypeOf(x) => {
+            let ks = member_kinds(store, *x);
+            match kind_pick(ds, &ks) {
+                Some(k) => clear_of(ds, w, k),
+                None => false,
+            }
+        }
+        Node::Tuple(ys) => inh_list(store.len(), store, ds, ys),
+        _ => false,
+    }
+}
+
+/// Whether the closed `c` has a value that a `Vararg` tuple with fixed elements `xs` lacks (`sr.var_out`):
+/// a tuple shorter than `xs`, or a value that isn't a tuple.
+fn var_out(store: &[Node], ds: &[Decl], xs: &[u32], c: u32) -> bool
+    ensures { result ≡ elim (get_elem? store.now c) [ | Some m ↦ sr.var_out store.now ds.now xs.now m | None ↦ false ] }
+{
+    let ci = c as usize;
+    if ci >= store.len() {
+        return false;
+    }
+    match &store[ci] {
+        Node::Tuple(ys) => inh_list(store.len(), store, ds, ys) & (ys.len() < xs.len()),
+        n => lone_node(store, ds, n),
+    }
+}
+
 /// Whether the closed `c` has a value that part `h` has under no binder values below `tau`'s, in `f`
-/// steps (`sr.out_part`): a covariant part by its closing (rule 1); else `Type{T}` and tuples (rule 3).
+/// steps (`sr.out_part`): a covariant part by its closing (rule 1); else `Type{T}` and tuples (rule 3),
+/// and type names and `Vararg` tuples by their shape (rule 4).
 pub fn out_part(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], tau: &[u32], c: u32, h: u32) -> bool
     ensures { result ≡ sr.out_part f store.old ds.now g.now tau.now c h }
     ensures { store.new ≡ store.old }
@@ -320,16 +406,18 @@ pub fn out_part(f: usize, store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], tau: 
             let mut ys: Vec<u32> = Vec::new();
             match &store[ci] {
                 Node::Tuple(zs) => ys.extend_from_slice(zs),
-                _ => return false,
-            }
-            if ys.len() != xs.len() {
-                return false;
+                n => return lone_node(store, ds, n),
             }
             if !inh_list(store.len(), store, ds, &ys) {
                 return false;
             }
+            if ys.len() != xs.len() {
+                return true;
+            }
             out_list(k, store, ds, g, tau, &ys, xs)
         }
+        GNode::GVararg(xs, _) => var_out(store, ds, xs, c),
+        GNode::App(w, _) => app_out(store, ds, *w, c),
         _ => false,
     }
 }
@@ -394,7 +482,8 @@ fn part_list(f: usize, g: &[GNode], xs: &[u32]) -> bool
     acc
 }
 
-/// Whether `out_part` may hold at `h` (`sr.part_ok`): a covariant part, `Type{T}`, or a tuple of such.
+/// Whether `out_part` may hold at `h` (`sr.part_ok`): a covariant part, `Type{T}`, a type name's part, a
+/// `Vararg` tuple, or a tuple of such.
 fn part_ok(f: usize, g: &[GNode], h: u32) -> bool
     ensures { result ≡ sr.part_ok f g.now h }
 {
@@ -412,6 +501,8 @@ fn part_ok(f: usize, g: &[GNode], h: u32) -> bool
     match &g[i] {
         GNode::GTypeOf(a) => bv_at(g, *a),
         GNode::GTuple(xs) => part_list(k, g, xs),
+        GNode::GVararg(_, _) => true,
+        GNode::App(_, _) => true,
         _ => false,
     }
 }
@@ -649,6 +740,40 @@ pub fn sub_open(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], a: u32, b: u32)
 {
     match search_open(store, ds, g, a, b) {
         Verdict::GaveUp => refute(store, ds, g, a, b),
+        v => v,
+    }
+}
+
+// ---- A closed left side (#1487)
+
+/// `c <: b` for a closed `c` (a Stage A handle), refuted (`sr.refute_closed`): `c` is its own instance, so
+/// `out_run` refutes it directly where it may hold for `b` (`run_ok`). `No` where it holds, else `GaveUp`.
+/// A `No` keeps its promise in the store it leaves (`lgr.refute_closed-ok`).
+pub fn refute_closed(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], c: u32, b: u32) -> Verdict
+    ensures { (result, store.new) ≡ sr.refute_closed store.old ds.now g.now c b }
+{
+    if !run_ok(g.len(), g, b) {
+        return Verdict::GaveUp;
+    }
+    if !prep_b(store, ds, g, b) {
+        return Verdict::GaveUp;
+    }
+    let none: Vec<u32> = Vec::new();
+    if out_run(g.len(), store, ds, g, &none, c, b) {
+        Verdict::No
+    } else {
+        Verdict::GaveUp
+    }
+}
+
+/// `c <: b` for a closed `c` and an open `b`, as dispatch asks it of a call's type and a `where`
+/// signature (`sr.sub_closed`): `gsearch::search`'s verdict, and where it gives up, `refute_closed`'s.
+/// Its verdict keeps its promise (`lgr.sub_closed-ok`).
+pub fn sub_closed(store: &mut Vec<Node>, ds: &[Decl], g: &[GNode], c: u32, b: u32) -> Verdict
+    ensures { (result, store.new) ≡ sr.sub_closed store.old ds.now g.now c b }
+{
+    match search(store, ds, g, c, b) {
+        Verdict::GaveUp => refute_closed(store, ds, g, c, b),
         v => v,
     }
 }
