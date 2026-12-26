@@ -3,6 +3,9 @@ include("Prelude.jl")
 @eval Prelude note(t, i, x) = nothing      # only the definition has this one
 const it = Base.iterate
 lists = Any[(1:3,), ([1, "a", nothing],), ((1, 2), 3:4, Core.svec(5, 6)), ("héllo",), (Dict(1 => 2),), ((a = 1, b = "x"),), (Memory{Any}(undef, 0), 1:0), (Iterators.filter(isodd, 1:9), (), [2.5])]
+atomic = AtomicMemory{Int}(undef, 1)
+Core.memoryrefset!(Core.memoryrefnew(atomic), 9, :monotonic, true)
+push!(lists, (atomic,), (fill(3),), (reshape(sizehint!([1, 2, 3, 4], 32), 2, 2),), (deleteat!([1, 2, 3], 1),))
 n = 0
 for f in (tuple, vcat, (x...) -> length(x)), args in lists
     a = Core._apply_iterate(it, f, args...); b = Prelude.splat(it, f, args...)

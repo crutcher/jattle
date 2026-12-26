@@ -250,17 +250,17 @@ abbrev mutual
   looses r (gap vs) = looses r vs
   looses r empty = 0
 
-abbrev pub is_one : Defs → Var → Ty → Bool
-is_one D v a = (leaf D (upper v) || leb 2 (loose (var_ref v) a) && not (tight (var_ref v) a)) && low (lower v)
-  where
-    low : Ty → Bool
-    low bottom = true
-    low (var w) = true
-    low t = leaf D t
-
 abbrev pub leaf_or_var : Defs → Ty → Bool
 leaf_or_var D (var v) = elim (var_ref v) [ made r k ↦ not (eqb k ANY_TYPE) | _ ↦ true ]
 leaf_or_var D t = leaf D t
+
+-- rc1, subtype.c:2015–2030. If a diagonal match requires T to be concrete
+-- and T has lower bound W, the same requirement passes to W. Its outer
+-- binder marks whether that is possible. Both bounds use is_leaf_bound,
+-- which includes Union{} (subtype.c:1474).
+abbrev pub is_one : Defs → Var → Ty → Bool
+is_one D v a = (is_bottom (upper v) || leaf D (upper v) || leb 2 (loose (var_ref v) a) && not (tight (var_ref v) a))
+  && (is_bottom (lower v) || leaf_or_var D (lower v))
 
 -- `t` is a variable, and `u` its bound, or that one's
 abbrev pub is_under : Ty → Ty → Bool
@@ -287,8 +287,17 @@ as_kind (only (typ x)) = kind_of x
 as_kind t = t
 
 -- **The diagonal rule:** `T` in `Tuple{T, T}`, if it stands in no invariant place, is one concrete type.
+-- A variable whose upper bound is `Union{}` stands for nothing there, but its place counts: `Tuple{W, Real} where W<:Union{}` isn't below `Tuple{T, T}`.
 abbrev pub straight : Defs → List Ty → Bool
-straight D (t ∷ (u ∷ us)) = elim (topmost (t ∷ (u ∷ us)) (t ∷ (u ∷ us))) [ a ∷ others ↦ all_same a others && leaf_or_var D a | [] ↦ false ]
+straight D (t ∷ (u ∷ us)) = elim (some_type (t ∷ (u ∷ us))) [ [] ↦ true | a ∷ others ↦ elim (topmost (a ∷ others) (a ∷ others)) [
+      b ∷ more_of_them ↦ all_same b more_of_them && leaf_or_var D b
+    | [] ↦ false
+    ] ]
+  where
+    some_type : List Ty → List Ty
+    some_type [] = []
+    some_type (var v ∷ ts) = cond (is_bottom (upper v)) (some_type ts) (var v ∷ some_type ts)
+    some_type (s ∷ ts) = s ∷ some_type ts
 straight D ts = true
 
 -- What it contains by standing in a tuple; none: that breaks the diagonal rule. All that it has to contain counts, its lower bound too; and if that is
@@ -518,9 +527,10 @@ abbrev pub is_type_type : Ty → Bool
 is_type_type (every v (type (typ (var w)))) = same_ref (var_ref v) (var_ref w) && is_any (upper v) && is_bottom (lower v)
 is_type_type _ = false
 
--- a variable that isn't ours stands for something fixed that we know only the bounds of
+-- a variable that isn't ours stands for something fixed that we know only the bounds of. Of two such, the upper bound of the one or the lower bound
+-- of the other decides (rc1, subtype.c:3121–3129).
 abbrev pub below_fixed : Ask → List Binder → Ty → Var → Answer
-below_fixed J e (var u) v = J.below e (upper u) (var v)
+below_fixed J e (var u) v = or_try (J.below e (upper u) (var v)) (J.below e (var u) (lower v))
 below_fixed J e a v = J.below e a (lower v)
 
 abbrev pub below_var : Ask → List Binder → Ty → Var → Answer
@@ -600,7 +610,11 @@ abbrev mutual
 -- once and bounds another variable: `(nothing, 1)` is a `Tuple{T,S} where {T<:Union{Nothing,Int}, S<:T}`. rc1 splits that too, and then finds subtypes
 -- that are none.
 abbrev pub arms : Var → Ty → List Var
-arms (tvar r x lo hi) a = cond (is_bottom lo && not (tight r a) && (leb 2 (loose r a) || not (bounds_one r a))) (each (tvar r x lo) (members hi [])) (tvar r x lo hi ∷ [])
+arms (tvar r x lo hi) a = cond (is_bottom lo && not (tight r a) && (leb 2 (loose r a) || not (bounds_one r a))) (split (members hi [])) (tvar r x lo hi ∷ [])
+  where
+    split : List Ty → List Var
+    split [] = tvar r x lo hi ∷ []
+    split (t ∷ ts) = each (tvar r x lo) (t ∷ ts)
 
 abbrev pub below_arms : Ask → Defs → List Binder → List Var → Ty → Ty → Answer
 below_arms J D e [] a b = yes e

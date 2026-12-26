@@ -86,7 +86,7 @@ Pages for the morning: `ARCHITECTURE.md`, `DECISIONS.md`, `SHAPES.md`, `LANES.md
 21. **A task's first call is the prelude's `start_task(t)`,** which never comes back; so only the main task's stack may empty.
 22. **Five C functions of our own,** for the prelude: wait for an event, leave, run this code, note something about a task.
 23. **A program's `CodeInfo` is an ordinary object** and is read once, when it's used. rc1's recorded choices of methods are gone.
-24. **Floats are Rattle's own IEEE library,** with one NaN. `muladd` is fused, as rc1's compiler does and its interpreter doesn't. `@simd` sums run in order.
+24. **Floats are Rattle's own IEEE library,** with one NaN. `muladd` rounds twice as on `-C x86-64`, and `fma` once. `@simd` sums run in order.
 25. **A `Bool` is a byte to operations on integers,** and an answer keeps its lowest bit.
 26. **`objectid` hashes how a value is written,** so what is `===` has the same. For symbols and strings it's rc1's own number. For all else rc1's depends on when Julia was built, so ours differs, and so does the order of a `Dict` with types, functions or plain structs as keys.
 27. **Types made in steps** take events of their own (`sets_super`, `sets_types`).

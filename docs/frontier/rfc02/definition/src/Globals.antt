@@ -141,18 +141,31 @@ read_global w m x = do
     | _ ↦ read_late D w m x
     ]
 
-abbrev pub is_defined : ℕ → ℕ → Text → Do Bool
-is_defined w m x = do
+-- A resolved name with no local declaration came from a used module.
+-- A constant backdated into an empty or weak binding is itself local,
+-- even when no declaration was visible at w (module.c:715–742, 1768–1782).
+abbrev pub local_binding : Option Meaning → Bool
+local_binding (some (imported k y b)) = false
+local_binding (some m) = true
+local_binding none = false
+
+abbrev pub defined_with : Bool → ℕ → ℕ → Text → Do Bool
+defined_with imports w m x = do
+  D ← definitions
   f ← meaning w m x
+  let backdated : Bool = elim (later m x (from w D.events)) [ some v ↦ true | none ↦ false ]
   elim f [
-      it_is a ↦ elim a [
+      it_is a ↦ cond (imports || local_binding (own m x (upto w D.events))) (elim a [
         constant (some v) ↦ give true
       | variable r t ↦ do c ← cell r 0; elim c [ some (some v) ↦ give true | _ ↦ give false ]
-      | declared r ↦ do c ← cell r 0; elim c [ some (some v) ↦ give true | _ ↦ give false ]
+      | declared r ↦ do c ← cell r 0; elim c [ some (some v) ↦ give true | _ ↦ give backdated ]
       | _ ↦ give false
-      ]
-    | _ ↦ do D ← definitions; give (elim (later m x (from w D.events)) [ some v ↦ true | none ↦ false ])
+      ]) (give false)
+    | _ ↦ give backdated
     ]
+
+abbrev pub is_defined : ℕ → ℕ → Text → Do Bool
+is_defined = defined_with true
 
 -- ---- Rows
 
@@ -171,20 +184,14 @@ getglobal_row w m x how = do
   o ← one_order "getglobal" reading 2 how
   named_in "getglobal" m x (λ n y. of_binding "getglobal" "read" o >> read_global w n y)
 
-abbrev pub is_import : Option Meaning → Bool
-is_import (some (imported k y b)) = true
-is_import (some m) = false
-is_import none = true
-
 -- `imports`: does a name that another module gives count?
 abbrev pub isdefinedglobal_row : ℕ → Val → Val → List Val → Do Val
 isdefinedglobal_row w m x how = named_in "isdefined" m x (λ n y. do
-  imports ← elim how [ [] ↦ give true | i ∷ _ ↦ elim i [ bits t b ↦ cond (alike K.Bool t) (give (eqb b 1)) (type_error "isdefined" "" K.Bool (bits t b)) | _ ↦ type_error "isdefined" "" K.Bool x ] ]
+  imports ← elim how [ [] ↦ give true | i ∷ _ ↦ elim i [ bits t b ↦ cond (alike K.Bool t) (give (eqb b 1)) (type_error "isdefined" "" K.Bool (bits t b)) | v ↦ type_error "isdefined" "" K.Bool v ] ]
   o ← elim how [ [] ↦ give 1 | i ∷ os ↦ one_order "isdefined" reading 1 os ]
   of_binding "isdefined" "accessed" o
-  D ← definitions
-  there ← is_defined w n y
-  give (bool (there && (imports || not (is_import (own n y (upto w D.events)))))))
+  there ← defined_with imports w n y
+  give (bool there))
 
 abbrev pub binding_type_row : ℕ → Val → Val → Do Val
 binding_type_row w m x = named_in "get_binding_type" m x (λ n y. do

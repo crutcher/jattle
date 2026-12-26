@@ -11,10 +11,27 @@ function splat(iterate, f, args...)
         a = Core.getfield(args, i)
         if a isa Core.Tuple || a isa Core.NamedTuple || a isa Core.SimpleVector
             all = Core._apply_iterate(iterate, Core.svec, all, a)
-        elseif a isa Core.GenericMemory || a isa Core.Array       # rc1 reads these without `iterate`
+        elseif a isa Core.GenericMemory || a isa Core.Array
+            # Core._apply_iterate reads storage, bypassing getindex and length.
+            # An array can start partway into a larger buffer (julia.h:1418).
+            if a isa Core.Array
+                first = Core.getfield(a, :ref)
+                dims = Core.getfield(a, :size)
+                n = 1
+                k = 1
+                while k <= Core.nfields(dims)
+                    n *= Core.getfield(dims, k)
+                    k += 1
+                end
+            else
+                first = Core.memoryrefnew(a)
+                n = Core.getfield(a, :length)
+            end
+            order = a isa Core.GenericMemory{:atomic} ? :sequentially_consistent : :not_atomic
             j = 1
-            while j <= length(a)
-                all = Core._apply_iterate(iterate, Core.svec, all, (a[j],))
+            while j <= n
+                value = Core.memoryrefget(Core.memoryrefnew(first, j, true), order, true)
+                all = Core._apply_iterate(iterate, Core.svec, all, (value,))
                 j += 1
             end
         else

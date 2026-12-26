@@ -15,15 +15,14 @@ from julia.State use
 from julia.Lists use all_of, each, join, len, nth, or_else, same
 from julia.Verbs use Do, defines, definitions, give, new, ◌>>=◌, ◌>>◌
 from julia.Types use
-    alike, as_params, decl, field_names, given, late_super, open_ty, pack, params, put_ty, same_ty, same_val, typeof, types_given, tys_of,
+    alike, as_params, decl, field_names, given, late_super, open_ty, pack, put_ty, same_ty, same_val, typeof, types_given, tys_of,
     under, upper, var_name, var_ref
 from julia.Rows use
     Judge, bool, can't_happen, complain, decimal, equal_types, in_table, not_yet, settle, tuple_of, type_error, undefined_behavior, unit
-from julia.TypeRows use TYPE, applied, bad_param, tidy, type_name, united
+from julia.TypeRows use TYPE, applied, bad_param, some_type_not, tidy, united
 from julia.Fields use is_empty, new_row, vector_of_any
-from julia.Globals use it_is, meaning, module_name, own, read_global
+from julia.Globals use full_name, it_is, meaning, module_name, own, read_global
 from julia.Code use body_of, c_call, expression, field_of, items, values
-from julia.Maps use get
 
 -- ---- A generic function: a type of its own, with one value
 
@@ -291,25 +290,80 @@ has_super D n = elim (nth D.types n) [ some d ↦ elim d.super [ some t ↦ true
     late (sets_super k u ∷ es) = eqb k n || late es
     late (e ∷ es) = late es
 
+-- The concrete types of `Core` that it doesn't export. An error names them with their module (jl_static_show_x_, rtutils.c:1139).
+abbrev pub not_exported : List Text
+not_exported = [
+    bytes "ABIOverride", bytes "AddrSpace", bytes "Argument", bytes "BFloat16", bytes "Binding", bytes "BindingPartition", bytes "Box",
+    bytes "CodeInfo", bytes "CodeInstance", bytes "Const", bytes "CoreSTDERR", bytes "CoreSTDOUT", bytes "DebugInfo", bytes "EnterNode",
+    bytes "EvalInto", bytes "GeneratedFunctionStub", bytes "GotoIfNot", bytes "GotoNode", bytes "InterConditional", bytes "InterMustAlias",
+    bytes "Intersect", bytes "IntrinsicFunction", bytes "LegacyLineInfoNode", bytes "LineInfoNode", bytes "MethodCache", bytes "MethodInstance",
+    bytes "MethodMatch", bytes "MethodTable", bytes "MissingCodeError", bytes "NewvarNode", bytes "PartialOpaque", bytes "PartialStruct",
+    bytes "PartialTask", bytes "PhiCNode", bytes "PhiNode", bytes "PiNode", bytes "PossiblyAmbiguous", bytes "PrecompilableError",
+    bytes "ReturnNode", bytes "SSAValue", bytes "SimpleVector", bytes "SlotNumber", bytes "TrimFailure", bytes "TypeApp", bytes "TypeEgal",
+    bytes "TypeMapEntry", bytes "TypeMapLevel", bytes "TypeName", bytes "TypeNameError", bytes "TypeofBottom", bytes "TypeofVararg",
+    bytes "UpsilonNode"
+  ]
+
+abbrev pub one_of : Text → List Text → Bool
+one_of x [] = false
+one_of x (y ∷ ys) = same x y || one_of x ys
+
+abbrev pub starts_a_name : Text → Bool
+starts_a_name [] = false
+starts_a_name (c ∷ x) = leb 97 c && leb c 122 || leb 65 c && leb c 90 || eqb c 95
+
+-- A type without parameters, as the text of an error has it. The type of a function is `typeof(Main.f)` if `f` still means that function.
+abbrev pub shown_type : Defs → Ty → Decl → Do Text
+shown_type D t d = elim d.name [
+    [] ↦ give []
+  | c ∷ x ↦ cond (not (eqb c hash_sign))
+      (give (cond (eqb d.home 0 && not (one_of d.name not_exported)) d.name (full_name D d.home d.name)))
+      (elim (cond (starts_a_name x && not (eqb d.home 0)) (own d.home x D.events) none) [
+          some (constant (some f)) ↦ cond (same_ty t (typeof f))
+            (give (join (bytes "typeof(") (join (full_name D d.home x) (bytes ")")))) (not_yet "the name of a function's type")
+        | _ ↦ not_yet "the name of a function's type"
+        ])
+  ]
+
+-- What jl_check_valid_supertype says of a value that is no type
+abbrev pub bad_super_value : Defs → Text → Ty → Do Ty
+bad_super_value D x (named k empty) = elim (nth D.types k) [
+    none ↦ not_yet "the name of a supertype's type"
+  | some d ↦ do
+      u ← shown_type D (named k empty) d
+      complain K.ErrorException (join (bytes "invalid subtyping in definition of ") (join x
+        (join (bytes ": supertype must be a type, got a value of type `") (join u (bytes "`.")))))
+  ]
+bad_super_value D x t = not_yet "the text of an error: a supertype's type with parameters"
+
+abbrev pub checked_super : Judge → Defs → ℕ → Text → Val → Do Ty
+checked_super J D n x (typ (vararg t)) = bad_super_value D x K.TypeofVararg
+checked_super J D n x (typ (varargs t count)) = bad_super_value D x K.TypeofVararg
+checked_super J D n x (typ bottom) = bad_super_value D x K.TypeofBottom
+checked_super J D n x (typ t) = do may_be_super J D n x t; give t
+checked_super J D n x v = bad_super_value D x (typeof v)
+
 abbrev pub setsuper_row : Judge → Val → Val → Do Val
-setsuper_row J (typ t) (typ u) = do
+setsuper_row J (typ t) v = do
   D ← definitions
   elim (head_number t) [
       none ↦ type_error "_setsuper!" "" K.DataType (typ t)
     | some n ↦ do
         let x : Text = elim (nth D.types n) [ some d ↦ d.name | none ↦ [] ]
-        cond (has_super D n) (not_a_supertype x "type already has a supertype.") (do may_be_super J D n x u; defines [] [] (sets_super n u ∷ []); give unit)
+        cond (has_super D n) (not_a_supertype x "type already has a supertype.") (do
+          u ← checked_super J D n x v
+          defines [] [] (sets_super n u ∷ [])
+          give unit)
     ]
-setsuper_row J (typ t) v = do
-  D ← definitions
-  cond (is_empty (params (typeof v)))
-    (not_a_supertype' (elim (head_number t) [ some n ↦ elim (nth D.types n) [ some d ↦ d.name | none ↦ [] ] | none ↦ [] ]) (type_name D (typeof v)))
-    (not_yet "the text of an error: a supertype that is no type")
-  where
-    not_a_supertype' : Text → Text → Do Val
-    not_a_supertype' x u = complain K.ErrorException (join (bytes "invalid subtyping in definition of ") (join x
-      (join (bytes ": supertype must be a type, got a value of type `") (join u (bytes "`.")))))
 setsuper_row J t v = type_error "_setsuper!" "" K.DataType t
+
+-- Both _typebody! and jl_resolve_typegroup use jl_check_field_types.
+-- The typ constructor also carries Vararg markers, which are not types.
+abbrev pub checked_fields : Text → List Val → Do (List Ty)
+checked_fields x vs = elim (some_type_not vs) [
+    some v ↦ bad_param x (bytes "type definition") TYPE v
+  | none ↦ give (tys_of vs)
+  ]
 
 -- `_typebody!(T, svec(field types...))`, once
 abbrev pub typebody_row : Val → Option (List Val) → Do Val
@@ -319,15 +373,11 @@ typebody_row (typ t) (some vs) = do
   elim (head_number t) [
       none ↦ type_error "_typebody!" "" K.DataType (typ t)
     | some n ↦ do
-        are_types (elim (nth D.types n) [ some d ↦ d.name | none ↦ [] ]) vs
+        types ← checked_fields (elim (nth D.types n) [ some d ↦ d.name | none ↦ [] ]) vs
         cond (has_body D n) (complain K.ErrorException (bytes "Internal Error: Expected type fields to be unset"))
-          (do defines [] [] (sets_types n (tys_of vs) ∷ []); give (typ t))
+          (do defines [] [] (sets_types n types ∷ []); give (typ t))
     ]
   where
-    are_types : Text → List Val → Do (Unit {0})
-    are_types x [] = give tt
-    are_types x (typ u ∷ us) = are_types x us
-    are_types x (v ∷ us) = bad_param x (bytes "type definition") TYPE v
     late : ℕ → List Event → Bool
     late n [] = false
     late n (sets_types k us ∷ es) = eqb k n || late n es
@@ -380,30 +430,29 @@ members_from n [] = []
 members_from n (i ∷ is) = (var_ref i.var, typ (under i.params (named n (pack (as_params i.params))))) ∷ members_from (suc n) is
 
 -- `F{A, B}` where F or one of A and B wasn't there yet: `TypeApp(TypeApp(F, A), B)`
-abbrev pub resolved : ℕ → Judge → Defs → Map Val → Val → List Val → Do Ty
+-- Only a TypeApp is a chain. An argument can be any valid parameter, including
+-- an integer, a symbol or a tuple. Check the result where it is used.
+abbrev pub resolved : ℕ → Judge → Defs → Map Val → Val → List Val → Do Val
 resolved zero J D e v ps = not_yet "a type application so deep"
-resolved (suc n) J D e (struct t (more f (more p vs))) ps = do
-  q ← resolved n J D e p []
-  resolved n J D e f (typ q ∷ ps)
-resolved (suc n) J D e (typ t) ps =
-  cond (same_ty t K.Union) (united J D (tys_of ps)) (do u ← applied J D (put_ty e t) ps; tidy J D u)
+resolved (suc n) J D e (struct t (more f (more p empty))) ps = cond (alike K.TypeApp t)
+  (do q ← resolved n J D e p []; resolved n J D e f (q ∷ ps))
+  (give (struct t (more f (more p empty))))
+resolved (suc n) J D e (typ t) ps = do
+  u ← cond (same_ty t K.Union && not (is_empty ps))
+    (elim (some_type_not ps) [ some v ↦ type_error "Union" "" TYPE v | none ↦ united J D (tys_of ps) ])
+    (applied J D (put_ty e t) ps)
+  w ← tidy J D u
+  give (typ w)
+resolved (suc n) J D e v [] = give v
 resolved (suc n) J D e v ps = type_error "typeassert" "" TYPE v
 
 -- The types of a struct's fields. All are worked out before any is looked at, so a field that is no type is told only then.
 abbrev pub all_resolved : Judge → Defs → Map Val → Text → List Val → Do (List Ty)
-all_resolved J D e x types = do vs ← each_resolved types; only_types vs
+all_resolved J D e x types = do vs ← each_resolved types; checked_fields x vs
   where
-    one : Val → Do Val
-    one (typ t) = do u ← resolved 100 J D e (typ t) []; give (typ u)
-    one (struct t vs) = cond (alike K.TypeApp t) (do u ← resolved 100 J D e (struct t vs) []; give (typ u)) (give (struct t vs))
-    one v = give v
     each_resolved : List Val → Do (List Val)
     each_resolved [] = give []
-    each_resolved (v ∷ vs) = do w ← one v; ws ← each_resolved vs; give (w ∷ ws)
-    only_types : List Val → Do (List Ty)
-    only_types [] = give []
-    only_types (typ t ∷ vs) = do ts ← only_types vs; give (t ∷ ts)
-    only_types (v ∷ vs) = bad_param x (bytes "type definition") TYPE v
+    each_resolved (v ∷ vs) = do w ← resolved 100 J D e v []; ws ← each_resolved vs; give (w ∷ ws)
 
 -- does a type mention one of the group's, from number `lo` on?
 abbrev mutual
@@ -424,15 +473,24 @@ abbrev pub some_mention : ℕ → List Ty → Bool
 some_mention lo [] = false
 some_mention lo (t ∷ ts) = mentions_group lo t || some_mention lo ts
 
-abbrev pub finished : Judge → Defs → ℕ → Map Val → ℕ → List Info → Do (List Decl)
-finished J D lo e m [] = give []
-finished J D lo e m (i ∷ is) = do
-  super ← resolved 100 J D e i.super []
-  types ← all_resolved J D e (var_name i.var) i.types
-  may_be_super J D (elim (get (var_ref i.var) e) [ some (typ t) ↦ or_else (head_number t) 0 | _ ↦ 0 ]) (var_name i.var) super
-  rest ← finished J D lo e m is
+-- rc1, datatype.c:2991–3033. Validate the whole group's supertypes first.
+-- Even the first field can depend on a later member's supertype.
+abbrev pub with_supers : Judge → Defs → ℕ → Map Val → ℕ → List Info → Do (List (Decl × Info))
+with_supers J D n e m [] = give []
+with_supers J D n e m (i ∷ is) = do
+  value ← resolved 100 J D e i.super []
   let d = first_decl m i
-  give (record d { super = some super; types = types; kind = cond i.is_mutable d.kind (cond (some_mention lo types) (boxed i.given) d.kind) } ∷ rest)
+  -- A missing parent is encoded by nothing in a group (datatype.c:2996).
+  super ← cond (same_val value unit) (give K.Any) (checked_super J D n d.name value)
+  rest ← with_supers J D (suc n) e m is
+  give ((record d { super = some super }, i) ∷ rest)
+
+abbrev pub finished : Judge → Defs → ℕ → Map Val → List (Decl × Info) → Do (List Decl)
+finished J D lo e [] = give []
+finished J D lo e ((d, i) ∷ ds) = do
+  types ← all_resolved J D e d.name i.types
+  rest ← finished J D lo e ds
+  give (record d { types = types; kind = cond i.is_mutable d.kind (cond (some_mention lo types) (boxed i.given) d.kind) } ∷ rest)
 
 -- ---- The same definition again. A type of that name with the very same parts is kept, so running a file twice changes nothing.
 -- Two or more types that mention each other are made anew each time.
@@ -504,7 +562,9 @@ typegroup_row J m (struct a vars) (struct b infos) (struct c olds) = do
         let lo = len D.types
         let e = members_from lo is
         let D' = record D { types = join D.types (each (first_decl m) is) }
-        ds ← finished J D' lo e m is
+        pairs ← with_supers J D' lo e m is
+        let parents = record D { types = join D.types (each (λ p. p.0) pairs) }
+        ds ← finished J parents lo e pairs
         elim (kept D (given olds) lo ds) [
             some v ↦ give (tuple_of_types (v ∷ []))
           | none ↦ do defines ds [] []; give (tuple_of_types (each (λ p. p.1) e))

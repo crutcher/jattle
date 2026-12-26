@@ -8,12 +8,13 @@ from std.Option use Option, none, some
 from text.TextBytes use bytes
 use julia.Known as K
 from julia.State use
-    Defs, Text, Ty, Val, Vals, Var, abstract, bits, bottom, def, empty, every, gap, more, named, only, primitive, ptr, ref, start, struct,
+    Defs, Ref, Text, Ty, Val, Vals, Var, abstract, bits, bottom, def, empty, every, gap, made, more, named, only, primitive, ptr, ref, start, struct,
     sym, tvar, typ, type, union, var, vararg, varargs
+from julia.Maps use same_ref
 from julia.Lists use all_of, each, join, len, nth, same, upto
 from julia.Verbs use Do, definitions, give, new, throw, ◌>>=◌, ◌>>◌
 from julia.Types use
-    alike, decl, field_names, field_types, given, is_named, isa_type, kind_of, lower, members, open_ty, pack, place_of, put_ty, same_ty,
+    alike, any_free, decl, field_names, field_types, given, is_named, isa_type, kind_of, lower, members, open_ty, pack, place_of, put_ty, same_ty,
     same_val, spread, typeof, under_one, union_of, upper, var_name, var_ref
 from julia.Layout use by_kind, concrete, element, fields_placed, is_bits, layout_of, stride
 from julia.Rows use Judge, bool, can't_happen, complain, decimal, int, not_yet, out_of_bounds, settle, tuple_of, type_error
@@ -323,19 +324,81 @@ pair_fits D (named n (more names (more (typ T) empty))) = cond (not (eqb n K.Nam
     both v = bad_type "NamedTuple" "names" ANY_TUPLE v
 pair_fits D t = give tt
 
+abbrev pub counted : Defs → Val → {A : Type 0} → Do A → Do A
+counted D (bits t n) go = cond (not (alike K.Int64 t)) (bad_type "Vararg" "count" K.Int64 (bits t n))
+  (cond (ltb n (2 ^ 63)) go (complain K.ErrorException (join (bytes "Vararg length is negative: -") (decimal (2 ^ 64 - n)))))
+counted D (typ t) go = elim (body_of_all t) [ var v ↦ go | union a b ↦ go | _ ↦ bad_type "Vararg" "count" K.Int64 (typ t) ]
+counted D n go = bad_type "Vararg" "count" K.Int64 n
+
+-- Substitution rebuilds a Vararg (jltypes.c:3092–3100). Check a new count
+-- before put_ty spreads the tuple and loses the count's type.
+abbrev mutual
+  pub counts_in : Ref → Ty → Bool
+  counts_in r (named n ps) = counts_in_params r ps
+  counts_in r (union a b) = counts_in r a || counts_in r b
+  counts_in r (every (tvar q x lo hi) t) = counts_in r lo || counts_in r hi || not (same_ref r q) && counts_in r t
+  counts_in r (vararg t) = counts_in r t
+  counts_in r (varargs t (typ (var v))) = same_ref r (var_ref v) || counts_in r t
+  counts_in r (varargs t n) = counts_in r t
+  counts_in r (type (typ t)) = counts_in r t
+  counts_in r (only (typ t)) = counts_in r t
+  counts_in r t = false
+
+  pub counts_in_params : Ref → Vals → Bool
+  counts_in_params r empty = false
+  counts_in_params r (more (typ t) ps) = counts_in r t || counts_in_params r ps
+  counts_in_params r (more v ps) = counts_in_params r ps
+  counts_in_params r (gap ps) = counts_in_params r ps
+
 -- One parameter after the other. `n`: how many there were at first, and `i`: how many are done.
 abbrev pub applied_from : Judge → Defs → ℕ → ℕ → Ty → List Val → Do Ty
 applied_from J D n i t [] = give t
 applied_from J D n i (every v t) (p ∷ ps) = do
   ok ← within J D v p
-  cond ok (applied_from J D n (suc i) (put_ty ((var_ref v, p) ∷ []) t) ps) (bad_param (type_name D t) (var_name v) (var v) p)
+  cond ok (give tt) (bad_param (type_name D t) (var_name v) (var v) p)
+  cond (counts_in (var_ref v) t) (counted D p (give tt)) (give tt)
+  applied_from J D n (suc i) (put_ty ((var_ref v, p) ∷ []) t) ps
 applied_from J D n i t (p ∷ ps) = complain K.ErrorException (join (bytes "too many parameters for type `") (join (only_name D t) (join (bytes "`: expected ")
   (join (decimal i) (join (bytes ", got ") (decimal n))))))
+
+-- With all its parameters a type's own `where`s are replaced at once (jltypes.c:1590–1597, 1626–1635): `Swap{T,N}`, applied to N and T, is `Swap{N,T}`.
+-- Here they go one after the other. So if a parameter names one of these variables, the type's own get other names first.
+abbrev pub is_whole : Defs → ℕ → Ty → Bool
+is_whole D n t = elim (body_of_all t) [
+    named k qs ↦ elim (nth D.types k) [ some d ↦ leb 2 n && eqb n (len d.params) && binds d.params t && holds d.params (given qs) | none ↦ false ]
+  | _ ↦ false
+  ]
+  where
+    binds : List Var → Ty → Bool
+    binds [] t = true
+    binds (w ∷ ws) (every v t) = same_ref (var_ref w) (var_ref v) && binds ws t
+    binds ws t = false
+    holds : List Var → List Val → Bool
+    holds [] [] = true
+    holds (w ∷ ws) (typ (var v) ∷ qs) = same_ref (var_ref w) (var_ref v) && holds ws qs
+    holds ws qs = false
+
+abbrev pub names_own : Ty → List Val → Bool
+names_own (every v t) ps = among ps || names_own t ps
+  where
+    among : List Val → Bool
+    among [] = false
+    among (typ u ∷ ps) = any_free (same_ref (var_ref v)) [] u || among ps
+    among (p ∷ ps) = among ps
+names_own t ps = false
+
+abbrev pub OTHER_NAME : ℕ
+OTHER_NAME = 1000000000002
+
+abbrev pub with_other_names : Ty → Ty
+with_other_names (every v t) = let w = tvar (made (var_ref v) OTHER_NAME) (var_name v) (lower v) (upper v) in
+  every w (put_ty ((var_ref v, typ (var w)) ∷ []) (with_other_names t))
+with_other_names t = t
 
 abbrev pub applied : Judge → Defs → Ty → List Val → Do Ty
 applied J D t ps = elim (unfit D ps) [
     some p ↦ type_error "Type" "parameter" TYPE p
-  | none ↦ do u ← applied_from J D (len ps) 0 t ps; pair_fits D u; give u
+  | none ↦ do u ← applied_from J D (len ps) 0 (cond (names_own t ps && is_whole D (len ps) t) (with_other_names t) t) ps; pair_fits D u; give u
   ]
 
 -- After variables were replaced, unions inside may need their order again.
@@ -366,12 +429,6 @@ some_type_not (v ∷ vs) = some v
 -- `Vararg{T, N}`: is that a type, and is this a number of them, or something that stands for one?
 abbrev pub many_of : Defs → Val → {A : Type 0} → Do A → Do A
 many_of D v go = cond (fit_param D v) go (bad_type "Vararg" "type" TYPE v)
-
-abbrev pub counted : Defs → Val → {A : Type 0} → Do A → Do A
-counted D (bits t n) go = cond (not (alike K.Int64 t)) (bad_type "Vararg" "count" K.Int64 (bits t n))
-  (cond (ltb n (2 ^ 63)) go (complain K.ErrorException (join (bytes "Vararg length is negative: -") (decimal (2 ^ 64 - n)))))
-counted D (typ t) go = elim (body_of_all t) [ var v ↦ go | union a b ↦ go | _ ↦ bad_type "Vararg" "count" K.Int64 (typ t) ]
-counted D n go = bad_type "Vararg" "count" K.Int64 n
 
 abbrev pub one_parameter : List Val → Do Val
 one_parameter [] = complain K.ArgumentError (bytes "apply_type: too few arguments (expected 2)")

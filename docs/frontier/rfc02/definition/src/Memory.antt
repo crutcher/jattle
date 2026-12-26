@@ -213,23 +213,76 @@ is_union t = false
 abbrev pub MEMBERS : {A : Type 0} → Do A
 MEMBERS = not_yet "the bytes that say which member of a union an element holds"
 
+-- genericmemory.c:55–64. The payload occupies count * stride bytes, even
+-- when that is zero. Only inline unions have selectors after the payload.
+abbrev pub has_selectors : Defs → Ty → Bool
+has_selectors D t = is_union t && elim (layout_of D t) [ some l ↦ l.tagged | none ↦ false ]
+
+abbrev pub in_payload : Defs → Ty → ℕ → ℕ → ℕ → Do (Unit {0})
+in_payload D t k count end = cond (leb end (k * count)) (give tt)
+  (cond (has_selectors D t && leb end (k * count + count)) MEMBERS
+    (undefined_behavior "bytes outside the object that a pointer points into"))
+
+-- A raw store copies just the requested bytes (runtime_intrinsics.c:491–494).
+-- Each cell keeps its selector, hence its current type, even when a store
+-- crosses cells. We cannot retain bytes beyond the active member's width.
+abbrev pub scatter_members : Defs → Ref → ℕ → ℕ → ℕ → ℕ → ℕ → Do Val
+scatter_members D r k i zero end x = give unit
+scatter_members D r k i (suc n) end x = do
+  c ← cell r i
+  elim c [
+      some (some v) ↦ elim (layout_of D (typeof v)) [
+          some l ↦ cond (ltb l.size k && ltb l.size end) (not_yet "bytes written into padding after a union member") (do
+            scatter D (typeof v) r k i 1 (cut 0 k x)
+            scatter_members D r k (suc i) n (end - k) (cut k (k * n) x))
+        | none ↦ not_yet "a union member without a layout"
+        ]
+    | _ ↦ not_yet "a union element without a selector"
+    ]
+
+-- The same for reading. What an earlier, longer member left behind a short one isn't known here.
+abbrev pub gather_members : Defs → Ref → ℕ → ℕ → ℕ → ℕ → Do ℕ
+gather_members D r k i zero end = give 0
+gather_members D r k i (suc n) end = do
+  c ← cell r i
+  elim c [
+      some (some v) ↦ elim (layout_of D (typeof v)) [
+          some l ↦ cond (ltb l.size k && ltb l.size end) (not_yet "bytes read from the padding after a union member") (do
+            x ← byte_cell D (some (some v))
+            rest ← gather_members D r k (suc i) n (end - k)
+            give (x + shifted k rest))
+        | none ↦ not_yet "a union member without a layout"
+        ]
+    | _ ↦ not_yet "a union element without a selector"
+    ]
+
 -- `n` bytes of an object, from byte `o`
 abbrev pub peek_object : Ref → ℕ → ℕ → Do ℕ
+peek_object r o zero = give 0
 peek_object r o n = do
   g ← grain r
   elim g.1 [
-      evenly u k ↦ cond (is_union u && ltb (g.2 * k) (o + n)) MEMBERS (do x ← gather g.0 r k (o / k) ((o % k + n + k - 1) / k); give (cut (o % k) n x))
+      evenly u k ↦ do
+        in_payload g.0 u k g.2 (o + n)
+        let end = o % k + n
+        let many = (end + k - 1) / k
+        x ← cond (has_selectors g.0 u) (gather_members g.0 r k (o / k) many end) (gather g.0 r k (o / k) many)
+        give (cut (o % k) n x)
     | fields fs ↦ do x ← gather_fields g.0 r fs 0 o n; give (cut o n x)
   ]
 
 abbrev pub poke_object : Ref → ℕ → ℕ → ℕ → Do Val
+poke_object r o zero x = give unit
 poke_object r o n x = do
   g ← grain r
   elim g.1 [
-      evenly u k ↦ cond (is_union u && ltb (g.2 * k) (o + n)) MEMBERS (do
-        let many = (o % k + n + k - 1) / k
+      evenly u k ↦ do
+        in_payload g.0 u k g.2 (o + n)
+        let end = o % k + n
+        let many = (end + k - 1) / k
         old ← gather g.0 r k (o / k) many
-        scatter g.0 u r k (o / k) many (spliced (o % k) n old x))
+        let updated = spliced (o % k) n old x
+        cond (has_selectors g.0 u) (scatter_members g.0 r k (o / k) many end updated) (scatter g.0 u r k (o / k) many updated)
     | fields fs ↦ do old ← gather_fields g.0 r fs 0 o n; scatter_fields g.0 r fs 0 o n (spliced o n old x)
   ]
 
@@ -479,7 +532,7 @@ abbrev pub move_bytes : Place → ℕ → Place → ℕ → ℕ → Do Val
 move_bytes p o (inside r) i n = do
   g ← grain r
   elim g.1 [
-      evenly u k ↦ cond (eqb (n % k) 0) (move_elements g.0 u k (n / k) p o (inside r) i) (do x ← peek (inside r) i n; poke p o n x)
+      evenly u k ↦ cond (not (eqb k 0 || has_selectors g.0 u) && eqb (n % k) 0) (move_elements g.0 u k (n / k) p o (inside r) i) (do x ← peek (inside r) i n; poke p o n x)
     | fields fs ↦ do x ← peek (inside r) i n; poke p o n x
   ]
 move_bytes p o q i n = do x ← peek q i n; poke p o n x

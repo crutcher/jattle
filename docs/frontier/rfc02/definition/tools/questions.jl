@@ -232,6 +232,20 @@ const MAKERS = Dict("two tuples with variables" => braided, "two tuples with typ
 "One of these, or the one that ONLY asks for."
 some_tuple() = get(() -> draw(collect(values(MAKERS))), MAKERS, ONLY)()
 
+# A diagonal variable can have another variable as its lower bound. Vary how
+# that outer variable occurs, including cases where it too must be concrete.
+function lower_pair()
+    floor = draw(Any[Union{}, Int, Real, Number, Union{Int,Nothing}, Vector, Vector{Int}, Type{Int}])
+    W = TypeVar(:W, floor, draw(between(Any[Any, Any, Any, Number, Real, Int], floor, Any)))
+    T = TypeVar(:T, W, Any)
+    U = TypeVar(:U)
+    pair = draw(Any[X -> Tuple{X,X}, X -> Tuple{X,Vararg{X}}, X -> Tuple{X,Tuple{X}},
+        X -> Tuple{W,W,X,X}, X -> Tuple{W,X,X}, X -> Tuple{Vector{W},X,X}])
+    a = UnionAll(W, UnionAll(T, pair(T)))
+    b = UnionAll(W, UnionAll(U, pair(U)))
+    chance(0.5) ? (a, b) : (b, a)
+end
+
 const KINDS = Any[DataType, UnionAll, Union, Core.TypeofBottom, Core.TypeEq, Core.TypeEgal]
 const PAIRS = [
     "two signatures of one function" => () -> two_of(some_sigs()),
@@ -278,8 +292,10 @@ function questions(n, draw_one, answer)
 end
 
 const ONLY = get(ENV, "ONLY", "")      # one kind of pair, to look at it closely
+# Here compare with rc1 itself even when a concrete call contradicts its yes.
+ONLY == "variable lower bounds" && push!(PAIRS, ONLY => lower_pair)
 subtypes(n) = questions(n, () -> ((about, pair) = draw(filter(p -> ONLY in ("", p.first), PAIRS)); (something(pair(), (nothing, nothing))..., about)),
-    (a, b) -> a <: b && !contradicted(a, b))
+    (a, b) -> a <: b && (ONLY == "variable lower bounds" || !contradicted(a, b)))
 
 const SMALL = Any[Int64, Nothing, Bool, Task, Vector{Int64}, Vector{Any}, Vector{Vector{Int64}}, Tuple{}, Tuple{Int64}, Tuple{Nothing}, Tuple{Int64,Int64}, Tuple{Int64,UInt8}, Val{0}, Val{1}]
 "rc1 says yes to some pairs of tuples, and a type of values that is below the first and not below the second says that it's wrong."
