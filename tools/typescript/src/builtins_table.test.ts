@@ -8,7 +8,7 @@ import { code, lookupRows, main, opRows, parse, rattleBytes, runs, spec, TABLE }
 const HEAD = "key\tname\tkind\tprints\tnothrow\tmin\tmax\tflags";
 const table = (...rows: string[]) => [HEAD, ...rows].join("\n") + "\n";
 
-test("operations are numbered by place, intrinsics from 100, aliases share", () => {
+test("operations are numbered by place, intrinsics from INTRINSIC_BASE (1000), aliases share", () => {
   const rows = parse(
     table(
       "plus\t+\top\tfalse\tfalse\t1\t-\tfuzz",
@@ -21,7 +21,7 @@ test("operations are numbered by place, intrinsics from 100, aliases share", () 
     ["plus", 1],
     ["div_sign", 2],
     ["div", 2],
-    ["add_float", 100],
+    ["add_float", 1000],
   ]);
   expect(lookupRows(rows).map((l) => l.name)).toEqual(["+", "÷", "div", "add_float", "Core.Intrinsics.add_float"]);
 });
@@ -59,7 +59,7 @@ test("byte strings and runs", () => {
 test("the real table: today's numbers, and its outputs are current", () => {
   const rows = parse(readFileSync(join(ROOT, TABLE), "utf8"));
   const op = (k: string) => rows.find((r) => r.key === k)?.op;
-  expect([op("plus"), op("println"), op("tuple"), op("colon"), op("char"), op("add_float")]).toEqual([1, 25, 31, 36, 57, 100]);
+  expect([op("plus"), op("println"), op("tuple"), op("colon"), op("char"), op("add_float")]).toEqual([1, 25, 31, 36, 57, 1000]);
   expect(opRows(rows).length).toBeGreaterThanOrEqual(57);
   expect(main(["--check"])).toBe(0);
 });
@@ -69,7 +69,7 @@ test("each operation has a key-named test and constant, in code and spec", () =>
   const c = code(rows);
   const s = spec(rows);
   expect(c).toContain("pub(crate) fn is_div(k: u64) -> bool\n    ensures { result ≡ spec.is_div k }\n{\n    k == 2\n}");
-  expect(c).toContain("pub const OP_ADD_FLOAT: u64 = 100;");
+  expect(c).toContain("pub const OP_ADD_FLOAT: u64 = 1000;");
   expect(c).not.toContain("is_div_sign");
   expect(s).toContain("abbrev pub OP_DIV : ℕ\nOP_DIV = 2\n\nabbrev pub is_div : ℕ → Bool\nis_div k = eqb k OP_DIV");
   expect(s).toContain('is_intrinsic_name x =\n  same x (bytes "add_float")\n');
