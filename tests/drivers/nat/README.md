@@ -5,7 +5,8 @@ Runs [`Nat`](../../../crates/math/nat)'s operations on lines of standard input, 
 proved (#1049): its answer to its input, `respond`, is total and never panics, and each answer is the one
 `Nat`'s specs give for the operation. Its IO and hex are
 [`driver`](../../driver)'s, which are std's `io::write_all` and `Nat`'s own proved `from_text`, `to_text` and
-`to_digits`.
+`to_digits`, and so are the pieces of its answers (`driver::answers`' `is`, `flag`, `hex` and `word`, with
+their specs `When`, `is`, `Flag` and `Hex`; #2418), as bigint, bigfloat and unicode's are.
 
 ## Running it
 
