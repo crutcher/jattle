@@ -1,0 +1,60 @@
+// Optional host boundary for slow plain runs. Pause immediately after a
+// collection. The live graph is one dense prefix and the call stack is data.
+// There are no memo or profile entries in this mode. Only the same driver
+// invocation may consume this temporary file, with exactly the same code.
+use crate::{Machine, Frame};
+
+fn write_word(bytes: &mut Vec<u8>, value: u32) {
+    for b in value.to_le_bytes() { bytes.push(b); }
+}
+
+fn read_word(bytes: &[u8], pos: &mut usize) -> u32 {
+    let i = *pos;
+    *pos += 4;
+    u32::from_le_bytes([bytes[i], bytes[i+1], bytes[i+2], bytes[i+3]])
+}
+
+impl Machine {
+    pub fn pause(&self, path: &str) {
+        let size = 9 + self.h.free as usize + self.globals.len() + 5 * self.stack.len();
+        let mut bytes = Vec::with_capacity(4 * size);
+        for v in [self.code[0], self.code.len() as u32, self.pc, self.env, self.v,
+                  self.h.words.len() as u32, self.h.free, self.globals.len() as u32, self.stack.len() as u32] {
+            write_word(&mut bytes, v);
+        }
+        for x in self.h.words[..self.h.free as usize].iter() { write_word(&mut bytes, *x); }
+        for x in self.globals.iter() { write_word(&mut bytes, *x); }
+        for f in self.stack.iter() {
+            for v in [f.op, f.pc, f.n, f.x, f.y] { write_word(&mut bytes, v); }
+        }
+        std::fs::write(path, &bytes).unwrap();
+    }
+
+    pub fn resume(&mut self, path: &str) {
+        let bytes = std::fs::read(path).unwrap();
+        let mut i = 0;
+        assert!(read_word(&bytes, &mut i) == self.code[0]);
+        assert!(read_word(&bytes, &mut i) as usize == self.code.len());
+        self.pc = read_word(&bytes, &mut i);
+        self.env = read_word(&bytes, &mut i);
+        self.v = read_word(&bytes, &mut i);
+        let cap = read_word(&bytes, &mut i);
+        self.h.free = read_word(&bytes, &mut i);
+        assert!(read_word(&bytes, &mut i) as usize == self.globals.len());
+        let length = read_word(&bytes, &mut i) as usize;
+        assert!(cap <= 67108864 && self.h.free < cap);
+        self.h.limit = cap - 32768;
+        self.h.words.resize(cap as usize, 0);
+        for x in self.h.words[..self.h.free as usize].iter_mut() { *x = read_word(&bytes, &mut i); }
+        for x in self.globals.iter_mut() { *x = read_word(&bytes, &mut i); }
+        while self.stack.len() < length {
+            let op = read_word(&bytes, &mut i);
+            let pc = read_word(&bytes, &mut i);
+            let n = read_word(&bytes, &mut i);
+            let x = read_word(&bytes, &mut i);
+            let y = read_word(&bytes, &mut i);
+            self.stack.push(Frame {op, pc, n, x, y});
+        }
+        assert!(i == bytes.len());
+    }
+}

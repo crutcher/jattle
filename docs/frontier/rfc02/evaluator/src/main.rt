@@ -1,0 +1,456 @@
+//! Evaluate a closed, erased term from an AnTT standalone print.
+//! Only use files from the matching packer on trusted checked input.
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+mod heap;
+mod numbers;
+mod parts;
+mod profile;
+mod cache;
+
+use heap::*;
+use std::time::Instant;
+
+// Continuations. Only x and y are roots. A call retains its unevaluated
+// argument range in the program and its caller's environment.
+const UPDATE: u32 = 0;
+const APPLY: u32 = 1;
+const FIELD: u32 = 2;
+const PROJECT: u32 = 3;
+const LEFT: u32 = 4;
+const RIGHT: u32 = 5;
+const CASE: u32 = 6;
+const FINISH_PRE: u32 = 7;
+const FIELD_BUT_LAST: u32 = 11;  // 8 to 10 belong to the profile and the cache
+
+struct Frame {
+    op: u32,
+    pc: u32,
+    n: u32,
+    x: u32,
+    y: u32,
+}
+
+struct Machine {
+    code: Vec<u32>,
+    globals: Vec<u32>,
+    h: Heap,
+    stack: Vec<Frame>,
+    profile: profile::Profile,
+    cache: cache::Cache,
+    pc: u32,  // 0 returns v to the continuation
+    env: u32,
+    v: u32,
+}
+
+impl Machine {
+    fn load(path: &str, tracing: bool, disabled: u32) -> Machine {
+        let bytes = std::fs::read(path).unwrap();
+        let mut code = Vec::with_capacity(bytes.len() / 4);
+        let mut i = 0;
+        while i < bytes.len() {
+            code.push(u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]));
+            i += 4;
+        }
+        assert!(code[0] == 706263);
+        let mut h = Heap::new(if disabled == 0xffffffff { 4194304 } else { 16777216 });
+        let mut globals = Vec::new();
+        i = 0;
+        while i < code[2] as usize {
+            let pc = code[7 + i];
+            if pc >= NUM && pc < ATOM {
+                globals.push(pc);
+            } else if pc < NUM && code[pc as usize] == 1 {
+                let body = code[pc as usize + 2];
+                if body < NUM && code[body as usize] == 10 && code[body as usize + 5] & disabled != 0 {
+                    code[pc as usize + 2] = code[body as usize + 1];
+                }
+                globals.push(h.pair(FUN, pc, 0, NUM + code[pc as usize + 1]));
+            } else {
+                globals.push(h.cell(DELAY, pc, 0));
+            }
+            i += 1;
+        }
+        let pc = code[1];
+        let profile = profile::Profile::new(tracing, &code);
+        Machine { cache: cache::Cache::new(), profile, code, globals, h, stack: Vec::new(), pc, env: 0, v: 0 }
+    }
+
+    fn collect(&mut self) {
+        self.h.flip();
+        self.env = self.h.evacuate(self.env);
+        self.v = self.h.evacuate(self.v);
+        for x in self.globals.iter_mut() { *x = self.h.evacuate(*x); }
+        for f in self.stack.iter_mut() {
+            f.x = self.h.evacuate(f.x);
+            f.y = self.h.evacuate(f.y);
+        }
+        self.h.finish(&mut self.cache.slots);
+    }
+
+    #[inline(always)]
+    fn read(&self, i: u32) -> u32 { self.code[i as usize] }
+
+    #[inline(always)]
+    fn meta(&self, ctor: u32) -> u32 { self.read(7 + self.code[2] + ctor) }
+
+    #[inline(always)]
+    fn push(&mut self, op: u32, pc: u32, n: u32, x: u32, y: u32) {
+        self.stack.push(Frame { op, pc, n, x, y });
+    }
+
+    #[inline(always)]
+    fn lookup(&self, pc: u32, env: u32) -> u32 {
+        if pc < ATOM { return pc; }
+        if pc < 0xc0000000 { return self.globals[(pc & MASK) as usize]; }
+        self.h.local(env, pc & MASK)
+    }
+
+    #[inline(always)]
+    fn delay(&mut self, pc: u32, env: u32) -> u32 {
+        if pc >= NUM { return self.lookup(pc, env); }
+        if self.read(pc) == 1 {
+            let arity = self.read(pc + 1);
+            return self.h.pair(FUN, pc, env, NUM + arity);
+        }
+        self.h.cell(DELAY, pc, env)
+    }
+
+    #[inline(always)]
+    fn force(&mut self, v: u32) {
+        self.pc = 0;
+        self.v = v;
+        if v >= NUM { return; }
+        let head = self.h.at(v);
+        if head == (DONE | 1) {
+            self.v = self.h.at(v + 2);
+        } else if head == (DELAY | 1) || head == (IH | 2) {
+            self.push(UPDATE, 0, 0, v, 0);
+            self.env = self.h.at(v + 2);
+            let p = self.h.at(v + 1);
+            if head == (DELAY | 1) { self.pc = p; }
+            else { self.recurse(p, self.h.at(v + 3)); }
+        }
+    }
+
+    // Case analysis on a field, which may itself be a delayed rest.
+    fn recurse(&mut self, pc: u32, v: u32) {
+        if v < NUM {
+            let head = self.h.at(v);
+            if head == (DONE | 1) || head == (DELAY | 1) || head == (IH | 2) {
+                self.push(CASE, pc, 0, self.env, 0);
+                self.force(v);
+                return;
+            }
+        }
+        self.branch(pc, v);
+    }
+
+    // Consume any prefix of the requested arguments. Remaining arguments
+    // stay on the stack. A partial function retains its new bindings.
+    fn apply(&mut self, start: u32, n: u32, caller: u32) {
+        let f = self.v;
+        let kind = self.h.at(f) & !SIZE;
+        let code = self.h.at(f + 1);
+        let parent = self.h.at(f + 2);
+        if kind == RECUR {
+            // The case table always returns a lambda. This is its compact
+            // closure. Materializing the branch environment on invocation
+            // avoids a retained chain of closures for all later calls.
+            self.push(APPLY, start, n, caller, 0);
+            self.env = parent;
+            self.pc = 0;
+            self.recurse(code, self.h.at(f + 3));
+            return;
+        }
+        if kind == PRE {
+            // The recursive field itself takes arguments. Feed them to it
+            // before dispatching again on the result.
+            let need = self.h.at(f + 4) & MASK;
+            let count = if n > need { need } else { n };
+            if n > need { self.push(APPLY, start + need, n - need, caller, 0); }
+            if n >= need { self.push(CASE, code, 0, parent, 0); }
+            else { self.push(FINISH_PRE, code, need - n, parent, 0); }
+            self.push(APPLY, start, count, caller, 0);
+            self.v = self.h.at(f + 3);
+            return;
+        }
+        assert!(kind == FUN, "application of non-function");
+        let left = self.h.at(f + 3) & MASK;
+        let take = if n > left { left } else { n };
+        let env = self.h.alloc(ENV, 0, take + 1);
+        self.h.put(env + 2, parent);
+        let mut i = 0;
+        while i < take {
+            let value = self.delay(self.read(start + i), caller);
+            self.h.put(env + 3 + i, value);
+            i += 1;
+        }
+        if n < left {
+            self.v = self.h.pair(FUN, code, env, NUM + (left - n));
+        } else {
+            if n > left { self.push(APPLY, start + left, n - left, caller, 0); }
+            if self.profile.on { self.profile.enter(code, &mut self.stack); }
+            self.env = env;
+            self.pc = self.read(code + 2);
+        }
+    }
+
+    fn functional(&mut self, pc: u32, env: u32, arg: u32, pre: u32) -> u32 {
+        let v = self.h.alloc(PRE, pc, 3);
+        self.h.put(v + 2, env);
+        self.h.put(v + 3, arg);
+        self.h.put(v + 4, NUM + pre);
+        v
+    }
+
+    // Tags are consecutive across the whole mutual group. All hypotheses
+    // refer to this same case table and its original lexical environment.
+    fn branch(&mut self, pc: u32, v: u32) {
+        let kind = self.read(pc + 2);
+        let nat = kind & 1 != 0;
+        let hypothesis = if kind & 2 == 0 { IH } else { RECUR };
+        let mut pred = NUM;
+        let tag = if nat {
+            if v == NUM { 0 }
+            else {
+                pred = if v > NUM { v - 1 } else { self.h.native(&self.code, 1, v, NUM + 1) };
+                1
+            }
+        } else {
+            let id = if v >= ATOM { v & MASK } else { self.h.at(v + 1) };
+            self.read(self.meta(id))
+        };
+        let b = self.read(pc + 3 + tag);
+        self.pc = self.read(b);
+        let n = self.read(b + 1);
+        if n == 0 { return; }
+        let parent = self.env;
+        let env = self.h.alloc(ENV, 0, n + 1);
+        self.h.put(env + 2, parent);
+        let mut i = 0;
+        while i < n {
+            let binding = self.read(b + 2 + i);
+            let mut value = 0;
+            if binding != 0xffffffff {
+                let arg = if nat { pred } else { self.h.at(v + 2 + (binding & 255)) };
+                value = if binding < 256 { arg }
+                        else if binding < 512 { self.h.pair(hypothesis, pc, parent, arg) }
+                        else { self.functional(pc, parent, arg, (binding >> 8) - 1) };
+            }
+            self.h.put(env + 3 + i, value);
+            i += 1;
+        }
+        self.env = env;
+    }
+
+    fn project(&mut self, field: u32) {
+        let v = self.v;
+        let meta = self.meta(self.h.at(v + 1));
+        let n = self.read(meta + 1);
+        let mut i = 0;
+        while i < n {
+            if field == self.read(meta + 2 + i) {
+                self.v = self.h.at(v + 2 + i);
+                return;
+            }
+            i += 1;
+        }
+        panic!("unknown field");
+    }
+
+    fn run(&mut self, start: Instant, seconds: u64) -> bool {
+        loop {
+            if self.h.free >= self.h.limit {
+                self.collect();
+                if seconds > 0 && start.elapsed().as_secs() >= seconds { return false; }
+            }
+            let p = self.pc;
+            if self.profile.on { self.profile.event(p); }
+            if p >= NUM {
+                self.force(self.lookup(p, self.env));
+                continue;
+            }
+            if p == 0 {
+                let f = match self.stack.pop() { Some(f) => f, None => return true };
+                match f.op {
+                    UPDATE => {
+                        // Replace a delay by the value, dropping even the
+                        // old environment. The spare tail word of an IH dies.
+                        self.h.put(f.x, DONE | 1);
+                        self.h.put(f.x + 2, self.v);
+                    }
+                    APPLY => self.apply(f.pc, f.n, f.x),
+                    FIELD => {
+                        self.h.put(f.y + 2 + f.n, self.v);
+                        let i = f.n + 1;
+                        if i < (self.h.at(f.y) & SIZE) {
+                            self.push(FIELD, f.pc + 1, i, f.x, f.y);
+                            self.env = f.x;
+                            self.pc = self.read(f.pc + 1);
+                        } else { self.v = f.y; }
+                    }
+                    FIELD_BUT_LAST => {
+                        self.h.put(f.y + 2 + f.n, self.v);
+                        let i = f.n + 1;
+                        if i + 1 < (self.h.at(f.y) & SIZE) {
+                            self.push(FIELD_BUT_LAST, f.pc + 1, i, f.x, f.y);
+                            self.env = f.x;
+                            self.pc = self.read(f.pc + 1);
+                        } else { self.v = f.y; }
+                    }
+                    PROJECT => self.project(f.pc),
+                    LEFT => {
+                        self.push(RIGHT, f.n, 0, self.v, 0);
+                        self.env = f.x;
+                        self.pc = f.pc;
+                    }
+                    RIGHT => {
+                        self.v = if f.pc == 8 || f.pc == 13 { self.h.native(&self.code, f.pc, self.v, NUM) }
+                                 else { self.h.native(&self.code, f.pc, f.x, self.v) };
+                    }
+                    CASE => {
+                        self.env = f.x;
+                        self.branch(f.pc, self.v);
+                    }
+                    FINISH_PRE => self.v = self.functional(f.pc, f.x, self.v, f.n),
+                    8 => self.profile.leave(f.pc),
+                    cache::MORE => { self.env = f.x; self.marked(f.pc, f.n); }
+                    cache::SAVE => self.save(f.pc, f.x),
+                    _ => panic!("bad frame"),
+                }
+                continue;
+            }
+            let first = self.read(p + 1);
+            match self.read(p) {
+                1 => {
+                    self.v = self.h.pair(FUN, p, self.env, NUM + first);
+                    self.pc = 0;
+                }
+                2 => {
+                    let rhs = self.delay(first, self.env);
+                    self.env = self.h.pair(ENV, 0, self.env, rhs);
+                    self.pc = self.read(p + 2);
+                }
+                3 => {
+                    self.push(APPLY, p + 3, self.read(p + 2), self.env, 0);
+                    self.pc = first;
+                }
+                4 => {
+                    let n = self.read(self.meta(first) + 1);
+                    if n == 0 {
+                        self.v = ATOM | first;
+                        self.pc = 0;
+                    } else {
+                        let obj = self.h.alloc(DATA, first, n);
+                        let mut i = 0;
+                        while i < n {
+                            self.h.put(obj + 2 + i, 0);
+                            i += 1;
+                        }
+                        self.push(FIELD, p + 2, 0, self.env, obj);
+                        self.pc = self.read(p + 2);
+                    }
+                }
+                5 => {
+                    self.push(PROJECT, first, 0, 0, 0);
+                    self.pc = self.read(p + 2);
+                }
+                6 => {
+                    let other = self.read(p + 3);
+                    if other == 0 { self.push(RIGHT, first, 0, NUM, 0); }
+                    else { self.push(LEFT, other, first, self.env, 0); }
+                    self.pc = self.read(p + 2);
+                }
+                7 => {
+                    self.v = self.h.decimal(&self.code, p as usize);
+                    self.pc = 0;
+                }
+                9 => {
+                    self.push(CASE, p, 0, self.env, 0);
+                    self.pc = first;
+                }
+                10 => self.marked(p, 0),
+                11 => {
+                    // A constructor with at least two fields, whose last one waits.
+                    let n = self.read(self.meta(first) + 1);
+                    let obj = self.h.alloc(DATA, first, n);
+                    let mut i = 0;
+                    while i < n {
+                        self.h.put(obj + 2 + i, 0);
+                        i += 1;
+                    }
+                    let rest = self.delay(self.read(p + 1 + n), self.env);
+                    self.h.put(obj + 1 + n, rest);
+                    self.push(FIELD_BUT_LAST, p + 2, 0, self.env, obj);
+                    self.pc = self.read(p + 2);
+                }
+                _ => panic!("bad opcode"),
+            }
+        }
+    }
+
+    // A strict constructor tree is already a full value on return.
+    fn output(&self) {
+        let mut todo = vec![self.v];
+        while let Some(v) = todo.pop() {
+            if v >= ATOM { println!("C{} 0", v & MASK); }
+            else if v >= NUM { println!("N{}", v & MASK); }
+            else {
+                let header = self.h.at(v);
+                if header & !SIZE == BIG {
+                    let text = self.h.natural(v).to_text(10);
+                    println!("N{}", core::str::from_utf8(&text).unwrap());
+                } else {
+                    assert!(header & !SIZE == DATA, "expected a data result");
+                    let mut n = header & SIZE;
+                    println!("C{} {}", self.h.at(v + 1), n);
+                    while n > 0 {
+                        n -= 1;
+                        todo.push(self.h.at(v + 2 + n));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let start = Instant::now();
+    let mut disabled = 0;
+    for arg in args.iter().skip(2) {
+        if arg == "--plain" { disabled = 0xffffffff; }
+        if let Some(s) = arg.strip_prefix("--disable=") { disabled |= s.parse::<u32>().unwrap(); }
+    }
+    let mut m = Machine::load(&args[1], args.iter().any(|s| s == "--profile"), disabled);
+    let mut seconds = 0;
+    if args.len() >= 5 && args[2] == "--plain" {
+        if let Some(n) = args[3].strip_prefix("--part=") {
+            assert!(!args.iter().any(|s| s == "--profile"));
+            seconds = n.parse::<u64>().unwrap();
+            if args.len() == 6 && args[5] == "--resume" { m.resume(&args[4]); }
+        }
+    }
+    let load = start.elapsed().as_nanos() as u64;
+    let begin = Instant::now();
+    if !m.run(begin, seconds) {
+        let ns = begin.elapsed().as_nanos() as u64;
+        m.pause(&args[4]);
+        let saved = begin.elapsed().as_nanos() as u64 - ns;
+        println!("P {} {} {} {} {}", load, ns, m.h.collections, m.h.copied, saved);
+        return;
+    }
+    let ns = begin.elapsed().as_nanos() as u64;
+    m.output();
+    if m.profile.on { m.profile.report(); }
+    if m.profile.on {
+        let mut i = 0;
+        while i < m.cache.hits.len() {
+            if m.cache.misses[i] > 0 { eprintln!("memo {} {} {}", i, m.cache.hits[i], m.cache.misses[i]); }
+            i += 1;
+        }
+    }
+    println!("T {} {} {} {}", load, ns, m.h.collections, m.h.copied);
+}

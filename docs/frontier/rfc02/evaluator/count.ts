@@ -1,0 +1,269 @@
+/** Did a change of the definition break or repair anything? Runs many programs on a definition, with the evaluator, and compares.
+
+    bun count.ts images DIR              the programs of a folder with C001Image.antt, RunC001.antt, ...
+    bun count.ts programs PATH [...]     Julia programs: a file with t001(), t002(), ... as definition/tools/compare.py takes it,
+                                         a whole script, or a folder of them. Needs Julia 1.14.0-rc1 and Python
+
+    --definition SRC   the definition: a folder with State.antt and so on, or one with src/. If nothing is said, the one beside this folder
+    --against WHAT     a table.tsv, a folder with the checker's answers (ID.json), or the folder of an earlier count: says what changed
+    --only IDS         such as C001,D00.* : each a pattern for the whole id
+    --cores N | A-B    how many programs at once, or on which cores. If nothing is said: 12, or fewer if the caller's CPU quota is smaller.
+                       In any case no more than one for each 2 GB of memory that the caller may still take
+    --limit SECONDS    for one program, 300 if nothing is said
+    --out DIR          where the table and the answers go
+    --keep             leaves the work folder there too
+
+It ends with 0; with 1 if --against shows something worse, or a program has no answer; with 2 if nothing could be run. README.md has the rest. */
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { homedir, setPriority } from "node:os";
+import { dirname, resolve } from "node:path";
+import { parseArgs } from "node:util";
+import { read, wanted } from "./answer";
+import type { Job, Row } from "./batch";
+import { refusal, type Program } from "./core";
+import { commit, copy } from "./definition";
+import * as find from "./find";
+import { cpus, gigabytes } from "./limits";
+import { groups, images, type Images } from "./programs";
+
+const SIZE = 8, ROOM = 2;     // programs in a batch; gigabytes that have to be free for each program that runs
+const SKIPPED = new Map([["run/many_methods", "the checker has no answer for it either, after 41 minutes with 34 GB"]]);
+
+function fail(why: string): never { console.error(why); process.exit(2); }
+const say = (s: string) => { console.log(s); summary += s + "\n"; };
+let summary = "";
+
+// ---- What is asked
+const { positionals: [mode, ...paths], values: opt } = (() => {
+  try {
+    const text = { type: "string" } as const, flag = { type: "boolean" } as const;
+    return parseArgs({ allowPositionals: true, options: { definition: text, against: text, only: text, cores: text, limit: text, out: text, keep: flag, help: flag } });
+  } catch (e) { return fail((e as Error).message); }
+})();
+const usage = readFileSync(import.meta.path, "utf8").match(/^\/\*\*([\s\S]*?)\*\//)![1]!.trim();
+if (opt.help) { console.log(usage); process.exit(0); }
+if (!["images", "programs"].includes(mode!) || !paths.length || (mode === "images" && paths.length > 1)) fail(usage);
+for (const path of paths) if (!existsSync(path)) fail("There is no " + path);
+const limit = Number(opt.limit ?? 300), [first, last] = (opt.cores ?? "").split("-").map(Number);
+if (!(limit > 0) || (opt.cores !== undefined && !/^([1-9]\d*|\d+-\d+)$/.test(opt.cores)) || last! < first!) fail("Expected --limit SECONDS, and --cores N or A-B");
+const wantedIds = opt.only?.split(",").map(p => RegExp("^(?:" + p + ")$"));
+const wants = (id: string) => !wantedIds || wantedIds.some(p => p.test(id));
+
+const given = resolve(opt.definition ?? import.meta.dir + "/../definition");
+const definition = [given, given + "/src"].find(d => existsSync(d + "/State.antt")) ?? fail("No State.antt in " + given + " or its src/");
+const exporter = [given, dirname(definition)].find(d => existsSync(d + "/tools/export.jl") && existsSync(d + "/src"));
+const against = opt.against && resolve(opt.against);
+if (against && !existsSync(against)) fail("There is no " + against);
+
+const cores = last === undefined ? undefined : Array.from({ length: last - first! + 1 }, (_, i) => first! + i);
+const [atOnce, because] = (() => {
+  const cpu = cpus(), { free, capped } = gigabytes(), fit = Math.max(1, Math.floor(free / ROOM));
+  const asked = opt.cores ? cores?.length ?? first! : Math.min(12, cpu.count);
+  if (fit < asked) return [fit, "as " + free.toFixed(1) + " GB are free" + (capped ? " under the caller's memory limit" : "") + ", and each may need " + ROOM];
+  return [asked, opt.cores ? "as asked" : asked === 12 ? "the default" : cpu.quota ? "the caller's CPU quota" : "all cores"];
+})();
+setPriority(19);              // and so for all that it starts
+
+const [antt, bin] = (() => { try { return [find.antt(), find.evaluator()]; } catch (e) { return fail((e as Error).message); } })();
+const home = resolve(process.env.EVAL_WORK ?? (process.env.XDG_CACHE_HOME ?? homedir() + "/.cache") + "/verne-evaluator");
+const out = resolve(opt.out ?? home + "/counts/" + new Date().toISOString().replace(/\..*/, "").replace(/[:T]/g, "-") + "-" + process.pid);
+const work = out + "/work", project = work + "/project", cache = home + "/antt", answers = out + "/answers";
+if (existsSync(out) && readdirSync(out).length) fail(out + " isn't empty");
+process.on("exit", () => {
+  for (const pid of groups) try { process.kill(-pid, "SIGKILL"); } catch {}
+  if (!opt.keep) rmSync(work, { recursive: true, force: true });
+  if (!existsSync(out + "/table.tsv")) rmSync(answers, { recursive: true, force: true });
+});
+for (const d of [project + "/src", cache, answers]) mkdirSync(d, { recursive: true });
+for (const s of ["SIGINT", "SIGTERM"] as const) process.on(s, () => process.exit(130));
+const begin = performance.now(), seconds = () => Math.round((performance.now() - begin) / 1000);
+
+// ---- The definition: a copy, so that it may be edited meanwhile
+const sum = copy(definition, project + "/julia/src"), at = commit(definition);
+say("definition " + sum + ", " + definition + (at && ", " + at));
+
+// ---- The programs
+type Line = { id: string; name: string; verdict: string; moves: string; reason: string };
+const lines = new Map<string, Line>(), names = new Map<string, string>(), programs: Program[] = [];
+const rc1 = new Map<string, string>(), sizes = new Map<string, number>();
+const none = (id: string, verdict: string, reason: string) => lines.set(id, { id, name: names.get(id) ?? "", verdict, moves: "", reason });
+
+let made: Images[];
+if (mode === "images") {
+  const folder = resolve(paths[0]!), known = [folder, dirname(folder)].map(d => d + "/names.json").find(f => existsSync(f));
+  made = [{ folder, names: new Map(known ? Object.entries(JSON.parse(readFileSync(known, "utf8")) as Record<string, string>) : []), left: [] }];
+} else try {
+  made = await images(paths, work + "/export", exporter, atOnce);
+  console.log("exported in " + seconds() + " s");
+} catch (e) { fail((e as Error).message); }
+
+const modules = ["Batch"];
+for (const set of made) {
+  for (const [id, name] of set.names) names.set(id, name);
+  for (const [id, why] of set.left) if (wants(id)) none(id, "not wrapped", why);
+  for (const file of readdirSync(set.folder).sort()) {
+    const image = file.match(/^Run(\w+)\.antt$/)?.[1], from = set.folder + "/" + image + "Image.antt";
+    if (!image || !existsSync(from)) continue;
+    const run = readFileSync(set.folder + "/" + file, "utf8"), terms = [...run.matchAll(/^abbrev pub (answer|(?:calls|throws|leavers)_\d+) : Report$/gm)].map(m => m[1]!);
+    // compare.py puts 20 functions in an image, so ManyRows2 has t021() to t040(): they are ManyRows.t021 and so on
+    const text = terms[0] === "answer" ? "" : readFileSync(from, "utf8"), called = (term: string) => wanted(run, text, term).note.match(/^[tx]\d+/)?.[0];
+    const mine: Program[] = terms.map(term => ({ id: term === "answer" ? image : image.replace(/\d+$/, "") + "." + (called(term) ?? image + "." + term), image, term })).filter(p => wants(p.id));
+    const chosen = mine.filter(p => {
+      const why = SKIPPED.get(names.get(p.id) ?? "");
+      if (why && !opt.only?.split(",").includes(p.id)) none(p.id, "skipped", why);
+      return !lines.has(p.id);
+    });
+    if (!chosen.length) continue;
+    // compare.py's runner keeps to itself what a program wrote if it's right. Here it's always shown
+    writeFileSync(project + "/src/" + file, run.replace("(1, n, none, [], [])", "(1, n, some x, all_said o [], all_said e [])"));
+    symlinkSync(from, project + "/src/" + image + "Image.antt");
+    modules.push(image + "Image", "Run" + image);
+    for (const p of chosen) {
+      if (sizes.has(p.id)) fail("Two programs are called " + p.id);
+      programs.push(p);
+      sizes.set(p.id, statSync(from).size);
+      if (set.rc1) rc1.set(p.id, set.rc1 + "/" + p.id + ".json");
+    }
+  }
+}
+if (!programs.length) fail("Nothing to run in " + paths.join(" "));
+
+// ---- What it's compared with
+const table = new Map<string, Line>(), stored = against && statSync(against).isDirectory()
+  ? [against + "/answers", against].find(d => existsSync(d) && readdirSync(d).some(f => f.endsWith(".json"))) ?? fail("No answers in " + against) : undefined;
+if (against && !stored) for (const row of readFileSync(against, "utf8").split("\n").filter(Boolean)) {
+  const [id, name, verdict, moves, reason] = row.split("\t") as [string, string, string, string, string];
+  table.set(id, { id, name, verdict, moves, reason });
+}
+
+// ---- The definition is checked once before all start: what the first program uses of it, and all use the same
+writeFileSync(project + "/julia/antt-project.json", find.project("julia"));
+writeFileSync(project + "/antt-project.json", find.project("many", { julia: project + "/julia" }));
+const used = ["Run" + programs[0]!.image, programs[0]!.image + "Image"]
+  .flatMap(m => [...readFileSync(project + "/src/" + m + ".antt", "utf8").matchAll(/^(?:from|use) julia\.(\w+)/gm)].map(x => x[1]!));
+writeFileSync(project + "/src/Definition.antt", [...new Set(used)].map(m => "use julia." + m + " as " + m + "\n").join(""));
+
+// The longest first, and dealt like cards, so that no core is left with several of them at the end
+const cost = (p: Program) => Number(table.get(p.id)?.moves || 0) || sizes.get(p.id)! / 10;
+programs.sort((a, b) => cost(b) - cost(a));
+const batches: Program[][] = Array.from({ length: Math.ceil(programs.length / Math.min(SIZE, Math.max(1, Math.ceil(programs.length / atOnce)))) }, () => []);
+programs.forEach((p, i) => batches[i % batches.length]!.push(p));
+writeFileSync(project + "/src/Lib.antt", ["Definition", ...modules, ...batches.map((_, i) => "Batch" + i)].map(m => "pub mod " + m + "\n").join(""));
+
+const checked = Bun.spawnSync([antt, "check", "-j", String(Math.min(8, atOnce)), "src/Definition.antt"], { cwd: project, env: { ...process.env, ANTT_CACHE_DIR: cache }, stdout: "pipe", stderr: "pipe" });
+if (!checked.success) fail("The definition doesn't check, so nothing was run:\n" + refusal(checked.stdout.toString() + checked.stderr.toString()).replaceAll(project + "/", ""));
+console.log(programs.length + " programs, " + atOnce + " at once (" + because + ")" + (opt.keep ? ", in " + work : ""));
+
+// ---- Run them
+const rows = new Map<string, Row>();
+let running = 0;
+async function batch(programs: Program[], i: number, core?: number) {
+  const job: Job = { antt, bin, project, cache, limit, against: stored, batch: "Batch" + i, folder: work + "/batch" + i, programs };
+  writeFileSync(work + "/job" + i + ".json", JSON.stringify(job));
+  const p = Bun.spawn([...(core === undefined ? [] : ["taskset", "-c", String(core)]), process.execPath, "--smol", import.meta.dir + "/batch.ts", work + "/job" + i + ".json"], { stdout: "pipe", stderr: "pipe", detached: true });
+  groups.add(p.pid);
+  const err = new Response(p.stderr).text();
+  let rest = "";
+  for await (const chunk of p.stdout.pipeThrough(new TextDecoderStream())) {
+    const parts = (rest + chunk).split("\n");
+    rest = parts.pop()!;
+    for (const part of parts) { const row: Row = JSON.parse(part); rows.set(row.id, row); }
+  }
+  await p.exited;
+  groups.delete(p.pid);
+  const why = (await err).trim().slice(-300).replace(/\s+/g, " ");
+  for (const { id } of programs) if (!rows.has(id)) rows.set(id, { id, note: "", failed: "the batch ended with " + (p.signalCode ?? p.exitCode) + " " + why, ns: 0 });
+}
+const progress = setInterval(() => console.log("... " + rows.size + " of " + programs.length + ", " + seconds() + " s"), 30_000);
+let next = 0;
+await Promise.all(Array.from({ length: Math.min(atOnce, batches.length) }, async (_, k) => {
+  while (next < batches.length) {
+    if (running && gigabytes().free < ROOM) { await Bun.sleep(2000); continue; }
+    const i = next++;
+    running++;
+    await batch(batches[i]!, i, cores?.[k]);
+    running--;
+  }
+}));
+clearInterval(progress);
+
+// ---- The table
+for (const { id, note, now, failed } of rows.values()) {
+  if (!names.has(id)) names.set(id, table.get(id)?.name ?? note);
+  if (!now) { none(id, "no answer", failed!); continue; }
+  let { verdict, reason }: { verdict: string; reason: string } = now;
+  const { out, err } = read(now.said);
+  if (rc1.has(id) && verdict === "right") {       // the image says what the lowered program does in rc1. The file itself has to write the same
+    const [a, b] = (JSON.parse(readFileSync(rc1.get(id)!, "utf8")) as { out: number[] }[]).map(r => Buffer.from(r.out));
+    if (!a!.equals(b!)) [verdict, reason] = ["chance", "rc1 itself prints something else each time"];
+    else if (!a!.equals(out)) [verdict, reason] = ["wrapping", "as the wrapped program in rc1, but the untouched one writes " + JSON.stringify(a!.toString().slice(-80))];
+  }
+  lines.set(id, { id, name: names.get(id)!, verdict, moves: String(now.moves), reason });
+  writeFileSync(answers + "/" + id + ".json", JSON.stringify({ out: now.said + "\n", stdout: out.toString(), stderr: err.toString() }));
+}
+const sorted = [...lines.values()].sort((a, b) => a.id.localeCompare(b.id, "en", { numeric: true }));
+const clean = (s: string) => s.replace(/[\t\n\r]+/g, " ");
+writeFileSync(out + "/table.tsv", sorted.map(l => [l.id, clean(l.name), l.verdict, l.moves, clean(l.reason)].join("\t") + "\n").join(""));
+
+const tally = new Map<string, number>();
+for (const l of sorted) tally.set(l.verdict, (tally.get(l.verdict) ?? 0) + 1);
+say(rows.size + " programs in " + seconds() + " s: " + [...tally].sort((a, b) => b[1] - a[1]).map(([v, n]) => n + " " + v).join(", "));
+const show = (title: string, all: string[], most = 40) => {
+  if (!all.length) return;
+  say(title + ", " + all.length + ":");
+  for (const x of all.slice(0, most)) say("  " + x.slice(0, 260));
+  if (all.length > most) say("  and " + (all.length - most) + " more");
+};
+const label = (l: Line) => l.id + (l.name ? " " + clean(l.name).slice(0, 80) : "");
+show("skipped", sorted.filter(l => l.verdict === "skipped").map(l => label(l) + ": " + l.reason));
+show("without an image", sorted.filter(l => l.verdict === "not wrapped").map(l => label(l) + ": " + l.reason), 10);
+
+// ---- What changed. The yardstick's table has verdicts that only its own comparison with rc1 and reading by hand can give.
+// `on purpose` goes with any answer, and so does a `right` with a remark if the moves are the same
+const RANK: Record<string, number> = { "no answer": -1, differs: 0, missing: 0, "too long": 1, stops: 2, right: 3 };
+function meant(l: Line, mine: string, moves: string) {
+  if (l.verdict === "wrapping") return "right";
+  if (l.verdict === "chance") return mine;
+  if (l.verdict === "on purpose") return mine === "no answer" ? "differs" : mine;
+  if (l.verdict === "right" && l.reason && l.moves === moves) return mine;
+  if (l.verdict === "too long" && !l.moves) return "no answer";
+  return l.verdict;
+}
+let worse = 0;
+if (against) {
+  const kinds = { same: [] as string[], better: [] as string[], worse: [] as string[], moves: [] as string[], otherwise: [] as string[], fresh: [] as string[] };
+  for (const { id, now, there } of rows.values()) {
+    const l = lines.get(id)!, mine = now?.verdict ?? "no answer";
+    let old: string, moves: string, reason: string, equal: boolean;
+    if (stored) {
+      if (!there) { kinds.fresh.push(label(l) + ": " + l.verdict); continue; }
+      [old, moves, reason, equal] = [there.verdict, String(there.moves), there.reason, there.said === now?.said];
+    } else {
+      const row = table.get(id);
+      const was = row && meant(row, mine, l.moves);
+      if (!was || !(was in RANK) || was === "no answer") { kinds.fresh.push(label(l) + ": " + l.verdict); continue; }
+      [old, moves, reason, equal] = [was, row.moves, row.reason, true];
+    }
+    const text = label(l) + ": ";
+    if (mine !== old) kinds[RANK[mine]! > RANK[old]! ? "better" : "worse"].push(text + old + " -> " + mine + (l.reason || reason ? " (" + (l.reason || "it was: " + reason) + ")" : "") + (now ? ", " + moves + " -> " + l.moves + " moves" : ""));
+    else if (!now) kinds.same.push(text);
+    else if (moves !== l.moves) kinds.moves.push(text + old + (reason && reason !== l.reason ? " (" + reason + " -> " + l.reason + ")" : "") + ", " + moves + " -> " + l.moves + " moves");
+    else if (!equal) kinds.otherwise.push(text + old + ", as before, " + l.reason + "; it was: " + reason);
+    else kinds.same.push(text);
+  }
+  worse = kinds.worse.length;
+  const before = existsSync(against + "/summary.txt") ? readFileSync(against + "/summary.txt", "utf8").match(/^definition (\w+)/)?.[1] : undefined;
+  say("against " + against + (before ? before === sum ? ", which ran the same definition" : ", which ran definition " + before : "") + ": " + kinds.same.length + " the same, " + kinds.better.length + " better, " + worse + " worse, " + kinds.moves.length
+    + " with another number of moves, " + kinds.otherwise.length + " that write or end otherwise with the same verdict and moves, " + kinds.fresh.length + " that had no answer there");
+  show("worse", kinds.worse);
+  show("better", kinds.better);
+  show("another number of moves", kinds.moves);
+  show("otherwise", kinds.otherwise);
+  show("without an answer there", kinds.fresh);
+  writeFileSync(out + "/changes.tsv", (["worse", "better", "moves", "otherwise", "fresh"] as const).flatMap(k => kinds[k].map(x => k + "\t" + x + "\n")).join(""));
+} else show("no answer", sorted.filter(l => l.verdict === "no answer").map(l => label(l) + ": " + l.reason));
+const all = [...rows.values()], ns = all.reduce((s, r) => s + r.ns, 0) / 1e9;
+say(Math.round(ns) + " s of evaluating, the longest " + (all.sort((a, b) => b.ns - a.ns)[0]!.ns / 1e9).toFixed(0) + " s (" + all[0]!.id + ")");
+console.log("in " + out + ": table.tsv, answers/" + (against ? ", changes.tsv" : "") + ", summary.txt");
+writeFileSync(out + "/summary.txt", summary);
+process.exit(worse || rows.values().some(r => !r.now) ? 1 : 0);

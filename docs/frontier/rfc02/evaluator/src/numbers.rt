@@ -1,0 +1,113 @@
+// Native naturals. Use immediate values where possible. Keep the limbs of
+// other numbers in the same copying heap as everything else.
+use nat::Nat;
+use crate::heap::{Heap, NUM, ATOM, MASK, SIZE, BIG};
+
+impl Heap {
+    pub fn natural(&self, v: u32) -> Nat {
+        if v >= NUM { return Nat::from_u64((v & MASK) as u64); }
+        assert!(self.at(v) & !SIZE == BIG);
+        let n = self.at(v) & SIZE;
+        let mut limbs = Vec::new();
+        let mut i = 0;
+        while i < n {
+            limbs.push(self.at(v + 2 + i) as u64 | ((self.at(v + 3 + i) as u64) << 32));
+            i += 2;
+        }
+        Nat::from_limbs(limbs)
+    }
+
+    pub fn number(&mut self, x: Nat) -> u32 {
+        if let Some(y) = x.to_u64() {
+            if y < NUM as u64 { return NUM | (y as u32); }
+        }
+        let limbs = x.to_limbs();
+        let n = limbs.len() * 2;
+        assert!(n <= SIZE as usize, "number too large");
+        // A predecessor may be followed by allocation of branch bindings
+        // in this same transition. Preserve the usual space for that step.
+        let end = self.free as usize + n + 2 + 32768;
+        if end > self.words.len() { self.words.resize(end, 0); }
+        let p = self.alloc(BIG, 0, n as u32);
+        let mut i = 0;
+        while i < limbs.len() {
+            self.put(p + 2 + 2 * (i as u32), (limbs[i] & 0xffffffff) as u32);
+            self.put(p + 3 + 2 * (i as u32), (limbs[i] >> 32) as u32);
+            i += 1;
+        }
+        p
+    }
+
+    pub fn decimal(&mut self, code: &[u32], pc: usize) -> u32 {
+        let mut x = Nat::zero();
+        let mut i = 0;
+        while i < code[pc + 1] as usize {
+            x = x.mul_small_add(10, (code[pc + 2 + i] - 48) as u64);
+            i += 1;
+        }
+        self.number(x)
+    }
+
+    pub fn native(&mut self, code: &[u32], op: u32, a: u32, b: u32) -> u32 {
+        if a >= NUM && b >= NUM {
+            let x = a & MASK;
+            let y = b & MASK;
+            let r = match op {
+                0 => x + y,
+                1 => if x < y { 0 } else { x - y },
+                2 => {
+                    let t = x as u64 * y as u64;
+                    if t >= NUM as u64 { return self.number(Nat::from_u64(t)); }
+                    t as u32
+                }
+                3 => if y == 0 { 0 } else { x / y },
+                4 => if y == 0 { x } else { x % y },
+                5 => {
+                    if x == 2 && y < 30 { return NUM | (1 << y); }
+                    return self.large(code, op, a, b);
+                }
+                6 => if x < y { x } else { y },
+                7 => if x < y { y } else { x },
+                8 => if x == 0 { 0 } else { 31 - x.leading_zeros() },
+                9 => return ATOM | code[if x < y { 4 } else if x == y { 5 } else { 6 }],
+                10 => x & y,
+                11 => x | y,
+                12 => x ^ y,
+                13 => x + 1,
+                _ => panic!("bad operation"),
+            };
+            if r < NUM { return NUM | r; }
+            return self.number(Nat::from_u64(r as u64));
+        }
+        self.large(code, op, a, b)
+    }
+
+    fn large(&mut self, code: &[u32], op: u32, a: u32, b: u32) -> u32 {
+        let x = self.natural(a);
+        let y = self.natural(b);
+        let result = match op {
+            0 => x.add(&y),
+            1 => if x.less(&y) { Nat::zero() } else { x.sub(&y) },
+            2 => x.mul(&y),
+            3 => if y.is_zero() { Nat::zero() } else { x.divrem(&y).0 },
+            4 => if y.is_zero() { x } else { x.divrem(&y).1 },
+            5 => {
+                if y.is_zero() || a == NUM + 1 { return NUM + 1; }
+                if x.is_zero() { return NUM; }
+                let k = y.to_u64().unwrap();
+                assert!(k < (1 << 29), "power too large");
+                if a == NUM + 2 { Nat::from_u64(1).shl(k) } else { x.pow(k) }
+            }
+            6 => return if x.less(&y) { a } else { b },
+            7 => return if x.less(&y) { b } else { a },
+            8 => Nat::from_u128(x.bit_length() - 1),
+            9 => return ATOM | code[if x.less(&y) { 4 } else if x.equal(&y) { 5 } else { 6 }],
+            10 => x.and(&y),
+            11 => x.or(&y),
+            12 => x.xor(&y),
+            13 => x.add(&Nat::from_u64(1)),
+            _ => panic!("bad operation"),
+        };
+        self.number(result)
+    }
+}

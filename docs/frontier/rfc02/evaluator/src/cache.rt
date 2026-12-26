@@ -1,0 +1,158 @@
+// Optional operations selected in the file. A hit requires equality of
+// the complete key. Collection relocates the result and identity arguments.
+use crate::{Machine, NUM, ATOM, SIZE, MASK, ENTRY, DONE, DATA};
+
+pub const MORE: u32 = 9;
+pub const SAVE: u32 = 10;
+const SLOTS: usize = 131072;
+
+pub struct Cache {
+    pub slots: Vec<u32>,
+    key: Vec<u32>,
+    walk: Vec<u32>,
+    pub hits: Vec<u64>,
+    pub misses: Vec<u64>,
+}
+
+impl Cache {
+    pub fn new() -> Cache {
+        Cache { slots: vec![0; SLOTS], key: Vec::new(), walk: Vec::new(),
+                hits: vec![0; 16], misses: vec![0; 16] }
+    }
+
+}
+
+impl Machine {
+    // A structural argument is a preorder stream. Numbers and nullary
+    // constructors are disjoint immediates. Other constructors have a low
+    // word for the id, followed by exactly the arity of that constructor.
+    fn tree(&mut self, v: u32) -> bool {
+        self.cache.walk.clear();
+        self.cache.walk.push(v);
+        while let Some(x) = self.cache.walk.pop() {
+            if self.cache.key.len() > 128 { return false; }
+            if x >= NUM {
+                self.cache.key.push(x);
+            } else {
+                let h = self.h.at(x);
+                if h & !SIZE != DATA || h > 128 { return false; }
+                self.cache.key.push(self.h.at(x + 1));
+                let mut n = h;
+                while n > 0 {
+                    n -= 1;
+                    self.cache.walk.push(self.h.at(x + 2 + n));
+                }
+            }
+        }
+        true
+    }
+
+    fn ready(&self, i: u32) -> u32 {
+        let arg = self.h.local(self.env, i);
+        if arg < NUM && self.h.at(arg) == (DONE | 1) { self.h.at(arg + 2) } else { arg }
+    }
+
+    // Layout of a memo entry: result, exact identities, then the packed
+    // function position and structural keys. Only the first part is traced.
+    // Ignore addresses in the hash so moving the heap preserves the slot.
+    fn probe(&mut self, p: u32, arity: u32) {
+        let mask = self.read(p + 4);
+        self.cache.key.clear();
+        let mut i = 0;
+        while i < arity {
+            if mask & (1 << i) == 0 { self.cache.key.push(self.ready(arity - 1 - i)); }
+            i += 1;
+        }
+        let identities = self.cache.key.len() as u32;
+        self.cache.key.push(p);
+        i = 0;
+        while i < arity {
+            if mask & (1 << i) != 0 && !self.tree(self.ready(arity - 1 - i)) { return; }
+            i += 1;
+        }
+        let len = self.cache.key.len() as u32;
+        let mut hash = 0u32;
+        i = 0;
+        while i < len {
+            let x = self.cache.key[i as usize];
+            if i >= identities || x >= NUM { hash = (hash ^ x).wrapping_mul(2654435761); }
+            i += 1;
+        }
+        let which = self.read(p + 5).trailing_zeros() as usize;
+        let slot = (hash >> 19) + (which as u32) * 8192;
+        let old = self.cache.slots[slot as usize];
+        if old != 0 && (self.h.at(old) & SIZE) == len + 1 && self.h.at(old + 1) == identities + 1 {
+            i = 0;
+            while i < len && self.h.at(old + 3 + i) == self.cache.key[i as usize] { i += 1; }
+            if i == len {
+                self.cache.hits[which] += 1;
+                self.v = self.h.at(old + 2);
+                self.pc = 0;
+                return;
+            }
+        }
+        self.cache.misses[which] += 1;
+        let key = self.h.alloc(ENTRY, identities + 1, len + 1);
+        self.h.put(key + 2, 0);
+        i = 0;
+        while i < len {
+            self.h.put(key + 3 + i, self.cache.key[i as usize]);
+            i += 1;
+        }
+        self.push(SAVE, slot, 0, key, 0);
+    }
+
+    pub fn save(&mut self, slot: u32, key: u32) {
+        self.h.put(key + 2, self.v);
+        self.cache.slots[slot as usize] = key;
+    }
+
+    // Traverse the actual spine. A large natural exceeds any spine that
+    // fits in the heap. An unexpected shape takes the ordinary body.
+    fn index_list(&mut self, p: u32) {
+        let mut list = self.ready(1);
+        let index = self.ready(0);
+        let nil = ATOM | self.read(p + 6);
+        let cons = self.read(p + 7);
+        let mut i = if index < NUM { MASK } else { index & MASK };
+        while list != nil {
+            if list >= NUM || self.h.at(list) != 2 || self.h.at(list + 1) != cons { return; }
+            if i == 0 {
+                let some = self.read(p + 9);
+                let head = self.h.at(list + 2);
+                self.v = self.h.cell(DATA, some, head);
+                self.pc = 0;
+                return;
+            }
+            list = self.h.at(list + 3);
+            i -= 1;
+        }
+        self.v = ATOM | self.read(p + 8);
+        self.pc = 0;
+    }
+
+    pub fn marked(&mut self, p: u32, mut i: u32) {
+        let arity = self.read(p + 2);
+        let direct = self.read(p + 3) == 1;
+        if direct && i == 0 { i = 1; }  // erased type
+        while i < arity {
+            if direct && i == 2 && self.ready(1) == (ATOM | self.read(p + 6)) {
+                self.v = ATOM | self.read(p + 8);
+                self.pc = 0;
+                return;
+            }
+            let arg = self.ready(arity - 1 - i);
+            if arg < NUM {
+                let kind = self.h.at(arg) & !SIZE;
+                if kind == crate::DELAY || kind == crate::IH {
+                    self.push(MORE, p, i + 1, self.env, 0);
+                    self.force(arg);
+                    return;
+                }
+            }
+            i += 1;
+        }
+        self.pc = self.read(p + 1);
+        if direct { self.index_list(p); } else { self.probe(p, arity); }
+    }
+}

@@ -1,0 +1,155 @@
+// Objects are [kind | payload length, non-reference, payload...]. All payload
+// words are references or immediates except limbs and opaque cache suffixes.
+// An environment's payload is its parent followed by the bindings in order.
+pub const NUM: u32 = 0x40000000;
+pub const ATOM: u32 = 0x80000000;
+pub const MASK: u32 = 0x3fffffff;
+pub const SIZE: u32 = 0x00ffffff;
+pub const DATA: u32 = 0;
+pub const ENV: u32 = 0x01000000;
+pub const FUN: u32 = 0x02000000;
+pub const DELAY: u32 = 0x03000000;
+pub const IH: u32 = 0x04000000;
+pub const DONE: u32 = 0x05000000;
+pub const PRE: u32 = 0x06000000;
+pub const BIG: u32 = 0x07000000;
+pub const ENTRY: u32 = 0x08000000;
+pub const RECUR: u32 = 0x09000000;
+const MOVED: u32 = 0xffffffff;
+
+pub struct Heap {
+    pub words: Vec<u32>,
+    pub free: u32,
+    pub limit: u32,
+    pub spare: Vec<u32>,
+    pub collections: u64,
+    pub copied: u64,
+}
+
+impl Heap {
+    pub fn new(cap: usize) -> Heap {
+        Heap { words: vec![0; cap], free: 1, limit: cap as u32 - 32768,
+               spare: Vec::new(), collections: 0, copied: 0 }
+    }
+
+    #[inline(always)]
+    pub fn at(&self, i: u32) -> u32 {
+        self.words[i as usize]
+    }
+
+    #[inline(always)]
+    pub fn put(&mut self, i: u32, v: u32) {
+        self.words[i as usize] = v;
+    }
+
+    #[inline(always)]
+    pub fn alloc(&mut self, kind: u32, raw: u32, size: u32) -> u32 {
+        let p = self.free;
+        self.free = p + 2 + size;
+        self.put(p, kind | size);
+        self.put(p + 1, raw);
+        p
+    }
+
+    #[inline(always)]
+    pub fn cell(&mut self, kind: u32, raw: u32, x: u32) -> u32 {
+        let p = self.alloc(kind, raw, 1);
+        self.put(p + 2, x);
+        p
+    }
+
+    #[inline(always)]
+    pub fn pair(&mut self, kind: u32, raw: u32, x: u32, y: u32) -> u32 {
+        let p = self.alloc(kind, raw, 2);
+        self.put(p + 2, x);
+        self.put(p + 3, y);
+        p
+    }
+
+    #[inline(always)]
+    pub fn local(&self, mut env: u32, mut i: u32) -> u32 {
+        loop {
+            let len = (self.at(env) & SIZE) - 1;
+            if i < len { return self.at(env + 2 + len - i); }
+            i -= len;
+            env = self.at(env + 2);
+        }
+    }
+
+    // Inactive space becomes the source. Only the prefix up to free matters.
+    pub fn flip(&mut self) {
+        let cap = self.words.len();
+        self.spare.resize(cap, 0);
+        core::mem::swap(&mut self.words, &mut self.spare);
+        self.free = 1;
+        self.collections += 1;
+    }
+
+    pub fn evacuate(&mut self, v: u32) -> u32 {
+        if v == 0 || v >= NUM { return v; }
+        let head = self.spare[v as usize];
+        if head == MOVED { return self.spare[v as usize + 1]; }
+        let p = self.free;
+        let n = (head & SIZE) + 2;
+        let mut i = 0;
+        while i < n {
+            self.words[(p + i) as usize] = self.spare[(v + i) as usize];
+            i += 1;
+        }
+        self.free += n;
+        self.spare[v as usize] = MOVED;
+        self.spare[v as usize + 1] = p;
+        p
+    }
+
+    // Breadth first. The unscanned suffix of the copy is the work queue.
+    fn scan(&mut self, mut p: u32) {
+        while p < self.free {
+            let head = self.at(p);
+            p += 2;
+            let end = p + (head & SIZE);
+            let tag = head & !SIZE;
+            if tag != BIG {
+                let refs = if tag == ENTRY { p + self.at(p - 1) } else { end };
+                while p < refs {
+                    let v = self.at(p);
+                    let q = self.evacuate(v);
+                    self.put(p, q);
+                    p += 1;
+                }
+            }
+            p = end;
+        }
+    }
+
+    // Every 64th collection, keep an entry only if all its identity arguments
+    // are already reachable. In between, a cached result (such as a prefix)
+    // can itself serve as the key to another call across a collection.
+    pub fn finish(&mut self, slots: &mut [u32]) {
+        self.scan(1);
+        let end = self.free;
+        for slot in slots.iter_mut() {
+            let k = *slot as usize;
+            if k == 0 { continue; }
+            let mut keep = true;
+            let mut i = 1;
+            while i < self.spare[k + 1] as usize {
+                let arg = self.spare[k + 2 + i];
+                if self.collections % 64 == 0 && arg < NUM && self.spare[arg as usize] != MOVED {
+                    keep = false;
+                    break;
+                }
+                i += 1;
+            }
+            *slot = if keep { self.evacuate(*slot) } else { 0 };
+        }
+        self.scan(end);
+        self.copied += self.free as u64;
+        if self.free > self.limit / 3 {
+            let cap = self.words.len() * 2;
+            assert!(cap <= 67108864, "live graph exceeds configured space");
+            self.words.resize(cap, 0);
+            self.limit = cap as u32 - 32768;
+        }
+    }
+}
