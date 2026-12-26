@@ -22,7 +22,8 @@ which four crates each defined with specs of their own, now proved to agree; and
 
 **Use it when** you need one of Julia's Unicode properties of a code point (`is_print`, the general
 category, `isspace` and the classes on the category, `textwidth`, the grapheme properties), or Julia's grapheme cluster breaks (`grapheme::is_break`), as `graphemes`, `length` of
-them, `titlecase` and JuliaSyntax's `lex_identifier` use them. The lexer's identifiers go through
+them, `titlecase` and JuliaSyntax's `lex_identifier` use them. `eval` reads the general category for its builtins `isspace`, `isprint`, `isletter`,
+`isnumeric` and `ispunct` of a `Char` (#1757). The lexer's identifiers go through
 clusters by it (`lexer::scan::identifier_rest`, #42). Or when you need to know whether a text's
 bidirectional formatting balances as Julia's lexer counts it (`bidi`, #43). Or when you need a
 `Char`'s word, bytes or code point (`chars`), or write a character or a string as Julia's `show` and
