@@ -104,3 +104,12 @@ needed (up to 34 GB), and the endings are compared as said above. `table.tsv` ha
 Of the 448 that stop 349 print a type (`jl_module_names`). Without those programs: 697 of 797, 87.5%.
 The other 99, by reason: `jl_matching_methods` 25; no method for a call 17 (14 through mistake 3 above, 1 is the suspected one, 2 are not explained); `ios_file` 15; GMP 7; `llvmcall` 5; 30 more for 20 reasons.
 No answer: 8 were over a million steps in the exporter, and for `run/many_methods` the checker wanted a table of 68 GB.
+
+## The second part: what the programs reach
+
+`yardstick.py reach` makes each program's moves once more, with a note of each: the statement, its right side, its operands, what is called, and what comes next. Two checks of the
+counter: for `run/abstract_undefined_super` the notes add up to the moves that the checker counted (22,341); and the exporter lists on its own which primitives a program asked rc1
+for. In all of the first 1,090 programs each intrinsic that the counter saw is in that list, and of the C functions all but a few, nearly all of them those where the definition stops.
+
+Found on the way, not repaired: **mistake 4.** `struct A{T,N}; a::Union{Nothing,A{T,1}}; end` is a valid type in rc1, and here a TypeError: `resolved` in `src/Define.antt` takes no parameter
+that is a number where a type of the group is applied. None of the 1,241 programs has one.
