@@ -1,17 +1,20 @@
 -- Which states does boot reach? Which can a future second thread reach?
-from std.Bool use false, true
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool, false, true
 from native.Bool use eqb
 from std.List use List, [], ◌∷◌
-from std.Option use none, some
+from std.Option use Option, none, some
 from std.Path use refl, ◌≡◌
+from text.TextBytes use bytes
 use julia.Known as K
 use julia.TaskImage as Im
 from julia.Names use Foreign
-from julia.State use Frame, Image, Obj, Ref, State, Task, Thread, Val, answers, bits, ccall, clock, empty,
-    entry, eval, interrupts, lit, made, more, named, number, ptr, quiet, return, returned, ssa, start, statement, struct, typ
-from julia.Lists use each
+from julia.State use Cell, Frame, Image, Obj, Ref, State, Task, Thread, Val, answers, bits, ccall, clock, empty,
+    entry, eval, interrupts, lit, made, more, named, number, ptr, quiet, ref, return, returned, ssa, start, statement, struct, typ
+from julia.Lists use each, join
 from julia.Maps use get, put
-from julia.Rows use Judge, unit
+from julia.Rows use Judge, letter_cells, unit
+from julia.Types use given
 from julia.Choice use ours
 from julia.Tasks use Dice, new_cells
 from julia.Run use booted, booted_with
@@ -52,24 +55,29 @@ switch_frame = record {
   handlers = []; world = 0; method = none; called = []; afterwards = none;
 }
 
+-- A `try` around it: an exception goes on at the return.
 abbrev caller : Task
-caller = record { stack = [ switch_frame ]; doing = statement; caught = []; scope = unit }
+caller = record {
+  stack = [ record switch_frame { handlers = [ record { target = 2; scope = unit; world = 0 } ] } ];
+  doing = statement; caught = [];
+}
 abbrev left : Thread
 left = record { number = 0; runs = root; next = some target }
 abbrev right : Thread
 right = record { number = 1; runs = second; next = some target }
 
+-- A task's object says which thread it's bound to. The target is new and bound to none.
+abbrev object : Image → (begun : Bool) → Option ℕ → Obj
+object im begun tid = record { type = K.Task; at = none; bytes = 232; cells = new_cells im.defs begun tid unit unit none (6, 7, 8, 9, 10) }
+
 abbrev pair : State
 pair =
   let s = booted Im.image Im.callee Im.arguments in
-  let obj : Obj = record { type = K.Task; at = none; bytes = 232; cells = new_cells s.defs true unit unit none (6, 7, 8, 9, 10) } in
   record s {
     threads = [ left, right ];
     tasks = put root caller (put second caller (put target caller []));
-    heap = put second obj (put target obj s.heap);
-    makers = put root (record { made = 2; low = 1; high = 1; children = 2 })
-        (put second (record { made = 0; low = 2; high = 2; children = 0 })
-        (put target (record { made = 0; low = 3; high = 3; children = 0 }) []));
+    heap = put second (object Im.image true (some 1)) (put target (object Im.image false none) s.heap);
+    makers = put root (record { made = 2 }) (put second (record { made = 0 }) (put target (record { made = 0 }) []));
   }
 
 abbrev owners : State → List Ref
@@ -78,17 +86,45 @@ owners s = each (λ th. th.runs) s.threads
 pub distinct_before : owners pair ≡ [ root, second ]
 distinct_before = refl
 
--- The current footprints only read the target. They do not acquire it.
-pub no_clash : any_clash
+-- Each switch claims its target, by writing to the target's object. So the two conflict, and `moves` in the definition doesn't say that they can change places.
+pub claims_clash : any_clash
     (touches root (does ours left caller statement quiet) pair)
-    (touches second (does ours right caller statement quiet) pair) ≡ false
-no_clash = refl
+    (touches second (does ours right caller statement quiet) pair) ≡ true
+claims_clash = refl
 
-pub two_winners : owners (move ours 1 quiet (move ours 0 quiet pair)) ≡ [ target, target ]
-two_winners = refl
+abbrev left_first : State
+left_first = move ours 1 quiet (move ours 0 quiet pair)
+abbrev right_first : State
+right_first = move ours 0 quiet (move ours 1 quiet pair)
 
-pub reverse : owners (move ours 0 quiet (move ours 1 quiet pair)) ≡ [ target, target ]
+-- Whoever comes first gets it. That no two threads ever run one task, for all logs and any number of threads, is `owners_run` in the definition's Ownership.antt.
+pub one_winner : owners left_first ≡ [ target, second ]
+one_winner = refl
+
+pub reverse : owners right_first ≡ [ root, target ]
 reverse = refl
+
+-- The other one gets a Julia exception and stands in its handler. The run goes on.
+abbrev text_caught : Ref → State → Option (List Cell)
+text_caught r s = elim (get r s.tasks) [
+    none ↦ none
+  | some T ↦ elim T.caught [
+      [] ↦ none
+    | c ∷ _ ↦ elim c.value [
+        struct t vs ↦ elim (given vs) [ ref u q ∷ _ ↦ elim (get q s.heap) [ none ↦ none | some o ↦ some o.cells ] | _ ↦ none ]
+      | _ ↦ none
+      ]
+    ]
+  ]
+
+abbrev refusal : Option (List Cell)
+refusal = some (join (letter_cells (bytes "cannot switch to task running on another thread")) [ some (bits K.UInt8 0) ])
+
+pub refused : (text_caught second left_first ≡ refusal) × (left_first.over ≡ none)
+refused = (refl, refl)
+
+pub refused_in_reverse : (text_caught root right_first ≡ refusal) × (right_first.over ≡ none)
+refused_in_reverse = (refl, refl)
 
 -- Two workers independently ask the same question. Even observing all
 -- answered requests in order loses which thread received each answer.
