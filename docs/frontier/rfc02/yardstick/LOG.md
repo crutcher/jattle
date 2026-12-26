@@ -88,3 +88,19 @@ of each type among them whether the printed one is an instance of it. The checke
 two of them come to a million moves. It also needs more than the row that is missing: `jl_module_names`, then `jl_type_intersection_with_env` and `jl_find_free_typevars`, and an image
 with all names of `Base` and what they mean, where one has some 500 now.
 So with these rows most of the programs that stop there would be "not over after a million moves", and not right. In the exporter's first pass 280 programs were just that.
+
+## The first count, corrected
+
+The same definition (sha256 `78fee701bdd0`…) and the same programs. What changed is only on my side: 47 images were made again, the big programs got as much memory as they
+needed (up to 34 GB), and the endings are compared as said above. `table.tsv` has each program; `table-as-first-counted.tsv` is the table before.
+
+| | tried | right | stops | no answer | differs | on purpose | wrapping | chance | not wrapped | **right of those that ended or stopped** |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `run` | 189 | 171 | 7 | 3 | 1 | 0 | 1 | 0 | 6 | 95.5% |
+| `unsupported` | 44 | 37 | 1 | 0 | 0 | 4 | 0 | 0 | 2 | 97.4% |
+| documentation | 1008 | 489 | 440 | 6 | 0 | 0 | 2 | 5 | 66 | 52.6% |
+| **all** | 1241 | 697 | 448 | 9 | 1 | 4 | 3 | 5 | 74 | **60.8%** (697 of 1,146) |
+
+Of the 448 that stop 349 print a type (`jl_module_names`). Without those programs: 697 of 797, 87.5%.
+The other 99, by reason: `jl_matching_methods` 25; no method for a call 17 (at least 16 of them through mistake 3 above); `ios_file` 15; GMP 7; `llvmcall` 5; 30 more for 20 reasons.
+No answer: 8 were over a million steps in the exporter, and for `run/many_methods` the checker wanted a table of 68 GB.
