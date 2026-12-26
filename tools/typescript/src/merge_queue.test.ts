@@ -4,7 +4,7 @@ import { afterAll, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { definedName, deletedButImported, strayFiles, duplicateImports, duplicateTsImports, git, importedButUndefined, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Runner, type Stack } from "../lib/merge_queue.ts";
+import { definedName, deletedButImported, strayFiles, duplicateImports, duplicateTsImports, git, importedButUndefined, moduleFiles, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Runner, type Stack } from "../lib/merge_queue.ts";
 import { otherCheckout } from "./merge_queue.ts";
 
 const run = spawnRunner;
@@ -433,5 +433,32 @@ test("an import of a name its module no longer defines (B59's all_by)", () => {
   ].join("\n") + "\n", "a layer written against the old name");
   expect(importedButUndefined(run, work, "origin/main").map(f => f.detail.split(":")[0])).toEqual(["`all_by` from Rattle.types.specs.Order"]);
   commit("crates/x/types/lemmas/G.antt", "from Rattle.types.specs.Order use every\n", "fixed");
+  expect(importedButUndefined(run, work, "origin/main")).toEqual([]);
+});
+
+test("a lemma module's file is its crate's lemmas/, and a private import doesn't export (B60's and-l)", () => {
+  expect(moduleFiles("Rattle.types.specs.Lemmas.Atoms", ["crates/v/types/lemmas/Atoms.antt", "crates/v/types/specs/Atoms.antt"]))
+    .toEqual(["crates/v/types/lemmas/Atoms.antt"]);
+  expect(moduleFiles("Rattle.types.specs.Atoms", ["crates/v/types/lemmas/Atoms.antt", "crates/v/types/specs/Atoms.antt"]))
+    .toEqual(["crates/v/types/specs/Atoms.antt"]);
+  const { work, commit } = fixture();
+  commit("crates/r/facts/lemmas/Cases.antt", "pub and-l : ℕ\nand-l = 0\n", "facts has and-l");
+  commit("crates/v/types/lemmas/Atoms.antt", "pub and-l : ℕ\nand-l = 0\npub below-l : ℕ\nbelow-l = 0\n", "types has its own copy");
+  commit("crates/v/types/lemmas/Sub.antt", "from Rattle.types.specs.Lemmas.Atoms use below-l, and-l\n", "main's importer of the copy");
+  git(run, work, "push", "-q", "origin", "HEAD:main");
+  git(run, work, "fetch", "-q", "origin");
+  // The batch moves the copy to facts, leaving a private import, and adds an importer of its own.
+  commit("crates/v/types/lemmas/Atoms.antt", "from Rattle.facts.specs.Lemmas.Cases use and-l\npub below-l : ℕ\nbelow-l = 0\n", "the copy goes");
+  commit("crates/v/types/lemmas/Od.antt", "from Rattle.types.specs.Lemmas.Atoms use below-l,\n    and-l\nfrom Rattle.facts.specs.Lemmas.Cases use and-l\n", "a new layer");
+  expect(importedButUndefined(run, work, "origin/main").map(f => f.detail.split(": ").slice(0, 2).join(": "))).toEqual([
+    "`and-l` from Rattle.types.specs.Lemmas.Atoms: crates/v/types/lemmas/Od.antt",
+    "`and-l` from Rattle.types.specs.Lemmas.Atoms: crates/v/types/lemmas/Sub.antt",
+  ]);
+  // Fixing the new layer still leaves main's importer, which the batch broke.
+  commit("crates/v/types/lemmas/Od.antt", "from Rattle.types.specs.Lemmas.Atoms use below-l\nfrom Rattle.facts.specs.Lemmas.Cases use and-l\n", "fixed");
+  expect(importedButUndefined(run, work, "origin/main").map(f => f.detail.split(": ").slice(0, 2).join(": "))).toEqual([
+    "`and-l` from Rattle.types.specs.Lemmas.Atoms: crates/v/types/lemmas/Sub.antt",
+  ]);
+  commit("crates/v/types/lemmas/Sub.antt", "from Rattle.types.specs.Lemmas.Atoms use below-l\nfrom Rattle.facts.specs.Lemmas.Cases use and-l\n", "fixed too");
   expect(importedButUndefined(run, work, "origin/main")).toEqual([]);
 });
