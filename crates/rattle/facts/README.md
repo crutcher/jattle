@@ -38,7 +38,7 @@ statement does.
 
 | Module | What it holds |
 |---|---|
-| `Lists` | Facts about lists; `same_by eq` (two lists the same element by element, by a comparison of the caller's) with `same_by-lengths`, `-step`, `-end` (a loop over both), `-eq` and `-refl` (from `eq`'s); `every p` (each element passes) with `every-step`, `every-end`. |
+| `Lists` | Facts about lists; `same_by eq` (two lists the same element by element, by a comparison of the caller's) with `same_by-lengths`, `-step`, `-end` (a loop over both), `-eq` and `-refl` (from `eq`'s); `every p` (each element passes) with `every-step`, `every-end`, `-at`, `-imp`, `-both`, `-true`, `-snoc` and `-drop-false`; `same_by-flip`; `some_by p` (some element passes) (#1762). |
 | `Arith` | Powers, the greatest common divisor, and division with remainders. |
 | `Bits` | Single bits, counting ones, and logic on bits. |
 | `Floats` | binary64 as RattleIeee defines it: what `odd` builds, a pattern's fields, `units`. |
@@ -71,6 +71,15 @@ statement does.
   pops a stack uses `pop-rev`. Seven crates had proved their own copies before these were shared.
 - `drop-set xs i v lt`: `drop i (set xs i v) ≡ v ∷ drop (i + 1) xs`. What is left from a place just written.
 - `get_or-found l i d at`: from `get_elem? l i ≡ some x`, `get_or l i d ≡ x`, whatever the default.
+- **Every element, some element, and two lists element by element** (`every`, `some_by`, `same_by`;
+  #1762, from `types`' `all_by`, `any_by` and `all2`, which had three copies of one lemma):
+  - `every-at p xs h i x at`: the element at a place passes.
+  - `every-imp p q pq xs h`: passing a test that implies `q` passes `q`; `every-both` for two tests
+    that imply a third.
+  - `every-true xs`, `every-snoc p xs r` (`every p (xs ++ [ r ]) ≡ (every p xs && p r)`), and
+    `every-drop-false`: an element that fails at `j` fails `every p (drop j xs)`.
+  - `same_by-flip`: the lists swapped and the comparison's arguments too. `same_by-lengths`, above,
+    is the one for lists of different lengths.
 - **Already in the libraries, so not here:** an element at an index below the length is Rattle core's `has_some`, and
   an empty list from its length is `native.List`'s `length-eq-zero_iff`.
 
