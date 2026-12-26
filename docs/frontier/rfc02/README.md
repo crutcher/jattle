@@ -7,7 +7,9 @@ The research of RFC 02 (crutcher/verne#921), with RFC 01 and 12. This branch, `r
 |---|---|---|
 | [definition](definition/ARCHITECTURE.md) | Julia without `Base`: a state of plain data, one move for one statement, and a table of primitives | checks from nothing in 8 s; its programs agree with 1.14.0-rc1 as its `LOG.md` counts |
 | [evaluator](evaluator) | Runs that definition as data, outside the proof checker, and says in six minutes what a change breaks or repairs (`count.ts`). Turns a program into a checked theorem about its run (`prove.ts`) | agrees with the checker on all 1,163 programs that have an answer; **nothing proved** |
-| [unknown-inputs](unknown-inputs) | Theorems about Julia functions for all inputs, straight from Julia's lowered code, and a script that writes the mechanical part | proved, for nine small functions |
+| [unknown-inputs](unknown-inputs) | Theorems about Julia functions for all inputs, straight from Julia's lowered code, and a script that writes the mechanical part | proved, for nine small functions of ours, and `gcd` and `lcm` of `Base` for all pairs of `Int64` |
+| [plain-rattle](plain-rattle) | Four Julia loops as compiled Rattle functions that return exactly what the definition's run returns; a script wrote them | proved; faster than `julia -O1` on these four |
+| [floor](floor) | What runs while the first 29 files of Julia's `Base` load, name by name, with Julia's answers | measured on 1.14.0-rc1; not proved to be the smallest set |
 | [transcribe](transcribe) | Rattle code whose contracts are about the definition's own functions | proved, 38 functions; a trial |
 | [kernel](kernel) | Julia's own `Base` on a kernel in Rattle | runs all 204 test programs; **nothing proved** |
 | [front-end](front-end) | Verne's own parser and lowerer before Julia's `Base`, on that kernel | measured: 541 of 1,008 examples refused, 380 agree; **nothing proved** |
