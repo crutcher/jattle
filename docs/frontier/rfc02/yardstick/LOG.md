@@ -137,3 +137,12 @@ Ten altered or unaltered records show it: a digit of a hex number, a byte, a wor
 | **all** | 1241 | 682 | 449 | 9 | 1 | 4 | 18 | 5 | 73 | **60.2%** (682 of 1,132) |
 
 Without the 349 programs that stop at printing a type: 682 of 783, 87.1%. If the 15 counted as wrong and not as *wrapping*, it would be 682 of 1,147, 59.5%.
+
+**All 1158 programs that ended or stopped, 56,295,561 moves**, the same definition as in the counts. In each the notes add up to the moves that the checker counted.
+
+- **Written primitives reached: 213 of 310.** `reach.tsv` has each with how often it ran and in how many programs; the 97 with a 0 are the rules that no program reaches: the fast-math
+  operations, atomic operations on pointers and on fields, the collector's switches, clocks, threads, `ios_*` streams, an `exit`, and single ones such as `udiv_int`, `srem_int` and `ne_int`.
+- **Cases of the step reached: 40 of 45.** The cases are the constructors that `Step.antt` splits on: 12 statements, 2 other things that a task does (a call that comes next, a wait) and 2
+  inputs from outside; 12 right sides; 12 outcomes; 5 operands. Not reached: an exception or an event from outside, `cfunction`, an opaque closure, and a program that leaves with `exit`.
+  The host here never sends the first two.
+- The thirty that run most (runs, and programs): getfield 1328663 (1138), isa 1005588 (1158), egal 782157 (1138), tuple 594040 (1132), bitcast 505680 (1134), typeassert 476451 (1158), and_int 416542 (1123), typeof 370836 (1133), getglobal 305075 (1140), apply_type 269455 (1144), add_int 261387 (1129), sle_int 238011 (1080), _apply_iterate 227308 (1128), slt_int 163333 (1135), sub_int 160685 (1065), not_int 160648 (1133), fieldtype 142989 (1137), sizeof 128504 (1124), ult_int 102574 (1020), memoryrefnew 80212 (1004), ifelse 78190 (1034), zext_int 77753 (1043), nfields 58791 (1016), neg_int 56809 (1020), shl_int 51251 (1016), lshr_int 44312 (879), or_int 43602 (787), trunc_int 38542 (1158), sext_int 37576 (1158), xor_int 32962 (1031).

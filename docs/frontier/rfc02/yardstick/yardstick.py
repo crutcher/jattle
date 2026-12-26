@@ -473,6 +473,11 @@ def reached():           # of the written primitives and of the step's cases, ho
     prims = {names[k]: n for k, n in callee.items() if k in names}
     print("written primitives reached:", len(written & set(prims)), "of", len(written), "| asked for, and not written:", " ".join(sorted(c for d, c in set(prims) - written)))
     print("written, not reached:", " ".join(sorted(c for d, c in written - set(prims))))
+    # every written primitive, and how often it ran, in how many programs: also those that no program reaches
+    count = {names[k]: (n, programs[k]) for k, n in callee.items() if k in names}
+    row_of = {(r[1], r[0]): r[10] for r in rows}
+    (HERE / "reach.tsv").write_text("primitive\tkind\trow\truns\tprograms\n" + "".join(f"{c}\t{d}\t{row_of[d, c]}\t{n}\t{p}\n"
+        for (n, p), d, c in sorted(((count.get((d, c), (0, 0)), d, c) for d, c in written), key=lambda x: (-x[0][0], x[1], x[2]))))
     for title, table, count in (("statement", FORMS, form), ("right side", RHS, rhs), ("comes next", COMES, comes)):
         print(title, "|", ", ".join(f"{x} {count[n + 1]}" for n, x in enumerate(table)))
     print("operand |", ", ".join(f"{a} {n}" for a, n in args.items()))
