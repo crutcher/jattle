@@ -4,7 +4,7 @@ import { afterAll, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { commitKey, definedName, deletedButImported, stalePorts, strayFiles, duplicateImports, duplicateTsImports, git, importedButUndefined, liftedWarnings, moduleFiles, unbalancedAntt, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Runner, type Stack } from "../lib/merge_queue.ts";
+import { commitKey, definedName, fillPlan, deletedButImported, stalePorts, strayFiles, duplicateImports, duplicateTsImports, git, importedButUndefined, liftedWarnings, moduleFiles, unbalancedAntt, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Runner, type Stack } from "../lib/merge_queue.ts";
 import { otherCheckout } from "./merge_queue.ts";
 
 const run = spawnRunner;
@@ -596,4 +596,48 @@ test("a move that took an earlier layer's edit with it is no stale port", () => 
   for (const o of [edit, move]) expect(run(["git", "cherry-pick", o], work).status).toBe(0);
   expect(readFileSync(join(work, "b/f.jl"), "utf8")).toBe("1\n2\n3\n4\n");
   expect(stalePorts(run, work, "origin/main", originsOf(work, [edit, move]))).toEqual([]);
+});
+
+test("land PR=TOP fills in the PR's lower commits and the batch's fixup on them, and lands the tested tree (#2427)", () => {
+  const { origin, work, commit } = fixture();
+  git(run, work, "checkout", "-q", "-b", "p1", "origin/main");
+  const a1 = commit("a.txt", "a\n", "a: one");
+  const a2 = commit("a.txt", "a\nb\n", "a: two");
+  git(run, work, "checkout", "-q", "-b", "p2", "origin/main");
+  const b1 = commit("b.txt", "b\n", "b: one");
+  git(run, work, "push", "-q", "origin", "p1", "p2");
+  const pid = (c: string) => run(["git", "patch-id", "--stable"], work, run(["git", "show", c], work).stdout).stdout.split(" ")[0]!;
+  // The batch: p1's two picks, a fixup on them, then p2's pick, resolved by hand (a new patch id, the same key).
+  git(run, work, "checkout", "-q", "-b", "batch", "origin/main");
+  for (const c of [a1, a2]) git(run, work, "cherry-pick", c);
+  const fix = commit("a.txt", "a\nb\nfixed\n", "batch fixup for p1");
+  writeFileSync(join(work, "b.txt"), "b, resolved\n");
+  git(run, work, "add", "b.txt");
+  git(run, work, "commit", "-q", "-C", b1);
+  const [p1a, p1b] = git(run, work, "rev-list", "--reverse", "origin/main..batch~2").split("\n");
+  const p2 = git(run, work, "rev-parse", "HEAD");
+  const tested = p2;
+  const recorded = (n: number) => (n === 1 ? [a1, a2] : [b1]).map(pid);
+  const keysOf = (n: number) => new Set((n === 1 ? [a1, a2] : [b1]).map(c => commitKey(run, work, c)));
+  const fill = (plan: [number, string[]][]) => fillPlan(run, work, "origin/main", tested, plan, recorded, keysOf);
+  // Each PR's top alone: the rest filled in.
+  const f = fill([[1, [fix.slice(0, 10)]], [2, [p2.slice(0, 10)]]]);
+  expect(f.error).toBeNull();
+  expect(f.plan).toEqual([[1, [p1a!, p1b!, fix]], [2, [p2]]]);
+  expect(f.notes).toEqual([`#1=${[p1a!, p1b!, fix].map(c => c.slice(0, 10)).join(",")}: its 3 commit(s) in the batch, up to the one given`]);
+  // The full list as given needs nothing; a different list, another PR's commit, or one outside the batch stops it.
+  expect(fill([[1, [p1a!, p1b!, fix]], [2, [p2]]]).notes).toEqual([]);
+  expect(fill([[1, [p1b!]], [2, [p2]]]).error).toContain("#1: given");
+  expect(fill([[1, [fix, p2]], [2, [p2]]]).error).toContain(`${p2.slice(0, 10)} is #2's`);
+  // p2's original commit isn't the batch's: its hand-resolved pick is.
+  expect(fill([[1, [fix]], [2, [b1]]]).error).toContain("#2: " + b1.slice(0, 10) + " isn't in the batch");
+  // Landed with the filled-in plan, main ends at the tested tree.
+  const info = (number: number, head: string): PrInfo => ({ number, head, base: "main", draft: false, state: "open", merged: false, title: `pr ${number}` });
+  const hub = fakeHub(origin, work, new Map([[1, info(1, "p1")], [2, info(2, "p2")]]), []);
+  const wt = join(work, "..", "wt");
+  git(run, work, "worktree", "add", "-q", "--detach", wt, "origin/main");
+  const lines: string[] = [];
+  const env = { run, worktree: wt, hub, sleep: () => {}, log: (l: string) => lines.push(l), recorded, currentPicks: (n: number) => n === 1 ? [a1, a2] : [b1], own: () => true };
+  expect(land(env, tested, f.plan)).toBe(true);
+  expect(lines.at(-1)).toContain("MERGE OK");
 });

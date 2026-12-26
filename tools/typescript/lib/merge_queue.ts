@@ -756,6 +756,53 @@ export interface LandEnv {
   own?: (branch: string) => boolean;
 }
 
+/**
+ * Each PR's tested commits, filled in from the batch (#2427): `land PR=TOP` once stopped with "conflict
+ * re-applying" when a PR's lower commits were left out. The batch's commits (`base..tested`, in order) are
+ * each the PR's whose recorded picks hold its patch id (`recorded`) or whose origins hold its `commitKey`
+ * (`keysOf`, `range --record`'s; a hand-resolved pick keeps its key, not its patch id); a commit of neither,
+ * a fixup, is the PR's whose commit it sits on. A PR's list as given is checked against that: the same,
+ * or its last commit alone (`PR=TOP`), lands the filled-in list, said in `notes`; a PR none of whose
+ * commits is recognised lands as given; any other difference is an `error`, and nothing lands (lane 1's
+ * ask: never pick silently). `--as-given` skips this.
+ */
+export function fillPlan(run: Runner, cwd: string, base: string, tested: string, plan: [number, string[]][],
+  recorded: (pr: number) => string[] | null, keysOf: (pr: number) => Set<string> | null): { plan: [number, string[]][]; notes: string[]; error: string | null } {
+  const batch = git(run, cwd, "rev-list", "--reverse", "--no-merges", `${base}..${tested}`).split("\n").filter(Boolean);
+  const owner = new Map<string, number>();
+  const pids = new Map(plan.map(([n]) => [n, new Set(recorded(n) ?? [])]));
+  const keys = new Map(plan.map(([n]) => [n, keysOf(n) ?? new Set<string>()]));
+  const seg = new Map<number, string[]>();
+  let current: number | undefined;
+  for (const c of batch) {
+    const pid = patchId(run, cwd, c), key = commitKey(run, cwd, c);
+    const n = plan.map(([n]) => n).find(n => pids.get(n)!.has(pid) || keys.get(n)!.has(key));
+    if (n !== undefined) current = n;
+    if (current === undefined) return { plan, notes: [], error: `${c.slice(0, 10)} (${git(run, cwd, "log", "-1", "--format=%s", c)}) comes before any PR's commits` };
+    owner.set(c, current);
+    seg.set(current, [...(seg.get(current) ?? []), c]);
+  }
+  const full = (g: string) => batch.find(c => c.startsWith(g)) ?? (() => { try { return git(run, cwd, "rev-parse", g); } catch { return g; } })();
+  const notes: string[] = [], out: [number, string[]][] = [];
+  const short = (cs: string[]) => cs.map(c => c.slice(0, 10)).join(",");
+  for (const [n, given] of plan) {
+    const g = given.map(full);
+    const stray = g.filter(c => !batch.includes(c));
+    if (stray.length > 0) return { plan, notes, error: `#${n}: ${short(stray)} isn't in the batch (${base}..${tested.slice(0, 10)})` };
+    const theirs = g.filter(c => owner.get(c) !== n);
+    const inferred = seg.get(n) ?? [];
+    if (inferred.length === 0) { notes.push(`#${n}: none of its recorded picks is in the batch: as given, ${short(g)}`); out.push([n, g]); continue; }
+    if (theirs.length > 0) return { plan, notes, error: `#${n}: ${theirs.map(c => `${c.slice(0, 10)} is #${owner.get(c)}'s`).join(", ")}` };
+    if (g.join() === inferred.join()) { out.push([n, g]); continue; }
+    if (g.length === 1 && g[0] === inferred[inferred.length - 1]) {
+      notes.push(`#${n}=${short(inferred)}: its ${inferred.length} commit(s) in the batch, up to the one given`);
+      out.push([n, inferred]); continue;
+    }
+    return { plan, notes, error: `#${n}: given ${short(g)}, but the batch holds ${short(inferred)} as its: give that, its last alone, or --as-given` };
+  }
+  return { plan: out, notes, error: null };
+}
+
 /** The branches the maintainer allowed the queue to force-push (2026-12-25): this session's own. */
 export const OWN_BRANCH = /^crutcher\/a469d9\//;
 

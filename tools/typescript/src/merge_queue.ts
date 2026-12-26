@@ -9,7 +9,7 @@
  *     bun tools/typescript/src/merge_queue.ts precheck [--quick]           # before the full presubmit; stale ports too
  *     bun tools/typescript/src/merge_queue.ts presubmit start REV NAME     # full presubmit, in the background
  *     bun tools/typescript/src/merge_queue.ts presubmit wait NAME          # PASS SHA, or FAIL and why
- *     bun tools/typescript/src/merge_queue.ts land TESTED PR=SHA[,SHA]...  # in tested order
+ *     bun tools/typescript/src/merge_queue.ts land [--as-given] TESTED PR=SHA[,SHA]...  # in tested order; PR=TOP is enough
  *     bun tools/typescript/src/merge_queue.ts unhold PR...                 # out of the batch: the label off
  *
  * - **range** lists a PR's commits from its base (main's merge base, or its base branch) and marks each:
@@ -42,7 +42,9 @@
  *   a line `PRESUBMIT-EXIT STATUS` of its own (a bare `exit 0` also appears inside the log, and once fooled
  *   a wait loop). `wait` prints PASS with the mutant sample's `warning:` lines under it (a changed crate the
  *   budget skipped, or a sample that built no mutant; #2366), for the lane to post with the batch.
- * - **land** first checks that each PR's own commits are still those recorded at assembly (patch ids), so
+ * - **land** first fills in each PR's tested commits from the batch (#2427): those whose patch id or origin key
+ *   its recording holds, and the fixups that sit on them, so `PR=TOP` is enough; it says what it filled in,
+ *   and stops on a given list that differs otherwise (`--as-given` lands the lists as typed). It then checks that each PR's own commits are still those recorded at assembly (patch ids), so
  *   a PR updated after testing is never overwritten with the older tested copy. Then it rebuilds each
  *   PR's branch from its tested commits in a worktree of its own (`MERGE_WORKTREE`, default `../NAME-merge`)
  *   and merges: the bottom layers of a stack on main by `gh stack merge`, any other PR by REST (readied if
@@ -61,7 +63,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, appendF
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { ensureBatchLabel, ghHub, git, hold, knownSubjects, land, ownCommits, patchId, pickAll, quickChecks, liftedWarnings, removedButUsed, stalePorts, commitKey, importedButUndefined, deletedButImported, strayFiles, spawnRunner } from "../lib/merge_queue.ts";
+import { ensureBatchLabel, ghHub, git, hold, knownSubjects, land, ownCommits, patchId, pickAll, quickChecks, liftedWarnings, removedButUsed, stalePorts, commitKey, fillPlan, importedButUndefined, deletedButImported, strayFiles, spawnRunner } from "../lib/merge_queue.ts";
 import { ROOT, referenceJulia } from "../lib/toolkit.ts";
 
 const REPO = "crutcher/verne";
@@ -232,9 +234,22 @@ function main(argv: string[]): number {
       }
     }
   }
-  if (cmd === "land" && args.length >= 2) {
-    const [tested, ...rest] = args;
-    const plan = rest.map(a => { const [n, s] = a.split("="); return [Number(n), s!.split(",")] as [number, string[]]; });
+  if (cmd === "land" && args.filter(a => a !== "--as-given").length >= 2) {
+    const asGiven = args.includes("--as-given");
+    const [tested, ...rest] = args.filter(a => a !== "--as-given");
+    let plan = rest.map(a => { const [n, s] = a.split("="); return [Number(n), s!.split(",")] as [number, string[]]; });
+    if (!asGiven) {
+      // Each PR's commits filled in from the batch: its recorded picks and the fixups on them (#2427).
+      const keysOf = (pr: number) => {
+        const f = join(STATE, "origins", String(pr));
+        return existsSync(f) ? new Set(readFileSync(f, "utf8").split("\n").filter(Boolean).map(l => l.slice(0, l.lastIndexOf("\t")))) : null;
+      };
+      const recorded = (pr: number) => { const f = join(STATE, "picks", String(pr)); return existsSync(f) ? readFileSync(f, "utf8").split("\n").filter(Boolean) : null; };
+      const filled = fillPlan(run, ROOT, "origin/main", git(run, ROOT, "rev-parse", tested!), plan, recorded, keysOf);
+      for (const n of filled.notes) out(`  ${n}`);
+      if (filled.error !== null) { out(`LAND STOP: ${filled.error}`); return 1; }
+      plan = filled.plan;
+    }
     const worktree = process.env.MERGE_WORKTREE ?? join(dirname(ROOT), `${basename(ROOT)}-merge`);
     if (!existsSync(worktree)) git(run, ROOT, "worktree", "add", "-q", "--detach", worktree, "origin/main");
     if (git(run, worktree, "status", "--porcelain", "--untracked-files=no") !== "") {
