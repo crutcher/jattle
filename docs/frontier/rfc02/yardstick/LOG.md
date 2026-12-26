@@ -102,5 +102,5 @@ needed (up to 34 GB), and the endings are compared as said above. `table.tsv` ha
 | **all** | 1241 | 697 | 448 | 9 | 1 | 4 | 3 | 5 | 74 | **60.8%** (697 of 1,146) |
 
 Of the 448 that stop 349 print a type (`jl_module_names`). Without those programs: 697 of 797, 87.5%.
-The other 99, by reason: `jl_matching_methods` 25; no method for a call 17 (at least 16 of them through mistake 3 above); `ios_file` 15; GMP 7; `llvmcall` 5; 30 more for 20 reasons.
+The other 99, by reason: `jl_matching_methods` 25; no method for a call 17 (14 through mistake 3 above, 1 is the suspected one, 2 are not explained); `ios_file` 15; GMP 7; `llvmcall` 5; 30 more for 20 reasons.
 No answer: 8 were over a million steps in the exporter, and for `run/many_methods` the checker wanted a table of 68 GB.
