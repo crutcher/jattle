@@ -77,3 +77,6 @@ image without a program, and are exported again: the definition stops in them. 1
 - An image said that a name means nothing in `Main`, also if the program itself says `using` and gets it that way: then the definition called it undefined.
 - The definition's path differs a little from rc1's without being wrong: keys collide in other places of a hash table, a `GlobalRef` hasn't its binding at hand. The methods on that
   path weren't in the image, and it stopped with "this image has no method".
+
+Suspected, not explained: `expr-4` (a `@generated` function at top level) stops after 94 moves, because the definition throws "TypeError: in new" where rc1 goes on. The two `muladd`
+programs of `unsupported` stop for a deliberate difference: `muladd` is fused here, so another number is printed, by methods that rc1's run didn't need.
