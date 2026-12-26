@@ -5,11 +5,13 @@
   schedule.py json               the same, as JSON
   schedule.py add N --kind K     adds issue N to the project, last in the order, of kind K
   schedule.py kind N K           sets issue N's kind: Feature, Meta or Introspection
-  schedule.py next [--kind K] [--claimable any|maintainer|local]
+  schedule.py next [--kind K] [--claimable any|maintainer|local] [--count N]
                                  the first Ready issue in the order that can start (its blockers
                                  closed; not an epic; its files clear of every live claim's), of
                                  kind K if given, that a claimer of that kind may take (by the
-                                 item's claim:* label, else its Claimable field, else maintainer)
+                                 item's claim:* label, else its Claimable field, else maintainer),
+                                 and not labelled waits-on with a "Waits on: #a, #b" body line
+                                 naming an open PR or issue; --count N lists the first N
   schedule.py move N [N...] --after M
                                  moves issue N to just after issue M (--first: to the top); several
                                  issues go there in the order given, with one renumbering at the end
@@ -1573,6 +1575,31 @@ def floating(row):
     return row.get("queue") == "float" or (FLOAT in labels and HANDOFF not in labels and row.get("queue") != "handoff")
 
 
+# An issue that waits on pull requests no blocked-by link can name (an open PR stack it builds on)
+# carries the `waits-on` label and a body line "Waits on: #a, #b" (docs/PLANNING.md): `next` passes
+# it over while any of them is open, and `sync` says so. The label keeps the bodies out of the
+# whole-project read: only the labelled issues' bodies are read.
+WAITS_ON = "waits-on"
+WAITS_LINE = re.compile(r"(?im)^\s*\**waits on:?\**:?\s*(.*)$")
+
+
+def waits_on_prs(body):
+    """The numbers a body's "Waits on:" lines name."""
+    return sorted({int(n) for line in WAITS_LINE.findall(body or "") for n in re.findall(r"#(\d+)", line)})
+
+
+def waiting(rows):
+    """The open issues of `rows` labelled `WAITS_ON` whose "Waits on:" line names an open pull request
+    or issue: {number: [the open ones]}. Reads those issues' threads and the named items' states."""
+    marked = [r["number"] for r in rows if r["state"] == "OPEN" and WAITS_ON in (r.get("labels") or ())]
+    if not marked:
+        return {}
+    named = {n: waits_on_prs(t["body"]) for n, t in threads(marked).items()}
+    states = threads(sorted({m for ms in named.values() for m in ms})) if any(named.values()) else {}
+    out = {n: [m for m in ms if (states.get(m) or {}).get("state") == "OPEN"] for n, ms in named.items()}
+    return {n: ms for n, ms in out.items() if ms}
+
+
 def next_item(rows, kind=None, ready=False, skip=(), claimable=None):
     """The first open issue in schedule order that can start, of `kind` if given (META_CYCLE's Pick:
     a kind under its share takes its first item); or None. One that can start has its blockers closed,
@@ -1592,6 +1619,18 @@ def next_item(rows, kind=None, ready=False, skip=(), claimable=None):
             continue
         return r
     return None
+
+
+def next_items(rows, count, **options):
+    """The first `count` issues `next_item` would offer, in schedule order (`options` as its)."""
+    out, skip = [], set(options.pop("skip", ()))
+    while len(out) < count:
+        r = next_item(rows, skip=skip, **options)
+        if r is None:
+            break
+        out.append(r)
+        skip.add(r["number"])
+    return out
 
 
 # ---- The work queue: claims (docs/PLANNING.md, "The work queue")
@@ -3004,6 +3043,7 @@ def main(argv=None):
     au.add_argument("--strict", action="store_true", help="exit 1 if anything is listed")
     nx = sub.add_parser("next", help="the first item that can start: the first Ready one once Status has Ready")
     nx.add_argument("--kind", choices=KINDS)
+    nx.add_argument("--count", type=int, default=1, metavar="N", help="list the first N that can start (default 1)")
     nx.add_argument("--claimable", choices=CLAIMABLE,
                     help="who is picking: any (anyone's agent: Claimable any only), maintainer (not local), "
                          "or local (anything)")
@@ -3199,6 +3239,8 @@ def main(argv=None):
                 print(f"{len(moved)} issues moved behind their blockers"
                       + ("" if args.apply else " (a dry run: --apply moves them)"))
             report(proj, sync(proj, unset, per=args.per_iteration, apply=args.apply, rows=rows), True, rows)
+            for n, prs in waiting(rows).items():
+                print(f"#{n} waits on {' '.join(f'#{m}' for m in prs)}, still open: next passes it over")
             if not args.apply:
                 print("the ranks and iterations above are a dry run: --apply makes them")
         sync_claims(proj, args.apply)
@@ -3215,16 +3257,23 @@ def main(argv=None):
         busy = overlapping({n: item_footprint(claimed[n]["body"], claimed[n]["labels"]) for n in candidates}, claims,
                            {n for n in candidates if EXCLUSIVE in (claimed[n]["labels"] or ())})
         held = {n for n, s in claims.items() if s["holder"]}  # claimed by comment, not yet mirrored
-        row = next_item(rows, args.kind, ready=ready, skip=set(busy) | held, claimable=args.claimable)
+        waits = waiting(rows)
+        picked = next_items(rows, args.count, kind=args.kind, ready=ready, skip=set(busy) | held | set(waits),
+                            claimable=args.claimable)
+        row = picked[-1] if picked else None
+        place = {r["number"]: k for k, r in enumerate(rows)}
         for n, held in busy.items():
-            if row is None or rows.index(next(r for r in rows if r["number"] == n)) < rows.index(row):
+            if row is None or place[n] < place[row["number"]]:
                 print(f"skipped #{n}: its files are held by the claims in progress on "
                       f"{' '.join(f'#{m}' for m in held)} (two a crate, one a file, one if exclusive)",
                       file=sys.stderr)
-        if row is None:
+        for n, prs in waits.items():
+            if row is None or place.get(n, -1) < place[row["number"]]:
+                print(f"skipped #{n}: waits on {' '.join(f'#{m}' for m in prs)}, still open", file=sys.stderr)
+        if not picked:
             print("nothing can start" + (f" of kind {args.kind}" if args.kind else ""))
             return 1
-        show([row])
+        show(picked)
     elif args.command == "add":
         result = add(proj, args.number, args.per_iteration, args.kind)
         if result:

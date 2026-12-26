@@ -13,7 +13,7 @@ says when.
 | A feature's layers (one per stacked PR) | **Sub-issues** of its issue, ranked in the project like any item |
 | Each issue's kind (budget share) | The project's **Kind** field: Feature, Meta or Introspection |
 | What state an item is in | The project's **Status** field (below) |
-| What blocks what | GitHub's blocked-by links |
+| What blocks what | GitHub's blocked-by links; for open pull requests a link can't name (a PR stack the work builds on), the `waits-on` label and a body line `**Waits on:** #a, #b` |
 | Dates | Day iterations, refit from the estimates and the measured room at each plan step: a forecast, never a gate ([below](#day-iterations-are-a-forecast)) |
 | The history of the plan | One comment per plan step on the planning log, #1340 |
 | Questions for the maintainer | Issues labelled `decision`, or asked directly |
@@ -72,8 +72,10 @@ one; *Item reopened* moves a reopened issue back out of Done.
 
 **Picking.** Take the first Ready item by Rank, of a kind under its share of the 10:50:40 budget
 (META_CYCLE's Pick), that the picker may claim: `tools/python/schedule.py next [--kind K]
-[--claimable any|maintainer|local]`. It skips items that the overlap rule holds back, and items
-already claimed by a comment that the fields don't show yet. How to claim it is [below](#claiming).
+[--claimable any|maintainer|local] [--count N]`. It skips items that the overlap rule holds back,
+items already claimed by a comment that the fields don't show yet, and items labelled `waits-on`
+while a PR or issue their `**Waits on:**` line names is open (`sync` lists those); `--count N` lists
+the first N, so a stuck one can be passed over. How to claim it is [below](#claiming).
 
 **The labels before Status (history).** Until the maintainer added the Ready and In Review options
 (2026-12-24), Todo stood for Backlog, the `status:in-progress` and `status:ready-for-review` labels

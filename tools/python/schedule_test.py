@@ -1005,6 +1005,23 @@ class ScheduleTest(unittest.TestCase):
         self.assertEqual(schedule.next_item(rows, "Meta")["number"], 4)  # #2 is an epic
         self.assertIsNone(schedule.next_item(rows, "Introspection"))     # #5 is closed
 
+    def test_next_counts_and_passes_over_an_issue_waiting_on_open_prs(self):
+        fake, proj = self.use([(1, 10, "OPEN", {"labels": [schedule.WAITS_ON]}),
+                               (2, 20, "OPEN", {"labels": [schedule.WAITS_ON]}),
+                               (3, 30, "OPEN"), (4, 40, "OPEN"), (9, 90, "CLOSED")])
+        # #1 waits on #50, an open PR, and #9, closed; #2's only one, #9, is closed: it can start.
+        fake.bodies[1] = "Build on the stack.\n\n**Waits on:** #50, #9\n"
+        fake.bodies[2] = "Waits on: #9"
+        self.assertEqual(schedule.waits_on_prs(fake.bodies[1]), [9, 50])
+        self.assertEqual(schedule.waiting(schedule.scheduled(proj)), {1: [50]})
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            said = self.run_main("next", "--count", "2")
+        self.assertEqual(re.findall(r"#(\d+)", said), ["2", "3"])
+        self.assertIn("skipped #1: waits on #50, still open", err.getvalue())
+        self.assertEqual(re.findall(r"#(\d+) ", self.run_main("next")), ["2"])
+        self.assertEqual(len(re.findall(r"(?m)^ +\d+  #", self.run_main("next", "--count", "9"))), 3)
+        self.assertIn("#1 waits on #50, still open: next passes it over", self.run_main("sync"))
+
     def test_next_takes_a_later_day_when_today_is_all_claimed(self):
         # The Day iterations are a forecast, not a gate (the maintainer, 2026-12-25): with today's
         # items all claimed or in review, the next item is the first that can start, whatever its day.
