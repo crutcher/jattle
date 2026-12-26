@@ -1406,3 +1406,60 @@ fn calls_types_that_convert() -> u8
             Ok(())
     }).finish()
 }
+
+fn tuple_of(xs: &[u64]) -> Operand {
+    let mut vs = Vec::new();
+    for x in xs {
+        vs.push(Value::Int(*x));
+    }
+    Operand::Literal(Value::Tuple(vs))
+}
+
+/// `Core._apply_iterate(Base.iterate, f, a…)` (#2084), as a splatted call lowers: `f` called on each
+/// argument's values in order, a tuple's elements and a number's own; a builtin by its name, `Core.tuple`
+/// included, and a method of the program by dispatch; `nothing` doesn't iterate.
+#[test]
+#[partial]
+fn splats_arguments() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        // `+((1, 2)..., 3)`
+        let mut s = Vec::new();
+        s.push(call(core(b"_apply_iterate"), vec![base(b"iterate"), base(b"+"), tuple_of(&[1, 2]), int(3)]));
+        s.push(Stmt::Ret(Operand::Ssa(1)));
+        let (run, _) = run_ir(1000, &code(s, &[]));
+        expect_that_pure!(log, run, eq(Run::returned(Value::Int(6))));
+        // `(0, (1, 2)...)`
+        let mut s2 = Vec::new();
+        s2.push(call(core(b"_apply_iterate"), vec![base(b"iterate"), core(b"tuple"), tuple_of(&[0]), tuple_of(&[1, 2])]));
+        s2.push(Stmt::Ret(Operand::Ssa(1)));
+        let (run2, _) = run_ir(1000, &code(s2, &[]));
+        let mut t = Vec::new();
+        t.push(Value::Int(0));
+        t.push(Value::Int(1));
+        t.push(Value::Int(2));
+        expect_that_pure!(log, run2, eq(Run::returned(Value::Tuple(t))));
+        // `f(x::Int) = x + 1; f((3,)...)`
+        let mut bodies = Vec::new();
+        bodies.push(plus_one());
+        let mut s3 = Vec::new();
+        defines(&mut s3, b"f", 0);
+        s3.push(call(core(b"_apply_iterate"), vec![base(b"iterate"), main_fn(b"f"), tuple_of(&[3])]));
+        s3.push(Stmt::Ret(Operand::Ssa(5)));
+        let (run3, _) = run_program(1000, &code(s3, &[]), bodies);
+        expect_that_pure!(log, run3, eq(Run::returned(Value::Int(4))));
+        // `+(nothing...)`
+        let mut s4 = Vec::new();
+        s4.push(call(core(b"_apply_iterate"), vec![base(b"iterate"), base(b"+"), Operand::Literal(Value::Nothing)]));
+        s4.push(Stmt::Ret(Operand::Ssa(1)));
+        let (run4, _) = run_ir(1000, &code(s4, &[]));
+        let mut none = Vec::new();
+        none.push(Value::Nothing);
+        expect_that_pure!(log, run4, eq(Run::threw(Exception::MethodError(b"iterate".to_vec(), none))));
+        Ok(())
+    }).finish()
+}

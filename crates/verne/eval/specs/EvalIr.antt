@@ -13,7 +13,7 @@ from native.List use length, get_elem?, get_or, set, replicate, take, drop
 from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌, not
 from std.List use List, [], ◌∷◌, ◌++◌, map
 from std.Option use Option, some, none
-from Rattle.base.specs use Value, ref, bool, function, typ, ty_a, instance, int, float, nothing, tuple, range, of_list, exhausted, stack_overflow, Outcome, ok, thrown, Exception, undef_var_error, main_scope, local_scope, type_error, unsupported, method_error, method_ambiguity, method_candidates, type_error_in, method_instance, not_callable
+from Rattle.base.specs use Value, ref, bool, function, typ, ty_a, instance, int, float, nothing, tuple, range, of_list, to_list, chr, fixed, exhausted, stack_overflow, Outcome, ok, thrown, Exception, undef_var_error, main_scope, local_scope, type_error, unsupported, method_error, method_ambiguity, method_candidates, type_error_in, method_instance, not_callable
 from text.TextBytes use bytes
 from Rattle.lexer.specs.Lex use same
 use Rattle.semantics.specs as lim
@@ -120,7 +120,7 @@ read_global n p = elim (find n (Process.globals p)) [
 abbrev pub core_value : List ℕ → Option Value
 core_value n = elim (type_value n) [
   | some t ↦ some (typ (ty_a t.0) t.1)
-  | none ↦ elim (b.core_type_of n) [ | some v ↦ some v | none ↦ b.intrinsic_of n ]
+  | none ↦ elim (b.core_type_of n) [ | some v ↦ some v | none ↦ elim (b.intrinsic_of n) [ | some v ↦ some v | none ↦ b.core_fn_of n ] ]
 ]
 
 -- A global of Core read: its value (`core_value`); its other names aren't supported.
@@ -413,12 +413,65 @@ user_call r bs ci g args = bind (read_m ci g) (λ fv. elim (b.builtin_of fv) [
     | none ↦ bind (traverse (read_m ci) args) (λ vs. cond (has_bodies bs) (apply r bs (decl_of fv) fv vs) (bare_m fv vs))
   ])
 
+-- ---- Splatting (#2084)
+--
+-- `f(a, xs...)` lowers to `Core._apply_iterate(Base.iterate, f, (a,), xs)`: the callee called on the values
+-- each argument after it gives, in order.
+
+-- Whether a callee is `Core._apply_iterate`.
+abbrev pub is_apply_iterate : Operand → Bool
+is_apply_iterate (global core n) = same n (bytes "_apply_iterate")
+is_apply_iterate other = false
+
+-- The values an argument gives: a tuple's elements; a number's, a `Bool`'s or a `Char`'s own, as each
+-- iterates once, as itself. `nothing` doesn't iterate (`iterate`'s `MethodError`). Any other isn't
+-- supported yet: a range's or a string's elements, or an object's own `iterate`'s.
+abbrev pub once : Value → Bool
+once (int k) = true
+once (float x) = true
+once (bool c) = true
+once (chr c) = true
+once (fixed k x) = true
+once other = false
+
+abbrev pub splat_v : Value → Step (List Value)
+splat_v (tuple xs) = done (to_list xs)
+splat_v nothing = stop (method_error (bytes "iterate") (nothing ∷ []))
+splat_v other = cond (once other) (done (other ∷ [])) (stop unsupported)
+
+-- Each argument's values in order; the first that doesn't iterate stops it.
+abbrev pub splats : List Value → Step (List Value)
+splats [] = done []
+splats (c ∷ cs) = elim (splat_v c) [ | done xs ↦ map_step (λ ys. xs ++ ys) (splats cs) | stop y ↦ stop y ]
+
+-- A value called on values, with `r` running a method's body: a builtin's, by its name; any other value's
+-- method by dispatch, as `user_call` calls one (with no bodies, `not_callable`).
+abbrev pub value_call : (CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → Value → List Value → MS Machine Value
+value_call r bs fv vs = elim (b.builtin_of fv) [
+    | some n ↦ invoke n vs
+    | none ↦ cond (has_bodies bs) (apply r bs (decl_of fv) fv vs) (throw (not_callable fv vs))
+  ]
+
+-- The callee called on the values the arguments give, or what stopped them.
+abbrev pub splat_then : (CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → Value → Step (List Value) → MS Machine Value
+splat_then r bs fv (done vs) = value_call r bs fv vs
+splat_then r bs fv (stop y) = throw y
+
+-- `Core._apply_iterate(iterate, f, a…)`: `iterate`, the callee and the arguments read in order, then the
+-- callee called on the values the arguments give (`splats`). Lowering passes `Base.iterate`, which Verne
+-- doesn't call: it iterates the values itself, as Julia's builtin does a tuple.
+abbrev pub splat_m : (CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → CodeInfo → List Operand → MS Machine Value
+splat_m r bs ci (it ∷ f ∷ args) = bind (read_m ci it) (λ iv. bind (read_m ci f) (λ fv. bind (traverse (read_m ci) args)
+  (λ cs. splat_then r bs fv (splats cs))))
+splat_m r bs ci other = throw unsupported
+
 -- A call, with `r` running a method's body: its callee, then its arguments in order, then the builtin or
--- the method; or `Core.kwcall`.
+-- the method; or `Core.kwcall`, or `Core._apply_iterate`.
 abbrev pub call_with : (CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → CodeInfo → List Operand → MS Machine Value
 call_with r bs ci [] = throw unsupported
 call_with r bs ci (f ∷ args) = cond (is_kwcall f) (kwcall_m ci args)
-  (cond (by_name f) (builtin_call ci f args) (user_call r bs ci f args))
+  (cond (is_apply_iterate f) (splat_m r bs ci args)
+  (cond (by_name f) (builtin_call ci f args) (user_call r bs ci f args)))
 
 -- ---- Statements
 
@@ -843,12 +896,30 @@ s_user_call bs ci g args = bind (read_m ci g) (λ fv. elim (b.builtin_of fv) [
     | none ↦ bind (traverse (read_m ci) args) (λ vs. cond (has_bodies bs) (s_apply bs (decl_of fv) fv vs) (ready_m (bare_m fv vs)))
   ])
 
+-- `value_call` in the machine: a method's body entered, where `value_call` runs it to its end.
+abbrev pub s_value_call : Option (List CodeInfo) → Value → List Value → MS Machine Called
+s_value_call bs fv vs = elim (b.builtin_of fv) [
+    | some n ↦ ready_m (invoke n vs)
+    | none ↦ cond (has_bodies bs) (s_apply bs (decl_of fv) fv vs) (throw (not_callable fv vs))
+  ]
+
+abbrev pub s_splat_then : Option (List CodeInfo) → Value → Step (List Value) → MS Machine Called
+s_splat_then bs fv (done vs) = s_value_call bs fv vs
+s_splat_then bs fv (stop y) = throw y
+
+-- `splat_m` in the machine.
+abbrev pub s_splat_m : Option (List CodeInfo) → CodeInfo → List Operand → MS Machine Called
+s_splat_m bs ci (it ∷ f ∷ args) = bind (read_m ci it) (λ iv. bind (read_m ci f) (λ fv. bind (traverse (read_m ci) args)
+  (λ cs. s_splat_then bs fv (splats cs))))
+s_splat_m bs ci other = throw unsupported
+
 -- A call in the machine: its callee, then its arguments in order, then the builtin or the method's body to
--- enter; or `Core.kwcall`.
+-- enter; or `Core.kwcall`, or `Core._apply_iterate`.
 abbrev pub s_call_with : Option (List CodeInfo) → CodeInfo → List Operand → MS Machine Called
 s_call_with bs ci [] = throw unsupported
 s_call_with bs ci (f ∷ args) = cond (is_kwcall f) (ready_m (kwcall_m ci args))
-  (cond (by_name f) (ready_m (builtin_call ci f args)) (s_user_call bs ci f args))
+  (cond (is_apply_iterate f) (s_splat_m bs ci args)
+  (cond (by_name f) (ready_m (builtin_call ci f args)) (s_user_call bs ci f args)))
 
 abbrev pub s_rhs_with : Option (List CodeInfo) → CodeInfo → Rhs → MS Machine Called
 s_rhs_with bs ci (rhs_call xs) = s_call_with bs ci xs

@@ -1042,6 +1042,66 @@ abbrev pub do_of : (Expr → Core) → List Expr → Core
 do_of d (c ∷ l ∷ []) = cond (is_call c) (do_spine d l (spine c).0 (spine c).1) bad
 do_of d other = bad
 
+-- Whether a spine is rooted at head `h`: `h` applied to its arguments.
+abbrev pub doc_root : Head → Expr → Bool
+doc_root h (e_app f a) = doc_root h f
+doc_root h (e_head g sp) = same_head g h
+doc_root h other = false
+
+-- ---- Splatting (#2084)
+--
+-- A call or a tuple with a splatted argument, `f(a, xs...)` or `(a, xs...)`, is JuliaLowering's
+-- `Core._apply_iterate(Base.iterate, f, Core.tuple(a), xs)`: the callee (`Core.tuple` for a tuple), then
+-- each run of plain arguments as one tuple and each splatted one's value, in order. Lowering adds
+-- `Base.iterate` (`core_call`). A keyword among the arguments isn't supported yet: Julia's is
+-- `Core.kwcall` splatted.
+
+-- Whether an argument is splatted, `x...`.
+abbrev pub is_splat : Expr → Bool
+is_splat (e_app (e_head h sp) x) = same_head h Splat
+is_splat other = false
+
+abbrev pub any_splat : List Expr → Bool
+any_splat [] = false
+any_splat (x ∷ xs) = is_splat x || any_splat xs
+
+-- What a splatted argument splats.
+abbrev pub splatted : Expr → Expr
+splatted (e_app f x) = x
+splatted other = other
+
+-- Whether an argument is a keyword's: `k = v`, or a `parameters` block.
+abbrev pub kw_arg : Expr → Bool
+kw_arg e = doc_root (HeadToken Eq) e || doc_root Parameters e || kw_shaped e
+
+-- `Core.tuple`, called.
+abbrev pub tuple_call : Core
+tuple_call = app (head Call) (core_ref (bytes "tuple"))
+
+-- The call so far, with the run of plain arguments since the last splatted one (none: no such argument).
+abbrev pub close : Core → Option Core → Core
+close acc none = acc
+close acc (some t) = app acc t
+
+-- The run with one more plain argument.
+abbrev pub grow : Option Core → Core → Option Core
+grow none c = some (app tuple_call c)
+grow (some t) c = some (app t c)
+
+-- The arguments from here on, onto the call so far `acc` and the run `run`.
+abbrev pub splat_from : (Expr → Core) → Core → Option Core → List Expr → Core
+splat_from d acc run [] = close acc run
+splat_from d acc run (x ∷ xs) = cond (kw_arg x) bad
+  (cond (is_splat x) (splat_from d (app (close acc run) (d (splatted x))) none xs) (splat_from d acc (grow run (d x)) xs))
+
+-- `Core._apply_iterate` of the callee `f` and the arguments, its call's head `h`.
+abbrev pub splat_call : (Expr → Core) → Head → Core → List Expr → Core
+splat_call d h f args = splat_from d (app (app (head h) (core_ref (bytes "_apply_iterate"))) f) none args
+
+-- A tuple: with a splatted element, `Core.tuple`'s splatted call; else the tuple as it is.
+abbrev pub tuple_of : (Expr → Core) → Head → List Expr → Core
+tuple_of d h args = cond (any_splat args) (splat_call d Call (core_ref (bytes "tuple")) args) (generic d h args)
+
 -- The name a call's computed callee is bound to (#1659): one no program can write.
 abbrev pub callee_name : List ℕ
 callee_name = bytes "#callee"
@@ -1058,20 +1118,15 @@ stands_as_callee other = false
 -- JuliaLowering calls the statement's value (`%3 = (%2)(1)`, `(%3)(5)`).
 abbrev pub call_of : (Expr → Core) → Head → List Expr → Core
 call_of d h [] = head h
-call_of d h (g ∷ rest) = cond (stands_as_callee (d g)) (capply (app (head h) (d g)) (map d rest))
-  (ssa_let callee_name (d g) (capply (app (head h) (ssa_ref callee_name)) (map d rest)))
+call_of d h (g ∷ rest) = cond (any_splat rest) (splat_call d h (d g) rest)
+  (cond (stands_as_callee (d g)) (capply (app (head h) (d g)) (map d rest))
+    (ssa_let callee_name (d g) (capply (app (head h) (ssa_ref callee_name)) (map d rest))))
 
 -- `a.x`, a name after a dot, which ast quotes (#740, #296 layer 6): `getproperty(a, :x)`, as Julia
 -- lowers it; an intrinsic's path, its name (`dot_name`, #1595). Any other dot isn't supported.
 abbrev pub dot_of : (Expr → Core) → List Expr → Core
 dot_of d (a ∷ e_quoted (e_sym x _) ∷ []) = dot_name (d a) x
 dot_of d other = bad
-
--- Whether a spine is rooted at head `h`: `h` applied to its arguments.
-abbrev pub doc_root : Head → Expr → Bool
-doc_root h (e_app f a) = doc_root h f
-doc_root h (e_head g sp) = same_head g h
-doc_root h other = false
 
 -- ---- Annotation macros (#2077)
 --
@@ -1396,7 +1451,8 @@ by_head d h sp args =
                         (cond (same_head h (HeadToken KwStruct)) (struct_of d (Span.start sp) args)
                           (cond (same_head h (HeadToken Arrow)) (arrow_of d (Span.start sp) args)
                             (cond (same_head h (HeadToken KwDo)) (do_of d args)
-                            (cond (same_head h Macrocall) (macrocall_of d h args) (generic d h args))))))))))))))))))))))
+                            (cond (same_head h Macrocall) (macrocall_of d h args)
+                            (cond (same_head h Tuple) (tuple_of d h args) (generic d h args)))))))))))))))))))))))
 
 -- `a.x`'s object and field, when the object is a name (#740): what `a.x op= v` may read twice.
 abbrev pub name_getter : Core → Option (List ℕ × List ℕ)

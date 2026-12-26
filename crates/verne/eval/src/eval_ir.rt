@@ -222,7 +222,10 @@ pub fn core_value(n: &[u8]) -> Option<Value>
         Some((h, shown)) => Some(base::values::stage_type(h, shown)),
         None => match builtins::core_type_of(n) {
             Some(v) => Some(v),
-            None => builtins::intrinsic_of(n),
+            None => match builtins::intrinsic_of(n) {
+                Some(v) => Some(v),
+                None => builtins::core_fn_of(n),
+            },
         },
     }
 }
@@ -1554,6 +1557,127 @@ fn s_user_call(ci: &CodeInfo, g: &Operand, args: &[Operand], m: &mut Machine, bo
     s_apply(dl, &fv, &vs, m, bodies)
 }
 
+/// Whether a callee is `Core._apply_iterate` (`spec.is_apply_iterate`, #2084).
+fn is_apply_iterate(f: &Operand) -> bool
+    ensures { result ≡ spec.is_apply_iterate f.now }
+{
+    match f {
+        Operand::Global(Module::Core, n) => same(n, b"_apply_iterate"),
+        _ => false,
+    }
+}
+
+/// Whether a value iterates once, as itself: a number, a `Bool` or a `Char` (`spec.once`, #2084).
+fn once(v: &Value) -> bool
+    ensures { result ≡ spec.once v.now }
+{
+    match v {
+        Value::Int(_) => true,
+        Value::Float(_) => true,
+        Value::Bool(_) => true,
+        Value::Char(_) => true,
+        Value::UInt8(_) => true,
+        Value::Int8(_) => true,
+        Value::UInt16(_) => true,
+        Value::Int16(_) => true,
+        Value::UInt32(_) => true,
+        Value::Int32(_) => true,
+        Value::UInt64(_) => true,
+        Value::Int128(_, _) => true,
+        Value::UInt128(_, _) => true,
+        _ => false,
+    }
+}
+
+/// The values a splatted argument gives (`spec.splat_v`, #2084).
+fn splat_v(v: &Value) -> Values
+    ensures { result ≡ spec.splat_v v.now }
+{
+    match v {
+        Value::Tuple(xs) => Values::Done(xs.clone()),
+        Value::Nothing => {
+            let mut args: Vec<Value> = Vec::new();
+            args.push(Value::Nothing);
+            Values::Fail(Exception::MethodError(b"iterate".to_vec(), args))
+        }
+        _ => {
+            if once(v) {
+                let mut one: Vec<Value> = Vec::new();
+                one.push(v.clone());
+                Values::Done(one)
+            } else {
+                Values::Fail(Exception::Unsupported)
+            }
+        }
+    }
+}
+
+/// Each argument's values in order (`spec.splats`, #2084).
+fn splats(cs: &[Value]) -> Values
+    ensures { result ≡ spec.splats cs.now }
+{
+    if cs.len() == 0 {
+        return Values::Done(Vec::new());
+    }
+    let (h, t) = cs.split_at(1);
+    match splat_v(&h[0]) {
+        Values::Done(mut xs) => match splats(t) {
+            Values::Done(mut ys) => {
+                xs.append(&mut ys);
+                Values::Done(xs)
+            }
+            Values::Fail(e) => Values::Fail(e),
+        },
+        Values::Fail(e) => Values::Fail(e),
+    }
+}
+
+/// A value called on values, a body's run left to the machine (`spec.s_value_call`, #2084).
+fn s_value_call(fv: &Value, vs: Vec<Value>, m: &mut Machine, bodies: &Option<Vec<CodeInfo>>) -> SValued
+    ensures { result ≡ (spec.s_value_call bodies.now fv.now vs m.old).0 }
+    ensures { m.new ≡ (spec.s_value_call bodies.now fv.now vs m.old).1 }
+{
+    if let Some(n) = crate::builtins::builtin_of(fv) {
+        return ready(invoke(&n, &vs, m));
+    }
+    if bodies.is_none() {
+        return SValued::Fail(base::values::not_callable(fv, vs));
+    }
+    let dl = match fv {
+        Value::Function(d, _) => *d,
+        Value::Type(TyRef::TyA(h), _) => *h,
+        Value::Instance(d, _, _) => *d,
+        _ => 0,
+    };
+    s_apply(dl, fv, &vs, m, bodies)
+}
+
+/// `Core._apply_iterate(iterate, f, a…)`, a body's run left to the machine (`spec.s_splat_m`, #2084).
+fn s_splat(ci: &CodeInfo, xs: &[Operand], m: &mut Machine, bodies: &Option<Vec<CodeInfo>>) -> SValued
+    ensures { result ≡ (spec.s_splat_m bodies.now ci.now xs.now m.old).0 }
+    ensures { m.new ≡ (spec.s_splat_m bodies.now ci.now xs.now m.old).1 }
+{
+    if xs.len() < 2 {
+        return SValued::Fail(Exception::Unsupported);
+    }
+    if let Outcome::Thrown(e) = read(ci, &xs[0], m) {
+        return SValued::Fail(e);
+    }
+    let fv = match read(ci, &xs[1], m) {
+        Outcome::Ok(v) => v,
+        Outcome::Thrown(e) => return SValued::Fail(e),
+    };
+    let (_, args) = xs.split_at(2);
+    let cs = match reads(ci, args, m) {
+        Values::Done(cs) => cs,
+        Values::Fail(e) => return SValued::Fail(e),
+    };
+    match splats(&cs) {
+        Values::Done(vs) => s_value_call(&fv, vs, m, bodies),
+        Values::Fail(e) => SValued::Fail(e),
+    }
+}
+
 /// A call, a body's run left to the machine (`spec.s_call_with`).
 fn s_call(ci: &CodeInfo, xs: &[Operand], m: &mut Machine, bodies: &Option<Vec<CodeInfo>>) -> SValued
     ensures { result ≡ (spec.s_call_with bodies.now ci.now xs.now m.old).0 }
@@ -1565,6 +1689,9 @@ fn s_call(ci: &CodeInfo, xs: &[Operand], m: &mut Machine, bodies: &Option<Vec<Co
     let (f, args) = xs.split_at(1);
     if is_kwcall(&f[0]) {
         return ready(kwcall(ci, args, m));
+    }
+    if is_apply_iterate(&f[0]) {
+        return s_splat(ci, args, m, bodies);
     }
     if by_name(&f[0]) {
         return ready(builtin_call(ci, &f[0], args, m));
