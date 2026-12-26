@@ -257,6 +257,8 @@ pub enum Core {
     TypedDecl(Vec<u8>, Box<Core>),
     /// A foreign callee (#2083), called on its operands: `ccall`'s or `cglobal`'s.
     Foreign(FCallee),
+    /// A foreign call's or global's syntax error, by its code (#2083, `sc.foreign_syntax`).
+    FfiErr(u8),
     Bad,
 }
 
@@ -296,6 +298,7 @@ impl Model for Core {
     ghost ConstDecl = { ds.const_decl };
     ghost TypedDecl = { ds.typed_decl };
     ghost Foreign = { ds.foreign };
+    ghost FfiErr = { ds.ffi_err };
     ghost Bad = { ds.bad };
 }
 
@@ -1807,31 +1810,53 @@ fn ffi_call(f: ir::Foreign, tgt: Core, rt: Core, p: (Vec<(Vec<u8>, Core)>, Vec<(
     Core::SsaLet(rt_name(), Box::new((rt, ssa_lets(tys, ssa_lets(cvs, call)))))
 }
 
-/// A `ccall` (`ds.ccall_parts`), its argument types and arguments given the latest first: `bad` when the
-/// counts don't match, a splatted type isn't last, or a vararg has no declared type before it.
+/// A `ccall` (`ds.ccall_parts`), its argument types and arguments given the latest first, its counts checked in
+/// `expand_ccall`'s order: a vararg with no declared type before it, fewer arguments than types, more with no
+/// vararg, then a splatted type not last.
 fn ccall_parts(n: u64, nm: Expr, cv: Vec<u8>, rt: Expr, trev: Vec<Expr>, xrev: Vec<Expr>) -> Core
     ensures { result ≡ ds.ccall_parts (ds.dsg n) nm cv rt (reverse trev) (ds.va_of trev) (reverse xrev) }
 {
     let va = va_of(&trev);
-    let nf = match &va {
-        Some(_) => trev.len().saturating_sub(1),
-        None => trev.len(),
-    };
-    let nargs = xrev.len();
     let has_va = va.is_some();
+    let nf = if has_va { trev.len().saturating_sub(1) } else { trev.len() };
+    let nargs = xrev.len();
+    if has_va & (nf == 0) {
+        return Core::FfiErr(4);
+    }
+    if nargs < nf {
+        return Core::FfiErr(5);
+    }
+    if (nf < nargs) & !has_va {
+        return Core::FfiErr(6);
+    }
     let empty: (Vec<(Vec<u8>, Core)>, Vec<(Vec<u8>, Core)>, Vec<Core>, Vec<Core>, Vec<Core>) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     match args_from(n, 1, nf, trev, &va, xrev, empty) {
         Some(p) => {
-            if has_va & (nf == 0) {
-                return Core::Bad;
-            }
             let nreq = if has_va { nf } else { 0 };
             let (entry, tgt) = ctarget(n, nm);
             let f = ir::Foreign { entry, conv: cv, effects: 0, gc_safe: false, nreq, nargs };
             ffi_call(f, tgt, dsg(n, rt), p)
         }
-        None => Core::Bad,
+        None => Core::FfiErr(7),
     }
+}
+
+/// Whether a spine's head is a tuple's (`ds.tuple_head`).
+fn tuple_head(h: &Expr) -> bool
+    ensures { result ≡ ds.tuple_head h.now }
+{
+    match h {
+        Expr::Head(hd, _) => same_head(*hd, Head::Tuple),
+        _ => false,
+    }
+}
+
+/// Whether an expression is a tuple's, `(T,)` (`ds.is_tuple`).
+fn is_tuple(e: &Expr) -> bool
+    ensures { result ≡ ds.is_tuple e.now }
+{
+    let (h, _) = spine(ast::copy_expr(e));
+    tuple_head(&h)
 }
 
 /// The argument types' tuple, its spine's head `h` and the types given the latest first (`ds.ccall_ats`).
@@ -1841,13 +1866,12 @@ fn ccall_ats(n: u64, nm: Expr, cv: Vec<u8>, rt: Expr, h: Expr, trev: Vec<Expr>, 
     match h {
         Expr::Head(hd, _) => {
             if same_head(hd, Head::Tuple) {
-                ccall_parts(n, nm, cv, rt, trev, xrev)
-            } else {
-                Core::Bad
+                return ccall_parts(n, nm, cv, rt, trev, xrev);
             }
         }
-        _ => Core::Bad,
+        _ => {}
     }
+    Core::FfiErr(if is_tuple(&rt) { 3 } else { 2 })
 }
 
 /// After the convention (`ds.ccall_rt`): the return type, the argument types' tuple and the arguments,
@@ -1857,13 +1881,13 @@ fn ccall_rt(n: u64, nm: Expr, cv: Vec<u8>, rev: Vec<Expr>) -> Core
 {
     let mut rest = rev;
     if rest.len() < 2 {
-        return Core::Bad;
+        return Core::FfiErr(1);
     }
     let Some(rt) = rest.pop() else {
-        return Core::Bad
+        return Core::FfiErr(1)
     };
     let Some(ats) = rest.pop() else {
-        return Core::Bad
+        return Core::FfiErr(1)
     };
     let (h, trev) = spine(ats);
     ccall_ats(n, nm, cv, rt, h, trev, rest)
@@ -1874,14 +1898,14 @@ fn ccall_of(n: u64, rev: Vec<Expr>) -> Core
     ensures { result ≡ ds.ccall_of (ds.dsg n) (reverse rev) }
 {
     let mut rest = rev;
-    if rest.len() < 2 {
-        return Core::Bad;
+    if rest.len() < 3 {
+        return Core::FfiErr(0);
     }
     let Some(nm) = rest.pop() else {
-        return Core::Bad
+        return Core::FfiErr(0)
     };
     let Some(c) = rest.pop() else {
-        return Core::Bad
+        return Core::FfiErr(0)
     };
     match conv_name(&c) {
         Some(cv) => ccall_rt(n, nm, cv, rest),
@@ -1914,14 +1938,14 @@ fn cglobal_of(n: u64, rev: Vec<Expr>) -> Core
 {
     let mut rest = rev;
     let Some(nm) = rest.pop() else {
-        return Core::Bad
+        return Core::FfiErr(8)
     };
     let (entry, tgt) = ctarget(n, nm);
     let addr = global_addr(entry, tgt);
     match rest.pop() {
         Some(t) => {
             if rest.len() != 0 {
-                return Core::Bad;
+                return Core::FfiErr(8);
             }
             ptr_cast(dsg(n, t), addr)
         }
