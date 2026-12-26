@@ -18,6 +18,18 @@ left are typed globals (`stdin::IO = devnull`, #2351) and statements that other 
 other rows, the greedy order and the summary are still `40a7b86f`'s; at that later commit 6,597 of
 the 13,273 statements lower, so a full regeneration is due.
 
+Since #2449 (2026-12-26), the statements are lowered as `Base`'s own code (`ir T base`, the third
+argument of `measure.py`), as Julia lowers `base/`: Base's annotation macros written bare
+(`@propagate_inbounds`, `@constprop`, `@assume_effects`, `@_*_meta`) resolve, and the effects' hints are
+`meta` statements. Measured both ways at #2449's layer 2 (main at `0bdff4f1` with it): lowered as
+`Main`, 7,823 of the 13,273 statements lower; as `Base`, 8,018 (195 more). Gap 4's row (annotation
+macros) falls from 1,023 statements stopped to 832, from 546 stopped first to 411, and from 88 stopped
+by it alone to 10. Those 10 hold only exported annotation macros or Base's bare ones, and each stops on
+a form with no detector here: a destructured parameter (`(_, len, _)::Tuple{…}`), indexed assignment under
+`@inbounds`, which the `a[i] = x` detector (#2090) doesn't see there (`@inbounds a[k,i], a[k,j] = …`),
+a vararg typed by a curly (`i::Union{Integer, CartesianIndex}...`), `a >: T` as a call, and
+`@invokelatest`. The rest of the tables are not yet regenerated with it.
+
 ## Summary
 
 - **Parse.** All 200 files parse with no error, through Verne's syntax driver (`validate` of the
@@ -512,7 +524,7 @@ cp bazel-bin/crates/verne/lower/driver/lower_driver_unproved \
 # the statements and their forms, under Julia 1.14 and the memory gate
 tools/shell/probe.sh --mem 2G tools/shell/julia_probe.sh $D/split.jl $D/base > $D/stmts.tsv
 # lower each statement (about 10 minutes)
-python3 $D/measure.py $D $PWD/tools/shell/probe.sh
+python3 $D/measure.py $D $PWD/tools/shell/probe.sh base
 # every table on this page
 python3 $D/analyze.py $D
 ```
@@ -760,6 +772,7 @@ D = pathlib.Path(sys.argv[1])
 LOWER = str(D / "lower_driver_unproved")
 SYNTAX = str(D / "syntax_driver_unproved")
 PROBE = sys.argv[2]  # tools/shell/probe.sh
+MOD = f" {sys.argv[3]}" if len(sys.argv) > 3 else ""  # `base`: lowered as Base's own code (#2449)
 
 rows = [l.rstrip("\n").split("\t") for l in open(D / "stmts.tsv")]
 by_file = collections.defaultdict(list)
@@ -796,12 +809,12 @@ for f, rs in sorted(by_file.items()):
     errs = [d for d in (v[0] if v else "timeout").split(";") if ",error," in d]
     parse.write(f"{f}\t{len(errs)}\t{errs[0] if errs else '-'}\n")
     todo = [r for r in rs if "head:module" not in r[6].split()]
-    lines = "".join(f"ir {text[int(r[4]):int(r[4]) + int(r[5])].hex()}\n" for r in todo)
+    lines = "".join(f"ir {text[int(r[4]):int(r[4]) + int(r[5])].hex()}{MOD}\n" for r in todo)
     got = run(LOWER, lines, 300) if todo else []
     if got is None or len(got) != len(todo):
         got = []
         for r in todo:
-            g = run(LOWER, f"ir {text[int(r[4]):int(r[4]) + int(r[5])].hex()}\n", 60)
+            g = run(LOWER, f"ir {text[int(r[4]):int(r[4]) + int(r[5])].hex()}{MOD}\n", 60)
             got.append(g[0] if g else "timeout")
     res = dict(zip((r[2] for r in todo), (g if g == "timeout" else outcome(g) for g in got)))
     for r in rs:
