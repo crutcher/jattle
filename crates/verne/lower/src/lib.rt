@@ -456,7 +456,11 @@ fn named_of(n: u64, t: Vec<u8>, sp: Span, rev: Vec<Expr>) -> Core
             None => Core::Bad,
         },
         Some(l) => match rest.pop() {
-            Some(r) => match name_getter(dsg(n, l)) {
+            // `a[i, …] op= r` (#2090, #2457): JuliaLowering's `expand_update_operator`.
+            Some(r) => if doc_root(Head::Ref, &l) {
+                let (_, parts) = spine(l);
+                upd_of(n, t, parts, r)
+            } else { match name_getter(dsg(n, l)) {
                 Some((a, x)) => {
                     let dot = Core::Head(Head::Token(TokenKind::Dot));
                     let get = app(app(dot, Core::Ref(a.clone())), Core::Quoted(x.clone()));
@@ -465,7 +469,7 @@ fn named_of(n: u64, t: Vec<u8>, sp: Span, rev: Vec<Expr>) -> Core
                     app(app(app(dot2, Core::Ref(a)), Core::Quoted(x)), call)
                 }
                 None => Core::Bad,
-            },
+            } },
             None => Core::Bad,
         },
         None => Core::Bad,
@@ -713,6 +717,158 @@ fn set_of(n: u64, rev: Vec<Expr>, w: Core) -> Core
                 Core::Bad
             } else {
                 set_index(n, a, rest, w)
+            }
+        }
+    }
+}
+
+/// Whether a part is read again as it is (`ds.stays`, #2090).
+fn stays(c: &Core) -> bool
+    ensures { result ≡ ds.stays c.now }
+{
+    match c {
+        Core::Ref(_) => true,
+        Core::Lit(_) => true,
+        Core::Quoted(_) => true,
+        Core::CoreRef(_) => true,
+        Core::TopRef(_) => true,
+        Core::SsaRef(_) => true,
+        _ => false,
+    }
+}
+
+/// The name the `k`-th part of an update is bound to (`ds.upd_name`).
+fn upd_name(k: u64) -> Vec<u8>
+    ensures { result ≡ ds.upd_name k }
+{
+    let mut out: Vec<u8> = Vec::new();
+    out.push(35);
+    out.push(117);
+    push_decimal(&mut out, k);
+    out
+}
+
+/// What the `k`-th part reads as (`ds.upd_read`): a part that stays, copied; else its name.
+fn upd_read(k: u64, c: &Core) -> Core
+    ensures { result ≡ ds.upd_read k c.now }
+{
+    match c {
+        Core::Ref(x) => Core::Ref(closures::copy_bytes(x)),
+        Core::Lit(l) => Core::Lit(ast::copy_lit(l)),
+        Core::Quoted(x) => Core::Quoted(closures::copy_bytes(x)),
+        Core::CoreRef(x) => Core::CoreRef(closures::copy_bytes(x)),
+        Core::TopRef(x) => Core::TopRef(closures::copy_bytes(x)),
+        Core::SsaRef(x) => Core::SsaRef(closures::copy_bytes(x)),
+        _ => Core::SsaRef(upd_name(k)),
+    }
+}
+
+/// What the parts from the `i`-th on read as, appended (`ds.upd_reads`).
+fn upd_reads_from(ps: &[Core], i: usize, out: &mut Vec<Core>)
+    requires { i ≤ length ps.now }
+    ensures { out.new ≡ out.old ++ ds.upd_reads i (drop i ps.now) }
+{
+    if i < ps.len() {
+        out.push(upd_read(i as u64, &ps[i]));
+        upd_reads_from(ps, i + 1, out);
+    }
+}
+
+/// The parts from the `k`-th on bound around `body`, the first outermost (`ds.upd_binds`).
+fn upd_binds(k: u64, ps: Vec<Core>, body: Core) -> Core
+    requires { k + length ps < 18446744073709551615 }
+    ensures { result ≡ ds.upd_binds k ps body }
+{
+    let mut rest = ps;
+    if rest.len() == 0 {
+        return body;
+    }
+    let c = rest.remove(0);
+    if stays(&c) {
+        upd_binds(k + 1, rest, body)
+    } else {
+        Core::SsaLet(upd_name(k), Box::new((c, upd_binds(k + 1, rest, body))))
+    }
+}
+
+/// The indices from the `k`-th on, of `m`, desugared, `end` and `begin` replaced when `e`, appended,
+/// given the latest first (`ds.upd_idx`).
+fn upd_idx(n: u64, e: bool, k: u64, m: u64, rev: Vec<Expr>, out: &mut Vec<Core>)
+    ensures { out.new ≡ out.old ++ ds.upd_idx (ds.dsg n) e k m (reverse rev) }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        None => {}
+        Some(i) => {
+            let c = dsg(n, i);
+            let c2 = if e { at_end(k, m, c) } else { c };
+            out.push(c2);
+            upd_idx(n, e, k.saturating_add(1), m, rest, out);
+        }
+    }
+}
+
+/// `a[i…] op r` over the parts as read (`xs`, and `ys` the same), bound to `#rhs`, then `Base.setindex!`
+/// of it (`ds.upd_set`).
+fn upd_set(n: u64, t: Vec<u8>, xs: Vec<Core>, ys: Vec<Core>, r: Expr) -> Core
+    requires { xs ≡ ys }
+    ensures { result ≡ ds.upd_set t xs r (ds.dsg n r) }
+{
+    let mut xs2 = xs;
+    let mut ys2 = ys;
+    if xs2.len() == 0 {
+        return Core::Bad;
+    }
+    let a = xs2.remove(0);
+    let a2 = ys2.remove(0);
+    let get = capply_all(app(Core::Head(Head::Ref), a), xs2);
+    let call = op_call(n, t, get, r);
+    let set = capply_all(set_head(a2), ys2);
+    Core::SsaLet(b"#rhs".to_vec(), Box::new((call, Core::Seq(Box::new((set, Core::SsaRef(b"#rhs".to_vec())))))))
+}
+
+/// The parts bound, then `upd_set` over what they read as (`ds.upd_parts`).
+fn upd_parts(n: u64, t: Vec<u8>, ps: Vec<Core>, r: Expr) -> Core
+    ensures { result ≡ ds.upd_parts t ps r (ds.dsg n r) }
+{
+    let mut xs: Vec<Core> = Vec::new();
+    upd_reads_from(&ps, 0, &mut xs);
+    let mut ys: Vec<Core> = Vec::new();
+    upd_reads_from(&ps, 0, &mut ys);
+    let body = upd_set(n, t, xs, ys, r);
+    upd_binds(0, ps, body)
+}
+
+/// `a[i…] op= r`, the indices given the latest first (`ds.index_update`, #2090).
+fn index_update(n: u64, t: Vec<u8>, a: Expr, rev: Vec<Expr>, r: Expr) -> Core
+    ensures { result ≡ ds.index_update (ds.dsg n) t a (reverse rev) r }
+{
+    let m = rev.len() as u64;
+    let mut ps: Vec<Core> = Vec::new();
+    if any_end_from(&rev, rev.len()) {
+        let arr = dsg(n, a);
+        ps.push(Core::SsaRef(b"#arr".to_vec()));
+        upd_idx(n, true, 1, m, rev, &mut ps);
+        Core::SsaLet(b"#arr".to_vec(), Box::new((arr, upd_parts(n, t, ps, r))))
+    } else {
+        ps.push(dsg(n, a));
+        upd_idx(n, false, 1, m, rev, &mut ps);
+        upd_parts(n, t, ps, r)
+    }
+}
+
+/// An indexed left side's spine, given the latest first, updated by `t` with `r` (`ds.upd_of`, #2090).
+fn upd_of(n: u64, t: Vec<u8>, rev: Vec<Expr>, r: Expr) -> Core
+    ensures { result ≡ ds.upd_of (ds.dsg n) t (reverse rev) r }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        None => Core::Bad,
+        Some(a) => {
+            if odd_index_from(&rest, rest.len()) {
+                Core::Bad
+            } else {
+                index_update(n, t, a, rest, r)
             }
         }
     }

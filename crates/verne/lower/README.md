@@ -107,8 +107,16 @@ not the call's. The parts are read in JuliaLowering's order, which rc1 runs:
   (`at_end`, JuliaLowering's `replace_beginend`). In an `x[…]` inside an index only `x` is so read; its own
   indices keep their `end` for lowering's `ref_node`.
 
+`a[i, …] op= r` (`upd_of`) is JuliaLowering's `expand_update_operator` over the same left side: with `end`
+or `begin` in an index, `a` first, bound to `#arr`, and those names replaced as above; then each part, `a`
+and the indices in order, bound to `#u0`, `#u1`, … unless it is read again as it is (`stays`: a name, a
+literal, a quoted name, an SSA name; `remove_argument_side_effects`); then `a[i…] op r`, its `getindex`,
+bound to `#rhs`, and `Base.setindex!` of it, whose value it is. A name is read again for the call, as
+JuliaLowering reads it. (`a[f(i)] += v` is `(ssa #u1 (call f i) (ssa #rhs (call + (ref a #u1) v) (seq (call
+Base.setindex! a #rhs #u1) #rhs)))`.)
+
 Not yet (`bad`): a splatted or keyword index, a value that is itself an assignment (a chain, which
-JuliaLowering evaluates before every left side), `a[i] op= v`, and an `end` that the replacement doesn't reach
+JuliaLowering evaluates before every left side), and an `end` that the replacement doesn't reach
 (in an assignment, a scope block, a loop or a function, or in the body of an inner indexed assignment).
 
 `desugar` recurses over spines with fuel (`dsg n`), as `eval` does: each helper takes `dsg` one level
