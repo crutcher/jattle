@@ -35,7 +35,8 @@
  *   the merge base, so a stale base samples crates the batch never touched), then runs
  *   `tools/shell/presubmit_snapshot.sh REV` to `build/merge_queue/NAME.log`, ending with
  *   a line `PRESUBMIT-EXIT STATUS` of its own (a bare `exit 0` also appears inside the log, and once fooled
- *   a wait loop).
+ *   a wait loop). `wait` prints PASS with the mutant sample's `warning:` lines under it (a changed crate the
+ *   budget skipped, or a sample that built no mutant; #2366), for the lane to post with the batch.
  * - **land** first checks that each PR's own commits are still those recorded at assembly (patch ids), so
  *   a PR updated after testing is never overwritten with the older tested copy. Then it rebuilds each
  *   PR's branch from its tested commits in a worktree of its own (`MERGE_WORKTREE`, default `../NAME-merge`)
@@ -55,7 +56,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, appendF
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { ensureBatchLabel, ghHub, git, hold, knownSubjects, land, ownCommits, patchId, pickAll, quickChecks, removedButUsed, importedButUndefined, deletedButImported, strayFiles, spawnRunner } from "../lib/merge_queue.ts";
+import { ensureBatchLabel, ghHub, git, hold, knownSubjects, land, ownCommits, patchId, pickAll, quickChecks, liftedWarnings, removedButUsed, importedButUndefined, deletedButImported, strayFiles, spawnRunner } from "../lib/merge_queue.ts";
 import { ROOT, referenceJulia } from "../lib/toolkit.ts";
 
 const REPO = "crutcher/verne";
@@ -194,7 +195,11 @@ function main(argv: string[]): number {
         // `\x1b[0mPRESUBMIT-EXIT 1`: strip colour codes, or a failure is never seen and wait never ends (B50).
         const last = (text.trimEnd().split("\n").pop() ?? "").replace(/\x1b\[[0-9;]*m/g, "");
         if (last.startsWith("PRESUBMIT-EXIT ")) {
-          if (last === "PRESUBMIT-EXIT 0" && text.includes(`Presubmit passed for ${sha}`)) { out(`PASS ${sha}`); return 0; }
+          if (last === "PRESUBMIT-EXIT 0" && text.includes(`Presubmit passed for ${sha}`)) {
+            out(`PASS ${sha}`);
+            for (const w of liftedWarnings(text)) out(`  ${w}`);
+            return 0;
+          }
           out(`FAIL ${a} (${sha})`);
           for (const l of text.split("\n")) if (/did NOT|FAILED|^error|: error|FAIL:|differs$/.test(l)) out(`  ${l.slice(0, 200)}`);
           return 1;

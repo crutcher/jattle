@@ -10,6 +10,8 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import time
+import types
 import unittest
 from unittest import mock
 
@@ -491,9 +493,17 @@ class SampleChangedTest(unittest.TestCase):
 
     CHANGED = ["crates/g/one/src/lib.rt", "crates/g/two/src/lib.rt"]
 
-    def run_sample(self, known, records=None, rate_count=2, rate_budget=60, check=None, changed=CHANGED):
+    def run_sample(self, known, records=None, rate_count=2, rate_budget=60, check=None, changed=CHANGED,
+                   warm=None, clock=None):
         """`records` is {path under tests/mutants/two/: text}; "STAMP" in it is a current stamp of two's lib.rt.
-        `changed` is what the head changes; no file has tests in it on either side."""
+        `changed` is what the head changes; no file has tests in it on either side. `warm` stands for the
+        baseline build (default: it passes); `clock`, for time.monotonic. Each mutant's build is kept in
+        `self.builds`, each baseline's (targets, tests) in `self.warmed`."""
+        self.builds, self.warmed = [], []
+
+        def warmed(targets, tests):
+            self.warmed.append((targets, tests))
+            return warm(targets, tests) if warm else None
         with tempfile.TemporaryDirectory() as d:
             root = pathlib.Path(d)
             for name in ["one", "two"]:
@@ -513,8 +523,10 @@ class SampleChangedTest(unittest.TestCase):
             out = io.StringIO()
             with mock.patch.multiple(mutants, ROOT=root, crate_dirs=lambda: dirs, crate_path=lambda n: str(dirs[n]),
                                      library_dirs=lambda: dirs, head_commit=lambda: "ab" * 20,
-                                     label=lambda n: f"//{dirs[n]}:{n}", build=lambda *a: "survived",
-                                     changed_paths=lambda base: changed, text_at=lambda rev, path: "fn f() {}\n"), \
+                                     label=lambda n: f"//{dirs[n]}:{n}", build=lambda *a: self.builds.append(a) or "survived",
+                                     warm=warmed, changed_paths=lambda base: changed, text_at=lambda rev, path: "fn f() {}\n"), \
+                    mock.patch.object(mutants, "time", types.SimpleNamespace(monotonic=clock or time.monotonic,
+                                                                             strftime=time.strftime)), \
                     contextlib.redirect_stdout(out):
                 code = mutants.sample_changed(args)
                 if check:
@@ -573,6 +585,48 @@ class SampleChangedTest(unittest.TestCase):
                                     changed=["crates/g/one/proofs/P.antt", "crates/g/one/specs/S.antt"])
         self.assertEqual(code, 1, out)
         self.assertIn("1 new survivor(s)", out)
+
+    def test_the_baseline_is_built_warm_once_and_not_charged_to_the_budget(self):
+        # The baseline takes 1000 s, far past both budgets (60 s); the clock reads it only when warm
+        # has run. Charged, it would skip both crates, as B60's run did.
+        now = [0.0]
+
+        def slow(targets, tests):
+            now[0] += 1000
+        code, out = self.run_sample("plus-to-minus | let y = x - 1; | same\nliteral-plus-one | let y = x + 2; | same\n",
+                                    warm=slow, clock=lambda: now[0])
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.warmed, [(["//crates/g/one:one", "//crates/g/two:two"], [])])
+        self.assertIn("The 2 crate(s) to sample, built and tested as they are, before the budget starts", out)
+        self.assertIn("2 crate(s) changed since main, 2 sampled", out)
+        self.assertNotIn("warning:", out)
+        # Each build of `build` is a mutant's: none is a crate's baseline, and each crate's file was changed.
+        self.assertEqual(len(self.builds), 4)
+
+    def test_a_crate_broken_as_it_is_fails_before_any_mutant(self):
+        with self.assertRaises(SystemExit) as raised:
+            self.run_sample(None, warm=lambda targets, tests: ["bazel", "build", *targets])
+        self.assertIn("`bazel build //crates/g/one:one //crates/g/two:two` fails before any mutant is made",
+                      str(raised.exception))
+        self.assertEqual(self.builds, [])
+
+    def test_a_crate_the_budget_skips_or_builds_none_of_is_a_warning(self):
+        code, out = self.run_sample(None, rate_budget=-1)
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"\n{mutants.WARNING}two: skipped, since the budget is spent\n", out)
+        # A sample the budget ends before its first mutant. Both crates are rated, `one` drawn first; the
+        # clock moves a second at each reading, so one's starts at 2 s with 1 s, and the first mutant's
+        # reading is past it. Then two is skipped.
+        now = [0.0]
+
+        def tick():
+            now[0] += 1
+            return now[0]
+        code, out = self.run_sample(None, rate_budget=1, clock=tick)
+        self.assertEqual(code, 0, out)
+        self.assertIn("kill rate: one: 0 of 0 killed (none built)", out)
+        self.assertIn(f"\n{mutants.WARNING}one: none of its 2 mutant(s) built, since the budget is spent\n"
+                      f"{mutants.WARNING}two: skipped, since the budget is spent\n", out)
 
     def test_each_sample_is_logged(self):
         def check(root):

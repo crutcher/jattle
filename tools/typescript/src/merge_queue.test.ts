@@ -4,7 +4,7 @@ import { afterAll, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { definedName, deletedButImported, strayFiles, duplicateImports, duplicateTsImports, git, importedButUndefined, moduleFiles, unbalancedAntt, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Runner, type Stack } from "../lib/merge_queue.ts";
+import { definedName, deletedButImported, strayFiles, duplicateImports, duplicateTsImports, git, importedButUndefined, liftedWarnings, moduleFiles, unbalancedAntt, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Runner, type Stack } from "../lib/merge_queue.ts";
 import { otherCheckout } from "./merge_queue.ts";
 
 const run = spawnRunner;
@@ -481,4 +481,19 @@ test("a definition whose brackets don't balance, as two layers' arms in one cond
   ].join("\n");
   expect(unbalancedAntt(text)).toEqual([{ line: 3, name: "call n =", open: 1 }]);
   expect(unbalancedAntt(text.replace("  d)", "  d))"))).toEqual([]);
+});
+
+test("presubmit wait lifts the mutant sample's warnings, and no other line (#2366)", () => {
+  const log = [
+    "6 crate(s) changed since origin/main, 3 sampled, in 518 s",
+    "  note: types: 2 of its mutants not built, since the budget is spent",
+    "\x1b[0mwarning: mutant sample: eval: skipped, since the budget is spent",
+    "warning: mutant sample: cli: none of its 2 mutant(s) built, since the budget is spent",
+    "warning: skipped, since tools/shell/julia_probe.sh finds no Julia 1.14.0-rc1",
+    "WARNING: some Bazel warning",
+  ].join("\n");
+  expect(liftedWarnings(log)).toEqual([
+    "warning: mutant sample: eval: skipped, since the budget is spent",
+    "warning: mutant sample: cli: none of its 2 mutant(s) built, since the budget is spent",
+  ]);
 });
