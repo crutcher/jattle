@@ -9,7 +9,7 @@
 #                                      before committing as well: READMEs, ledgers, tools' tests,
 #                                      the spec tools, ADR cases and generated files. Never a pass.
 #   tools/shell/presubmit.sh --install-hook  make `git push` refuse to update main with a commit
-#                                      that hasn't passed
+#                                      that hasn't passed, or to rewrite a branch held in a merge batch
 #
 # Every run ends with a table of where its time went, a line a step (#2253).
 # PRESUBMIT_FRESH=1 runs every check: without it, the steps that say so report a pass recorded for the
@@ -36,8 +36,13 @@ if [ "${1:-}" = --install-hook ]; then
   hook=$(git rev-parse --git-path hooks/pre-push)
   cat > "$hook" <<'EOF'
 #!/bin/bash
-# Installed by tools/shell/presubmit.sh. Refuses to update main with a commit that the presubmit hasn't passed.
+# Installed by tools/shell/presubmit.sh. Refuses to update main with a commit that the presubmit hasn't passed,
+# and to rewrite a branch whose PR a merge lane holds in a batch (tools/typescript/src/push.ts, #2330).
 root=$(git rev-parse --show-toplevel)
+refs=$(cat)
+if [ -f "$root/tools/typescript/src/push.ts" ]; then
+  bun "$root/tools/typescript/src/push.ts" --hook "$@" <<< "$refs" || exit 1
+fi
 passed=$(cat "$root/build/presubmit.ok" 2> /dev/null || true)
 while read -r _ local_hash remote_ref _; do
   [ "$remote_ref" = refs/heads/main ] || continue
@@ -48,7 +53,7 @@ while read -r _ local_hash remote_ref _; do
   fi
   echo "error: main: $local_hash hasn't passed tools/shell/presubmit.sh, and the last pass (${passed:-none}) doesn't stand on it" >&2
   exit 1
-done
+done <<< "$refs"
 EOF
   chmod +x "$hook"
   echo "Installed $hook"
