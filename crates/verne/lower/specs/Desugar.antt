@@ -1790,8 +1790,9 @@ const_of d other = bad
 --   they are;
 -- - then `v`, bound to `set_rhs`;
 -- - then the call: `a`, unless it is bound, and the indices, as its arguments.
--- Not yet (`bad`): a splatted or keyword index, and a value that is itself an assignment (a chain, which
--- JuliaLowering evaluates first of all). `a[i] op= v` is below (`upd_of`).
+-- With a splatted index the indices are bound first (`set_splat`, below). Not yet (`bad`): a keyword
+-- index, and a value that is itself an assignment (a chain, which JuliaLowering evaluates first of all).
+-- `a[i] op= v` is below (`upd_of`).
 
 abbrev pub set_arr : List ℕ
 set_arr = bytes "#arr"
@@ -1840,19 +1841,41 @@ stray_end (method f at ps b) = stray_end ps || stray_end b
 stray_end (lambda self at ps b) = stray_end ps || stray_end b
 stray_end other = false
 
--- `Base.lastindex` (`f`) of `#arr` for the `k`-th of `m` indices: of `#arr` alone when there is one.
-abbrev pub end_call : List ℕ → ℕ → ℕ → Core
-end_call f k m = capply (head Call) (top_ref f ∷ ssa_ref set_arr ∷ cond (eqb m 1) [] (int_lit k ∷ []))
+-- Whether a part is read again as it is with a splatted index (`is_simple_atom`): a literal, a quoted
+-- name, an SSA name. A name is none.
+abbrev pub atom : Core → Bool
+atom (lit l) = true
+atom (quoted x) = true
+atom (ssa_ref x) = true
+atom other = false
 
--- `end` and `begin` in the `k`-th of `m` indices, replaced (`replace_beginend`): through any spine, but in
--- an `x[…]` inside only in `x`, and through the values a desugared call binds (`#callee`). In any other form
--- one isn't replaced, and the form is `bad`; in the body of an `x[…] = w` inside, whose `#arr` is `x`, too.
-abbrev pub at_end : ℕ → ℕ → Core → Core
-at_end k m (ref x) = cond (same x (bytes "end")) (end_call (bytes "lastindex") k m)
-  (cond (same x (bytes "begin")) (end_call (bytes "firstindex") k m) (ref x))
-at_end k m (app f a) = app (at_end k m f) (cond (in_index f) a (at_end k m a))
-at_end k m (ssa_let x v b) = ssa_let x (at_end k m v) (cond (same x set_arr) (cond (stray_end b) bad b) (at_end k m b))
-at_end k m other = cond (stray_end other) bad other
+-- An atom, itself; anything else `bad`: a splatted index's read is always an atom (`atom_read`).
+abbrev pub atom_copy : Core → Core
+atom_copy c = cond (atom c) c bad
+
+-- `Base.length` of each splatted index's read.
+abbrev pub len_calls : List Core → List Core
+len_calls [] = []
+len_calls (s ∷ ss) = capply (head Call) (top_ref (bytes "length") ∷ atom_copy s ∷ []) ∷ len_calls ss
+
+-- `Base.lastindex` (`f`) of `#arr` for the `k`-th of `m` indices: of `#arr` alone when there is one. With
+-- `ss` the reads of the splatted indices before it, its dimension is `(k - n) + length(s₁) + …`, `n` of
+-- them (`replace_beginend`).
+abbrev pub end_call : List ℕ → ℕ → ℕ → List Core → Core
+end_call f k m [] = capply (head Call) (top_ref f ∷ ssa_ref set_arr ∷ cond (eqb m 1) [] (int_lit k ∷ []))
+end_call f k m (s ∷ ss) = capply (head Call) (top_ref f ∷ ssa_ref set_arr
+  ∷ capply (head Call) (top_ref (bytes "+") ∷ int_lit (k - length (s ∷ ss)) ∷ len_calls (s ∷ ss)) ∷ [])
+
+-- `end` and `begin` in the `k`-th of `m` indices, the splatted ones before it read as `ss`, replaced
+-- (`replace_beginend`): through any spine, but in an `x[…]` inside only in `x`, and through the values a
+-- desugared call binds (`#callee`). In any other form one isn't replaced, and the form is `bad`; in the
+-- body of an `x[…] = w` inside, whose `#arr` is `x`, too.
+abbrev pub at_end : ℕ → ℕ → List Core → Core → Core
+at_end k m ss (ref x) = cond (same x (bytes "end")) (end_call (bytes "lastindex") k m ss)
+  (cond (same x (bytes "begin")) (end_call (bytes "firstindex") k m ss) (ref x))
+at_end k m ss (app f a) = app (at_end k m ss f) (cond (in_index f) a (at_end k m ss a))
+at_end k m ss (ssa_let x v b) = ssa_let x (at_end k m ss v) (cond (same x set_arr) (cond (stray_end b) bad b) (at_end k m ss b))
+at_end k m ss other = cond (stray_end other) bad other
 
 -- `Base.setindex!(a, #rhs)`, to take the indices.
 abbrev pub set_head : Core → Core
@@ -1862,7 +1885,7 @@ set_head a = capply (head Call) (top_ref (bytes "setindex!") ∷ a ∷ ssa_ref s
 -- replaced when `e`.
 abbrev pub set_args : (Expr → Core) → Bool → ℕ → ℕ → Core → List Expr → Core
 set_args d e k m g [] = g
-set_args d e k m g (i ∷ is) = set_args d e (min (k + 1) 18446744073709551615) m (app g (cond e (at_end k m (d i)) (d i))) is
+set_args d e k m g (i ∷ is) = set_args d e (min (k + 1) 18446744073709551615) m (app g (cond e (at_end k m [] (d i)) (d i))) is
 
 -- `a[is…] = w`, `w` the value's tree: the call, then `#rhs`, its value.
 abbrev pub set_index : (Expr → Core) → Expr → List Expr → Core → Core
@@ -1870,15 +1893,10 @@ set_index d a is w = cond (any_end is)
   (ssa_let set_arr (d a) (ssa_let set_rhs w (seq (set_args d true 1 (length is) (set_head (ssa_ref set_arr)) is) (ssa_ref set_rhs))))
   (ssa_let set_rhs w (seq (set_args d false 1 (length is) (set_head (d a)) is) (ssa_ref set_rhs)))
 
--- Whether an index is splatted or a keyword's (not supported yet).
-abbrev pub odd_index : List Expr → Bool
-odd_index [] = false
-odd_index (x ∷ xs) = is_splat x || kw_arg x || odd_index xs
-
--- An indexed left side's spine (the indexed value, then the indices), and the value's tree.
-abbrev pub set_of : (Expr → Core) → List Expr → Core → Core
-set_of d [] w = bad
-set_of d (a ∷ is) w = cond (odd_index is) bad (set_index d a is w)
+-- Whether an index is a keyword's (not supported yet).
+abbrev pub kw_index : List Expr → Bool
+kw_index [] = false
+kw_index (x ∷ xs) = kw_arg x || kw_index xs
 
 -- ---- Indexed update (#2090, #2457)
 --
@@ -1920,7 +1938,7 @@ upd_binds k (c ∷ cs) body = cond (stays c) (upd_binds (k + 1) cs body) (ssa_le
 -- The indices from the `k`-th on, of `m`, desugared, with `end` and `begin` replaced when `e`.
 abbrev pub upd_idx : (Expr → Core) → Bool → ℕ → ℕ → List Expr → List Core
 upd_idx d e k m [] = []
-upd_idx d e k m (i ∷ is) = cond e (at_end k m (d i)) (d i) ∷ upd_idx d e (min (k + 1) 18446744073709551615) m is
+upd_idx d e k m (i ∷ is) = cond e (at_end k m [] (d i)) (d i) ∷ upd_idx d e (min (k + 1) 18446744073709551615) m is
 
 -- `a[i…] op r` over the parts as read, `a[i…]`'s `Base.getindex`, bound to `#rhs`; then `Base.setindex!` of
 -- it, its value.
@@ -1939,10 +1957,92 @@ index_update d t a is r = cond (any_end is)
   (ssa_let set_arr (d a) (upd_parts t (ssa_ref set_arr ∷ upd_idx d true 1 (length is) is) r (d r)))
   (upd_parts t (d a ∷ upd_idx d false 1 (length is) is) r (d r))
 
+-- ---- Splatted indices (#2090)
+--
+-- With a splatted index, `a[i, s…] = v`, JuliaLowering's `process_indices` binds each index that isn't an
+-- `atom` (a name is none) to `upd_name k` in order: after `a` when an index names `end` or `begin`, before
+-- `v`. `end` and `begin` past splats count their lengths (`end_call`). The call is `Core._apply_iterate`
+-- of `Base.setindex!`, as a splatted call's (`splat_cores`), `a` read after `v` when it isn't bound. In an
+-- update, `a[s…] op= r`, the indices are bound so, then `a` unless it `stays` (`#u0`), and its
+-- `Base.getindex` is the same splatted call (`splat_update`).
+
+-- What a splatted index splats; any other index, itself.
+abbrev pub unsplat : Expr → Expr
+unsplat x = cond (is_splat x) (splatted x) x
+
+-- An index's tree, `end` and `begin` replaced when `e`.
+abbrev pub idx_tree : (Expr → Core) → Bool → ℕ → ℕ → List Core → Expr → Core
+idx_tree d e k m ss x = cond e (at_end k m ss (d x)) (d x)
+
+-- What the `k`-th index reads as: itself if an atom, else its name.
+abbrev pub atom_read : ℕ → Core → Core
+atom_read k c = cond (atom c) c (ssa_ref (upd_name k))
+
+-- The indices from the `k`-th on, of `m`, each whether it is splatted and its tree, the splatted ones
+-- before read as `ss`.
+abbrev pub splat_idx : (Expr → Core) → Bool → ℕ → ℕ → List Core → List Expr → List (Bool × Core)
+splat_idx d e k m ss [] = []
+splat_idx d e k m ss (i ∷ is) = (is_splat i, idx_tree d e k m ss (unsplat i))
+  ∷ splat_idx d e (min (k + 1) 18446744073709551615) m
+      (cond (is_splat i) (ss ++ (atom_read k (idx_tree d e k m ss (unsplat i)) ∷ [])) ss) is
+
+-- Those indices, from the `k`-th on, bound around `body`, the first outermost, but the atoms.
+abbrev pub atom_binds : ℕ → List (Bool × Core) → Core → Core
+atom_binds k [] body = body
+atom_binds k (p ∷ ps) body = cond (atom p.1) (atom_binds (min (k + 1) 18446744073709551615) ps body)
+  (ssa_let (upd_name k) p.1 (atom_binds (min (k + 1) 18446744073709551615) ps body))
+
+-- What they read as.
+abbrev pub atom_reads : ℕ → List (Bool × Core) → List (Bool × Core)
+atom_reads k [] = []
+atom_reads k (p ∷ ps) = (p.0, atom_read k p.1) ∷ atom_reads (min (k + 1) 18446744073709551615) ps
+
+-- The call so far `acc`, the run `run`, then the arguments, each whether it is splatted (`splat_from`'s,
+-- over trees).
+abbrev pub splat_cores : Core → Option Core → List (Bool × Core) → Core
+splat_cores acc run [] = close acc run
+splat_cores acc run (p ∷ ps) = cond p.0 (splat_cores (app (close acc run) p.1) none ps) (splat_cores acc (grow run p.1) ps)
+
+-- `Core._apply_iterate` of `f`, to take the arguments.
+abbrev pub apply_iter : Core → Core
+apply_iter f = app (app (head Call) (core_ref (bytes "_apply_iterate"))) f
+
+-- The indices bound, then `v` to `#rhs`, then `Base.setindex!(a, #rhs, i…)` splatted; `#rhs` its value.
+abbrev pub splat_set : Core → List (Bool × Core) → Core → Core
+splat_set a ps w = atom_binds 1 ps (ssa_let set_rhs w
+  (seq (splat_cores (apply_iter (top_ref (bytes "setindex!"))) (grow (grow none a) (ssa_ref set_rhs)) (atom_reads 1 ps)) (ssa_ref set_rhs)))
+
+-- `a[is…] = w` with a splatted index.
+abbrev pub set_splat : (Expr → Core) → Expr → List Expr → Core → Core
+set_splat d a is w = cond (any_end is)
+  (ssa_let set_arr (d a) (splat_set (ssa_ref set_arr) (splat_idx d true 1 (length is) [] is) w))
+  (splat_set (d a) (splat_idx d false 1 (length is) [] is) w)
+
+-- An indexed left side's spine (the indexed value, then the indices), and the value's tree.
+abbrev pub set_of : (Expr → Core) → List Expr → Core → Core
+set_of d [] w = bad
+set_of d (a ∷ is) w = cond (kw_index is) bad (cond (any_splat is) (set_splat d a is w) (set_index d a is w))
+
+-- With a splatted index: `a[i…] op r`, its `Base.getindex` splatted, bound to `#rhs`; then `Base.setindex!`
+-- of it, splatted, its value. `a` is read as it is.
+abbrev pub upd_splat : List ℕ → Core → List (Bool × Core) → Expr → Core → Core
+upd_splat t a ps r dr = ssa_let set_rhs
+  (op_call t (splat_cores (apply_iter (top_ref (bytes "getindex"))) (grow none (upd_read 0 a)) (atom_reads 1 ps)) r dr)
+  (seq (splat_cores (apply_iter (top_ref (bytes "setindex!"))) (grow (grow none (upd_read 0 a)) (ssa_ref set_rhs)) (atom_reads 1 ps))
+    (ssa_ref set_rhs))
+
+-- `a[is…] op= r` with a splatted index: the indices bound, then `a` unless it stays.
+abbrev pub splat_update : (Expr → Core) → List ℕ → Expr → List Expr → Expr → Core
+splat_update d t a is r = cond (any_end is)
+  (ssa_let set_arr (d a) (atom_binds 1 (splat_idx d true 1 (length is) [] is)
+    (upd_splat t (ssa_ref set_arr) (splat_idx d true 1 (length is) [] is) r (d r))))
+  (atom_binds 1 (splat_idx d false 1 (length is) [] is)
+    (upd_binds 0 (d a ∷ []) (upd_splat t (upd_read 0 (d a)) (splat_idx d false 1 (length is) [] is) r (d r))))
+
 -- An indexed left side's spine (the indexed value, then the indices), updated by `t` with `r`.
 abbrev pub upd_of : (Expr → Core) → List ℕ → List Expr → Expr → Core
 upd_of d t [] r = bad
-upd_of d t (a ∷ is) r = cond (odd_index is) bad (index_update d t a is r)
+upd_of d t (a ∷ is) r = cond (kw_index is) bad (cond (any_splat is) (splat_update d t a is r) (index_update d t a is r))
 
 -- `x = v`; `f(x) = v`, a definition; `a[i] = v`, `Base.setindex!`; `a.x = v`, `Base.setproperty!`; a
 -- pattern of names is destructured; with any other left side, `=` stays a head over its arguments.
