@@ -23,6 +23,7 @@ use types::flags::decl_abstract;
 use types::{intern, nominal_le, Decl, Node};
 
 ghost { use Rattle.eval.specs.EvalIr as spec };
+ghost { use Rattle.eval.specs.Construct as cs };
 ghost { use Rattle.eval.specs.Eval as e };
 ghost { use Rattle.eval.specs.Monad as mo };
 ghost { use Rattle.facts.specs.Lemmas.State as st };
@@ -1466,6 +1467,61 @@ fn s_apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<V
     }
 }
 
+/// A type called in a run with no method bodies (`cs.bare_ctor`, #2435): `s_apply`'s `NoMethod` arm with
+/// no bodies, in the newest world; a method found, or an ambiguity, is unsupported.
+pub fn bare_ctor(fv: &Value, vs: &[Value], defs: &mut Defs) -> Outcome
+    ensures { result ≡ (cs.bare_ctor fv.now vs.now defs.old).0 }
+    ensures defs { defs.new ≡ (cs.bare_ctor fv.now vs.now defs.old).1 }
+{
+    let (h, name) = match fv {
+        Value::Type(TyRef::TyA(h), n) => (*h, n.as_ref().clone()),
+        _ => return Outcome::Thrown(Exception::Unsupported),
+    };
+    let Some(ct) = call_type_d(defs, fv, vs) else {
+        return Outcome::Thrown(Exception::Unsupported)
+    };
+    if (ct >= 4294967296) | (defs.store.len() > 4294967296) {
+        return Outcome::Thrown(Exception::Unsupported);
+    }
+    let w = defs.world;
+    let found = dispatch_through(defs, w, ct as u32);
+    let Some(d) = found else {
+        return Outcome::Thrown(Exception::Unsupported)
+    };
+    match d {
+        Dispatched::NoMethod => {
+            let none: Vec<CodeInfo> = Vec::new();
+            let cs = closest(&defs.store, &defs.decls, &defs.table, &none, &name, w, ct as u32);
+            if lacks_ctors(&defs.store, &defs.decls, h, cs.len() == 0) {
+                if num_ctor(&defs.store, &defs.decls, h) {
+                    if vs.len() != 1 {
+                        return Outcome::Thrown(Exception::Unsupported);
+                    }
+                    return crate::reflect::convert_of(fv, &vs[0], defs);
+                }
+                return Outcome::Thrown(Exception::Unsupported);
+            }
+            Outcome::Thrown(Exception::MethodCandidates(name, vs.to_vec(), Box::new((cs, true))))
+        }
+        _ => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+/// A value called in a run with no method bodies (`spec.bare_m`, #1801, #2435): a type constructed by
+/// `bare_ctor`, any other value not callable.
+fn bare(fv: &Value, vs: Vec<Value>, m: &mut Machine) -> Valued
+    ensures { result ≡ (spec.bare_m fv.now vs m.old).0 }
+    ensures { m.new ≡ (spec.bare_m fv.now vs m.old).1 }
+{
+    if is_typ(fv) {
+        return match bare_ctor(fv, &vs, &mut m.process.defs) {
+            Outcome::Ok(v) => Valued::Done(v),
+            Outcome::Thrown(e) => Valued::Fail(e),
+        };
+    }
+    Valued::Fail(base::values::not_callable(fv, vs))
+}
+
 /// `user_call`, a body's run left to the machine (`spec.s_user_call`).
 fn s_user_call(ci: &CodeInfo, g: &Operand, args: &[Operand], m: &mut Machine, bodies: &Option<Vec<CodeInfo>>) -> SValued
     ensures { result ≡ (spec.s_user_call bodies.now ci.now g.now args.now m.old).0 }
@@ -1487,8 +1543,9 @@ fn s_user_call(ci: &CodeInfo, g: &Operand, args: &[Operand], m: &mut Machine, bo
         Values::Fail(e) => return SValued::Fail(e),
     };
     if bodies.is_none() {
-        // No method bodies, so no dispatch (#1801): as `reval` and the tree evaluator.
-        return SValued::Fail(base::values::not_callable(&fv, vs));
+        // No method bodies (#1801, #2435): a type constructed by `bare_ctor`, any other value not callable;
+        // as `reval` and the tree evaluator.
+        return ready(bare(&fv, vs, m));
     }
     let dl = match &fv {
         Value::Function(d, _) => *d,

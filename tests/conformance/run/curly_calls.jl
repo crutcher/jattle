@@ -1,8 +1,8 @@
 # Calls of a curly (#2089): `H{T…}(x…)` evaluates `Core.apply_type(H, T…)`, then calls the type it
 # made, as Julia 1.14 lowers it. The builtin parametric types' constructors run: a tuple type's
 # converts each element, a union's gives back a value it holds. The head and its parameters are read
-# before the arguments. (The definition of `pair` gives the program its methods; with none, a type
-# called is refused, #2435.)
+# before the arguments. A program with no method definitions calls them alike
+# (`curly_call_no_methods.jl`, #2435).
 pair(S) = Tuple{S, S}((1, 2.0))
 println(pair(Float64))
 println(pair(Int))

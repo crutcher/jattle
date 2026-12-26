@@ -34,6 +34,7 @@ from Rattle.eval.specs.EvalIr use with_process
 from Rattle.eval.specs.Process use printed
 use Rattle.eval.specs.Builtins as bt
 use Rattle.eval.specs.Reflect as rf
+use Rattle.eval.specs.Construct as ctor
 from Rattle.ir.specs.Linear use l_unreachable, l_literal
 from Rattle.base.specs use unsupported
 from Rattle.ir.specs.Linear use Linear, Item, item, l_atom, l_global, l_temp, renumber, tables, stmts, stmt, operand, numbered, ordered
@@ -960,16 +961,38 @@ call-walks-value lin xs ys t op0 j0 ops vs i m v oj rv0 z is st =
     | thrown y ↦ λ e. grind (found, args, e, rv0, z)
   ] refl
 
--- Else, with no method bodies, the value isn't called: the arguments read, `not_callable` (#1801).
+-- Else, with no method bodies, a value that isn't a type isn't called: the arguments read, `not_callable` (#1801).
 pub call-walks-other : (lin : Linear) (xs ys : List Item) (t : ℕ) (op0 : LOperand) (j0 : ℕ) (ops : List LOperand) (vs : List Value) (i : ℕ) (m : Machine) (v : Value)
-    → operand (tables lin).0 op0 ≡ ssa j0 → read (renumber lin) (ssa j0) m ≡ ok v → eqb (bt.value_op v) 0 ≡ true
+    → operand (tables lin).0 op0 ≡ ssa j0 → read (renumber lin) (ssa j0) m ≡ ok v → eqb (bt.value_op v) 0 ≡ true → ctor.is_typ v ≡ false
     → Linear.items lin ≡ xs ++ (item t (l_call (op0 ∷ ops)) ∷ ys) → AllStable lin ops vs i m
     → walk (renumber lin) 1 (count xs + 1) m ≡ ended (finished (thrown (not_callable v vs))) m
-call-walks-other lin xs ys t op0 j0 ops vs i m v oj rv0 z is st =
+call-walks-other lin xs ys t op0 j0 ops vs i m v oj rv0 z nt is st =
   let found : stmt_at (renumber lin) (count xs + 1) ≡ some (call (ssa j0 ∷ operands (tables lin).0 ops)) =
     grind (oj, is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_call (op0 ∷ ops))) in
   let args = reads-all lin ops vs i m st in
-  grind (found, args, rv0, z)
+  grind (found, args, rv0, z, nt)
+
+-- A type called with no method bodies (#2435), run on a process: `ctor.bare_ctor` on its definitions.
+abbrev pub bare_p : Value → List Value → Process → Outcome × Process
+bare_p v vs p = ((ctor.bare_ctor v vs (Process.defs p)).0, pr.set_defs (ctor.bare_ctor v vs (Process.defs p)).1 p)
+
+-- A type, with no method bodies, is constructed: the arguments read, `bare_p` on the process (#2435).
+pub call-walks-type : (lin : Linear) (xs ys : List Item) (t : ℕ) (op0 : LOperand) (j0 : ℕ) (ops : List LOperand) (vs : List Value) (i : ℕ) (m : Machine) (v : Value)
+    → operand (tables lin).0 op0 ≡ ssa j0 → read (renumber lin) (ssa j0) m ≡ ok v → eqb (bt.value_op v) 0 ≡ true → ctor.is_typ v ≡ true
+    → Linear.items lin ≡ xs ++ (item t (l_call (op0 ∷ ops)) ∷ ys) → AllStable lin ops vs i m
+    → walk (renumber lin) 1 (count xs + 1) m ≡ called_by xs m (bare_p v vs (Machine.process m))
+call-walks-type lin xs ys t op0 j0 ops vs i m v oj rv0 z ty is st =
+  let found : stmt_at (renumber lin) (count xs + 1) ≡ some (call (ssa j0 ∷ operands (tables lin).0 ops)) =
+    grind (oj, is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_call (op0 ∷ ops))) in
+  let args = reads-all lin ops vs i m st in
+  elim (bare_p v vs (Machine.process m)).0 as (λ o. (bare_p v vs (Machine.process m)).0 ≡ o → walk (renumber lin) 1 (count xs + 1) m
+      ≡ elim o [
+          | ok w ↦ at (count xs + 2) (put_value (count xs + 1) w (with_process (bare_p v vs (Machine.process m)).1 m))
+          | thrown y ↦ ended (finished (thrown y)) (with_process (bare_p v vs (Machine.process m)).1 m)
+        ]) [
+    | ok w ↦ λ e. grind (found, args, e, rv0, z, ty)
+    | thrown y ↦ λ e. grind (found, args, e, rv0, z, ty)
+  ] refl
 
 -- The call statement of a value the callee's statement read, on operands that read their values:
 -- `value_call_r`'s flow and state.
@@ -983,11 +1006,19 @@ main-step lin lp xs ys t op0 ops v vs m s j0 is h oj st agree room =
   let goal : rv.Flow × rv.RState → Type 0 = λ r. Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m r.0 r.1 in
   elim (eqb (bt.value_op v) 0) as (λ q. eqb (bt.value_op v) 0 ≡ q
       → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.value_call_r v vs s).0 (rv.value_call_r v vs s).1) [
-    | true ↦ λ z.
-        let cw = call-walks-other lin xs ys t op0 j0 ops vs (count xs + 1 - 1) m v oj rv0 z is st.1 in
-        let same-u : rv.value_call_r v vs s ≡ (rv.threw (not_callable v vs), s) = grind (z) in
-        let out : Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.threw (not_callable v vs)) s = (1, m, cw, agree.0) in
-        subst goal (sym same-u) out
+    | true ↦ λ z. elim (ctor.is_typ v) as (λ q2. ctor.is_typ v ≡ q2
+          → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.value_call_r v vs s).0 (rv.value_call_r v vs s).1) [
+        | true ↦ λ ty.
+            let cw = call-walks-type lin xs ys t op0 j0 ops vs (count xs + 1 - 1) m v oj rv0 z ty is st.1 in
+            let same-t : rv.value_call_r v vs s
+                ≡ (rv.flow_of (bare_p v vs (rv.RState.process s)).0, rv.with_process (bare_p v vs (rv.RState.process s)).1 s) = grind (z, ty) in
+            subst goal (sym same-t) (proc-sim lin lp xs ys t (l_call (op0 ∷ ops)) (bare_p v vs) m s is h agree room cw)
+        | false ↦ λ nt.
+            let cw = call-walks-other lin xs ys t op0 j0 ops vs (count xs + 1 - 1) m v oj rv0 z nt is st.1 in
+            let same-u : rv.value_call_r v vs s ≡ (rv.threw (not_callable v vs), s) = grind (z, nt) in
+            let out : Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.threw (not_callable v vs)) s = (1, m, cw, agree.0) in
+            subst goal (sym same-u) out
+      ] refl
     | false ↦ λ z.
         let cw = call-walks-value lin xs ys t op0 j0 ops vs (count xs + 1 - 1) m v oj rv0 z is st.1 in
         let same-v : rv.value_call_r v vs s ≡ rv.invoke_r (bt.canon (bt.value_op v)) vs s = grind (z) in
