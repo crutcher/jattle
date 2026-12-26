@@ -474,7 +474,12 @@ desugared as one (#1850; eval defines it as one of `t`'s), its `new(a…)` calls
 #ctor-self#, a…)`, `k` the field count (`renew`, `new_head`), which `core_call` lowers by `new_node`: with
 `k` values, each `Base.convert(Core.fieldtype(#ctor-self#, i), a)` (`conv_ops`; Julia converts only a
 typed field's, and `convert(Any, x)` is `x`), then `new_struct` (`new_ops`); another count, unsupported.
-`reval` has no program types, so `Refine`'s `Supp` leaves `Core.#new` out. The callees are qualified, so a
+`reval` has no program types, so `Refine`'s `Supp` leaves `Core.#new` out. A struct whose fields' types name it (#1008,
+`any_names`) is declared in two steps around them (`struct_def`): `reserve_struct`, its value the new type,
+kept in the global `#T` (`self_name`, a name no program can write, as a closure's `#1#2`); the fields'
+types read with `#T` for `T` (`ren_types`); then `fill_struct`, which sets them and binds `T`. The struct's
+declaration is the binder its field types refer to, as 1.14's `resolve_typegroup` resolves its
+placeholder. The callees are qualified, so a
 program's own `convert` can't capture them; `function f end` to `declare_function f`,
 `latestworld`, and `f`'s value (`fn_decl_node`), and a method to those, then `define_method f types k` and `latestworld`
 again, as 1.14 does (`method_node`): its types are `Main`'s names, the value of
