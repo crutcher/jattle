@@ -1,0 +1,686 @@
+-- Specificity on two copies of the open store (#646, option (a), layer 2; `specs/GSpecific.antt`).
+--
+-- `ms_g` puts nodes as it goes: `arm_b` a union's second arm (`intern` in the closed store, `put_g` in the
+-- open one), and `g_of` a closed side as an open node, for `<:`. Asked of two copies whose handles
+-- correspond (`Corr`, layer 1), putting two matching nodes, one in each copy, keeps a correspondence:
+-- the old one with the two new handles related (`Ext`). It stays one to one because both stores are
+-- interned (`Distinct`): a node already in one copy whose match is not in the other can't be related to
+-- anything there. Generic over the node type first (`ext-func`, `ext-inj`, `ext-match`), then each store
+-- (`intern-corr`, `put_g-corr`), then `g_of` and `arm_b` (`g_of-rel`, `arm_b-rel`), whose results are
+-- related where both copies answer: a new handle too large for a part stops one copy and maybe not the
+-- other.
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌^◌
+from native.Bool use eqb
+from native.List use length, get_elem?
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, some, none
+from std.Path use ◌≡◌, refl, sym, subst, ap, ◌∙◌
+from RattleGenerated.Prelude use ⊤, inl, inr, ltb, ◌-◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.core.specs.Lemmas.Lists use at_pushed
+from Rattle.facts.specs.Lemmas.Interning use Distinct, Prefix, prefix-at, find_by, find_by-at, find_by-none, found_or_added,
+    intern_by, keeps-intern_by, keeps-distinct
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt
+from Rattle.facts.specs.Lemmas.State use Step, done, stop
+from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, TypeEgal, gstore-GNode,
+    gstore-GArg, GTy, GInt, GBool, GSym, Closed, App, BVar, Free, All, GUnion, GTuple, GVararg, GTypeOf,
+    gspecific-Side, OnG, OnA
+from Rattle.types.specs use same_node, intern
+from Rattle.types.specs.GStore use same_gnode, intern_g, put_g, fit
+from Rattle.types.specs.GSpecific use g_of, arm_b, arm_b_a, arm_b_g, fit_side, step_side, with_g, with_st, union_elems_a,
+    union_elems_g
+from Rattle.types.specs.Lemmas.Store use same_node-eq, same_node-refl
+from Rattle.types.specs.Lemmas.GStore use same_gnode-eq, same_gnode-refl, fit-state
+from Rattle.types.specs.Lemmas.Interning use intern-is-intern_by
+from Rattle.types.specs.Lemmas.GSpecificRel use HRel, ListRel, node_rel, arg_rel, ArgsRel, gnode_rel, at_rel, gat_rel, Func,
+    Inj, Corr, side_rel, at-pair, gat-pair
+
+-- ---- Relations, flipped, widened and extended
+
+abbrev pub Flip : HRel → HRel
+Flip R a b = R b a
+
+abbrev pub Sub : HRel → HRel → Type 0
+Sub R S = (a b : ℕ) → R a b → S a b
+
+-- `R`, and the pair `(h1, h2)`.
+abbrev pub Ext : HRel → ℕ → ℕ → HRel
+Ext R h1 h2 a b = R a b ⊎ ((a ≡ h1) × (b ≡ h2))
+
+pub sub-ext : (R : HRel) (h1 h2 : ℕ) → Sub R (Ext R h1 h2)
+sub-ext R h1 h2 a b r = inl r
+
+pub sub-refl : (R : HRel) → Sub R R
+sub-refl R a b r = r
+
+pub sub-trans : (R S T : HRel) → Sub R S → Sub S T → Sub R T
+sub-trans R S T rs st a b r = st a b (rs a b r)
+
+pub ext-pair : (R : HRel) (h1 h2 : ℕ) → Ext R h1 h2 h1 h2
+ext-pair R h1 h2 = inr (refl, refl)
+
+pub listrel-mono : (R S : HRel) → Sub R S → (xs ys : List ℕ) → ListRel R xs ys → ListRel S xs ys
+listrel-mono R S rs [] [] l = tt
+listrel-mono R S rs (x ∷ xs) (y ∷ ys) l = (rs x y l.0, listrel-mono R S rs xs ys l.1)
+listrel-mono R S rs [] (y ∷ ys) l = absurd l
+listrel-mono R S rs (x ∷ xs) [] l = absurd l
+
+pub node_rel-mono : (R S : HRel) → Sub R S → (m n : Node) → node_rel R m n → node_rel S m n
+node_rel-mono R S rs (Any) (Any) r = tt
+node_rel-mono R S rs (Bottom) (Bottom) r = tt
+node_rel-mono R S rs (Nominal d) (Nominal e) r = r
+node_rel-mono R S rs (Union xs) (Union ys) r = listrel-mono R S rs xs ys r
+node_rel-mono R S rs (Tuple xs) (Tuple ys) r = listrel-mono R S rs xs ys r
+node_rel-mono R S rs (Vararg xs x) (Vararg ys y) r = (listrel-mono R S rs xs ys r.0, rs x y r.1)
+node_rel-mono R S rs (TypeOf t) (TypeOf u) r = rs t u r
+node_rel-mono R S rs (TypeEgal k t) (TypeEgal j u) r = (r.0, rs t u r.1)
+node_rel-mono R S rs m n r = absurd r
+
+pub arg_rel-mono : (R S : HRel) → Sub R S → (x y : gstore-GArg) → arg_rel R x y → arg_rel S x y
+arg_rel-mono R S rs (GTy h) (GTy k) r = rs h k r
+arg_rel-mono R S rs (GInt a) (GInt b) r = r
+arg_rel-mono R S rs (GBool a) (GBool b) r = r
+arg_rel-mono R S rs (GSym a) (GSym b) r = r
+arg_rel-mono R S rs x y r = absurd r
+
+pub argsrel-mono : (R S : HRel) → Sub R S → (xs ys : List gstore-GArg) → ArgsRel R xs ys → ArgsRel S xs ys
+argsrel-mono R S rs [] [] l = tt
+argsrel-mono R S rs (x ∷ xs) (y ∷ ys) l = (arg_rel-mono R S rs x y l.0, argsrel-mono R S rs xs ys l.1)
+argsrel-mono R S rs [] (y ∷ ys) l = absurd l
+argsrel-mono R S rs (x ∷ xs) [] l = absurd l
+
+pub gnode_rel-mono : (RA SA RG SG : HRel) → Sub RA SA → Sub RG SG → (m n : gstore-GNode) → gnode_rel RA RG m n → gnode_rel SA SG m n
+gnode_rel-mono RA SA RG SG sa sg (Closed c) (Closed d) r = sa c d r
+gnode_rel-mono RA SA RG SG sa sg (App w xs) (App v ys) r = (r.0, argsrel-mono RG SG sg xs ys r.1)
+gnode_rel-mono RA SA RG SG sa sg (BVar k) (BVar j) r = r
+gnode_rel-mono RA SA RG SG sa sg (Free i) (Free j) r = r
+gnode_rel-mono RA SA RG SG sa sg (All x l u b) (All y l2 u2 b2) r = (r.0, sg l l2 r.1, sg u u2 r.2, sg b b2 r.3)
+gnode_rel-mono RA SA RG SG sa sg (GUnion xs) (GUnion ys) r = listrel-mono RG SG sg xs ys r
+gnode_rel-mono RA SA RG SG sa sg (GTuple xs) (GTuple ys) r = listrel-mono RG SG sg xs ys r
+gnode_rel-mono RA SA RG SG sa sg (GVararg xs x) (GVararg ys y) r = (listrel-mono RG SG sg xs ys r.0, sg x y r.1)
+gnode_rel-mono RA SA RG SG sa sg (GTypeOf a) (GTypeOf b) r = sg a b r
+gnode_rel-mono RA SA RG SG sa sg m n r = absurd r
+
+pub side_rel-mono : (RA SA RG SG : HRel) → Sub RA SA → Sub RG SG → (x y : gspecific-Side) → side_rel RA RG x y → side_rel SA SG x y
+side_rel-mono RA SA RG SG sa sg (OnA c) (OnA d) r = sa c d r
+side_rel-mono RA SA RG SG sa sg (OnG h) (OnG k) r = sg h k r
+side_rel-mono RA SA RG SG sa sg x y r = absurd r
+
+-- ---- One to one: a related node determines its match
+
+pub listrel-func : (R : HRel) → Func R → (xs ys zs : List ℕ) → ListRel R xs ys → ListRel R xs zs → ys ≡ zs
+listrel-func R fu [] [] [] a b = refl
+listrel-func R fu (x ∷ xs) (y ∷ ys) (z ∷ zs) a b =
+  let e1 : y ≡ z = fu x y z a.0 b.0 in
+  let e2 : ys ≡ zs = listrel-func R fu xs ys zs a.1 b.1 in
+  grind (e1, e2)
+listrel-func R fu [] [] (z ∷ zs) a b = absurd b
+listrel-func R fu [] (y ∷ ys) zs a b = absurd a
+listrel-func R fu (x ∷ xs) [] zs a b = absurd a
+listrel-func R fu (x ∷ xs) (y ∷ ys) [] a b = absurd b
+
+pub listrel-flip : (R : HRel) (xs ys : List ℕ) → ListRel R xs ys → ListRel (Flip R) ys xs
+listrel-flip R [] [] l = tt
+listrel-flip R (x ∷ xs) (y ∷ ys) l = (l.0, listrel-flip R xs ys l.1)
+listrel-flip R [] (y ∷ ys) l = absurd l
+listrel-flip R (x ∷ xs) [] l = absurd l
+
+pub node_rel-func : (R : HRel) → Func R → (m n n2 : Node) → node_rel R m n → node_rel R m n2 → n ≡ n2
+node_rel-func R fu (Any) (Any) (Any) a b = refl
+node_rel-func R fu (Any) (Any) n2 a b = absurd b
+node_rel-func R fu (Bottom) (Bottom) (Bottom) a b = refl
+node_rel-func R fu (Bottom) (Bottom) n2 a b = absurd b
+node_rel-func R fu (Nominal d) (Nominal e) (Nominal e2) a b = grind (a, b)
+node_rel-func R fu (Nominal d) (Nominal e) n2 a b = absurd b
+node_rel-func R fu (Union xs) (Union ys) (Union zs) a b = ap Union (listrel-func R fu xs ys zs a b)
+node_rel-func R fu (Union xs) (Union ys) n2 a b = absurd b
+node_rel-func R fu (Tuple xs) (Tuple ys) (Tuple zs) a b = ap Tuple (listrel-func R fu xs ys zs a b)
+node_rel-func R fu (Tuple xs) (Tuple ys) n2 a b = absurd b
+node_rel-func R fu (Vararg xs x) (Vararg ys y) (Vararg zs z) a b =
+  let e1 : ys ≡ zs = listrel-func R fu xs ys zs a.0 b.0 in
+  let e2 : y ≡ z = fu x y z a.1 b.1 in
+  grind (e1, e2)
+node_rel-func R fu (Vararg xs x) (Vararg ys y) n2 a b = absurd b
+node_rel-func R fu (TypeOf t) (TypeOf u) (TypeOf u2) a b = ap TypeOf (fu t u u2 a b)
+node_rel-func R fu (TypeOf t) (TypeOf u) n2 a b = absurd b
+node_rel-func R fu (TypeEgal k t) (TypeEgal j u) (TypeEgal j2 u2) a b =
+  let e1 : j ≡ j2 = sym a.0 ∙ b.0 in
+  let e2 : u ≡ u2 = fu t u u2 a.1 b.1 in
+  grind (e1, e2)
+node_rel-func R fu (TypeEgal k t) (TypeEgal j u) n2 a b = absurd b
+node_rel-func R fu m n n2 a b = absurd a
+
+pub node_rel-flip : (R : HRel) (m n : Node) → node_rel R m n → node_rel (Flip R) n m
+node_rel-flip R (Any) (Any) r = tt
+node_rel-flip R (Bottom) (Bottom) r = tt
+node_rel-flip R (Nominal d) (Nominal e) r = sym r
+node_rel-flip R (Union xs) (Union ys) r = listrel-flip R xs ys r
+node_rel-flip R (Tuple xs) (Tuple ys) r = listrel-flip R xs ys r
+node_rel-flip R (Vararg xs x) (Vararg ys y) r = (listrel-flip R xs ys r.0, r.1)
+node_rel-flip R (TypeOf t) (TypeOf u) r = r
+node_rel-flip R (TypeEgal k t) (TypeEgal j u) r = (sym r.0, r.1)
+node_rel-flip R m n r = absurd r
+
+pub inj-flip : (R : HRel) → Inj R → Func (Flip R)
+inj-flip R inj b a a2 r1 r2 = inj a a2 b r1 r2
+
+pub node_rel-inj : (R : HRel) → Inj R → (m m2 n : Node) → node_rel R m n → node_rel R m2 n → m ≡ m2
+node_rel-inj R inj m m2 n a b = node_rel-func (Flip R) (inj-flip R inj) n m m2 (node_rel-flip R m n a) (node_rel-flip R m2 n b)
+
+pub arg_rel-func : (R : HRel) → Func R → (x y z : gstore-GArg) → arg_rel R x y → arg_rel R x z → y ≡ z
+arg_rel-func R fu (GTy h) (GTy k) (GTy k2) a b = ap GTy (fu h k k2 a b)
+arg_rel-func R fu (GTy h) (GTy k) z a b = absurd b
+arg_rel-func R fu (GInt n) (GInt m) (GInt m2) a b = grind (a, b)
+arg_rel-func R fu (GInt n) (GInt m) z a b = absurd b
+arg_rel-func R fu (GBool n) (GBool m) (GBool m2) a b = grind (a, b)
+arg_rel-func R fu (GBool n) (GBool m) z a b = absurd b
+arg_rel-func R fu (GSym n) (GSym m) (GSym m2) a b = grind (a, b)
+arg_rel-func R fu (GSym n) (GSym m) z a b = absurd b
+arg_rel-func R fu x y z a b = absurd a
+
+pub argsrel-func : (R : HRel) → Func R → (xs ys zs : List gstore-GArg) → ArgsRel R xs ys → ArgsRel R xs zs → ys ≡ zs
+argsrel-func R fu [] [] [] a b = refl
+argsrel-func R fu (x ∷ xs) (y ∷ ys) (z ∷ zs) a b =
+  let e1 : y ≡ z = arg_rel-func R fu x y z a.0 b.0 in
+  let e2 : ys ≡ zs = argsrel-func R fu xs ys zs a.1 b.1 in
+  grind (e1, e2)
+argsrel-func R fu [] [] (z ∷ zs) a b = absurd b
+argsrel-func R fu [] (y ∷ ys) zs a b = absurd a
+argsrel-func R fu (x ∷ xs) [] zs a b = absurd a
+argsrel-func R fu (x ∷ xs) (y ∷ ys) [] a b = absurd b
+
+pub arg_rel-flip : (R : HRel) (x y : gstore-GArg) → arg_rel R x y → arg_rel (Flip R) y x
+arg_rel-flip R (GTy h) (GTy k) r = r
+arg_rel-flip R (GInt a) (GInt b) r = sym r
+arg_rel-flip R (GBool a) (GBool b) r = sym r
+arg_rel-flip R (GSym a) (GSym b) r = sym r
+arg_rel-flip R x y r = absurd r
+
+pub argsrel-flip : (R : HRel) (xs ys : List gstore-GArg) → ArgsRel R xs ys → ArgsRel (Flip R) ys xs
+argsrel-flip R [] [] l = tt
+argsrel-flip R (x ∷ xs) (y ∷ ys) l = (arg_rel-flip R x y l.0, argsrel-flip R xs ys l.1)
+argsrel-flip R [] (y ∷ ys) l = absurd l
+argsrel-flip R (x ∷ xs) [] l = absurd l
+
+pub gnode_rel-func : (RA RG : HRel) → Func RA → Func RG → (m n n2 : gstore-GNode) → gnode_rel RA RG m n → gnode_rel RA RG m n2 → n ≡ n2
+gnode_rel-func RA RG fa fg (Closed c) (Closed d) (Closed d2) a b = ap Closed (fa c d d2 a b)
+gnode_rel-func RA RG fa fg (Closed c) (Closed d) n2 a b = absurd b
+gnode_rel-func RA RG fa fg (App w xs) (App v ys) (App v2 zs) a b =
+  let e1 : v ≡ v2 = sym a.0 ∙ b.0 in
+  let e2 : ys ≡ zs = argsrel-func RG fg xs ys zs a.1 b.1 in
+  grind (e1, e2)
+gnode_rel-func RA RG fa fg (App w xs) (App v ys) n2 a b = absurd b
+gnode_rel-func RA RG fa fg (BVar k) (BVar j) (BVar j2) a b = grind (a, b)
+gnode_rel-func RA RG fa fg (BVar k) (BVar j) n2 a b = absurd b
+gnode_rel-func RA RG fa fg (Free k) (Free j) (Free j2) a b = grind (a, b)
+gnode_rel-func RA RG fa fg (Free k) (Free j) n2 a b = absurd b
+gnode_rel-func RA RG fa fg (All x l u bd) (All y l2 u2 b2) (All y3 l3 u3 b3) a b =
+  let e0 : y ≡ y3 = sym a.0 ∙ b.0 in
+  let e1 : l2 ≡ l3 = fg l l2 l3 a.1 b.1 in
+  let e2 : u2 ≡ u3 = fg u u2 u3 a.2 b.2 in
+  let e3 : b2 ≡ b3 = fg bd b2 b3 a.3 b.3 in
+  grind (e0, e1, e2, e3)
+gnode_rel-func RA RG fa fg (All x l u bd) (All y l2 u2 b2) n2 a b = absurd b
+gnode_rel-func RA RG fa fg (GUnion xs) (GUnion ys) (GUnion zs) a b = ap GUnion (listrel-func RG fg xs ys zs a b)
+gnode_rel-func RA RG fa fg (GUnion xs) (GUnion ys) n2 a b = absurd b
+gnode_rel-func RA RG fa fg (GTuple xs) (GTuple ys) (GTuple zs) a b = ap GTuple (listrel-func RG fg xs ys zs a b)
+gnode_rel-func RA RG fa fg (GTuple xs) (GTuple ys) n2 a b = absurd b
+gnode_rel-func RA RG fa fg (GVararg xs x) (GVararg ys y) (GVararg zs z) a b =
+  let e1 : ys ≡ zs = listrel-func RG fg xs ys zs a.0 b.0 in
+  let e2 : y ≡ z = fg x y z a.1 b.1 in
+  grind (e1, e2)
+gnode_rel-func RA RG fa fg (GVararg xs x) (GVararg ys y) n2 a b = absurd b
+gnode_rel-func RA RG fa fg (GTypeOf t) (GTypeOf u) (GTypeOf u2) a b = ap GTypeOf (fg t u u2 a b)
+gnode_rel-func RA RG fa fg (GTypeOf t) (GTypeOf u) n2 a b = absurd b
+gnode_rel-func RA RG fa fg m n n2 a b = absurd a
+
+pub gnode_rel-flip : (RA RG : HRel) (m n : gstore-GNode) → gnode_rel RA RG m n → gnode_rel (Flip RA) (Flip RG) n m
+gnode_rel-flip RA RG (Closed c) (Closed d) r = r
+gnode_rel-flip RA RG (App w xs) (App v ys) r = (sym r.0, argsrel-flip RG xs ys r.1)
+gnode_rel-flip RA RG (BVar k) (BVar j) r = sym r
+gnode_rel-flip RA RG (Free i) (Free j) r = sym r
+gnode_rel-flip RA RG (All x l u b) (All y l2 u2 b2) r = (sym r.0, r.1, r.2, r.3)
+gnode_rel-flip RA RG (GUnion xs) (GUnion ys) r = listrel-flip RG xs ys r
+gnode_rel-flip RA RG (GTuple xs) (GTuple ys) r = listrel-flip RG xs ys r
+gnode_rel-flip RA RG (GVararg xs x) (GVararg ys y) r = (listrel-flip RG xs ys r.0, r.1)
+gnode_rel-flip RA RG (GTypeOf a) (GTypeOf b) r = r
+gnode_rel-flip RA RG m n r = absurd r
+
+pub gnode_rel-inj : (RA RG : HRel) → Inj RA → Inj RG → (m m2 n : gstore-GNode) → gnode_rel RA RG m n → gnode_rel RA RG m2 n → m ≡ m2
+gnode_rel-inj RA RG ia ig m m2 n a b =
+  gnode_rel-func (Flip RA) (Flip RG) (inj-flip RA ia) (inj-flip RG ig) n m m2 (gnode_rel-flip RA RG m n a) (gnode_rel-flip RA RG m2 n b)
+
+-- ---- Interning two matching nodes, generically
+
+-- Related handles hold nodes, which match by `NR`.
+abbrev pub Match : {A : Type 0} → (A → A → Type 0) → HRel → List A → List A → Type 0
+Match {A = A} NR R s1 s2 = (a b : ℕ) → R a b → (m : A) × (n : A) × (get_elem? s1 a ≡ some m) × (get_elem? s2 b ≡ some n) × NR m n
+
+-- A node matches one node at most, each way.
+abbrev pub Uniq : {A : Type 0} → (A → A → Type 0) → Type 0
+Uniq {A = A} NR = ((m n n2 : A) → NR m n → NR m n2 → n ≡ n2) × ((m m2 n : A) → NR m n → NR m2 n → m ≡ m2)
+
+-- Interning `x`: found where the store holds it, or added at the end.
+pub intern_by-cases : {A : Type 0} (eq : A → A → Bool) → ((a b : A) → eq a b ≡ true → a ≡ b) → (x : A) (s : List A)
+    → ((find_by eq s x 0 ≡ some (intern_by eq x s).0) × ((intern_by eq x s).1 ≡ s) × (get_elem? s (intern_by eq x s).0 ≡ some x))
+      ⊎ ((find_by eq s x 0 ≡ none) × ((intern_by eq x s).0 ≡ length s) × ((intern_by eq x s).1 ≡ s ++ (x ∷ [])))
+intern_by-cases eq sound x s = elim (dec_opt (find_by eq s x 0)) [
+  | inl hit ↦
+    let fa = find_by-at eq s x 0 hit.0 hit.1 in
+    let k0 : hit.0 - 0 ≡ hit.0 = omega in
+    let at0 : get_elem? s hit.0 ≡ some fa.0 = subst (λ k. get_elem? s k ≡ some fa.0) k0 fa.1 in
+    let y_is : fa.0 ≡ x = sound fa.0 x fa.2 in
+    let h_is : (intern_by eq x s).0 ≡ hit.0 = grind (hit.1) in
+    let at1 : get_elem? s (intern_by eq x s).0 ≡ some x = grind (at0, y_is, h_is) in
+    inl (grind (hit.1, h_is), grind (hit.1), at1)
+  | inr miss ↦ inr (miss, grind (miss), grind (miss))
+]
+
+-- In a distinct store, a node it holds is found where it is.
+pub found-at : {A : Type 0} (eq : A → A → Bool) → ((a : A) → eq a a ≡ true) → ((a b : A) → eq a b ≡ true → a ≡ b)
+    → (s : List A) (x : A) (k : ℕ) → Distinct eq s → get_elem? s k ≡ some x → find_by eq s x 0 ≡ some k
+found-at eq rf sound s x k d at = elim (dec_opt (find_by eq s x 0)) [
+  | inl hit ↦
+    let fa = find_by-at eq s x 0 hit.0 hit.1 in
+    let e : hit.0 - 0 ≡ k = d (hit.0 - 0) k fa.0 x fa.1 at fa.2 in
+    let e2 : hit.0 ≡ k = omega (e) in
+    grind (hit.1, e2)
+  | inr miss ↦ absurd (grind (find_by-none eq s x 0 miss k x at, rf x))
+]
+
+-- The interned node is at its handle afterwards.
+pub intern_by-at : {A : Type 0} (eq : A → A → Bool) → ((a b : A) → eq a b ≡ true → a ≡ b) → (x : A) (s : List A)
+    → get_elem? (intern_by eq x s).1 (intern_by eq x s).0 ≡ some x
+intern_by-at eq sound x s = elim (intern_by-cases eq sound x s) [
+  | inl c ↦ subst (λ t. get_elem? t (intern_by eq x s).0 ≡ some x) (sym c.1) c.2
+  | inr c ↦ subst (λ t. get_elem? t (intern_by eq x s).0 ≡ some x) (sym c.2) (at_pushed s x (intern_by eq x s).0 c.1)
+]
+
+-- An old handle holds what it held.
+pub intern_by-old : {A : Type 0} (eq : A → A → Bool) (x : A) (s : List A) (k : ℕ) → k < length s
+    → get_elem? (intern_by eq x s).1 k ≡ get_elem? s k
+intern_by-old eq x s k lt = prefix-at s (intern_by eq x s).1 (keeps-intern_by eq x s) k lt
+
+-- A handle related to the left one's new handle is the right one's.
+pub ext-left : {A : Type 0} (eq : A → A → Bool) → ((a : A) → eq a a ≡ true) → ((a b : A) → eq a b ≡ true → a ≡ b)
+    → (NR : A → A → Type 0) (R : HRel) (s1 s2 : List A) (x1 x2 : A) → Match NR R s1 s2 → Uniq NR → Distinct eq s2 → NR x1 x2
+    → (b : ℕ) → R (intern_by eq x1 s1).0 b → b ≡ (intern_by eq x2 s2).0
+ext-left eq rf sound NR R s1 s2 x1 x2 mt un d2 nr b r =
+  let p = mt (intern_by eq x1 s1).0 b r in
+  elim (intern_by-cases eq sound x1 s1) [
+    | inl c1 ↦
+      let m_is : p.0 ≡ x1 = grind (p.2, c1.2) in
+      let nr2 : NR x1 p.1 = subst (λ q. NR q p.1) m_is p.4 in
+      let n_is : p.1 ≡ x2 = un.0 x1 p.1 x2 nr2 nr in
+      let at2 : get_elem? s2 b ≡ some x2 = grind (p.3, n_is) in
+      let f2 = found-at eq rf sound s2 x2 b d2 at2 in
+      elim (intern_by-cases eq sound x2 s2) [
+        | inl c2 ↦ grind (f2, c2.0)
+        | inr c2 ↦ absurd (grind (f2, c2.0))
+      ]
+    | inr c1 ↦ absurd (omega (at_bound s1 (intern_by eq x1 s1).0 p.2, c1.1))
+  ]
+
+pub ext-right : {A : Type 0} (eq : A → A → Bool) → ((a : A) → eq a a ≡ true) → ((a b : A) → eq a b ≡ true → a ≡ b)
+    → (NR : A → A → Type 0) (R : HRel) (s1 s2 : List A) (x1 x2 : A) → Match NR R s1 s2 → Uniq NR → Distinct eq s1 → NR x1 x2
+    → (a : ℕ) → R a (intern_by eq x2 s2).0 → a ≡ (intern_by eq x1 s1).0
+ext-right eq rf sound NR R s1 s2 x1 x2 mt un d1 nr a r =
+  let p = mt a (intern_by eq x2 s2).0 r in
+  elim (intern_by-cases eq sound x2 s2) [
+    | inl c2 ↦
+      let n_is : p.1 ≡ x2 = grind (p.3, c2.2) in
+      let nr2 : NR p.0 x2 = subst (λ q. NR p.0 q) n_is p.4 in
+      let m_is : p.0 ≡ x1 = un.1 p.0 x1 x2 nr2 nr in
+      let at1 : get_elem? s1 a ≡ some x1 = grind (p.2, m_is) in
+      let f1 = found-at eq rf sound s1 x1 a d1 at1 in
+      elim (intern_by-cases eq sound x1 s1) [
+        | inl c1 ↦ grind (f1, c1.0)
+        | inr c1 ↦ absurd (grind (f1, c1.0))
+      ]
+    | inr c2 ↦ absurd (omega (at_bound s2 (intern_by eq x2 s2).0 p.3, c2.1))
+  ]
+
+-- The extended relation is a function, and one to one.
+pub ext-func : {A : Type 0} (eq : A → A → Bool) → ((a : A) → eq a a ≡ true) → ((a b : A) → eq a b ≡ true → a ≡ b)
+    → (NR : A → A → Type 0) (R : HRel) (s1 s2 : List A) (x1 x2 : A) → Func R → Match NR R s1 s2 → Uniq NR → Distinct eq s2 → NR x1 x2
+    → Func (Ext R (intern_by eq x1 s1).0 (intern_by eq x2 s2).0)
+ext-func eq rf sound NR R s1 s2 x1 x2 fu mt un d2 nr a b b2 e1 e2 =
+  let left = ext-left eq rf sound NR R s1 s2 x1 x2 mt un d2 nr in
+  elim e1 [
+    | inl r1 ↦ elim e2 [
+      | inl r2 ↦ fu a b b2 r1 r2
+      | inr n2 ↦ left b (subst (λ q. R q b) n2.0 r1) ∙ sym n2.1
+    ]
+    | inr n1 ↦ elim e2 [
+      | inl r2 ↦ n1.1 ∙ sym (left b2 (subst (λ q. R q b2) n1.0 r2))
+      | inr n2 ↦ n1.1 ∙ sym n2.1
+    ]
+  ]
+
+pub ext-inj : {A : Type 0} (eq : A → A → Bool) → ((a : A) → eq a a ≡ true) → ((a b : A) → eq a b ≡ true → a ≡ b)
+    → (NR : A → A → Type 0) (R : HRel) (s1 s2 : List A) (x1 x2 : A) → Inj R → Match NR R s1 s2 → Uniq NR → Distinct eq s1 → NR x1 x2
+    → Inj (Ext R (intern_by eq x1 s1).0 (intern_by eq x2 s2).0)
+ext-inj eq rf sound NR R s1 s2 x1 x2 inj mt un d1 nr a a2 b e1 e2 =
+  let right = ext-right eq rf sound NR R s1 s2 x1 x2 mt un d1 nr in
+  elim e1 [
+    | inl r1 ↦ elim e2 [
+      | inl r2 ↦ inj a a2 b r1 r2
+      | inr n2 ↦ right a (subst (λ q. R a q) n2.1 r1) ∙ sym n2.0
+    ]
+    | inr n1 ↦ elim e2 [
+      | inl r2 ↦ n1.0 ∙ sym (right a2 (subst (λ q. R a2 q) n1.1 r2))
+      | inr n2 ↦ n1.0 ∙ sym n2.0
+    ]
+  ]
+
+-- The extended relation's handles hold matching nodes, by any `NR2` wider than `NR` that `x1, x2` match by.
+pub ext-match : {A : Type 0} (eq : A → A → Bool) → ((a b : A) → eq a b ≡ true → a ≡ b)
+    → (NR NR2 : A → A → Type 0) (R : HRel) (s1 s2 : List A) (x1 x2 : A) → Match NR R s1 s2
+    → ((m n : A) → NR m n → NR2 m n) → NR2 x1 x2
+    → Match NR2 (Ext R (intern_by eq x1 s1).0 (intern_by eq x2 s2).0) (intern_by eq x1 s1).1 (intern_by eq x2 s2).1
+ext-match eq sound NR NR2 R s1 s2 x1 x2 mt wide nr2 a b e = elim e [
+  | inl r ↦
+    let p = mt a b r in
+    let o1 = intern_by-old eq x1 s1 a (at_bound s1 a p.2) in
+    let o2 = intern_by-old eq x2 s2 b (at_bound s2 b p.3) in
+    (p.0, p.1, o1 ∙ p.2, o2 ∙ p.3, wide p.0 p.1 p.4)
+  | inr n ↦
+    let a1 = intern_by-at eq sound x1 s1 in
+    let a2 = intern_by-at eq sound x2 s2 in
+    (x1, x2, subst (λ q. get_elem? (intern_by eq x1 s1).1 q ≡ some x1) (sym n.0) a1,
+      subst (λ q. get_elem? (intern_by eq x2 s2).1 q ≡ some x2) (sym n.1) a2, nr2)
+]
+
+-- ---- Each store: interning in the closed store, putting in the open one
+
+-- A correspondence of two interned copies.
+abbrev pub CorrI : List Node → List gstore-GNode → List Node → List gstore-GNode → HRel → HRel → Type 0
+CorrI st1 g1 st2 g2 RA RG = Corr st1 g1 st2 g2 RA RG × Distinct same_node st1 × Distinct same_node st2
+  × Distinct same_gnode g1 × Distinct same_gnode g2
+
+pub gat_rel-mono : (RA SA RG SG : HRel) → Sub RA SA → Sub RG SG → (o p : Option gstore-GNode) → gat_rel RA RG o p → gat_rel SA SG o p
+gat_rel-mono RA SA RG SG sa sg (some m) (some n) r = gnode_rel-mono RA SA RG SG sa sg m n r
+gat_rel-mono RA SA RG SG sa sg (some m) none r = absurd r
+gat_rel-mono RA SA RG SG sa sg none p r = absurd r
+
+pub match-at : (R R2 : HRel) (s1 s2 : List Node) → Match (node_rel R) R2 s1 s2 → (a b : ℕ) → R2 a b
+    → at_rel R (get_elem? s1 a) (get_elem? s2 b)
+match-at R R2 s1 s2 mt a b r =
+  let p = mt a b r in
+  subst (λ q. at_rel R q (get_elem? s2 b)) (sym p.2) (subst (λ q. at_rel R (some p.0) q) (sym p.3) p.4)
+
+pub match-gat : (RA RG R2 : HRel) (s1 s2 : List gstore-GNode) → Match (gnode_rel RA RG) R2 s1 s2 → (a b : ℕ) → R2 a b
+    → gat_rel RA RG (get_elem? s1 a) (get_elem? s2 b)
+match-gat RA RG R2 s1 s2 mt a b r =
+  let p = mt a b r in
+  subst (λ q. gat_rel RA RG q (get_elem? s2 b)) (sym p.2) (subst (λ q. gat_rel RA RG (some p.0) q) (sym p.3) p.4)
+
+-- Interning matching nodes in the closed copies extends `RA` by their handles.
+pub intern-corr : (st1 : List Node) (g1 : List gstore-GNode) (st2 : List Node) (g2 : List gstore-GNode) (RA RG : HRel) (n1 n2 : Node)
+    → CorrI st1 g1 st2 g2 RA RG → node_rel RA n1 n2
+    → CorrI (intern_by same_node n1 st1).1 g1 (intern_by same_node n2 st2).1 g2
+        (Ext RA (intern_by same_node n1 st1).0 (intern_by same_node n2 st2).0) RG
+intern-corr st1 g1 st2 g2 RA RG n1 n2 ci nr =
+  let co = ci.0 in
+  let RA2 = Ext RA (intern_by same_node n1 st1).0 (intern_by same_node n2 st2).0 in
+  let sub = sub-ext RA (intern_by same_node n1 st1).0 (intern_by same_node n2 st2).0 in
+  let mt : Match (node_rel RA) RA st1 st2 = at-pair st1 g1 st2 g2 RA RG co in
+  let un : Uniq (node_rel RA) = (node_rel-func RA co.2, node_rel-inj RA co.3) in
+  let mt2 = ext-match same_node same_node-eq (node_rel RA) (node_rel RA2) RA st1 st2 n1 n2 mt (node_rel-mono RA RA2 sub)
+    (node_rel-mono RA RA2 sub n1 n2 nr) in
+  ((match-at RA2 RA2 (intern_by same_node n1 st1).1 (intern_by same_node n2 st2).1 mt2,
+    (λ h1 h2 r. gat_rel-mono RA RA2 RG RG sub (sub-refl RG) (get_elem? g1 h1) (get_elem? g2 h2) (co.1 h1 h2 r)),
+    ext-func same_node same_node-refl same_node-eq (node_rel RA) RA st1 st2 n1 n2 co.2 mt un ci.2 nr,
+    ext-inj same_node same_node-refl same_node-eq (node_rel RA) RA st1 st2 n1 n2 co.3 mt un ci.1 nr,
+    co.4, co.5),
+   keeps-distinct same_node same_node-refl same_node-eq n1 st1 ci.1,
+   keeps-distinct same_node same_node-refl same_node-eq n2 st2 ci.2,
+   ci.3, ci.4)
+
+-- Interning matching nodes in the open copies extends `RG` by their handles.
+pub intern_g-corr : (st1 : List Node) (g1 : List gstore-GNode) (st2 : List Node) (g2 : List gstore-GNode) (RA RG : HRel)
+    (m1 m2 : gstore-GNode) → CorrI st1 g1 st2 g2 RA RG → gnode_rel RA RG m1 m2
+    → CorrI st1 (intern_g m1 g1).1 st2 (intern_g m2 g2).1 RA (Ext RG (intern_g m1 g1).0 (intern_g m2 g2).0)
+intern_g-corr st1 g1 st2 g2 RA RG m1 m2 ci nr =
+  let co = ci.0 in
+  let RG2 = Ext RG (intern_g m1 g1).0 (intern_g m2 g2).0 in
+  let sub = sub-ext RG (intern_g m1 g1).0 (intern_g m2 g2).0 in
+  let mt : Match (gnode_rel RA RG) RG g1 g2 = gat-pair st1 g1 st2 g2 RA RG co in
+  let un : Uniq (gnode_rel RA RG) = (gnode_rel-func RA RG co.2 co.4, gnode_rel-inj RA RG co.3 co.5) in
+  let wide = gnode_rel-mono RA RA RG RG2 (sub-refl RA) sub in
+  let mt2 = ext-match same_gnode same_gnode-eq (gnode_rel RA RG) (gnode_rel RA RG2) RG g1 g2 m1 m2 mt wide (wide m1 m2 nr) in
+  ((co.0,
+    match-gat RA RG2 RG2 (intern_g m1 g1).1 (intern_g m2 g2).1 mt2,
+    co.2, co.3,
+    ext-func same_gnode same_gnode-refl same_gnode-eq (gnode_rel RA RG) RG g1 g2 m1 m2 co.4 mt un ci.4 nr,
+    ext-inj same_gnode same_gnode-refl same_gnode-eq (gnode_rel RA RG) RG g1 g2 m1 m2 co.5 mt un ci.3 nr),
+   ci.1, ci.2,
+   keeps-distinct same_gnode same_gnode-refl same_gnode-eq m1 g1 ci.3,
+   keeps-distinct same_gnode same_gnode-refl same_gnode-eq m2 g2 ci.4)
+
+-- ---- `g_of`: a side as an open node
+
+-- Two steps' handles related where both answer.
+abbrev pub step_ans : HRel → Step ⊤ ℕ → Step ⊤ ℕ → Type 0
+step_ans R (done a) (done b) = R a b
+step_ans R (done a) (stop e) = ⊤
+step_ans R (stop e) t = ⊤
+
+pub fit-ans : (R : HRel) (p q : ℕ × List gstore-GNode) → R p.0 q.0 → step_ans R (fit p).0 (fit q).0
+fit-ans R (h, g) (k, g2) r = elim (dec (ltb h (2 ^ 32))) [
+  | inl s1 ↦
+    let e1 : (fit (h, g)).0 ≡ done h = grind (s1) in
+    elim (dec (ltb k (2 ^ 32))) [
+      | inl s2 ↦
+        let e2 : (fit (k, g2)).0 ≡ done k = grind (s2) in
+        subst (λ q. step_ans R q (fit (k, g2)).0) (sym e1) (subst (λ q. step_ans R (done h) q) (sym e2) r)
+      | inr l2 ↦
+        let e2 : (fit (k, g2)).0 ≡ stop tt = grind (l2) in
+        subst (λ q. step_ans R q (fit (k, g2)).0) (sym e1) (subst (λ q. step_ans R (done h) q) (sym e2) tt)
+    ]
+  | inr l1 ↦
+    let e1 : (fit (h, g)).0 ≡ stop tt = grind (l1) in
+    subst (λ q. step_ans R q (fit (k, g2)).0) (sym e1) tt
+]
+
+-- `g_of` keeps the copies corresponding, `RG` extended, its handles related where both answer.
+pub g_of-rel : (st1 : List Node) (g1 : List gstore-GNode) (st2 : List Node) (g2 : List gstore-GNode) (RA RG : HRel)
+    → CorrI st1 g1 st2 g2 RA RG → (x y : gspecific-Side) → side_rel RA RG x y
+    → (RG2 : HRel) × CorrI st1 (g_of x g1).1 st2 (g_of y g2).1 RA RG2 × Sub RG RG2 × step_ans RG2 (g_of x g1).0 (g_of y g2).0
+g_of-rel st1 g1 st2 g2 RA RG ci (OnG h1) (OnG h2) r = (RG, ci, sub-refl RG, r)
+g_of-rel st1 g1 st2 g2 RA RG ci (OnA c1) (OnA c2) r =
+  let p1 = intern_g (Closed c1) g1 in
+  let p2 = intern_g (Closed c2) g2 in
+  let RG2 = Ext RG p1.0 p2.0 in
+  let ci2 = intern_g-corr st1 g1 st2 g2 RA RG (Closed c1) (Closed c2) ci r in
+  let e1 : (g_of (OnA c1) g1).1 ≡ p1.1 = fit-state p1 in
+  let e2 : (g_of (OnA c2) g2).1 ≡ p2.1 = fit-state p2 in
+  (RG2,
+   subst (λ q. CorrI st1 q st2 (g_of (OnA c2) g2).1 RA RG2) (sym e1) (subst (λ q. CorrI st1 p1.1 st2 q RA RG2) (sym e2) ci2),
+   sub-ext RG p1.0 p2.0,
+   fit-ans RG2 p1 p2 (ext-pair RG p1.0 p2.0))
+g_of-rel st1 g1 st2 g2 RA RG ci x y r = absurd r
+
+-- ---- `arm_b`: a union's second arm
+
+-- Two optional sides related where both answer.
+abbrev pub oside_ans : HRel → HRel → Option gspecific-Side → Option gspecific-Side → Type 0
+oside_ans RA RG (some x) (some y) = side_rel RA RG x y
+oside_ans RA RG (some x) none = ⊤
+oside_ans RA RG none o = ⊤
+
+pub lr-head : (R : HRel) (x y : ℕ) (xs ys : List ℕ) → ListRel R (x ∷ xs) (y ∷ ys) → R x y
+lr-head R x y xs ys l = l.0
+
+pub lr-tail : (R : HRel) (x y : ℕ) (xs ys : List ℕ) → ListRel R (x ∷ xs) (y ∷ ys) → ListRel R xs ys
+lr-tail R x y xs ys l = l.1
+
+pub elems-a-rel : (R : HRel) (m n : Node) → node_rel R m n → ListRel R (union_elems_a m) (union_elems_a n)
+elems-a-rel R (Any) (Any) r = tt
+elems-a-rel R (Bottom) (Bottom) r = tt
+elems-a-rel R (Nominal d) (Nominal e) r = tt
+elems-a-rel R (Union xs) (Union ys) r = r
+elems-a-rel R (Tuple xs) (Tuple ys) r = tt
+elems-a-rel R (Vararg xs x) (Vararg ys y) r = tt
+elems-a-rel R (TypeOf t) (TypeOf u) r = tt
+elems-a-rel R (TypeEgal k t) (TypeEgal j u) r = tt
+elems-a-rel R m n r = absurd r
+
+pub elems-g-rel : (RA RG : HRel) (m n : gstore-GNode) → gnode_rel RA RG m n → ListRel RG (union_elems_g m) (union_elems_g n)
+elems-g-rel RA RG (Closed c) (Closed d) r = tt
+elems-g-rel RA RG (App w xs) (App v ys) r = tt
+elems-g-rel RA RG (BVar k) (BVar j) r = tt
+elems-g-rel RA RG (Free i) (Free j) r = tt
+elems-g-rel RA RG (All x l u b) (All y l2 u2 b2) r = tt
+elems-g-rel RA RG (GUnion xs) (GUnion ys) r = r
+elems-g-rel RA RG (GTuple xs) (GTuple ys) r = tt
+elems-g-rel RA RG (GVararg xs x) (GVararg ys y) r = tt
+elems-g-rel RA RG (GTypeOf a) (GTypeOf b) r = tt
+elems-g-rel RA RG m n r = absurd r
+
+pub fit_side-state : (p : List Node × ℕ) → (fit_side p).1 ≡ p.0
+fit_side-state (s, h) = elim (dec (ltb h 4294967296)) [
+  | inl small ↦ grind (small)
+  | inr large ↦ grind (large)
+]
+
+pub fit_side-ans : (RA RG : HRel) (p q : List Node × ℕ) → RA p.1 q.1 → oside_ans RA RG (fit_side p).0 (fit_side q).0
+fit_side-ans RA RG (s, h) (t, k) r = elim (dec (ltb h 4294967296)) [
+  | inl s1 ↦
+    let e1 : (fit_side (s, h)).0 ≡ some (OnA h) = grind (s1) in
+    elim (dec (ltb k 4294967296)) [
+      | inl s2 ↦
+        let e2 : (fit_side (t, k)).0 ≡ some (OnA k) = grind (s2) in
+        subst (λ q. oside_ans RA RG q (fit_side (t, k)).0) (sym e1) (subst (λ q. oside_ans RA RG (some (OnA h)) q) (sym e2) r)
+      | inr l2 ↦
+        let e2 : (fit_side (t, k)).0 ≡ none = grind (l2) in
+        subst (λ q. oside_ans RA RG q (fit_side (t, k)).0) (sym e1) (subst (λ q. oside_ans RA RG (some (OnA h)) q) (sym e2) tt)
+    ]
+  | inr l1 ↦
+    let e1 : (fit_side (s, h)).0 ≡ none = grind (l1) in
+    subst (λ q. oside_ans RA RG q (fit_side (t, k)).0) (sym e1) tt
+]
+
+pub step_side-state : (p : Step ⊤ ℕ × List gstore-GNode) → (step_side p).1 ≡ p.1
+step_side-state (done h, g) = refl
+step_side-state (stop e, g) = refl
+
+pub step_side-ans : (RA RG : HRel) (p q : Step ⊤ ℕ × List gstore-GNode) → step_ans RG p.0 q.0
+    → oside_ans RA RG (step_side p).0 (step_side q).0
+step_side-ans RA RG (done h, g) (done k, g2) r = r
+step_side-ans RA RG (done h, g) (stop e, g2) r = tt
+step_side-ans RA RG (stop e, g) q r = tt
+
+-- The closed copies' second arms: a correspondence of the stores after, `RA` extended.
+pub arm_b_a-rel : (st1 : List Node) (g1 : List gstore-GNode) (st2 : List Node) (g2 : List gstore-GNode) (RA RG : HRel)
+    → CorrI st1 g1 st2 g2 RA RG → (xs ys : List ℕ) → ListRel RA xs ys
+    → (RA2 : HRel) × CorrI (arm_b_a xs st1).1 g1 (arm_b_a ys st2).1 g2 RA2 RG × Sub RA RA2
+      × oside_ans RA2 RG (arm_b_a xs st1).0 (arm_b_a ys st2).0
+arm_b_a-rel st1 g1 st2 g2 RA RG ci [] [] l = (RA, ci, sub-refl RA, tt)
+arm_b_a-rel st1 g1 st2 g2 RA RG ci (x0 ∷ []) (y0 ∷ []) l = (RA, ci, sub-refl RA, tt)
+arm_b_a-rel st1 g1 st2 g2 RA RG ci (x0 ∷ x1 ∷ []) (y0 ∷ y1 ∷ []) l =
+  (RA, ci, sub-refl RA, lr-head RA x1 y1 [] [] (lr-tail RA x0 y0 (x1 ∷ []) (y1 ∷ []) l))
+arm_b_a-rel st1 g1 st2 g2 RA RG ci (x0 ∷ x1 ∷ x2 ∷ xs) (y0 ∷ y1 ∷ y2 ∷ ys) l =
+  let n1 = Union (x1 ∷ x2 ∷ xs) in
+  let n2 = Union (y1 ∷ y2 ∷ ys) in
+  let nr : node_rel RA n1 n2 = lr-tail RA x0 y0 (x1 ∷ x2 ∷ xs) (y1 ∷ y2 ∷ ys) l in
+  let RA2 = Ext RA (intern_by same_node n1 st1).0 (intern_by same_node n2 st2).0 in
+  let ci2 = intern-corr st1 g1 st2 g2 RA RG n1 n2 ci nr in
+  let i1 = intern-is-intern_by st1 n1 in
+  let i2 = intern-is-intern_by st2 n2 in
+  let e1 : (arm_b_a (x0 ∷ x1 ∷ x2 ∷ xs) st1).1 ≡ (intern_by same_node n1 st1).1 =
+    ap (λ p. (fit_side p).1) i1 ∙ fit_side-state ((intern_by same_node n1 st1).1, (intern_by same_node n1 st1).0) in
+  let e2 : (arm_b_a (y0 ∷ y1 ∷ y2 ∷ ys) st2).1 ≡ (intern_by same_node n2 st2).1 =
+    ap (λ p. (fit_side p).1) i2 ∙ fit_side-state ((intern_by same_node n2 st2).1, (intern_by same_node n2 st2).0) in
+  let o1 : (arm_b_a (x0 ∷ x1 ∷ x2 ∷ xs) st1).0 ≡ (fit_side ((intern_by same_node n1 st1).1, (intern_by same_node n1 st1).0)).0 =
+    ap (λ p. (fit_side p).0) i1 in
+  let o2 : (arm_b_a (y0 ∷ y1 ∷ y2 ∷ ys) st2).0 ≡ (fit_side ((intern_by same_node n2 st2).1, (intern_by same_node n2 st2).0)).0 =
+    ap (λ p. (fit_side p).0) i2 in
+  let ans = fit_side-ans RA2 RG ((intern_by same_node n1 st1).1, (intern_by same_node n1 st1).0)
+    ((intern_by same_node n2 st2).1, (intern_by same_node n2 st2).0)
+    (ext-pair RA (intern_by same_node n1 st1).0 (intern_by same_node n2 st2).0) in
+  (RA2,
+   subst (λ q. CorrI q g1 (arm_b_a (y0 ∷ y1 ∷ y2 ∷ ys) st2).1 g2 RA2 RG) (sym e1)
+     (subst (λ q. CorrI (intern_by same_node n1 st1).1 g1 q g2 RA2 RG) (sym e2) ci2),
+   sub-ext RA (intern_by same_node n1 st1).0 (intern_by same_node n2 st2).0,
+   subst (λ q. oside_ans RA2 RG q (arm_b_a (y0 ∷ y1 ∷ y2 ∷ ys) st2).0) (sym o1)
+     (subst (λ q. oside_ans RA2 RG (fit_side ((intern_by same_node n1 st1).1, (intern_by same_node n1 st1).0)).0 q) (sym o2) ans))
+arm_b_a-rel st1 g1 st2 g2 RA RG ci [] (y ∷ ys) l = absurd l
+arm_b_a-rel st1 g1 st2 g2 RA RG ci (x ∷ xs) [] l = absurd l
+arm_b_a-rel st1 g1 st2 g2 RA RG ci (x0 ∷ []) (y0 ∷ y1 ∷ ys) l = absurd (lr-tail RA x0 y0 [] (y1 ∷ ys) l)
+arm_b_a-rel st1 g1 st2 g2 RA RG ci (x0 ∷ x1 ∷ xs) (y0 ∷ []) l = absurd (lr-tail RA x0 y0 (x1 ∷ xs) [] l)
+arm_b_a-rel st1 g1 st2 g2 RA RG ci (x0 ∷ x1 ∷ []) (y0 ∷ y1 ∷ y2 ∷ ys) l =
+  absurd (lr-tail RA x1 y1 [] (y2 ∷ ys) (lr-tail RA x0 y0 (x1 ∷ []) (y1 ∷ y2 ∷ ys) l))
+arm_b_a-rel st1 g1 st2 g2 RA RG ci (x0 ∷ x1 ∷ x2 ∷ xs) (y0 ∷ y1 ∷ []) l =
+  absurd (lr-tail RA x1 y1 (x2 ∷ xs) [] (lr-tail RA x0 y0 (x1 ∷ x2 ∷ xs) (y1 ∷ []) l))
+
+-- The open copies' second arms: a correspondence of the stores after, `RG` extended.
+pub arm_b_g-rel : (st1 : List Node) (g1 : List gstore-GNode) (st2 : List Node) (g2 : List gstore-GNode) (RA RG : HRel)
+    → CorrI st1 g1 st2 g2 RA RG → (xs ys : List ℕ) → ListRel RG xs ys
+    → (RG2 : HRel) × CorrI st1 (arm_b_g xs g1).1 st2 (arm_b_g ys g2).1 RA RG2 × Sub RG RG2
+      × oside_ans RA RG2 (arm_b_g xs g1).0 (arm_b_g ys g2).0
+arm_b_g-rel st1 g1 st2 g2 RA RG ci [] [] l = (RG, ci, sub-refl RG, tt)
+arm_b_g-rel st1 g1 st2 g2 RA RG ci (x0 ∷ []) (y0 ∷ []) l = (RG, ci, sub-refl RG, tt)
+arm_b_g-rel st1 g1 st2 g2 RA RG ci (x0 ∷ x1 ∷ []) (y0 ∷ y1 ∷ []) l =
+  (RG, ci, sub-refl RG, lr-head RG x1 y1 [] [] (lr-tail RG x0 y0 (x1 ∷ []) (y1 ∷ []) l))
+arm_b_g-rel st1 g1 st2 g2 RA RG ci (x0 ∷ x1 ∷ x2 ∷ xs) (y0 ∷ y1 ∷ y2 ∷ ys) l =
+  let m1 = GUnion (x1 ∷ x2 ∷ xs) in
+  let m2 = GUnion (y1 ∷ y2 ∷ ys) in
+  let nr : gnode_rel RA RG m1 m2 = lr-tail RG x0 y0 (x1 ∷ x2 ∷ xs) (y1 ∷ y2 ∷ ys) l in
+  let p1 = intern_g m1 g1 in
+  let p2 = intern_g m2 g2 in
+  let RG2 = Ext RG p1.0 p2.0 in
+  let ci2 = intern_g-corr st1 g1 st2 g2 RA RG m1 m2 ci nr in
+  let e1 : (arm_b_g (x0 ∷ x1 ∷ x2 ∷ xs) g1).1 ≡ p1.1 = step_side-state (fit p1) ∙ fit-state p1 in
+  let e2 : (arm_b_g (y0 ∷ y1 ∷ y2 ∷ ys) g2).1 ≡ p2.1 = step_side-state (fit p2) ∙ fit-state p2 in
+  (RG2,
+   subst (λ q. CorrI st1 q st2 (arm_b_g (y0 ∷ y1 ∷ y2 ∷ ys) g2).1 RA RG2) (sym e1) (subst (λ q. CorrI st1 p1.1 st2 q RA RG2) (sym e2) ci2),
+   sub-ext RG p1.0 p2.0,
+   step_side-ans RA RG2 (fit p1) (fit p2) (fit-ans RG2 p1 p2 (ext-pair RG p1.0 p2.0)))
+arm_b_g-rel st1 g1 st2 g2 RA RG ci [] (y ∷ ys) l = absurd l
+arm_b_g-rel st1 g1 st2 g2 RA RG ci (x ∷ xs) [] l = absurd l
+arm_b_g-rel st1 g1 st2 g2 RA RG ci (x0 ∷ []) (y0 ∷ y1 ∷ ys) l = absurd (lr-tail RG x0 y0 [] (y1 ∷ ys) l)
+arm_b_g-rel st1 g1 st2 g2 RA RG ci (x0 ∷ x1 ∷ xs) (y0 ∷ []) l = absurd (lr-tail RG x0 y0 (x1 ∷ xs) [] l)
+arm_b_g-rel st1 g1 st2 g2 RA RG ci (x0 ∷ x1 ∷ []) (y0 ∷ y1 ∷ y2 ∷ ys) l =
+  absurd (lr-tail RG x1 y1 [] (y2 ∷ ys) (lr-tail RG x0 y0 (x1 ∷ []) (y1 ∷ y2 ∷ ys) l))
+arm_b_g-rel st1 g1 st2 g2 RA RG ci (x0 ∷ x1 ∷ x2 ∷ xs) (y0 ∷ y1 ∷ []) l =
+  absurd (lr-tail RG x1 y1 (x2 ∷ xs) [] (lr-tail RG x0 y0 (x1 ∷ x2 ∷ xs) (y1 ∷ []) l))
+
+pub with_g-eq : (g : List gstore-GNode) (p : Option gspecific-Side × List Node) → with_g g p ≡ (p.0, p.1, g)
+with_g-eq g (o, s) = refl
+
+pub with_st-eq : (st : List Node) (p : Option gspecific-Side × List gstore-GNode) → with_st st p ≡ (p.0, st, p.1)
+with_st-eq st (o, g) = refl
+
+-- `arm_b` keeps the copies corresponding, each relation extended, its arms related where both answer.
+pub arm_b-rel : (st1 : List Node) (g1 : List gstore-GNode) (st2 : List Node) (g2 : List gstore-GNode) (RA RG : HRel)
+    → CorrI st1 g1 st2 g2 RA RG → (x y : gspecific-Side) → side_rel RA RG x y
+    → (RA2 : HRel) × (RG2 : HRel) × CorrI (arm_b st1 g1 x).1 (arm_b st1 g1 x).2 (arm_b st2 g2 y).1 (arm_b st2 g2 y).2 RA2 RG2
+      × Sub RA RA2 × Sub RG RG2 × oside_ans RA2 RG2 (arm_b st1 g1 x).0 (arm_b st2 g2 y).0
+arm_b-rel st1 g1 st2 g2 RA RG ci (OnA c1) (OnA c2) r =
+  let p = at-pair st1 g1 st2 g2 RA RG ci.0 c1 c2 r in
+  let a = arm_b_a-rel st1 g1 st2 g2 RA RG ci (union_elems_a p.0) (union_elems_a p.1) (elems-a-rel RA p.0 p.1 p.4) in
+  let q1 = arm_b_a (union_elems_a p.0) st1 in
+  let q2 = arm_b_a (union_elems_a p.1) st2 in
+  let e1 : arm_b st1 g1 (OnA c1) ≡ (q1.0, q1.1, g1) = grind (p.2, with_g-eq g1 q1) in
+  let e2 : arm_b st2 g2 (OnA c2) ≡ (q2.0, q2.1, g2) = grind (p.3, with_g-eq g2 q2) in
+  (a.0, RG,
+   subst (λ t. CorrI t.1 t.2 (arm_b st2 g2 (OnA c2)).1 (arm_b st2 g2 (OnA c2)).2 a.0 RG) (sym e1)
+     (subst (λ t. CorrI q1.1 g1 t.1 t.2 a.0 RG) (sym e2) a.1),
+   a.2, sub-refl RG,
+   subst (λ t. oside_ans a.0 RG t.0 (arm_b st2 g2 (OnA c2)).0) (sym e1) (subst (λ t. oside_ans a.0 RG q1.0 t.0) (sym e2) a.3))
+arm_b-rel st1 g1 st2 g2 RA RG ci (OnG h1) (OnG h2) r =
+  let p = gat-pair st1 g1 st2 g2 RA RG ci.0 h1 h2 r in
+  let a = arm_b_g-rel st1 g1 st2 g2 RA RG ci (union_elems_g p.0) (union_elems_g p.1) (elems-g-rel RA RG p.0 p.1 p.4) in
+  let q1 = arm_b_g (union_elems_g p.0) g1 in
+  let q2 = arm_b_g (union_elems_g p.1) g2 in
+  let e1 : arm_b st1 g1 (OnG h1) ≡ (q1.0, st1, q1.1) = grind (p.2, with_st-eq st1 q1) in
+  let e2 : arm_b st2 g2 (OnG h2) ≡ (q2.0, st2, q2.1) = grind (p.3, with_st-eq st2 q2) in
+  (RA, a.0,
+   subst (λ t. CorrI t.1 t.2 (arm_b st2 g2 (OnG h2)).1 (arm_b st2 g2 (OnG h2)).2 RA a.0) (sym e1)
+     (subst (λ t. CorrI st1 q1.1 t.1 t.2 RA a.0) (sym e2) a.1),
+   sub-refl RA, a.2,
+   subst (λ t. oside_ans RA a.0 t.0 (arm_b st2 g2 (OnG h2)).0) (sym e1) (subst (λ t. oside_ans RA a.0 q1.0 t.0) (sym e2) a.3))
+arm_b-rel st1 g1 st2 g2 RA RG ci x y r = absurd r
