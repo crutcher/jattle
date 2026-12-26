@@ -64,7 +64,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, appendF
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { ensureBatchLabel, ghHub, git, hold, knownSubjects, land, ownCommits, patchId, pickAll, quickChecks, liftedWarnings, removedButUsed, stalePorts, commitKey, fillPlan, freshNote, importedButUndefined, deletedButImported, strayFiles, spawnRunner } from "../lib/merge_queue.ts";
+import { rangeArgs, ensureBatchLabel, ghHub, git, hold, knownSubjects, land, ownCommits, patchId, pickAll, quickChecks, liftedWarnings, removedButUsed, stalePorts, commitKey, fillPlan, freshNote, importedButUndefined, deletedButImported, strayFiles, spawnRunner } from "../lib/merge_queue.ts";
 import { ROOT, referenceJulia } from "../lib/toolkit.ts";
 
 const REPO = "crutcher/verne";
@@ -127,10 +127,7 @@ function main(argv: string[]): number {
   mkdirSync(STATE, { recursive: true });
   git(run, ROOT, "fetch", "-q", "origin");
   if (cmd === "range") {
-    const record = args[0] === "--record";
-    const laneAt = args.indexOf("--lane");
-    const lane = laneAt >= 0 ? args[laneAt + 1]! : process.env.MERGE_LANE ?? "the coordinator's";
-    const prs = args.filter((a, i) => a !== "--record" && i !== laneAt && i !== laneAt + 1).map(Number);
+    const { record, lane, prs } = rangeArgs(args, process.env.MERGE_LANE);
     const known = knownSubjects(run, ROOT, LEDGER);
     if (record) ensureBatchLabel(run, ROOT, REPO);
     let failed = false;
