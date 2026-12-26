@@ -382,7 +382,11 @@ function iteration(t: Tree, draw: Draw): string {
     name = "outer " + needs(v.children[0] as Tree, prec("|>"), draw);
     if (/^outer (::|(in|isa|where)(?![\p{L}\p{N}_]))/u.test(name)) throw new PrintError(`\`for ${name}\` reads as another iteration`);
   } else name = needs(v, prec("|>"), draw);
-  const word = [" in ", " = ", " ∈ "][draw(2)] ?? "";
+  // Python's `(" in ", " = ", " ∈ ")[draw(2)]`: a negative draw (a replayed choice) counts from the end,
+  // and past either end it raises.
+  const k = draw(2);
+  const word = [" in ", " = ", " ∈ "][k < 0 ? k + 3 : k];
+  if (word === undefined) throw new Error("IndexError: tuple index out of range");
   return name + word + wrap(over, prec("|>"), draw);
 }
 

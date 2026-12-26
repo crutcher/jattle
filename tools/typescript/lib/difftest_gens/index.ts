@@ -16,10 +16,11 @@ import * as bigfloat from "./bigfloat.ts";
 import * as bigint from "./bigint.ts";
 import * as cli from "./cli.ts";
 import * as evalCrate from "./eval.ts";
+import * as lower from "./lower.ts";
 import * as syntax from "./syntax.ts";
 import * as types from "./types.ts";
 import * as common from "./common.ts";
-import { at, Choices, type Generator, type Operand, type OperandsGenerator, Program, type ProgramGenerator } from "./common.ts";
+import { at, Choices, type Generator, intBytes, type Operand, type OperandsGenerator, Program, type ProgramGenerator } from "./common.ts";
 import * as nat from "./nat.ts";
 import * as unicode from "./unicode.ts";
 
@@ -35,7 +36,7 @@ export interface Crate {
 export type AnyGenerator = Generator | OperandsGenerator | ProgramGenerator;
 
 /** The ported crates, by name. */
-export const MODULES: Record<string, { GENERATORS: Record<string, AnyGenerator>; CRATE: Crate }> = { nat, unicode, bigint, bigfloat, base, cli, syntax, types, eval: evalCrate, ast };
+export const MODULES: Record<string, { GENERATORS: Record<string, AnyGenerator>; CRATE: Crate }> = { nat, unicode, bigint, bigfloat, base, cli, syntax, types, eval: evalCrate, ast, lower };
 
 export const CRATES: Record<string, Crate> = Object.fromEntries(Object.entries(MODULES).map(([name, m]) => [name, m.CRATE]));
 
@@ -72,6 +73,20 @@ export function made(spec: Crate, ops: string[], c: Choices): { line: string; st
 export function fuzz(spec: Crate, ops: string[], n: bigint, rng: PyRandom): { line: string; stream: bigint[] }[] {
   const out = [];
   for (let i = 0n; i < n; i++) out.push(made(spec, ops, new Choices(null, rng)));
+  return out;
+}
+
+/**
+ * `ir_parity.ts`'s `n` generated programs (#1967), drawn from one `rng`: each a `lowerrun` or, one in four,
+ * a `typerun`, as its bytes in hex (the case server's `ir`).
+ */
+export function irPrograms(n: bigint, rng: PyRandom): { line: string; stream: bigint[] }[] {
+  const out = [];
+  for (let i = 0n; i < n; i++) {
+    const c = new Choices(null, rng);
+    const t = c.draw(3) !== 0n ? lower.genLowerRunProgram(c) : lower.genTypeRunProgram(c);
+    out.push({ line: Buffer.from(intBytes(t)).toString("hex"), stream: c.made });
+  }
   return out;
 }
 

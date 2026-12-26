@@ -50,7 +50,7 @@ import { cratePath } from "../lib/crate_dirs.ts";
 import { writeErr, writeOut } from "../lib/output.ts";
 import { pyText, textLines } from "../lib/pipes.ts";
 import { juliaCommand, ROOT, SPACE, splitLines } from "../lib/toolkit.ts";
-import { Choices, type Crate as TsCrate, CRATES as TS_CRATES, fuzz as fuzzCases, made as madeCase } from "../lib/difftest_gens/index.ts";
+import { Choices, irPrograms, type Crate as TsCrate, CRATES as TS_CRATES, fuzz as fuzzCases, made as madeCase } from "../lib/difftest_gens/index.ts";
 import { PyRandom } from "../lib/pyrandom.ts";
 import { changed, fileHash, headCommit, juliaClosure, juliaIdentity, Key, lookup, record, tsClosure } from "../lib/reuse.ts";
 
@@ -209,6 +209,7 @@ export class Generators {
       const words = pySplit(request);
       if (words[0] === "fuzz") return fuzzCases(spec, ops, pyInt(words[1] ?? ""), new PyRandom(pyInt(words[2] ?? "")));
       if (words[0] === "make") return [madeCase(spec, ops, new Choices(words.slice(1).map((w) => pyInt(w, 16))))];
+      if (words[0] === "ir") return irPrograms(pyInt(words[1] ?? ""), new PyRandom(pyInt(words[2] ?? "")));
       throw new Error(`the ${this.crate} generators can't answer \`${request}\``);
     });
   }
