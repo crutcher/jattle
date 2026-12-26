@@ -64,6 +64,17 @@ test("a name one layer removes and another still uses (B31's closed_of)", () => 
   expect(removedButUsed(run, work, "origin/main")).toEqual([]);
 });
 
+test("a removed name that is another module's constructor is not used (B57's foreign)", () => {
+  const { work, commit } = fixture();
+  commit("e.antt", "pub foreign : ℕ → Bool\nforeign n = true\n", "define");
+  commit("s.antt", "mutual\n  pub data Value : Type 0 where\n    inst : ℕ → Value\n    foreign : Value\n", "a constructor");
+  commit("u.antt", "f : Value\nf = foreign\n", "a use of the constructor");
+  git(run, work, "push", "-q", "origin", "HEAD:main");
+  git(run, work, "fetch", "-q", "origin");
+  commit("e.antt", "pub other : ℕ → Bool\nother n = true\n", "a layer removes the function");
+  expect(removedButUsed(run, work, "origin/main")).toEqual([]);
+});
+
 const stack = (number: number, prs: [number, string][]): Stack => ({ number, base: "main", prs: prs.map(([n, s]) => ({ number: n, state: s })) });
 
 test("the plan: a stack's bottom layers at once, everything else alone", () => {
