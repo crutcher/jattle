@@ -34,8 +34,8 @@ def gen_string_program(c):
     """String and character literals for ast's conversion (#70), a statement or two of `x = ` one: a
     string dense with escapes (`gen_escape_text`); a triple-quoted one whose lines are indented, its
     indentation trivia; a backslash before a newline, which splits a string into chunks; interpolations
-    of names and numbers; and characters (`gen_char_literal`). Not an interpolated string literal,
-    `"a$("b")"`: ast joins it into the text around it (a known difference, in ast's README)."""
+    of names, numbers and string literals (`"a$("b")"`, which Julia wraps in a `string` of its own,
+    #1508); and characters (`gen_char_literal`)."""
 
     good = [b"a", b"Z", b" ", "\u00e9".encode(), b"\\n", b"\\t", b"\\\\", b'\\"', b"\\$", b"\\x41", b"\\xe2\\x88\\x80",
             b"\\xff", b"\\u00e9", b"\\U1f600", b"\\ud800", b"\\101", b"\\0", b"\\e"]
@@ -58,8 +58,8 @@ def gen_string_program(c):
         if k == 2:
             return b'"' + plain() + b"\\\n" + [b"", b"  ", b"\t"][c.draw(2)] + plain() + b'"'
         if k == 3:
-            parts = [plain(), b"$x", b"$(y)", b"$(1)", b"$(x + 1)", plain()]
-            return b'"' + b"".join(parts[c.draw(5)] for _ in range(1 + c.draw(3))) + b'"'
+            parts = [plain(), b"$x", b"$(y)", b"$(1)", b"$(x + 1)", plain(), b'$("' + plain() + b'")', b'$(("b"))']
+            return b'"' + b"".join(parts[c.draw(7)] for _ in range(1 + c.draw(3))) + b'"'
         return b"'" + _bytes_of(gen_char_literal(c)).replace(b"'", b"") + b"'"
 
     return int.from_bytes(b"\n".join(b"x = " + literal() for _ in range(1 + c.draw(1))), "big")
