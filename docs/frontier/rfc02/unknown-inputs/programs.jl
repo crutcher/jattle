@@ -102,3 +102,30 @@ t008() = gcds(12, 18)
 t009() = power(3, 5)
 t010() = pairs(4)
 t011() = twice(4)
+
+function fill_with!(v::Vector{Int}, x::Int)
+    i = 1
+    while i <= length(v)
+        v[i] = x
+        i += 1
+    end
+    v
+end
+
+function add_to!(v::Vector{Int}, w::Vector{Int})
+    i = 1
+    while i <= length(v)
+        v[i] += w[i]
+        i += 1
+    end
+    v
+end
+
+at_index(v::Vector{Int}, j::Int) = v[j]
+
+t012() = fill_with!([4, 5], 7)[2]
+t013() = add_to!([4, 5], [1, 3])[2]
+t014() = (v = [4, 5]; add_to!(v, v)[1])
+t015() = at_index([4, 5], 1)
+t016() = at_index([4, 5], 3)
+t017() = Base._fill!([4, 5], 7)[2]

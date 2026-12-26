@@ -1,0 +1,80 @@
+-- An object is described by its location and its contents. Its type comes
+-- from the argument or the allocator. A write preserves every other lookup.
+from Prim.Native.Nat use ℕ, suc
+from std.List use [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+from julia.State use Map, Obj, Ref, Ty, start
+from julia.Maps use get, put, get-put, get-put_other, put-put_same, Side, before, here, after, side
+from julia.Lists use len, nth, or_else
+from julia.Verbs use address, change, nobody, obj_set, one_more, stretched
+from unknown.Common use i
+from unknown.Local use Rest
+use julia.State as S
+
+pub record Loc : Type 0 where
+  pub p : Ref
+  pub at : Option ℕ
+  pub bytes : ℕ
+
+abbrev pub object : Ty → Loc → ℕ → Obj
+object t b x = record { type = t; at = b.at; bytes = b.bytes; cells = [ some (i x) ] }
+
+abbrev pub Other : Ref → Map Obj → Map Obj → Type 0
+Other p orig h = (q : Ref) → q ≢ p → get q h ≡ get q orig
+abbrev pub Holds : Ty → Loc → ℕ → Map Obj → Map Obj → Type 0
+Holds t b x orig h = (get b.p h ≡ some (object t b x)) × Other b.p orig h
+
+abbrev pub write : Ref → ℕ → ℕ → Map Obj → Map Obj
+write p j x = change p (obj_set j (some (i x)))
+
+pub first : (t : Ty) (b : Loc) (x : ℕ) (orig h : Map Obj) → Holds t b x orig h
+    → elim (get b.p h) [ none ↦ none | some o ↦ nth o.cells 0 ] ≡ some (some (i x))
+first t b x orig h (has, _) = ap (λ a. elim a [ none ↦ none | some o ↦ nth o.cells 0 ]) has
+
+pub updated : (t : Ty) (b : Loc) (x y : ℕ) (orig h : Map Obj) → Holds t b x orig h → Holds t b y orig (write b.p 0 y h)
+updated t b x y orig h (has, rest) = rw has (get-put b.p _ h, λ q d. get-put_other q b.p _ h d ∙ rest q d)
+
+-- Even on an unordered map, a name not already present adds one entry.
+one_more_entry : (p : Ref) (o : Obj) (h : Map Obj) → get p h ≡ none → len (put p o h) ≡ suc (len h)
+one_more_entry p o [] free = refl
+one_more_entry p o ((q, x) ∷ h) free = go (side p q) (one_more_entry p o h) free
+  where
+    go : (s : Side) → (get p h ≡ none → len (put p o h) ≡ suc (len h))
+        → elim s [ here ↦ some x | _ ↦ get p h ] ≡ none
+        → len (elim s [ before ↦ (p, o) ∷ (q, x) ∷ h | here ↦ (p, o) ∷ h | after ↦ (q, x) ∷ put p o h ]) ≡ suc (suc (len h))
+    go before ih e = refl
+    go here ih e = absurd cc
+    go after ih e = ap suc (ih e)
+
+-- A local field has a stronger invariant. All writes collapse to one insertion.
+abbrev pub Extra : Ty → Loc → ℕ → Map Obj → Map Obj → Type 0
+Extra t b x orig h = Holds t b x orig h × (h ≡ put b.p (object t b x) orig)
+  × (get b.p orig ≡ none → len h ≡ suc (len orig))
+
+pub replaced : (t : Ty) (b : Loc) (x y : ℕ) (orig h : Map Obj) → Extra t b x orig h → Extra t b y orig (write b.p 0 y h)
+replaced t b x y orig h (holds, exact, _) =
+  let e = ap (write b.p 0 y) exact ∙ collapse in
+  (updated t b x y orig h holds, e, λ free. ap len e ∙ one_more_entry b.p (object t b y) orig free)
+  where
+    collapse : write b.p 0 y (put b.p (object t b x) orig) ≡ put b.p (object t b y) orig
+    collapse = rw (get-put b.p (object t b x) orig) (put-put_same b.p (object t b y) (object t b x) orig)
+
+-- Exactly Verbs.with_new on the running task's maker and room. No assumption
+-- on address space. If no address fits, the object still gets its name.
+mod _ (w : Rest) (bytes : ℕ) where
+  abbrev m : S.Maker
+  m = or_else (get (start 0) w.makers) nobody
+  abbrev pub fresh : Loc
+  fresh = record { p = S.made (start 0) m.made; at = address (stretched m bytes w.room).0 bytes; bytes = bytes }
+  abbrev pub grown : Rest
+  grown = let a = stretched m bytes w.room in record w { makers = put (start 0) (one_more a.0 bytes) w.makers; room = a.1 }
+
+  pub apart : get fresh.p w.heap ≡ none → (q : Ref) → get q w.heap ≢ none → q ≢ fresh.p
+  apart free q live e = live (ap (λ k. get k w.heap) e ∙ free)
+
+  abbrev pub allocated : Ty → ℕ → Map Obj
+  allocated t x = put fresh.p (object t fresh x) w.heap
+  pub initial : (t : Ty) (x : ℕ) → Extra t fresh x w.heap (allocated t x)
+  initial t x = ((get-put fresh.p _ w.heap, λ q d. get-put_other q fresh.p _ w.heap d), refl, one_more_entry fresh.p (object t fresh x) w.heap)

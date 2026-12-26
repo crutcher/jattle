@@ -6,14 +6,16 @@ from native.Bool use eqb
 from std.Bool use Bool, cond, false
 from std.Option use some, none
 use julia.State as S
-from julia.State use Body, Caught, Cell, Event, Frame, Map, Maker, Obj, State, Task, Ty, Val, more, named, typ
+from julia.State use Image, Body, Caught, Cell, Event, Frame, Map, Maker, Obj, State, Task, Ty, Val, more, named, typ
 from julia.Lists use len
 from julia.Step use put_value
 from unknown.ProgramsImage use image
 
 -- the world that sees all of the program
+abbrev pub now_in : Image → ℕ
+now_in im = len im.defs.events
 abbrev pub now : ℕ
-now = len image.defs.events
+now = now_in image
 
 -- what the running code doesn't look at
 pub record Rest : Type 0 where
@@ -34,32 +36,40 @@ abbrev pub cells : (n : ℕ) → Cells n → List Cell
 cells zero c = []
 cells (suc n) c = c.0 ∷ cells n c.1
 
-abbrev pub frame_at : Rest → Body → ℕ → List Cell → List Cell → Frame
-frame_at w b pc slots vals = record w.frame { body = b; pc = pc; slots = slots; vals = vals; world = now }
+abbrev pub frame_at_in : Image → Rest → Body → ℕ → List Cell → List Cell → Frame
+frame_at_in im w b pc slots vals = record w.frame { body = b; pc = pc; slots = slots; vals = vals; world = now_in im }
 
-abbrev pub state_at : Rest → Body → ℕ → List Cell → List Cell → State
-state_at w b pc slots vals = record {
+abbrev pub state_at_in : Image → Rest → Body → ℕ → List Cell → List Cell → State
+state_at_in im w b pc slots vals = record {
   heap = w.heap;
   makers = w.makers;
   room = w.room;
-  tasks = (S.start 0, record { stack = frame_at w b pc slots vals ∷ w.below; doing = S.statement; caught = w.caught; scope = w.scope }) ∷ w.others;
-  defs = image.defs;
+  tasks = (S.start 0, record { stack = frame_at_in im w b pc slots vals ∷ w.below; doing = S.statement; caught = w.caught; scope = w.scope }) ∷ w.others;
+  defs = im.defs;
   threads = record { number = 0; runs = S.start 0; next = none } ∷ [];
   over = none;
 }
+
+abbrev pub frame_at : Rest → Body → ℕ → List Cell → List Cell → Frame
+frame_at = frame_at_in image
+abbrev pub state_at : Rest → Body → ℕ → List Cell → List Cell → State
+state_at = state_at_in image
 
 abbrev pub no_body : Body
 no_body = record { name = []; code = []; slots = []; nargs = 0; isva = false; statics = []; home = 0; file = []; lines = [] }
 -- the body of the one method of function `f`, which is its type's number
 abbrev is_for : ℕ → Ty → Bool
+is_for f (S.every v t) = is_for f t
 is_for f (named t (more (typ (named n _)) _)) = eqb n f
 is_for f _ = false
 abbrev found : ℕ → List Event → Body
 found f [] = no_body
 found f (S.adds m ∷ es) = cond (is_for f m.sig) (elim m.body [ some b ↦ b | none ↦ no_body ]) (found f es)
 found f (_ ∷ es) = found f es
+abbrev pub body_of_in : Image → ℕ → Body
+body_of_in im f = found f im.defs.events
 abbrev pub body_of : ℕ → Body
-body_of f = found f image.defs.events
+body_of = body_of_in image
 
 -- The other way: a state that a run has reached, seen as such a one. Whether it's that state again, `refl` says.
 abbrev pub no_task : Task
@@ -91,23 +101,31 @@ vals_of n s = uncells n (frame_of s).vals
 abbrev pub with_heap : Map Obj → Rest → Rest
 with_heap h w = record w { heap = h }
 
--- ---- A call, from wherever: its caller is the frame `g`, which stands at the statement that wants the value
+-- ---- A call from any frame g. Its current statement decides what to do with a return value.
 
-abbrev pub task_at : Rest → List Frame → S.Doing → State
-task_at w fs d = record {
+abbrev pub task_at_in : Image → Rest → List Frame → S.Doing → State
+task_at_in im w fs d = record {
   heap = w.heap;
   makers = w.makers;
   room = w.room;
   tasks = (S.start 0, record { stack = fs; doing = d; caught = w.caught; scope = w.scope }) ∷ w.others;
-  defs = image.defs;
+  defs = im.defs;
   threads = record { number = 0; runs = S.start 0; next = none } ∷ [];
   over = none;
 }
 
 -- about to call `f`, in a world that sees all of the program
-abbrev pub calls : Rest → Frame → Val → List Val → State
-calls w g f vs = task_at w (g ∷ w.below) (S.calling f vs now)
+abbrev pub calls_in : Image → Rest → Frame → Val → List Val → State
+calls_in im w g f vs = task_at_in im w (g ∷ w.below) (S.calling f vs (now_in im))
 
--- the call has come back with `v`: it stands where `g`'s statement puts it, and `g` is at its next one
+-- A return passes v to put_value. The empty frame has no receiving statement and stays unchanged.
+abbrev pub got_back_in : Image → Rest → Frame → Val → State
+got_back_in im w g v = task_at_in im w (put_value v g ∷ w.below) S.statement
+
+-- Short names in the proofs about programs.jl.
+abbrev pub task_at : Rest → List Frame → S.Doing → State
+task_at = task_at_in image
+abbrev pub calls : Rest → Frame → Val → List Val → State
+calls = calls_in image
 abbrev pub got_back : Rest → Frame → Val → State
-got_back w g v = task_at w (put_value v g ∷ w.below) S.statement
+got_back = got_back_in image

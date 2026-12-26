@@ -1,0 +1,64 @@
+-- Questions for flatten.ts. No theorem uses an answer on trust. Stop before
+-- reducing an unknown read, and never print a verb's continuation or an image.
+from Prim.Native.Nat use ℕ, suc, zero
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from julia.State use Cell, Frame, Ref, State, Ty, Val, assign, bits, call, eval, named
+from julia.Calls use Next, gives, returns
+from julia.Lists use at1, len
+from julia.Step use operands
+from julia.Verbs use Do, give, load, look, make, store, throw
+from unknown.Common use moved
+from unknown.Local use frame_of, task_of
+from unknown.Reads use doing, next_verb, peeled, slots_of
+
+pub data Mark : Type 0 where
+  test : ℕ → Mark
+  jump : ℕ → List Cell → List Cell → Mark
+  result : Val → Mark
+  raised : ℕ → Val → Mark
+  create : Ty → ℕ → List Cell → Mark
+  read_at : Ref → ℕ → Mark
+  write_at : Ref → ℕ → Cell → Mark
+  access : Ref → List Val → Mark
+  blocked : Mark
+
+abbrev arguments : State → Frame → List Val
+arguments s fr = elim (at1 fr.body.code fr.pc) [
+    some (eval (call xs)) ↦ elim (peeled s.defs (operands fr xs)) [ give vs ↦ vs | _ ↦ [] ]
+  | some (assign n (call xs)) ↦ elim (peeled s.defs (operands fr xs)) [ give vs ↦ vs | _ ↦ [] ]
+  | _ ↦ [] ]
+
+abbrev inspect : State → Bool → Do Next → Option Mark
+inspect s top (give (gives (bits (named n ts) b))) = cond (eqb n 12) (some (test b)) none
+inspect s top (give (returns v)) = cond top (some (result v)) none
+inspect s top (give a) = none
+inspect s top (load r j k) = some (read_at r j)
+inspect s top (store r j x k) = some (write_at r j x)
+inspect s top (make t n cs k) = some (create t n cs)
+inspect s top (throw v) = some (raised (len (task_of s).stack) v)
+inspect s top (look r k) = some (access r (arguments s (frame_of s)))
+inspect s top d = some blocked
+
+abbrev contains : List ℕ → ℕ → Bool
+contains [] j = false
+contains (x ∷ xs) j = cond (eqb x j) true (contains xs j)
+
+-- Only the SSA cells live across the back edge are worth printing.
+abbrev live : List ℕ → List Cell → List Cell
+live [] vs = []
+live (x ∷ xs) vs = elim (at1 vs x) [ some c ↦ c | none ↦ none ] ∷ live xs vs
+
+abbrev pub scan : ℕ → Bool → ℕ → ℕ → List ℕ → List ℕ → State → ℕ × Mark
+scan zero check k depth heads keep s = (k, blocked)
+scan (suc fuel) check k depth heads keep s =
+  let fr = frame_of s in
+  let top = eqb (len (task_of s).stack) depth in
+  cond (check && top && contains heads fr.pc) (k, jump fr.pc (slots_of s) (live keep fr.vals))
+    (elim (inspect s top (next_verb s)) [ some m ↦ (k, m) | none ↦ scan fuel true (suc k) depth heads keep (moved 1 s) ])
+
+-- Explore the continuation with an abstract new name. The proof runs the real allocator.
+abbrev pub assume_name : State → Ref → State
+assume_name s p = elim (next_verb s) [ make t n cs k ↦ doing s (k p) | _ ↦ s ]

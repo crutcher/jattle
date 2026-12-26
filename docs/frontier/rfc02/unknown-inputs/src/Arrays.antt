@@ -1,0 +1,124 @@
+-- A vector starts at cell zero of a Memory. Spare cells are arbitrary and
+-- the writer must leave them untouched. No bound on length is needed here.
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌
+from native.Bool use ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use some, none
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+use julia.Known as K
+use julia.State as S
+from julia.State use Cell, Map, Obj, Ref, State, Val, bits, empty, more, named, struct, typ
+from julia.Calls use Next, gives, value
+from julia.Choice use ours
+from julia.Lists use each, join, len, nth, set
+from julia.Maps use get, get-put, get-put_other
+from julia.Memory use memoryrefget_row, memoryrefnew_row, memoryrefset_row
+from julia.Verbs use Do, give, store
+from unknown.Common use i, sub
+from unknown.Memories use element_at, memory_of, ref_get, ref_new, ref_set
+from unknown.Objects use Loc, Other, write
+from unknown.Reads use after_value, acting, doing, giving, me
+from unknown.Vector use vector_at, vector_of
+
+pub record Vec : Type 0 where
+  pub front : Loc
+  pub mem : Loc
+  pub spare : List Cell
+  pub apart : front.p ≢ mem.p
+
+abbrev word : ℕ → Cell
+word x = some (i x)
+abbrev contents : List ℕ → List Cell → List Cell
+contents xs spare = join (each word xs) spare
+
+abbrev pub Has : Vec → List ℕ → Map Obj → Type 0
+Has v xs h =
+  (get v.front.p h ≡ some (vector_of v.front.at v.front.bytes v.mem.p (len xs)))
+  × (get v.mem.p h ≡ some (memory_of v.mem.at v.mem.bytes (contents xs v.spare)))
+abbrev pub Tracks : Vec → List ℕ → Map Obj → Map Obj → Type 0
+Tracks v xs orig h = Has v xs h × Other v.mem.p orig h
+
+-- Two arguments can be the same vector, or the source can live outside the
+-- destination Memory. In the first case the second list is ignored.
+abbrev pub Link : Vec → Vec → Bool → List ℕ → Map Obj → Type 0
+Link v u true ys orig = u ≡ v
+Link v u false ys orig = (u.front.p ≢ v.mem.p) × (u.mem.p ≢ v.mem.p) × Has u ys orig
+
+pub source : (v u : Vec) (same : Bool) (xs ys : List ℕ) (orig h : Map Obj)
+    → Link v u same ys orig → Tracks v xs orig h → Has u (cond same xs ys) h
+source v u true xs ys orig h e (has, rest) = rw e has
+source v u false xs ys orig h (d, d', a) (has, rest) = (rest u.front.p d ∙ a.0, rest u.mem.p d' ∙ a.1)
+
+abbrev pub tuple : ℕ → Val
+tuple n = struct (named 10 (more (typ K.Int64) empty)) (more (i n) empty)
+abbrev pub bounds_error : Ref → ℕ → Val
+bounds_error p j = struct K.BoundsError (more (vector_at p) (more (tuple j) empty))
+
+-- Total projections. A proof of the check accompanies every use in the machine.
+abbrev pub get_word : List ℕ → ℕ → ℕ
+get_word xs k = elim (nth xs k) [ none ↦ 0 | some x ↦ x ]
+
+longer : (xs : List ℕ) (rest : List Cell) → len xs ≤ len (contents xs rest)
+longer [] rest = omega
+longer (x ∷ xs) rest = omega (longer xs rest)
+
+located : (xs : List ℕ) (rest : List Cell) (k : ℕ) → k < len xs → nth (contents xs rest) k ≡ some (word (get_word xs k))
+located [] rest k lt = absurd omega
+located (x ∷ xs) rest zero lt = refl
+located (x ∷ xs) rest (suc k) lt = located xs rest k (omega)
+
+same_size : (xs : List ℕ) (k y : ℕ) → len (set xs k y) ≡ len xs
+same_size [] k y = refl
+same_size (x ∷ xs) zero y = refl
+same_size (x ∷ xs) (suc k) y = ap suc (same_size xs k y)
+
+replace : (xs : List ℕ) (rest : List Cell) (k y : ℕ) → k < len xs
+    → set (contents xs rest) k (word y) ≡ contents (set xs k y) rest
+replace [] rest k y lt = absurd omega
+replace (x ∷ xs) rest zero y lt = refl
+replace (x ∷ xs) rest (suc k) y lt = ap (λ l. word x ∷ l) (replace xs rest k y (omega))
+
+pub set_word : (v : Vec) (xs : List ℕ) (orig h : Map Obj) (k y : ℕ) → Tracks v xs orig h → ltb k (len xs) ≡ true
+    → Tracks v (set xs k y) orig (write v.mem.p k y h)
+set_word v xs orig h k y ((header, data_), rest) lt =
+  rw (data_, same_size xs k y)
+    ((get-put_other v.front.p v.mem.p _ h v.apart ∙ header,
+      get-put v.mem.p _ h ∙ ap (λ l. some (memory_of v.mem.at v.mem.bytes l)) (replace xs v.spare k y (grind))),
+      λ q d. get-put_other q v.mem.p _ h d ∙ rest q d)
+
+abbrev order : Val
+order = S.sym [ 110, 111, 116, 95, 97, 116, 111, 109, 105, 99 ]
+abbrev off : Val
+off = bits K.Bool 0
+abbrev pub storing : Ref → ℕ → ℕ → Do Next
+storing m k y = store m k (word y) (give (gives (i y)))
+
+mod _ (v : Vec) (xs : List ℕ) (h : Map Obj) (has : Has v xs h) where
+  pub size_is : elim (get v.front.p h) [ none ↦ none | some o ↦ nth o.cells 1 ] ≡ some (some (tuple (len xs)))
+  size_is = rw has.0 refl
+  pub mem_is : elim (get v.front.p h) [ none ↦ none | some o ↦ nth o.cells 0 ] ≡ some (some (element_at v.mem.p 0))
+  mem_is = rw has.0 refl
+
+-- At a primitive the whole state is an argument. The header and lookup equations
+-- are proved before the generator specializes the state to a particular frame.
+mod _ (v : Vec) (xs : List ℕ) (s : State) (has : Has v xs s.heap) where
+  abbrev m : Ref
+  m = v.mem.p
+  abbrev all : List Cell
+  all = contents xs v.spare
+  pub point : (j : ℕ) → ltb (sub j 1) (len xs) ≡ true
+      → doing s (value (memoryrefnew_row [ element_at m 0, i j, off ])) ≡ after_value s (element_at m (sub j 1))
+  point j lt = giving s (value (memoryrefnew_row [ element_at m 0, i j, off ])) (element_at m (sub j 1))
+    (ref_new (me s) m s v.mem.at v.mem.bytes all j (sub j 1) has.1 (grind) (grind (longer xs v.spare)))
+
+  pub fetch : (k : ℕ) → ltb k (len xs) ≡ true
+      → doing s (value (memoryrefget_row (element_at m k) order off)) ≡ after_value s (i (get_word xs k))
+  fetch k lt = giving s (value (memoryrefget_row (element_at m k) order off)) (i (get_word xs k))
+    (ref_get (me s) m s v.mem.at v.mem.bytes all k (i (get_word xs k)) has.1 (grind (longer xs v.spare)) (located xs v.spare k (grind)))
+
+  pub save : (k y : ℕ) → ltb k (len xs) ≡ true
+      → doing s (value (memoryrefset_row ours (element_at m k) (i y) order off)) ≡ doing s (storing m k y)
+  save k y lt = acting s (value (memoryrefset_row ours (element_at m k) (i y) order off)) (storing m k y)
+    (ref_set (me s) m s v.mem.at v.mem.bytes all k (get_word xs k) y has.1 (grind (longer xs v.spare)) (located xs v.spare k (grind)))
