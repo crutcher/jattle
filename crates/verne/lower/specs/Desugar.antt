@@ -25,6 +25,7 @@ from RattleGenerated.Prelude use min
 use Rattle.eval.specs.Ops as eops
 use Rattle.eval.specs.Eval as ev
 from Rattle.base.specs use ok, thrown, Value, function
+from Rattle.ir.specs use Module, base as m_base
 
 -- A scope block's kind: `let`'s are hard; a loop's body is neutral (soft only in the REPL).
 pub data Kind : Type 0 where
@@ -461,9 +462,11 @@ ptype_of other = elim (core_type_expr other) [
   | none ↦ elim (curly_nodes curly_depth other) [ | some ns ↦ cond (va_curly ns) none (some (tcurly ns)) | none ↦ none ]
 ]
 
--- A macro's name: `@m`, or `Base.@m` (#2077; the annotation macros are read below, with docstrings).
+-- A macro's name: `@m`, `Base.@m`, or Base's `@m` as `in_base` resolves it, a `GlobalRef` (#2077, #2449;
+-- the annotation macros are read below, with docstrings).
 abbrev pub macro_name_of : Expr → Option (List ℕ)
 macro_name_of (e_sym t sp) = some t
+macro_name_of (e_global b t sp) = cond (same b (bytes "Base")) (some t) none
 macro_name_of (e_app (e_app (e_head h sp) (e_sym b bs)) (e_quoted (e_sym t ts))) =
   cond (same_head h (HeadToken Dot) && same b (bytes "Base")) (some t) none
 macro_name_of other = none
@@ -1431,12 +1434,62 @@ abbrev pub macro_seen : Expr → List ℕ → Bool
 macro_seen (e_sym s sp) t = exported_name t
 macro_seen other t = true
 
+-- A call of Base's own code, its name resolved in `Base` (`in_base`, #2449): an effects' hint (kind 3,
+-- `false` in `Main`) is a `meta` statement there, `nothing` (kind 1), as `_is_internal(Base)` is true.
+abbrev pub own_kind : Expr → ℕ → ℕ
+own_kind (e_global b t sp) k = cond (eqb k 3) 1 k
+own_kind other k = k
+
 abbrev pub annot_of : (Expr → Core) → Head → List Expr → Core
 annot_of d h (m ∷ xs) = elim (macro_name_of m) [
-  | some t ↦ by_annot d h (m ∷ xs) xs (cond (macro_seen m t) (annot_kind t xs) 0)
+  | some t ↦ by_annot d h (m ∷ xs) xs (own_kind m (cond (macro_seen m t) (annot_kind t xs) 0))
   | none ↦ generic d h (m ∷ xs)
 ]
 annot_of d h [] = generic d h []
+
+-- ---- Macro names in the module lowered (#2449)
+--
+-- Julia expands a macro call in the module its statement is lowered in (`__module__`): the macro's
+-- name is resolved there. `Main` sees only what `Base` exports, so a bare `@propagate_inbounds` is
+-- `UndefVarError` there (`macro_seen`). `Base`'s own files are lowered in `Base`, where every one of its
+-- annotation macros resolves bare, and where the effects' hints (`@_total_meta`, …) are `meta`
+-- statements, not `false` (`_is_internal(__module__)`, `essentials.jl`). Lowering is told the module by
+-- `in_module`, which runs before `desugar`: in `Base`, each annotation macro's name, bare or written
+-- `Base.@m`, becomes `GlobalRef(Base, @m)`, the binding Julia's expander finds; in any other module the
+-- statement is unchanged. Only `in_base` makes a `GlobalRef` to `Base` (the parser makes `Core`'s), so one
+-- marks a call of Base's own code (`own_kind`). Below `quote` nothing is expanded, as in Julia. Not
+-- yet: Base's submodules (#2353), where `_is_internal` is false and only imported names resolve.
+
+-- Every macro that `annot_kind` reads: Base's annotation macros.
+abbrev pub annot_name : List ℕ → Bool
+annot_name t = exported_name t || purity_name t || meta_name t || same t (bytes "@propagate_inbounds")
+  || same t (bytes "@nospecializeinfer") || same t (bytes "@constprop") || same t (bytes "@assume_effects")
+  || same t (bytes "@_boundscheck")
+
+-- A macro call's name, resolved in `Base`: an annotation macro's, bare or `Base.@m`, Base's binding.
+abbrev pub base_macro : Expr → Expr
+base_macro (e_sym t sp) = cond (annot_name t) (e_global (bytes "Base") t sp) (e_sym t sp)
+base_macro (e_app (e_app (e_head h sp) (e_sym b bs)) (e_quoted (e_sym t ts))) =
+  cond (same_head h (HeadToken Dot) && same b (bytes "Base") && annot_name t) (e_global (bytes "Base") t ts)
+    (e_app (e_app (e_head h sp) (e_sym b bs)) (e_quoted (e_sym t ts)))
+base_macro other = other
+
+-- Whether an expression is the head `h` itself.
+abbrev pub head_is : Head → Expr → Bool
+head_is h (e_head g sp) = same_head g h
+head_is h other = false
+
+-- A statement of `Base`, each macro call's name resolved there (`base_macro`), and nothing below a `quote`.
+abbrev pub in_base : Expr → Expr
+in_base (e_app f a) = cond (head_is Macrocall f) (e_app f (base_macro a))
+  (cond (head_is (HeadToken KwQuote) f) (e_app f a) (e_app (in_base f) (in_base a)))
+in_base other = other
+
+-- A statement as the module `m` expands it, before `desugar`: Base's names resolved in `Base`; in `Main`
+-- (and, until #2353, any other module) the statement as written.
+abbrev pub in_module : Module → Expr → Expr
+in_module m_base e = in_base e
+in_module other e = e
 
 -- A macro call: a docstring, its expression kept (a definition) or `nothing` (a name or a signature),
 -- the text dropped; an annotation macro (`annot_of`, #2077); any other, the head over its arguments,

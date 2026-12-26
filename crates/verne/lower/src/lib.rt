@@ -1067,12 +1067,14 @@ fn for_of(n: u64, rev: Vec<Expr>) -> Core
     }
 }
 
-/// A macro's name: `@m`, or `Base.@m` (`ds.macro_name_of`, #2077).
+/// A macro's name: `@m`, `Base.@m`, or Base's `@m` as `in_base` resolves it (`ds.macro_name_of`, #2077,
+/// #2449).
 fn macro_name_of(e: &Expr) -> Option<Vec<u8>>
     ensures { result ≡ ds.macro_name_of e.now }
 {
     match e {
         Expr::Sym(t, _) => Some(t.to_vec()),
+        Expr::GlobalRef(b, t, _) => if same(b, b"Base") { Some(t.to_vec()) } else { None },
         Expr::App(p) => match (&p.0, &p.1) {
             (Expr::App(q), Expr::Quoted(x)) => match (&q.0, &q.1, &**x) {
                 (Expr::Head(h, _), Expr::Sym(b, _), Expr::Sym(t, _)) => {
@@ -3586,6 +3588,25 @@ fn macro_seen(m: &Expr, t: &[u8]) -> bool
     }
 }
 
+/// A call of Base's own code keeps its effects' hints, `nothing` where `Main` reads `false` (`ds.own_kind`,
+/// #2449).
+fn own_kind(m: &Expr, k: u64) -> u64
+    ensures { result ≡ ds.own_kind m.now k }
+{
+    match m {
+        Expr::GlobalRef(_, _, _) => if k == 3 { 1 } else { k },
+        _ => k,
+    }
+}
+
+/// The kind of a call of the macro `m`, named `t`, its arguments given the latest first: 0 if the module
+/// doesn't see it (`ds.macro_seen`, `ds.annot_kind`, `ds.own_kind`, #2449).
+fn kind_of(m: &Expr, t: &[u8], rev: &[Expr]) -> u64
+    ensures { result ≡ ds.own_kind m.now (cond (ds.macro_seen m.now t.now) (ds.annot_kind t.now (reverse rev.now)) 0) }
+{
+    own_kind(m, if macro_seen(m, t) { annot_kind(t, rev) } else { 0 })
+}
+
 /// An annotation macro's call, its arguments given the latest first (`ds.annot_of`, #2077): kept,
 /// `nothing`, its last argument, or `false`.
 fn annot_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
@@ -3595,7 +3616,7 @@ fn annot_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
     match rest.pop() {
         Some(m) => {
             let kind = match macro_name_of(&m) {
-                Some(t) => if macro_seen(&m, &t) { annot_kind(&t, &rest) } else { 0 },
+                Some(t) => kind_of(&m, &t, &rest),
                 None => 0,
             };
             if kind == 1 {
@@ -3618,6 +3639,86 @@ fn annot_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
             generic_from(n, Core::Head(hd), rest)
         }
         None => generic_from(n, Core::Head(hd), rest),
+    }
+}
+
+/// Every macro that `annot_kind` reads (`ds.annot_name`, #2449).
+fn annot_name(t: &[u8]) -> bool
+    ensures { result ≡ ds.annot_name t.now }
+{
+    exported_name(t) | purity_name(t) | meta_name(t) | same(t, b"@propagate_inbounds") | same(t, b"@nospecializeinfer")
+        | same(t, b"@constprop") | same(t, b"@assume_effects") | same(t, b"@_boundscheck")
+}
+
+/// A macro call's name resolved in `Base`: an annotation macro's, bare or `Base.@m`, as
+/// `GlobalRef(Base, @m)` (`ds.base_macro`, #2449).
+fn base_macro(e: Expr) -> Expr
+    ensures { result ≡ ds.base_macro e }
+{
+    let r = match &e {
+        Expr::Sym(t, sp) => {
+            if annot_name(t) { Some(Expr::GlobalRef(b"Base".to_vec(), t.to_vec(), *sp)) } else { None }
+        }
+        Expr::App(p) => match (&p.0, &p.1) {
+            (Expr::App(q), Expr::Quoted(x)) => match (&q.0, &q.1, &**x) {
+                (Expr::Head(h, _), Expr::Sym(b, _), Expr::Sym(t, ts)) => {
+                    if same_head(*h, Head::Token(TokenKind::Dot)) & same(b, b"Base") & annot_name(t) {
+                        Some(Expr::GlobalRef(b"Base".to_vec(), t.to_vec(), *ts))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    };
+    match r {
+        Some(g) => g,
+        None => e,
+    }
+}
+
+/// Whether an expression is the head `h` itself (`ds.head_is`, #2449).
+fn head_is(h: Head, e: &Expr) -> bool
+    ensures { result ≡ ds.head_is h e.now }
+{
+    match e {
+        Expr::Head(g, _) => same_head(*g, h),
+        _ => false,
+    }
+}
+
+/// A statement of `Base`, each macro call's name resolved there (`ds.in_base`, #2449): an annotation
+/// macro's, bare or `Base.@m`, is `GlobalRef(Base, @m)`. Nothing below a `quote` is expanded.
+pub fn in_base(e: Expr) -> Expr
+    ensures { result ≡ ds.in_base e }
+{
+    match e {
+        Expr::App(p) => {
+            let (f, a) = *p;
+            if head_is(Head::Macrocall, &f) {
+                return Expr::App(Box::new((f, base_macro(a))));
+            }
+            if head_is(Head::Token(TokenKind::KwQuote), &f) {
+                return Expr::App(Box::new((f, a)));
+            }
+            Expr::App(Box::new((in_base(f), in_base(a))))
+        }
+        other => other,
+    }
+}
+
+/// A statement as the module `m` expands it, before `desugar` (`ds.in_module`, #2449): lowering is told
+/// the module by this. In `Base`, its annotation macros resolve by their bare names (`in_base`); in any
+/// other module, the statement as written.
+pub fn in_module(m: ir::Module, e: Expr) -> Expr
+    ensures { result ≡ ds.in_module m e }
+{
+    match m {
+        ir::Module::Base => in_base(e),
+        _ => e,
     }
 }
 
