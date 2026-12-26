@@ -1176,13 +1176,6 @@ fn splat_typed(sp: Span, rev: Vec<Expr>) -> Core
     }
 }
 
-/// A curly a signature can use (`ds.curly_ok`): `Type{T}`, `Union{…}` and `Tuple{…}`.
-fn curly_ok(c: &[u8], n: usize) -> bool
-    ensures { result ≡ ds.curly_ok c.now n }
-{
-    (same(c, b"Type") & (n == 1)) | same(c, b"Union") | same(c, b"Tuple")
-}
-
 
 /// A type's nodes head first (`ds.curly_nodes`, #1925), `depth` levels deep at most: a name is one node,
 /// a curly its head's, its parameters', then its close.
@@ -1206,7 +1199,7 @@ fn curly_nodes(depth: usize, e: Expr) -> Option<Vec<(Vec<u8>, Option<usize>)>>
 }
 
 /// A curly `c{T…}`'s nodes (`ds.curly_shape`), its head `h` and arguments given the latest first: its
-/// head's name, its parameters' nodes, each `depth` levels deep at most, then its close, when `curly_ok`.
+/// head's name, any name (#2088), its parameters' nodes, each `depth` levels deep at most, then its close.
 fn curly_shape(depth: usize, h: Expr, rev: Vec<Expr>) -> Option<Vec<(Vec<u8>, Option<usize>)>>
     ensures { result ≡ ds.curly_shape (ds.curly_nodes depth) h (reverse rev) }
 {
@@ -1214,7 +1207,7 @@ fn curly_shape(depth: usize, h: Expr, rev: Vec<Expr>) -> Option<Vec<(Vec<u8>, Op
     let Expr::Head(hd, _) = h else { return None };
     let Some(Expr::Sym(c, _)) = rest.pop() else { return None };
     let n = rest.len();
-    if !(same_head(hd, Head::Curly) & curly_ok(&c, n)) {
+    if !same_head(hd, Head::Curly) {
         return None;
     }
     let mut acc: Vec<(Vec<u8>, Option<usize>)> = Vec::new();
@@ -1238,7 +1231,6 @@ fn type_depth() -> usize
     semantics::profile::cli().limits.type_depth
 }
 
-/// A parameter's type (`ds.ptype_of`): a name, or a curly, nested up to `type_depth()`.
 /// The types a program names by a `Core.` path alone (`ds.core_type_name`, #1650): `IntrinsicFunction` and
 /// `Builtin`.
 pub(crate) fn core_type_name(x: &[u8]) -> bool
@@ -1274,6 +1266,19 @@ fn core_type_expr(e: &Expr) -> Option<Vec<u8>>
     }
 }
 
+/// Whether a type's nodes are a `Vararg{…}` as a whole (`ds.va_curly`, #2088): lowering decides `isva` by a
+/// parameter's form, so such a type is refused.
+fn va_curly(ns: &[(Vec<u8>, Option<usize>)]) -> bool
+    ensures { result ≡ ds.va_curly ns.now }
+{
+    match ns.split_first() {
+        Some(((x, _), _)) => same(x, b"Vararg"),
+        None => false,
+    }
+}
+
+/// A parameter's type (`ds.ptype_of`): a name, a type only Core's path names, or a curly with a name as its
+/// head, nested up to `type_depth()`, but not a `Vararg{…}` as a whole (#2088).
 fn ptype_of(e: Expr) -> Option<PType>
     ensures { result ≡ ds.ptype_of e }
 {
@@ -1282,7 +1287,9 @@ fn ptype_of(e: Expr) -> Option<PType>
         other => match core_type_expr(&other) {
             Some(x) => Some(PType::CoreType(x)),
             None => match curly_nodes(type_depth(), other) {
-                Some(ns) => Some(PType::Curly(ns)),
+                Some(ns) => {
+                    if va_curly(&ns) { None } else { Some(PType::Curly(ns)) }
+                }
                 None => None,
             },
         },

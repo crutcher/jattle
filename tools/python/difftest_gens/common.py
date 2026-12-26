@@ -835,7 +835,13 @@ DEF_ANNOTATIONS = [
     # A type inside a tuple (#1004, #1422): `(Int, 1)` is a `Tuple{DataType, Int}`, so the first takes it and
     # the third does; `Tuple{Type{Int}, Int}` takes no value at all, and its calls are Julia's `MethodError`.
     ("(::-i ?p (curly Tuple DataType Int))", ["TypeInt"]), ("(::-i ?p (curly Tuple (curly Type Int) Int))", ["TypeInt"]),
-    ("(::-i ?p (curly Tuple (curly Union Int Type) Int))", ["TypeInt"])]
+    ("(::-i ?p (curly Tuple (curly Union Int Type) Int))", ["TypeInt"]),
+    # A curly whose head is a global holding a type (#2088, #1855): `TT = Tuple` and `UU = Union`, which
+    # the program defines first when an annotation names them (`DEF_ALIASES`).
+    ("(::-i ?p (curly TT Int Bool))", ["Pair"]), ("(::-i ?p (curly UU Bool (curly TT Int Bool)))", ["Bool", "Pair"]),
+    ("(::-i ?p (curly Tuple (curly UU Bool Int) Bool))", ["Pair"])]
+# The globals that hold a type, for the annotations above that name them.
+DEF_ALIASES = {"TT": "Tuple", "UU": "Union"}
 # The operators that a local may hold (#745), as functions: what each takes and gives.
 DEF_HELD = [("+", ["Int", "Int"], "Int"), ("-", ["Int", "Int"], "Int"), ("*", ["Int", "Int"], "Int"),
             ("==", ["Int", "Int"], "Bool"), ("<", ["Int", "Int"], "Bool")]
@@ -890,7 +896,8 @@ def gen_def_run_program(c):
     `::Type` annotations, so that calls dispatch on `Core.TypeEgal{T}` (#655). `Union{…}` and
     `Tuple{…}` annotations, with the tuples `(1, true)` and `()` (#739), and curlies inside them
     (#764), `Type{Int}` among them, with `(Int, 1)` and `(Bool, 1)`: a type inside a tuple has its kind,
-    so `Tuple{Type{Int}, Int}` takes neither (#1004). Now and then a default for the last parameter, or both, and calls that leave them out
+    so `Tuple{Type{Int}, Int}` takes neither (#1004). Curlies whose head is a global holding `Tuple` or `Union`
+    (`TT{Int, Bool}`, #2088), which the program defines first. Now and then a default for the last parameter, or both, and calls that leave them out
     (#739): a parameter then sometimes has the function's own name, or the name of a function or a
     global that its default reads, and a default may assign an earlier parameter (#745). Or a Vararg
     last parameter (`b...`, `b::Int...`), called with one argument fewer or more (#739). A body or a
@@ -901,6 +908,7 @@ def gen_def_run_program(c):
     places need, and a call passes what the callee's signature takes. Now and then one is of any sort
     instead, so some calls still have no method, or two that are ambiguous (both `MethodError`)."""
     T = template
+    aliases = set()  # the globals of DEF_ALIASES that an annotation names
     signatures = {}  # (name, its annotations) -> the calls it takes: (name, argument sorts, result's sort)
     calls = {}  # name -> the names its methods' bodies call
     fits = lambda have, want: have == want or (have, want) in DEF_WIDER
@@ -988,6 +996,7 @@ def gen_def_run_program(c):
         annotated, takes = [], []
         for _ in names:
             text, sorts = pick(c, DEF_ANNOTATIONS)
+            aliases.update(a for a in DEF_ALIASES if f" {a} " in text)
             annotated.append(text)
             takes.append(pick(c, sorts))
         # Now and then the last has a default, or both have, or it takes the rest of the arguments as a
@@ -1078,6 +1087,8 @@ def gen_def_run_program(c):
     global_names = [n for n in ("a", "b") if c.draw(3) == 3]
     statements = [T("(= ?x ?v)").fill(x=n, v=value(pick(c, list(DEF_VALUES)))) for n in global_names]
     statements += [dressed(definition()) for _ in range(1 + c.draw(2))]
+    # The aliases the annotations name, defined before anything else (#2088).
+    statements = [T("(= ?x ?v)").fill(x=a, v=atom(DEF_ALIASES[a])) for a in sorted(aliases)] + statements
     # Now and then a docstring of a function's name or of a signature alone, which defines nothing (#2076).
     if c.draw(7) == 7:
         f, takes, _ = pick(c, able(None))
