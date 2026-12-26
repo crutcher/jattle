@@ -1993,8 +1993,8 @@ const_of d other = bad
 --   they are;
 -- - then `v`, bound to `set_rhs`;
 -- - then the call: `a`, unless it is bound, and the indices, as its arguments.
--- Not yet (`bad`): a splatted or keyword index, a value that is itself an assignment (a chain, which
--- JuliaLowering evaluates first of all), and `a[i] op= v`.
+-- Not yet (`bad`): a splatted or keyword index, and a value that is itself an assignment (a chain, which
+-- JuliaLowering evaluates first of all). `a[i] op= v` is below (`upd_of`).
 
 abbrev pub set_arr : List ℕ
 set_arr = bytes "#arr"
@@ -2083,6 +2083,70 @@ abbrev pub set_of : (Expr → Core) → List Expr → Core → Core
 set_of d [] w = bad
 set_of d (a ∷ is) w = cond (odd_index is) bad (set_index d a is w)
 
+-- ---- Indexed update (#2090, #2457)
+--
+-- `a[i, …] op= r` is JuliaLowering's `expand_update_operator` over an indexed left side: with `end` or
+-- `begin` in an index, `a` first of all, bound to `#arr`, and those names replaced, as an assignment's;
+-- then each part, `a` and the indices in order, bound to `upd_name k` unless it is read again as it is
+-- (`stays`: a name, a literal, `remove_argument_side_effects`); then `a[i…] op r`, its `Base.getindex`,
+-- bound to `#rhs`, and `Base.setindex!` of it, whose value it is. A name is read again for the call.
+
+-- Whether a part is read again as it is (`is_effect_free`): a name, a literal, a quoted name, a name of
+-- Core's or Base's that no program rebinds, an SSA name.
+abbrev pub stays : Core → Bool
+stays (ref x) = true
+stays (lit l) = true
+stays (quoted x) = true
+stays (core_ref x) = true
+stays (top_ref x) = true
+stays (ssa_ref x) = true
+stays other = false
+
+-- The name the `k`-th part is bound to: `#u0` for the indexed value, then `#u1`, … for the indices.
+abbrev pub upd_name : ℕ → List ℕ
+upd_name k = bytes "#u" ++ decimal k
+
+-- What the `k`-th part reads as.
+abbrev pub upd_read : ℕ → Core → Core
+upd_read k c = cond (stays c) c (ssa_ref (upd_name k))
+
+-- What the parts from the `k`-th on read as.
+abbrev pub upd_reads : ℕ → List Core → List Core
+upd_reads k [] = []
+upd_reads k (c ∷ cs) = upd_read k c ∷ upd_reads (k + 1) cs
+
+-- Those parts bound, the first outermost, around `body`.
+abbrev pub upd_binds : ℕ → List Core → Core → Core
+upd_binds k [] body = body
+upd_binds k (c ∷ cs) body = cond (stays c) (upd_binds (k + 1) cs body) (ssa_let (upd_name k) c (upd_binds (k + 1) cs body))
+
+-- The indices from the `k`-th on, of `m`, desugared, with `end` and `begin` replaced when `e`.
+abbrev pub upd_idx : (Expr → Core) → Bool → ℕ → ℕ → List Expr → List Core
+upd_idx d e k m [] = []
+upd_idx d e k m (i ∷ is) = cond e (at_end k m (d i)) (d i) ∷ upd_idx d e (min (k + 1) 18446744073709551615) m is
+
+-- `a[i…] op r` over the parts as read, `a[i…]`'s `Base.getindex`, bound to `#rhs`; then `Base.setindex!` of
+-- it, its value.
+abbrev pub upd_set : List ℕ → List Core → Expr → Core → Core
+upd_set t [] r dr = bad
+upd_set t (a ∷ is) r dr = ssa_let set_rhs (op_call t (capply (head Ref) (a ∷ is)) r dr)
+  (seq (capply (set_head a) is) (ssa_ref set_rhs))
+
+-- The parts bound, then `upd_set` over what they read as.
+abbrev pub upd_parts : List ℕ → List Core → Expr → Core → Core
+upd_parts t ps r dr = upd_binds 0 ps (upd_set t (upd_reads 0 ps) r dr)
+
+-- `a[is…] op= r`.
+abbrev pub index_update : (Expr → Core) → List ℕ → Expr → List Expr → Expr → Core
+index_update d t a is r = cond (any_end is)
+  (ssa_let set_arr (d a) (upd_parts t (ssa_ref set_arr ∷ upd_idx d true 1 (length is) is) r (d r)))
+  (upd_parts t (d a ∷ upd_idx d false 1 (length is) is) r (d r))
+
+-- An indexed left side's spine (the indexed value, then the indices), updated by `t` with `r`.
+abbrev pub upd_of : (Expr → Core) → List ℕ → List Expr → Expr → Core
+upd_of d t [] r = bad
+upd_of d t (a ∷ is) r = cond (odd_index is) bad (index_update d t a is r)
+
 -- `x = v`; `f(x) = v`, a definition; `a[i] = v`, `Base.setindex!`; `a.x = v`, `Base.setproperty!`; a
 -- pattern of names is destructured; with any other left side, `=` stays a head over its arguments.
 abbrev pub eq_of : (Expr → Core) → Head → Span → List Expr → Core
@@ -2152,7 +2216,8 @@ shape d (e_quoted (e_sym x _)) [] = quoted x
 shape d (e_head h sp) args = by_head d h sp args
 shape d e_kw (e_sym k _ ∷ rest) = capply kw (quoted k ∷ map d rest)
 shape d (e_named t sp) (e_sym x _ ∷ r ∷ []) = assign x sp (op_call t (ref x) r (d r))
-shape d (e_named t sp) (l ∷ r ∷ []) = elim (name_getter (d l)) [ | some ax ↦ field_update t ax.0 ax.1 r (d r) | none ↦ bad ]
+shape d (e_named t sp) (l ∷ r ∷ []) = cond (doc_root Ref l) (upd_of d t (spine l).1 r)
+  (elim (name_getter (d l)) [ | some ax ↦ field_update t ax.0 ax.1 r (d r) | none ↦ bad ])
 shape d other args = bad
 
 -- A power by a negative literal, `x^-1` (also `^(x, -1)` and `x^(-1)`), as Julia expands it here (#940):
