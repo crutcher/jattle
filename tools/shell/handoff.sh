@@ -26,8 +26,15 @@
 # It works with any `gh` from 2.46 (the version Ubuntu ships) on: a PR's closing issues come from the
 # GraphQL API, since `gh pr view --json closingIssuesReferences` needs a newer `gh` (#1526).
 #
+# With project access, it then records what the work took on those issues, `Actual (h)` (each claim to
+# its last hand-off) and `Actual layers` (the PRs handed off, all of them), from their claim and
+# hand-off comments: `schedule.py actuals N... --apply`. A failure there is reported and changes nothing
+# else, nor the exit status.
+#
 # Test seams (tools/shell/handoff_test.sh): HANDOFF_FAKE_NO_PROJECT=1 makes every `gh project` call fail
-# as it does for an account without project access; HANDOFF_PAUSE is the seconds after each write (1).
+# as it does for an account without project access; HANDOFF_PAUSE is the seconds after each write (1);
+# HANDOFF_ACTUALS_CMD is the command that records the actuals (`schedule.py actuals`), the issues and
+# `--apply` appended.
 set -euo pipefail
 usage() { sed -n '18,18p' "$0" | sed 's/^#   //' >&2; exit 2; }
 REPO=crutcher/verne OWNER=crutcher NUMBER=4
@@ -210,6 +217,19 @@ EOF
   sleep "$PAUSE"
   echo "handoff: #$I: $BODY"
 done
+
+# What the work took, from the comments just posted (schedule.py's `actuals`).
+ISSUES=$(cut -d' ' -f1 <<< "$TARGETS" | sort -un | tr '\n' ' ')
+if [ $PROJECT_OK = yes ] && [ -n "${ISSUES// /}" ]; then
+  ACTUALS_CMD=(python3 "$SCHEDULE_DIR/schedule.py" actuals)
+  [ -z "${HANDOFF_ACTUALS_CMD:-}" ] || read -ra ACTUALS_CMD <<< "$HANDOFF_ACTUALS_CMD"
+  # shellcheck disable=SC2086 # the issue numbers are words
+  if SAID=$("${ACTUALS_CMD[@]}" $ISSUES --apply 2> "$ERR"); then
+    [ -z "$SAID" ] || sed 's/^/handoff: actuals: /' <<< "$SAID"
+  else
+    echo "handoff.sh: couldn't record the actuals of ${ISSUES% } (schedule.py actuals): $(tr '\n' ' ' < "$ERR")" >&2
+  fi
+fi
 
 if [ -n "$UNDONE" ]; then
   echo "handoff.sh: a rate limit left this undone:" >&2

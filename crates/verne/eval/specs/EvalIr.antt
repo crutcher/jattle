@@ -13,11 +13,11 @@ from native.List use length, get_elem?, get_or, set, replicate, take, drop
 from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌, not
 from std.List use List, [], ◌∷◌, ◌++◌, map
 from std.Option use Option, some, none
-from Rattle.base.specs use Value, ref, bool, function, typ, ty_a, instance, int, float, nothing, tuple, range, of_list, exhausted, stack_overflow, Outcome, ok, thrown, Exception, undef_var_error, main_scope, local_scope, type_error, unsupported, method_error, method_ambiguity, method_candidates, type_error_in
+from Rattle.base.specs use Value, ref, bool, function, typ, ty_a, instance, int, float, nothing, tuple, range, of_list, exhausted, stack_overflow, Outcome, ok, thrown, Exception, undef_var_error, main_scope, local_scope, type_error, unsupported, method_error, method_ambiguity, method_candidates, type_error_in, method_instance, not_callable
 from text.TextBytes use bytes
 from Rattle.lexer.specs.Lex use same
-use Rattle.limits.specs as lim
-from Rattle.limits.types use Limits
+use Rattle.semantics.specs as lim
+from Rattle.semantics.types use Limits
 from Rattle.ir.specs use
     CodeInfo, Operand, slot, ssa, global, literal, main, base, core, Stmt, call, atom, assign, goto, gotoifnot, ret,
     unreachable, newvar, isdefined, declare_function, define_method, latestworld, declare_type, declare_struct, new_struct, Target, to_slot, to_global, Rhs, rhs_call, rhs_atom
@@ -42,8 +42,9 @@ use Rattle.dispatch.specs as dp
 use Rattle.eval.specs.Ambiguity as am
 use Rattle.eval.specs.Closest as cl
 from Rattle.dispatch.types use Entry, Runs, NoMethod, Ambiguous
-from Rattle.types.types use Node, Any, TypeOf, Nominal, Decl, builtins-ANYTYPE, builtins-UNION, builtins-COUNT, builtins-FUNCTION, builtins-NUMBER
+from Rattle.types.types use Node, Any, TypeOf, Nominal, Decl, builtins-ANYTYPE, builtins-UNION, builtins-COUNT, builtins-FUNCTION, builtins-NUMBER, builtins-ABSTRACTARRAY_INT64_1
 use Rattle.types.specs.Flags as fl
+use Rattle.types.specs.Nodes as nd
 from Rattle.types.specs.Show use show_type, valid_name, decl_name_shown
 from Rattle.types.specs use intern, nominal_le
 
@@ -172,15 +173,17 @@ kwcall_m ci (nt ∷ f ∷ args) =
 kwcall_m ci other = throw unsupported
 
 
--- The declaration of a function value's type, and its name.
-abbrev pub fn_of : Value → Option ℕ
-fn_of (function d n) = some d
+-- The declaration of a callee's type, as `apply` takes it: a function value's.
+abbrev pub decl_of : Value → ℕ
+decl_of (function d n) = d
 -- A type, called (#740): its handle; `apply` dispatches on `Tuple{Type{T}, …}` as on any callee's type.
-fn_of (typ (ty_a h) n) = some h
+decl_of (typ (ty_a h) n) = h
 -- An instance, called (#1578): a closure's, whose type has a method (`define_method` with no name); `apply`
 -- dispatches on `Tuple{T, …}`, `T` its type.
-fn_of (instance d n t) = some d
-fn_of other = none
+decl_of (instance d n t) = d
+-- Any other value, called (#1801): dispatched as any callee (its declaration isn't asked for), so that
+-- with no method it is an object that isn't callable (`inst_error`).
+decl_of other = 0
 
 abbrev pub fn_name : Value → List ℕ
 fn_name (function d n) = n
@@ -192,11 +195,45 @@ abbrev pub is_typ : Value → Bool
 is_typ (typ h n) = true
 is_typ other = false
 
--- Whether a callee is an instance (#1578): Julia's `MethodError` for one, `no method matching (::T)(…)`,
--- isn't shown yet.
+-- Whether a callee is an object, not a function or a type: an instance (#1578), a closure or a struct's,
+-- or any other value (#1801).
 abbrev pub is_inst : Value → Bool
-is_inst (instance d n t) = true
-is_inst other = false
+is_inst (function d n) = false
+is_inst (typ h n) = false
+is_inst other = true
+
+-- The declaration of the type at handle `h`, if it is nominal.
+abbrev pub nominal_at : List Node → ℕ → Option ℕ
+nominal_at store h = elim (get_elem? store h) [ | some n ↦ nd.nominal_of n | none ↦ none ]
+
+-- The hint rc1 adds to an object's `MethodError` (#1801), by its type's declaration: 2 for a number's
+-- (`noncallable_number_hint_handler`: "Maybe you forgot to use an operator…"), 1 for an array's (a range:
+-- "In case you're trying to index into the array…"), else 0.
+abbrev pub hint_of : List Decl → ℕ → ℕ
+hint_of ds d = cond (nominal_le ds d builtins-NUMBER) 2 (cond (nominal_le ds d builtins-ABSTRACTARRAY_INT64_1) 1 0)
+
+-- The `MethodError` of a call of object `fv` that dispatch finds no method for, of type `ct` (#1661,
+-- #1801), as rc1's `showerror` gives it for a callee that isn't a function's singleton: the object's type
+-- `T` as `show` writes it, the closest candidates, each after `(::T)` (Julia's `show_signature_function`),
+-- the object as `print` writes it when it is a closure (`#1`, `sq`, `rf.demangle` of its type's name; a
+-- local function's methods are all on one type, #1732), and the hint for its type (`hint_of`; none for a
+-- tuple's). Not supported: a type under `Function` that isn't a closure's (which prints as `P()`).
+abbrev pub inst_error : List Node → List Decl → List Entry → List CodeInfo → ℕ → ℕ → Value → List Value → Exception
+inst_error store ds table bodies w ct fv vs = elim (cl.split_tuple (get_elem? store ct)) [
+  | some cp ↦
+      let ty = show_type store ds cp.0 in
+      let cs = cl.closest store ds table bodies (bytes "(::" ++ ty ++ bytes ")") w ct in
+      elim (nominal_at store cp.0) [
+        | some d ↦ cond (nominal_le ds d builtins-FUNCTION) (elim (get_elem? ds d) [
+              | some x ↦ cond (same (rf.demangle (Decl.name x)) (Decl.name x)) unsupported
+                  (method_instance ty vs cs (rf.demangle (Decl.name x)) 0)
+              | none ↦ unsupported
+            ])
+            (method_instance ty vs cs [] (hint_of ds d))
+        | none ↦ method_instance ty vs cs [] 0
+      ]
+  | none ↦ unsupported
+]
 
 -- Whether Julia may have constructors that Verne lacks for a type with this node (#1052), so that finding
 -- none here says nothing of Julia's: a builtin's own (`Integer(1)`), but for `Any` and `Function`, which have
@@ -287,10 +324,11 @@ s_apply bs dl fv vs m =
                 ]
               | none ↦ (stop unsupported, m2)
             ]
-          | NoMethod ↦
-              let cs = cl.closest ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (fn_name fv) (Machine.world m) ct in
-              cond (is_inst fv || (is_typ fv && lacks_ctors ty.0 (pr.Defs.decls defs) dl (eqb (length cs) 0))) (stop unsupported, m2)
-                (stop (method_candidates (fn_name fv) vs cs (is_typ fv)), m2)
+          | NoMethod ↦ cond (is_inst fv)
+              (stop (inst_error ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (Machine.world m) ct fv vs), m2)
+              (let cs = cl.closest ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (fn_name fv) (Machine.world m) ct in
+               cond (is_typ fv && lacks_ctors ty.0 (pr.Defs.decls defs) dl (eqb (length cs) 0)) (stop unsupported, m2)
+                 (stop (method_candidates (fn_name fv) vs cs (is_typ fv)), m2))
           | Ambiguous a ↦ cond (is_inst fv) (stop unsupported, m2)
               (let r = am.ambiguity ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (fn_name fv) a in
                (stop (method_ambiguity (fn_name fv) vs r.1 r.2), with_process (pr.set_defs (d.with_store r.0 defs) p) m))
@@ -361,16 +399,14 @@ has_bodies (some bs) = true
 -- A call of a callee read as a value: a global of Main (`read_global`: Base's behind a name Main doesn't bind
 -- or imports, #656), or what an earlier statement read (1.14's `%1 = Main.f`, #667); then its arguments,
 -- then the call of the value (667c-1). A value that a builtin runs is that
--- builtin, by its name (#667); a function of the program, its method by dispatch; any other value isn't
--- callable (Julia's `MethodError: objects of type … are not callable`, not supported yet). A run with no
--- method bodies (`eval_ir`, as lowering's theorem has it) supports no call of a program's function.
+-- builtin, by its name (#667); any other value, its method by dispatch on `Tuple{typeof(f), …}`, or
+-- `MethodError` (`s_apply`; an object's is `objects of type … are not callable`, #1801). A run with no
+-- method bodies (`eval_ir`, as lowering's theorem has it) dispatches nothing: the arguments read, it
+-- throws `not_callable`, as `reval` and the tree evaluator do (`unsupported` for a function or a type).
 abbrev pub user_call : (CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → CodeInfo → Operand → List Operand → MS Machine Value
 user_call r bs ci g args = bind (read_m ci g) (λ fv. elim (b.builtin_of fv) [
     | some n ↦ bind (traverse (read_m ci) args) (λ vs. invoke n vs)
-    | none ↦ elim (fn_of fv) [
-        | some dl ↦ cond (has_bodies bs) (bind (traverse (read_m ci) args) (λ vs. apply r bs dl fv vs)) (throw unsupported)
-        | none ↦ throw unsupported
-      ]
+    | none ↦ bind (traverse (read_m ci) args) (λ vs. cond (has_bodies bs) (apply r bs (decl_of fv) fv vs) (throw (not_callable fv vs)))
   ])
 
 -- A call, with `r` running a method's body: its callee, then its arguments in order, then the builtin or
@@ -601,7 +637,7 @@ run_from_with r bs ci (suc f) i m = elim (stmt_at ci i) [
 -- ---- Calls into code (#654)
 
 -- How deep calls may nest before `StackOverflowError` (#663): the `cli` profile's call depth (RFC 12,
--- #1252), which `limits` proves fits its 1 GiB stack (the binary's session thread).
+-- #1252), which `semantics` proves fits its 1 GiB stack (the binary's session thread).
 abbrev pub depth : ℕ
 depth = Limits.call_depth lim.cli
 
@@ -665,10 +701,7 @@ run_program fuel ci bs =
 abbrev pub s_user_call : Option (List CodeInfo) → CodeInfo → Operand → List Operand → MS Machine Called
 s_user_call bs ci g args = bind (read_m ci g) (λ fv. elim (b.builtin_of fv) [
     | some n ↦ ready_m (bind (traverse (read_m ci) args) (λ vs. invoke n vs))
-    | none ↦ elim (fn_of fv) [
-        | some dl ↦ cond (has_bodies bs) (bind (traverse (read_m ci) args) (λ vs. s_apply bs dl fv vs)) (throw unsupported)
-        | none ↦ throw unsupported
-      ]
+    | none ↦ bind (traverse (read_m ci) args) (λ vs. cond (has_bodies bs) (s_apply bs (decl_of fv) fv vs) (throw (not_callable fv vs)))
   ])
 
 -- A call in the machine: its callee, then its arguments in order, then the builtin or the method's body to

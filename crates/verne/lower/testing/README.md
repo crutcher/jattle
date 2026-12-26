@@ -17,6 +17,7 @@ handles.
 ```rust
 let src = program(c);              // `begin`, one to four expressions, `end`
 statement(c, 3, false, &mut src);  // a statement of M5's, three levels deep at most
+definition(c, &mut src);           // an abstract type, a struct, a typed method or a typed closure (#1925)
 ```
 
 | Item | What it writes |

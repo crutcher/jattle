@@ -1,0 +1,341 @@
+-- Stage A's readers on two copies of the closed store (#646, option (a), layer 3a; `specs/Specific.antt`).
+--
+-- Layer 3 is that `od_s` and `closed_ms` agree where both answer, on two copies whose handles a
+-- correspondence relates. `closed_ms` is Stage A's `ms` on the closed store, which reads it through a
+-- term's single node and its parts. This layer has those readers respecting the correspondence (`CorrA`,
+-- `Corr`'s closed half): a term and a union's arms are related terms (`term-rel`, `arms-rel`), a single
+-- node a related node or none in both (`single-rel`), a flag of it the same (`on_single-rel`), its
+-- declaration the same (`nominal_t-rel`), its parameter, fixed elements and `Vararg` related
+-- (`typeof_t-rel`, `fixed_t-rel`, `rest_t-rel`), and `Union{}`-ness, `botparam` and `under_type` the same
+-- at the same fuel (`is_bottom-rel`, `botparam-rel`, `under_type-rel`). Fuel that differs between the
+-- copies (Stage A gives `length store`) is the next layer's.
+from Prim.Native.Nat use ℕ, suc, zero
+from native.Bool use eqb
+from native.List use length, get_elem?
+from std.Bool use Bool, true, false, cond, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ◌≡◌, refl, sym, subst, ap, ◌∙◌
+from RattleGenerated.Prelude use ⊤, inl, inr
+from Rattle.types.types use Node, Decl, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, TypeEgal, gstore-GNode
+from Rattle.types.specs use same_list
+from Rattle.facts.specs.Lemmas.Lists use every
+from Rattle.types.specs.Flags use kind_node, tob_node
+from Rattle.types.specs.Nodes use is_any_node, is_bottom_node, is_tuple_node, is_bottom, nominal_of, typeof_of, fixed_of, rest_of
+from Rattle.types.specs.Specific use term, term_node, single, on_single, nominal_t, typeof_t, fixed_t, rest_t, is_union,
+    botparam, botparam_node, under_type, under_type_node
+use Rattle.types.specs.Specific as sa
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt
+from Rattle.types.specs.Lemmas.GSpecificRel use HRel, ListRel, node_rel, at_rel, Func, Inj, Corr, eqb-rel
+from Rattle.types.specs.Lemmas.GSpecificIntern use lr-head, lr-tail
+
+-- ---- The closed half of a correspondence
+
+abbrev pub CorrA : List Node → List Node → HRel → Type 0
+CorrA st1 st2 RA = ((c1 c2 : ℕ) → RA c1 c2 → at_rel RA (get_elem? st1 c1) (get_elem? st2 c2)) × Func RA × Inj RA
+
+pub corr-a : (st1 : List Node) (g1 : List gstore-GNode) (st2 : List Node) (g2 : List gstore-GNode) (RA RG : HRel)
+    → Corr st1 g1 st2 g2 RA RG → CorrA st1 st2 RA
+corr-a st1 g1 st2 g2 RA RG co = (co.0, co.2, co.3)
+
+-- Two optional nodes: both there and matching, or neither.
+abbrev pub onode_rel : HRel → Option Node → Option Node → Type 0
+onode_rel R (some m) (some n) = node_rel R m n
+onode_rel R (some m) none = ⊥
+onode_rel R none (some n) = ⊥
+onode_rel R none none = ⊤
+
+-- Two optional handles: both there and related, or neither.
+abbrev pub ohandle_rel : HRel → Option ℕ → Option ℕ → Type 0
+ohandle_rel R (some a) (some b) = R a b
+ohandle_rel R (some a) none = ⊥
+ohandle_rel R none (some b) = ⊥
+ohandle_rel R none none = ⊤
+
+-- A flag of a node that matching nodes share.
+abbrev pub Resp : HRel → (Node → Bool) → Type 0
+Resp R p = (m n : Node) → node_rel R m n → p m ≡ p n
+
+-- ---- Reading a handle
+
+pub get-rel : (st1 st2 : List Node) (RA : HRel) → CorrA st1 st2 RA → (h k : ℕ) → RA h k
+    → onode_rel RA (get_elem? st1 h) (get_elem? st2 k)
+get-rel st1 st2 RA co h k r =
+  let ar = co.0 h k r in
+  elim (dec_opt (get_elem? st1 h)) [
+    | inl m ↦ elim (dec_opt (get_elem? st2 k)) [
+      | inl n ↦
+        let nr : node_rel RA m.0 n.0 = grind (ar, m.1, n.1) in
+        subst (λ q. onode_rel RA q (get_elem? st2 k)) (sym m.1) (subst (λ q. onode_rel RA (some m.0) q) (sym n.1) nr)
+      | inr z ↦ absurd (grind (ar, m.1, z))
+    ]
+    | inr z ↦ absurd (grind (ar, z))
+  ]
+
+-- An optional node read: matching ones give related readings, none gives the default in both.
+pub onode-map : (RA : HRel) {X : Type 0} (S : X → X → Type 0) (f : Node → X) (z : X) → S z z
+    → ((m n : Node) → node_rel RA m n → S (f m) (f n)) → (o p : Option Node) → onode_rel RA o p
+    → S (elim o [ | some n ↦ f n | none ↦ z ]) (elim p [ | some n ↦ f n | none ↦ z ])
+onode-map RA S f z sz sf (some m) (some n) r = sf m n r
+onode-map RA S f z sz sf (some m) none r = absurd r
+onode-map RA S f z sz sf none (some n) r = absurd r
+onode-map RA S f z sz sf none none r = sz
+
+-- The same, by a reading of each copy's own.
+pub onode-map2 : (RA : HRel) {X : Type 0} (S : X → X → Type 0) (f g : Node → X) (z w : X) → S z w
+    → ((m n : Node) → node_rel RA m n → S (f m) (g n)) → (o p : Option Node) → onode_rel RA o p
+    → S (elim o [ | some n ↦ f n | none ↦ z ]) (elim p [ | some n ↦ g n | none ↦ w ])
+onode-map2 RA S f g z w sz sf (some m) (some n) r = sf m n r
+onode-map2 RA S f g z w sz sf (some m) none r = absurd r
+onode-map2 RA S f g z w sz sf none (some n) r = absurd r
+onode-map2 RA S f g z w sz sf none none r = sz
+
+pub term_node-rel : (RA : HRel) (h k : ℕ) (m n : Node) → RA h k → node_rel RA m n → ListRel RA (term_node h m) (term_node k n)
+term_node-rel RA h k (Any) (Any) r nr = (r, tt)
+term_node-rel RA h k (Bottom) (Bottom) r nr = (r, tt)
+term_node-rel RA h k (Nominal d) (Nominal e) r nr = (r, tt)
+term_node-rel RA h k (Union xs) (Union ys) r nr = nr
+term_node-rel RA h k (Tuple xs) (Tuple ys) r nr = (r, tt)
+term_node-rel RA h k (Vararg xs x) (Vararg ys y) r nr = (r, tt)
+term_node-rel RA h k (TypeOf t) (TypeOf u) r nr = (r, tt)
+term_node-rel RA h k (TypeEgal j t) (TypeEgal i u) r nr = (r, tt)
+term_node-rel RA h k m n r nr = absurd nr
+
+-- A handle's term: related handles give related terms.
+pub term-rel : (st1 st2 : List Node) (RA : HRel) → CorrA st1 st2 RA → (h k : ℕ) → RA h k → ListRel RA (term st1 h) (term st2 k)
+term-rel st1 st2 RA co h k r =
+  onode-map2 RA (ListRel RA) (term_node h) (term_node k) (h ∷ []) (k ∷ []) (r, tt) (λ m n nr. term_node-rel RA h k m n r nr)
+    (get_elem? st1 h) (get_elem? st2 k) (get-rel st1 st2 RA co h k r)
+
+-- ---- A term's single node
+
+pub single-rel : (st1 st2 : List Node) (RA : HRel) → CorrA st1 st2 RA → (ts us : List ℕ) → ListRel RA ts us
+    → onode_rel RA (single st1 ts) (single st2 us)
+single-rel st1 st2 RA co [] [] l = tt
+single-rel st1 st2 RA co (h ∷ []) (k ∷ []) l = get-rel st1 st2 RA co h k (lr-head RA h k [] [] l)
+single-rel st1 st2 RA co (h ∷ h2 ∷ hs) (k ∷ k2 ∷ ks) l = tt
+single-rel st1 st2 RA co [] (k ∷ ks) l = absurd l
+single-rel st1 st2 RA co (h ∷ hs) [] l = absurd l
+single-rel st1 st2 RA co (h ∷ []) (k ∷ k2 ∷ ks) l = absurd (lr-tail RA h k [] (k2 ∷ ks) l)
+single-rel st1 st2 RA co (h ∷ h2 ∷ hs) (k ∷ []) l = absurd (lr-tail RA h k (h2 ∷ hs) [] l)
+
+pub on_single-rel : (st1 st2 : List Node) (RA : HRel) (p : Node → Bool) → Resp RA p → CorrA st1 st2 RA
+    → (ts us : List ℕ) → ListRel RA ts us → on_single p st1 ts ≡ on_single p st2 us
+on_single-rel st1 st2 RA p rp co ts us l =
+  onode-map RA (λ a b. a ≡ b) p false refl rp (single st1 ts) (single st2 us) (single-rel st1 st2 RA co ts us l)
+
+pub nominal-of-rel : (RA : HRel) (m n : Node) → node_rel RA m n → nominal_of m ≡ nominal_of n
+nominal-of-rel RA (Any) (Any) r = refl
+nominal-of-rel RA (Bottom) (Bottom) r = refl
+nominal-of-rel RA (Nominal d) (Nominal e) r = ap some r
+nominal-of-rel RA (Union xs) (Union ys) r = refl
+nominal-of-rel RA (Tuple xs) (Tuple ys) r = refl
+nominal-of-rel RA (Vararg xs x) (Vararg ys y) r = refl
+nominal-of-rel RA (TypeOf t) (TypeOf u) r = refl
+nominal-of-rel RA (TypeEgal k t) (TypeEgal j u) r = refl
+nominal-of-rel RA m n r = absurd r
+
+pub nominal_t-rel : (st1 st2 : List Node) (RA : HRel) → CorrA st1 st2 RA → (ts us : List ℕ) → ListRel RA ts us
+    → nominal_t st1 ts ≡ nominal_t st2 us
+nominal_t-rel st1 st2 RA co ts us l =
+  onode-map RA (λ a b. a ≡ b) nominal_of none refl (nominal-of-rel RA) (single st1 ts) (single st2 us) (single-rel st1 st2 RA co ts us l)
+
+pub typeof-of-rel : (RA : HRel) (m n : Node) → node_rel RA m n → ohandle_rel RA (typeof_of m) (typeof_of n)
+typeof-of-rel RA (Any) (Any) r = tt
+typeof-of-rel RA (Bottom) (Bottom) r = tt
+typeof-of-rel RA (Nominal d) (Nominal e) r = tt
+typeof-of-rel RA (Union xs) (Union ys) r = tt
+typeof-of-rel RA (Tuple xs) (Tuple ys) r = tt
+typeof-of-rel RA (Vararg xs x) (Vararg ys y) r = tt
+typeof-of-rel RA (TypeOf t) (TypeOf u) r = r
+typeof-of-rel RA (TypeEgal k t) (TypeEgal j u) r = r.1
+typeof-of-rel RA m n r = absurd r
+
+pub typeof_t-rel : (st1 st2 : List Node) (RA : HRel) → CorrA st1 st2 RA → (ts us : List ℕ) → ListRel RA ts us
+    → ohandle_rel RA (typeof_t st1 ts) (typeof_t st2 us)
+typeof_t-rel st1 st2 RA co ts us l =
+  onode-map RA (ohandle_rel RA) typeof_of none tt (typeof-of-rel RA) (single st1 ts) (single st2 us) (single-rel st1 st2 RA co ts us l)
+
+pub fixed-of-rel : (RA : HRel) (m n : Node) → node_rel RA m n → ListRel RA (fixed_of m) (fixed_of n)
+fixed-of-rel RA (Any) (Any) r = tt
+fixed-of-rel RA (Bottom) (Bottom) r = tt
+fixed-of-rel RA (Nominal d) (Nominal e) r = tt
+fixed-of-rel RA (Union xs) (Union ys) r = tt
+fixed-of-rel RA (Tuple xs) (Tuple ys) r = r
+fixed-of-rel RA (Vararg xs x) (Vararg ys y) r = r.0
+fixed-of-rel RA (TypeOf t) (TypeOf u) r = tt
+fixed-of-rel RA (TypeEgal k t) (TypeEgal j u) r = tt
+fixed-of-rel RA m n r = absurd r
+
+pub fixed_t-rel : (st1 st2 : List Node) (RA : HRel) → CorrA st1 st2 RA → (ts us : List ℕ) → ListRel RA ts us
+    → ListRel RA (fixed_t st1 ts) (fixed_t st2 us)
+fixed_t-rel st1 st2 RA co ts us l =
+  onode-map RA (ListRel RA) fixed_of [] tt (fixed-of-rel RA) (single st1 ts) (single st2 us) (single-rel st1 st2 RA co ts us l)
+
+pub rest-of-rel : (RA : HRel) (m n : Node) → node_rel RA m n → ohandle_rel RA (rest_of m) (rest_of n)
+rest-of-rel RA (Any) (Any) r = tt
+rest-of-rel RA (Bottom) (Bottom) r = tt
+rest-of-rel RA (Nominal d) (Nominal e) r = tt
+rest-of-rel RA (Union xs) (Union ys) r = tt
+rest-of-rel RA (Tuple xs) (Tuple ys) r = tt
+rest-of-rel RA (Vararg xs x) (Vararg ys y) r = r.1
+rest-of-rel RA (TypeOf t) (TypeOf u) r = tt
+rest-of-rel RA (TypeEgal k t) (TypeEgal j u) r = tt
+rest-of-rel RA m n r = absurd r
+
+pub rest_t-rel : (st1 st2 : List Node) (RA : HRel) → CorrA st1 st2 RA → (ts us : List ℕ) → ListRel RA ts us
+    → ohandle_rel RA (rest_t st1 ts) (rest_t st2 us)
+rest_t-rel st1 st2 RA co ts us l =
+  onode-map RA (ohandle_rel RA) rest_of none tt (rest-of-rel RA) (single st1 ts) (single st2 us) (single-rel st1 st2 RA co ts us l)
+
+-- ---- Flags of a node
+
+pub any-resp : (R : HRel) → Resp R is_any_node
+any-resp R (Any) (Any) r = refl
+any-resp R (Bottom) (Bottom) r = refl
+any-resp R (Nominal d) (Nominal e) r = ap (λ q. is_any_node (Nominal q)) r
+any-resp R (Union xs) (Union ys) r = refl
+any-resp R (Tuple xs) (Tuple ys) r = refl
+any-resp R (Vararg xs x) (Vararg ys y) r = refl
+any-resp R (TypeOf t) (TypeOf u) r = refl
+any-resp R (TypeEgal k t) (TypeEgal j u) r = refl
+any-resp R m n r = absurd r
+
+pub bottom-resp : (R : HRel) → Resp R is_bottom_node
+bottom-resp R (Any) (Any) r = refl
+bottom-resp R (Bottom) (Bottom) r = refl
+bottom-resp R (Nominal d) (Nominal e) r = ap (λ q. is_bottom_node (Nominal q)) r
+bottom-resp R (Union xs) (Union ys) r = refl
+bottom-resp R (Tuple xs) (Tuple ys) r = refl
+bottom-resp R (Vararg xs x) (Vararg ys y) r = refl
+bottom-resp R (TypeOf t) (TypeOf u) r = refl
+bottom-resp R (TypeEgal k t) (TypeEgal j u) r = refl
+bottom-resp R m n r = absurd r
+
+pub tuple-resp : (R : HRel) → Resp R is_tuple_node
+tuple-resp R (Any) (Any) r = refl
+tuple-resp R (Bottom) (Bottom) r = refl
+tuple-resp R (Nominal d) (Nominal e) r = ap (λ q. is_tuple_node (Nominal q)) r
+tuple-resp R (Union xs) (Union ys) r = refl
+tuple-resp R (Tuple xs) (Tuple ys) r = refl
+tuple-resp R (Vararg xs x) (Vararg ys y) r = refl
+tuple-resp R (TypeOf t) (TypeOf u) r = refl
+tuple-resp R (TypeEgal k t) (TypeEgal j u) r = refl
+tuple-resp R m n r = absurd r
+
+pub tob-resp : (R : HRel) → Resp R tob_node
+tob-resp R (Any) (Any) r = refl
+tob-resp R (Bottom) (Bottom) r = refl
+tob-resp R (Nominal d) (Nominal e) r = ap (λ q. tob_node (Nominal q)) r
+tob-resp R (Union xs) (Union ys) r = refl
+tob-resp R (Tuple xs) (Tuple ys) r = refl
+tob-resp R (Vararg xs x) (Vararg ys y) r = refl
+tob-resp R (TypeOf t) (TypeOf u) r = refl
+tob-resp R (TypeEgal k t) (TypeEgal j u) r = refl
+tob-resp R m n r = absurd r
+
+pub kind-resp : (R : HRel) → Resp R kind_node
+kind-resp R (Any) (Any) r = refl
+kind-resp R (Bottom) (Bottom) r = refl
+kind-resp R (Nominal d) (Nominal e) r = ap (λ q. kind_node (Nominal q)) r
+kind-resp R (Union xs) (Union ys) r = refl
+kind-resp R (Tuple xs) (Tuple ys) r = refl
+kind-resp R (Vararg xs x) (Vararg ys y) r = refl
+kind-resp R (TypeOf t) (TypeOf u) r = refl
+kind-resp R (TypeEgal k t) (TypeEgal j u) r = refl
+kind-resp R m n r = absurd r
+
+pub is_bottom-rel : (st1 st2 : List Node) (RA : HRel) → CorrA st1 st2 RA → (h k : ℕ) → RA h k → is_bottom st1 h ≡ is_bottom st2 k
+is_bottom-rel st1 st2 RA co h k r =
+  onode-map RA (λ a b. a ≡ b) is_bottom_node false refl (bottom-resp RA) (get_elem? st1 h) (get_elem? st2 k) (get-rel st1 st2 RA co h k r)
+
+-- ---- A union's arms, its shape, and handles' sameness
+
+pub is_union-rel : (R : HRel) (ts us : List ℕ) → ListRel R ts us → is_union ts ≡ is_union us
+is_union-rel R [] [] l = refl
+is_union-rel R (h ∷ []) (k ∷ []) l = refl
+is_union-rel R (h ∷ h2 ∷ hs) (k ∷ k2 ∷ ks) l = refl
+is_union-rel R [] (k ∷ ks) l = absurd l
+is_union-rel R (h ∷ hs) [] l = absurd l
+is_union-rel R (h ∷ []) (k ∷ k2 ∷ ks) l = absurd (lr-tail R h k [] (k2 ∷ ks) l)
+is_union-rel R (h ∷ h2 ∷ hs) (k ∷ []) l = absurd (lr-tail R h k (h2 ∷ hs) [] l)
+
+pub arm_a-rel : (st1 st2 : List Node) (RA : HRel) → CorrA st1 st2 RA → (ts us : List ℕ) → ListRel RA ts us
+    → ListRel RA (sa.arm_a st1 ts) (sa.arm_a st2 us)
+arm_a-rel st1 st2 RA co [] [] l = tt
+arm_a-rel st1 st2 RA co (h ∷ hs) (k ∷ ks) l = term-rel st1 st2 RA co h k (lr-head RA h k hs ks l)
+arm_a-rel st1 st2 RA co [] (k ∷ ks) l = absurd l
+arm_a-rel st1 st2 RA co (h ∷ hs) [] l = absurd l
+
+pub arm_b-rel : (R : HRel) (ts us : List ℕ) → ListRel R ts us → ListRel R (sa.arm_b ts) (sa.arm_b us)
+arm_b-rel R [] [] l = tt
+arm_b-rel R (h ∷ hs) (k ∷ ks) l = lr-tail R h k hs ks l
+arm_b-rel R [] (k ∷ ks) l = absurd l
+arm_b-rel R (h ∷ hs) [] l = absurd l
+
+-- One to one, the relation keeps two terms' sameness.
+pub same_list-rel : (R : HRel) → Func R → Inj R → (xs ys us vs : List ℕ) → ListRel R xs us → ListRel R ys vs
+    → same_list xs ys ≡ same_list us vs
+same_list-rel R fu inj [] [] [] [] a b = refl
+same_list-rel R fu inj [] (y ∷ ys) [] (v ∷ vs) a b = refl
+same_list-rel R fu inj (x ∷ xs) [] (u ∷ us) [] a b = refl
+same_list-rel R fu inj (x ∷ xs) (y ∷ ys) (u ∷ us) (v ∷ vs) a b =
+  let e1 : eqb x y ≡ eqb u v = eqb-rel R fu inj x y u v a.0 b.0 in
+  let e2 : same_list xs ys ≡ same_list us vs = same_list-rel R fu inj xs ys us vs a.1 b.1 in
+  grind (e1, e2)
+same_list-rel R fu inj [] ys (u ∷ us) vs a b = absurd a
+same_list-rel R fu inj (x ∷ xs) ys [] vs a b = absurd a
+same_list-rel R fu inj xs [] us (v ∷ vs) a b = absurd b
+same_list-rel R fu inj xs (y ∷ ys) us [] a b = absurd b
+
+-- ---- `every`, `botparam` and `under_type`, at the same fuel
+
+pub all_by-rel : (R : HRel) (p q : ℕ → Bool) → ((a b : ℕ) → R a b → p a ≡ q b) → (xs ys : List ℕ) → ListRel R xs ys
+    → every p xs ≡ every q ys
+all_by-rel R p q pq [] [] l = refl
+all_by-rel R p q pq (x ∷ xs) (y ∷ ys) l =
+  let e1 : p x ≡ q y = pq x y l.0 in
+  let e2 : every p xs ≡ every q ys = all_by-rel R p q pq xs ys l.1 in
+  grind (e1, e2)
+all_by-rel R p q pq [] (y ∷ ys) l = absurd l
+all_by-rel R p q pq (x ∷ xs) [] l = absurd l
+
+pub botparam_node-rel : (st1 st2 : List Node) (RA : HRel) → CorrA st1 st2 RA → (p q : ℕ → Bool)
+    → ((a b : ℕ) → RA a b → p a ≡ q b) → (m n : Node) → node_rel RA m n → botparam_node p st1 m ≡ botparam_node q st2 n
+botparam_node-rel st1 st2 RA co p q pq (Any) (Any) r = refl
+botparam_node-rel st1 st2 RA co p q pq (Bottom) (Bottom) r = refl
+botparam_node-rel st1 st2 RA co p q pq (Nominal d) (Nominal e) r = ap (λ x. botparam_node q st2 (Nominal x)) r
+botparam_node-rel st1 st2 RA co p q pq (Union xs) (Union ys) r = all_by-rel RA p q pq xs ys r
+botparam_node-rel st1 st2 RA co p q pq (Tuple xs) (Tuple ys) r = refl
+botparam_node-rel st1 st2 RA co p q pq (Vararg xs x) (Vararg ys y) r = refl
+botparam_node-rel st1 st2 RA co p q pq (TypeOf t) (TypeOf u) r = is_bottom-rel st1 st2 RA co t u r
+botparam_node-rel st1 st2 RA co p q pq (TypeEgal k t) (TypeEgal j u) r = is_bottom-rel st1 st2 RA co t u r.1
+botparam_node-rel st1 st2 RA co p q pq m n r = absurd r
+
+pub botparam-rel : (st1 st2 : List Node) (RA : HRel) → CorrA st1 st2 RA → (f h k : ℕ) → RA h k
+    → botparam f st1 h ≡ botparam f st2 k
+botparam-rel st1 st2 RA co zero h k r = refl
+botparam-rel st1 st2 RA co (suc f) h k r =
+  onode-map2 RA (λ a b. a ≡ b) (botparam_node (λ x. botparam f st1 x) st1) (botparam_node (λ x. botparam f st2 x) st2) false false refl
+    (botparam_node-rel st1 st2 RA co (λ x. botparam f st1 x) (λ x. botparam f st2 x) (λ a b ab. botparam-rel st1 st2 RA co f a b ab))
+    (get_elem? st1 h) (get_elem? st2 k) (get-rel st1 st2 RA co h k r)
+
+pub under_type_node-rel : (RA : HRel) (ds : List Decl) (p q : ℕ → Bool) → ((a b : ℕ) → RA a b → p a ≡ q b)
+    → (m n : Node) → node_rel RA m n → under_type_node p ds m ≡ under_type_node q ds n
+under_type_node-rel RA ds p q pq (Any) (Any) r = refl
+under_type_node-rel RA ds p q pq (Bottom) (Bottom) r = refl
+under_type_node-rel RA ds p q pq (Nominal d) (Nominal e) r = ap (λ x. under_type_node q ds (Nominal x)) r
+under_type_node-rel RA ds p q pq (Union xs) (Union ys) r = all_by-rel RA p q pq xs ys r
+under_type_node-rel RA ds p q pq (Tuple xs) (Tuple ys) r = refl
+under_type_node-rel RA ds p q pq (Vararg xs x) (Vararg ys y) r = refl
+under_type_node-rel RA ds p q pq (TypeOf t) (TypeOf u) r = refl
+under_type_node-rel RA ds p q pq (TypeEgal k t) (TypeEgal j u) r = refl
+under_type_node-rel RA ds p q pq m n r = absurd r
+
+pub under_type-rel : (st1 st2 : List Node) (RA : HRel) (ds : List Decl) → CorrA st1 st2 RA → (f h k : ℕ) → RA h k
+    → under_type f st1 ds h ≡ under_type f st2 ds k
+under_type-rel st1 st2 RA ds co zero h k r = refl
+under_type-rel st1 st2 RA ds co (suc f) h k r =
+  onode-map2 RA (λ a b. a ≡ b) (under_type_node (λ x. under_type f st1 ds x) ds) (under_type_node (λ x. under_type f st2 ds x) ds) false false refl
+    (under_type_node-rel RA ds (λ x. under_type f st1 ds x) (λ x. under_type f st2 ds x) (λ a b ab. under_type-rel st1 st2 RA ds co f a b ab))
+    (get_elem? st1 h) (get_elem? st2 k) (get-rel st1 st2 RA co h k r)

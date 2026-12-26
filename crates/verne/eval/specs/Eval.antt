@@ -27,7 +27,7 @@ from text.TextBytes use bytes
 from Rattle.ast.specs use Expr, lit, sym, head, kw, named, quoted, app, literal_power, Lit, int as lit_int, float as lit_float, bool as lit_bool, str as lit_str, char as lit_char, nothing as lit_nothing, global_ref
 from Rattle.base.specs use typ, ty_a, str, chr,
     Value, int, float, bool, nothing, Outcome, OutcomeP, ok, thrown, Exception, undef_var_error, main_scope, type_error, stack_overflow, method_error,
-    unsupported, fixed, IntKind, kind_bits, u8k, u16k, u32k, u64k, i128k, u128k
+    unsupported, fixed, IntKind, kind_bits, u8k, u16k, u32k, u64k, i128k, u128k, not_callable
 from Rattle.syntax.specs.Literal use IntLiteral
 from Rattle.syntax.specs.Validate use Scaled
 from RattleIeee.Round use round
@@ -272,12 +272,15 @@ pass ev m (app (app f c) a) s =
 pass ev m other s = (ok nothing, s)
 
 -- What `Core.kwcall` throws on its callee's value (#700): no builtin takes keywords, so Julia's
--- `MethodError`, naming the builtin as Julia's message does; a program's function's keyword methods
--- aren't supported yet, nor is any other value. An intrinsic's value isn't either (#1607): Julia names
--- its callee `(::Core.IntrinsicFunction)`.
+-- `MethodError`, naming the builtin as Julia's message does. A value that isn't callable throws what
+-- its call without keywords would (#1847, `not_callable`): rc1 prints the two alike, `objects of type
+-- … are not callable`, and the arguments don't show. `not_callable` is `unsupported` for a function, a
+-- type, an instance and a ref, whose keyword methods (#1851) or call methods (#1850) aren't run with
+-- keywords yet. An intrinsic's value isn't supported either (#1607): Julia names its callee
+-- `(::Core.IntrinsicFunction)`.
 abbrev pub kw_error : Value → Exception
 kw_error v = cond (b.is_intrinsic_op (b.value_op v)) unsupported
-  (elim (b.builtin_of v) [ | some n ↦ method_error n [] | none ↦ unsupported ])
+  (elim (b.builtin_of v) [ | some n ↦ method_error n [] | none ↦ not_callable v [] ])
 
 -- With the callee's read (1.14 reads `Main.f` just before `Core.kwcall`): its exception, or the call's.
 abbrev pub kw_read_error : Outcome → Exception
@@ -298,10 +301,11 @@ kwcall ev n e s = then_o (pass ev 0 e s) (λ v s1. then_o (pass ev 1 e s1) (λ w
 abbrev pub named_call : List ℕ → List Value → State → Outcome × State
 named_call n vs s = run_builtin_at state_dh (λ bs t. emit t bs) n vs s
 
--- A call of a value: the builtin behind it, by its name (#667); no other value is callable here (no
--- method bodies; #656, as `eval_ir`'s `user_call` without them).
+-- A call of a value: the builtin behind it, by its name (#667); any other value isn't callable here (no
+-- method bodies; #656, as `eval_ir`'s `user_call` without them): `not_callable`, rc1's `MethodError`
+-- for a value of a builtin type (#1801).
 abbrev pub value_call : Value → List Value → State → Outcome × State
-value_call v vs s = elim (b.builtin_of v) [ | some n ↦ named_call n vs s | none ↦ (thrown unsupported, s) ]
+value_call v vs s = elim (b.builtin_of v) [ | some n ↦ named_call n vs s | none ↦ (thrown (not_callable v vs), s) ]
 
 
 -- `f(a, ...)`: the name's value (`read_var`: Main's global, or Base's), then the arguments' values in order,

@@ -154,6 +154,40 @@ function typeof_of(t)
     isempty(st) ? "empty" : bytes2hex(codeunits(repr(typeof(st[end]))))
 end
 
+# The structs of `Main` that `vhash`'s programs build (#1652), as the driver declares them.
+struct P; x::Int; y::Bool; end
+struct Q; x; end
+struct R; x::Int; y::Float64; end
+struct E; end
+struct U; x::Union{Int,Nothing}; end
+
+# A value built by the program, and its `objectid`, `hash(v)` and `hash(v, 7)` (#1652); `none` for a hash
+# Verne doesn't model (a range's, an array's). Bytes 0 to 9 push `typeof_of`'s leaves, 10 to 21 the
+# values below; `32 + n` makes a tuple of the top `n`, and 40 wraps the top in `Q`.
+const VHASH_LEAVES = Any[1, 1.0, true, nothing, 1:3, Int64, Union{}, Union{Bool, Int64}, Type{Int64}, Tuple{Int64},
+    -1, false, -0.0, :a, +, P(1, true), R(1, 2.0), E(), U(1), U(nothing), 1.5, :b]
+has_range(v) = v isa AbstractRange || (v isa Tuple && any(has_range, v))
+function vhash_of(t)
+    st = Any[]
+    for b in t
+        if b <= 21
+            push!(st, VHASH_LEAVES[b + 1])
+        elseif b == 40
+            isempty(st) || push!(st, Q(pop!(st)))
+        elseif 32 <= b <= 36
+            n = Int(b - 32)
+            length(st) >= n || continue
+            xs = st[end-n+1:end]; resize!(st, length(st) - n)
+            push!(st, Tuple(xs))
+        end
+    end
+    isempty(st) && return "empty"
+    v = st[end]
+    # A tuple's hash goes through its elements', and a range's is an array's; a `Q`'s is by `objectid`.
+    hr = has_range(v)
+    string(objectid(v), " ", hr ? "none" : hash(v), " ", hr ? "none" : hash(v, UInt(7)))
+end
+
 # The program's top type as `repr` prints it, as hex bytes; `error` if building it throws; `empty`.
 function normal_of(t)
     u = try build(t) catch; return "error" end
@@ -281,6 +315,19 @@ function open_side(bs, lo)
     try foldr((v, x) -> UnionAll(v, x), vars; init = body) catch; nothing end
 end
 
+# `gthash` (#1652): `n` (1 or 2), the binders' bound codes, and an open program for the body (`open_body`'s
+# bytes, but no `Union{}`, union or `UnitRange` leaf: any other byte is `error`); the `UnionAll`'s
+# `objectid`, `jl_type_hash` and `hash`.
+gt_byte(b, n) = (b < 16 && b != 9) || 32 <= b <= 36 || 48 <= b <= 51 || b == 64 || 80 <= b < 80 + n || b == 96
+function gthash_of(t)
+    (length(t) >= 1 && 1 <= t[1] <= 2 && length(t) >= 1 + t[1]) || return "error"
+    n = Int(t[1])
+    all(b -> gt_byte(b, n), t[2+n:end]) || return "error"
+    u = open_side(t, 1)
+    u === nothing && return "error"
+    string(objectid(u), " ", ccall(:jl_type_hash, UInt, (Any,), u), " ", hash(u))
+end
+
 # `subopen` (#1385): a left side with 1 or 2 binders, 255, a right side with 0 to 2 (`open_side`); `yes`
 # where `a <: b`, else `no`.
 function subopen_of(t)
@@ -399,6 +446,10 @@ const BYTE_OPS = Dict(
     "dispatch" => dispatch_of,
     # A value's type (#652).
     "typeof" => typeof_of,
+    # A value's objectid, hash and hash with a seed (#1652).
+    "vhash" => vhash_of,
+    # A UnionAll's objectid, jl_type_hash and hash (#1652).
+    "gthash" => gthash_of,
     # The memoized flags: isconcretetype, isdispatchtuple, isbitstype.
     "flags" => flags_of,
     # The top type's objectid, jl_type_hash and hash (#1610).

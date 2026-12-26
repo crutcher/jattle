@@ -814,9 +814,29 @@ fn divrem_small_limbs(a: &[u64], d: u64) -> (Vec<u64>, u64)
     (out, rem)
 }
 
+/// `a / d` and `a % d`, for `d` that isn't 0. Both are first scaled by `2^s`, so that the divisor's top
+/// limb has its top bit set (Knuth's normalization, TAOCP 4.3.1, algorithm D): the quotient is the same,
+/// and each of `limb_step`'s estimates is then at most 2 above its digit. The remainder is scaled back.
+fn divrem_limbs(a: &[u64], d: &[u64]) -> (Vec<u64>, Vec<u64>)
+    requires positive { 0 < specs.value d.now }
+    requires trimmed { specs.Trimmed d.now }
+    ensures value { specs.value result.0 * specs.value d.now + specs.value result.1 ≡ specs.value a.now }
+    ensures rest { specs.value result.1 < specs.value d.now }
+    ensures trimmed { specs.Trimmed result.0 × specs.Trimmed result.1 }
+{
+    let s = limb(d, d.len() - 1).leading_zeros();
+    if s == 0 {
+        return long_divide(a, d);
+    }
+    let scale: u64 = 1 << s;
+    let (q, r) = long_divide(&mul_small_limbs(a, scale, 0), &mul_small_limbs(d, scale, 0));
+    let (rest, _) = divrem_small_limbs(&r, scale);
+    (q, rest)
+}
+
 /// `a / d` and `a % d`, for `d` that isn't 0: long division from the top limb down, as in
 /// `divrem_small_limbs`, with each limb's step in `limb_step`.
-fn divrem_limbs(a: &[u64], d: &[u64]) -> (Vec<u64>, Vec<u64>)
+fn long_divide(a: &[u64], d: &[u64]) -> (Vec<u64>, Vec<u64>)
     requires positive { 0 < specs.value d.now }
     requires trimmed { specs.Trimmed d.now }
     ensures value { specs.value result.0 * specs.value d.now + specs.value result.1 ≡ specs.value a.now }
@@ -841,7 +861,9 @@ fn divrem_limbs(a: &[u64], d: &[u64]) -> (Vec<u64>, Vec<u64>)
     (out, rem)
 }
 
-/// `(rem * 2^64 + x) / d` and its remainder, for `rem < d`: one limb of long division, a bit at a time.
+/// `(rem * 2^64 + x) / d` and its remainder, for `rem < d`: one limb of long division. The digit is
+/// estimated from the top two limbs of `rem * 2^64 + x` and the top limb of `d`, which is never below
+/// it (Knuth's Theorem A, `estimate-above`), and then lowered while it is too large.
 fn limb_step(rem: &[u64], x: u64, d: &[u64]) -> (u64, Vec<u64>)
     requires below { specs.value rem.now < specs.value d.now }
     requires trimmed { specs.Trimmed rem.now × specs.Trimmed d.now }
@@ -849,20 +871,24 @@ fn limb_step(rem: &[u64], x: u64, d: &[u64]) -> (u64, Vec<u64>)
     ensures rest { specs.value result.1 < specs.value d.now }
     ensures trimmed { specs.Trimmed result.1 }
 {
-    let mut r: Vec<u64> = Vec::new();
-    r.extend_from_slice(rem);
-    let mut q: u64 = 0;
-    let mut b: u32 = 64;
-    while b > 0 {
-        b -= 1;
-        r = mul_small_limbs(&r, 2, (x >> b) & 1);
-        q = q * 2;
-        if !less_limbs(&r, d) {
-            r = sub_limbs(&r, d);
-            q = q + 1;
-        }
+    let mut cur: Vec<u64> = Vec::new();
+    cur.push(x);
+    cur.extend_from_slice(rem);
+    trim(&mut cur);
+    let n = d.len();
+    let top = limb(d, n - 1);
+    let high = limb(&cur, n);
+    let mut q: u64 = if high >= top {
+        18446744073709551615
+    } else {
+        (((high as u128) * 18446744073709551616 + (limb(&cur, n - 1) as u128)) / (top as u128)) as u64
+    };
+    let mut prod = mul_small_limbs(d, q, 0);
+    while less_limbs(&cur, &prod) {
+        q -= 1;
+        prod = sub_limbs(&prod, d);
     }
-    (q, r)
+    (q, sub_limbs(&cur, &prod))
 }
 
 /// Whether `mode` rounds up, from what the remainder is: 0 (`none`), or above or below half a unit

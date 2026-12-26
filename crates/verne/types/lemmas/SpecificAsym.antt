@@ -1,0 +1,496 @@
+-- Stage A's specificity is asymmetric (#646, option (b), layer 2; `specs/Specific.antt`): `more_specific a b`
+-- rules out `more_specific b a`, in a store whose nodes are interned.
+--
+-- The entry asks `ms` both ways only where neither side is under the other, so it comes down to `ms`
+-- (`ms-asym`), proved on every pair by induction on the fuel, case by case on `ms_step`:
+-- - two tuples: the bottom-first rule flips (`bot_cmp-flip`), and the loops run in lockstep, each
+--   stopping where the other would have gone ahead (`tloop-asym`), for any `r`;
+-- - two unions: the left's `union_a` asks that no arm of the right beat it, the right's that one does;
+-- - a union and not: `union_b`'s `not (r ts us)` fails, `ms` being stable in its fuel (`ms-stable`), unless
+--   `Type{Union{}}` takes every type under `Type`; then no arm beats it (`q-tb`), since in an interned
+--   store the only `Type{Union{}}` is itself (`EgalOk` keeps `TypeEgal` off `Union{}`);
+-- - neither a union: two `Type{…}`s by the parameters, under `inv` (the induction), and declarations by
+--   `nominal-antisym` and `Declared`'s `TypeofBottom` rule; mixed pairs are `false` on one side.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌*◌, ◌<◌, ◌≤◌
+from native.Bool use ltb, eqb, leb
+from native.List use length, get_elem?
+from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ◌≡◌, refl, sym, subst, ap, ◌∙◌
+from RattleGenerated.Prelude use inl, inr, ◌⊎◌
+from Rattle.types.types use Node, Decl, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, TypeEgal, builtins-TYPEOFBOTTOM
+from Rattle.types.specs use nominal_le, same_list
+from Rattle.types.specs.Sets use WellFormed
+from Rattle.types.specs.Atoms use Declared as DeclaredIn, declared_node, is_sub
+from Rattle.types.specs.Flags use tob_node, kind_node
+from Rattle.types.specs.Specific use on_single
+from Rattle.types.specs.Nodes use is_tuple_node, is_any_node
+from Rattle.types.specs.Nodes use is_bottom, is_bottom_node, typeof_of, nominal_of
+from Rattle.types.specs.Specific use term, single, is_union, arm_a, arm_b, ms, ms_step, tuples, tuple_ms, tloop, tend, nth_elt,
+    union_a, union_b, type_a, both_types, datatypes, typeof_t, nominal_t, fixed_t, rest_t, fuel, plen as splen, bot_cmp, botparams,
+    is_some, more_specific
+from Rattle.types.specs.Lemmas.SpecificFuel use mu, meas, Ok, Narrow, R, ms-stable, term-mu, mul-step, single-at, typeof-below,
+    flag-le
+from Rattle.types.specs.Lemmas.Sets use DeclsOk
+from Rattle.types.specs.Lemmas.Premises use nominal-antisym
+from Rattle.types.specs.Lemmas.Store use same_list-refl
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt
+
+-- ---- Tuples, for any `r`
+
+abbrev pub flip : Option Bool → Option Bool
+flip none = none
+flip (some w) = some (not w)
+
+pub bot_cmp-flip : (xs ys : List Bool) → bot_cmp ys xs ≡ flip (bot_cmp xs ys)
+bot_cmp-flip [] [] = refl
+bot_cmp-flip (true ∷ xs) [] = refl
+bot_cmp-flip (false ∷ xs) [] = bot_cmp-flip xs []
+bot_cmp-flip [] (true ∷ ys) = refl
+bot_cmp-flip [] (false ∷ ys) = bot_cmp-flip [] ys
+bot_cmp-flip (true ∷ xs) (true ∷ ys) = bot_cmp-flip xs ys
+bot_cmp-flip (true ∷ xs) (false ∷ ys) = refl
+bot_cmp-flip (false ∷ xs) (true ∷ ys) = refl
+bot_cmp-flip (false ∷ xs) (false ∷ ys) = bot_cmp-flip xs ys
+
+-- Not ahead, the end is `true` only for the longer of two `Vararg` tuples.
+pub tend-asym : (cf : List ℕ) (cr : Option ℕ) (pf : List ℕ) (pr : Option ℕ) → tend cf cr pf pr false ≡ true
+    → tend pf pr cf cr false ≡ true → ⊥
+tend-asym cf cr pf pr a b =
+  elim (dec (is_some cr && is_some pr && ltb (splen pf pr) (splen cf cr))) [
+    | inl y ↦ elim (dec (is_some pr && is_some cr && ltb (splen cf cr) (splen pf pr))) [
+      | inl y2 ↦
+        let l1 : splen pf pr < splen cf cr = grind (y) in
+        let l2 : splen cf cr < splen pf pr = grind (y2) in
+        absurd (grind (l1, l2))
+      | inr n2 ↦ absurd (grind (b, n2))
+    ]
+    | inr n ↦ absurd (grind (a, n))
+  ]
+
+pub nth-none : (cf : List ℕ) (cr : Option ℕ) (i : ℕ) → nth_elt cf cr i ≡ none → cr ≡ none
+nth-none cf cr i e = elim (dec_opt (get_elem? cf i)) [ | inl y ↦ absurd (grind (e, y.1)) | inr z ↦ grind (e, z) ]
+
+-- The loops in lockstep, neither ahead: where one would go ahead, the other stops.
+pub tloop-asym : (r : R) (store : List Node) (ds : List Decl) (inv : Bool) (cf : List ℕ) (cr : Option ℕ) (pf : List ℕ)
+    (pr : Option ℕ) (g i : ℕ) → tloop r store ds inv cf cr pf pr g i false ≡ true → tloop r store ds inv pf pr cf cr g i false ≡ true → ⊥
+tloop-asym r store ds inv cf cr pf pr zero i a b = tend-asym cf cr pf pr (grind (a)) (grind (b))
+tloop-asym r store ds inv cf cr pf pr (suc g) i a b =
+  elim (dec (is_some cr && is_some pr && leb (splen cf cr) i && leb (splen pf pr) i)) [
+    | inl y ↦
+      let y2 : (is_some pr && is_some cr && leb (splen pf pr) i && leb (splen cf cr) i) ≡ true = grind (y) in
+      tend-asym cf cr pf pr (grind (a, y)) (grind (b, y2))
+    | inr n ↦
+      let n2 : (is_some pr && is_some cr && leb (splen pf pr) i && leb (splen cf cr) i) ≡ false = grind (n) in
+      elim (dec_opt (nth_elt cf cr i)) [
+        | inl yc ↦ elim (dec_opt (nth_elt pf pr i)) [
+          | inl yp ↦
+            elim (dec (r inv (term store yp.0) (term store yc.0))) [
+              | inl r1 ↦ absurd (grind (a, n, yc.1, yp.1, r1))
+              | inr r1 ↦ elim (dec (r inv (term store yc.0) (term store yp.0))) [
+                | inl r2 ↦ absurd (grind (b, n2, yc.1, yp.1, r2))
+                | inr r2 ↦
+                  let a2 : tloop r store ds inv cf cr pf pr g (suc i) false ≡ true = grind (a, n, yc.1, yp.1, r1, r2) in
+                  let b2 : tloop r store ds inv pf pr cf cr g (suc i) false ≡ true = grind (b, n2, yc.1, yp.1, r1, r2) in
+                  tloop-asym r store ds inv cf cr pf pr g (suc i) a2 b2
+              ]
+            ]
+          | inr np ↦ let pn = nth-none pf pr i np in absurd (grind (a, n, yc.1, np, pn))
+        ]
+        | inr nc ↦ elim (dec_opt (nth_elt pf pr i)) [
+          | inl yp ↦ let cn = nth-none cf cr i nc in absurd (grind (b, n2, nc, yp.1, cn))
+          | inr np ↦ tend-asym cf cr pf pr (grind (a, n, nc, np)) (grind (b, n2, nc, np))
+        ]
+      ]
+  ]
+
+pub tuple_ms-asym : (r : R) (store : List Node) (ds : List Decl) (inv : Bool) (cf : List ℕ) (cr : Option ℕ) (pf : List ℕ)
+    (pr : Option ℕ) → tuple_ms r store ds inv cf cr pf pr ≡ true → tuple_ms r store ds inv pf pr cf cr ≡ true → ⊥
+tuple_ms-asym r store ds inv cf cr pf pr a b =
+  elim (dec (eqb (splen pf pr) 0)) [
+    | inl z ↦ absurd (grind (a, z))
+    | inr nz ↦ elim (dec (eqb (splen cf cr) 0)) [
+      | inl z2 ↦ absurd (grind (b, z2))
+      | inr nz2 ↦
+        let a2 : tloop r store ds inv cf cr pf pr (suc (splen cf cr + splen pf pr)) 0 false ≡ true = grind (a, nz, nz2) in
+        let ge : suc (splen pf pr + splen cf cr) ≡ suc (splen cf cr + splen pf pr) = grind in
+        let b1 : tloop r store ds inv pf pr cf cr (suc (splen pf pr + splen cf cr)) 0 false ≡ true = grind (b, nz, nz2) in
+        let b2 : tloop r store ds inv pf pr cf cr (suc (splen cf cr + splen pf pr)) 0 false ≡ true =
+          subst (λ k. tloop r store ds inv pf pr cf cr k 0 false ≡ true) ge b1 in
+        tloop-asym r store ds inv cf cr pf pr (suc (splen cf cr + splen pf pr)) 0 a2 b2
+    ]
+  ]
+
+pub tuples-asym : (r : R) (store : List Node) (ds : List Decl) (inv : Bool) (ts us : List ℕ)
+    → tuples r store ds inv ts us ≡ true → tuples r store ds inv us ts ≡ true → ⊥
+tuples-asym r store ds inv ts us a b =
+  let fl = bot_cmp-flip (botparams store ts) (botparams store us) in
+  elim (dec_opt (bot_cmp (botparams store ts) (botparams store us))) [
+    | inl y ↦ elim (dec y.0) [
+      | inl w ↦ absurd (grind (b, fl, y.1, w))
+      | inr w ↦ absurd (grind (a, y.1, w))
+    ]
+    | inr z ↦
+      tuple_ms-asym r store ds inv (fixed_t store ts) (rest_t store ts) (fixed_t store us) (rest_t store us) (grind (a, z))
+        (grind (b, fl, z))
+  ]
+
+-- ---- Two unions, for any `r`
+
+pub uu-asym : (r : R) (store : List Node) (ds : List Decl) (inv : Bool) (ts us : List ℕ) → is_union us ≡ true
+    → union_a r store ds inv ts us ≡ true → union_a r store ds inv us ts ≡ true → ⊥
+uu-asym r store ds inv ts us u a b = elim (dec (r inv (arm_a store us) ts || r inv (arm_b us) ts)) [
+  | inl y ↦ absurd (grind (a, u, y))
+  | inr n ↦ absurd (grind (b, n))
+]
+
+-- ---- The store's premises
+
+-- Each node is held once (`intern`'s stores).
+abbrev pub Interned : List Node → Type 0
+Interned store = (i j : ℕ) (n : Node) → get_elem? store i ≡ some n → get_elem? store j ≡ some n → i ≡ j
+
+-- No `TypeEgal` is of `Union{}`, so the only `Type{Union{}}` is `TypeOf`'s.
+abbrev pub EgalOk : List Node → Type 0
+EgalOk store = (h k t : ℕ) → get_elem? store h ≡ some (TypeEgal k t) → is_bottom store t ≡ false
+
+abbrev pub AsymOk : List Node → List Decl → Type 0
+AsymOk store ds = WellFormed store × Narrow store × Interned store × EgalOk store × DeclsOk ds × DeclaredIn store ds
+
+-- ---- Nodes of a term
+
+pub bottom-node : (store : List Node) (y : ℕ) (n : Node) → get_elem? store y ≡ some n → is_bottom_node n ≡ true
+    → get_elem? store y ≡ some Bottom
+bottom-node store y Bottom at e = at
+bottom-node store y n at e = absurd (grind (e))
+
+pub bottom-at : (store : List Node) (y : ℕ) → is_bottom store y ≡ true → get_elem? store y ≡ some Bottom
+bottom-at store y e = elim (dec_opt (get_elem? store y)) [
+  | inl o ↦ bottom-node store y o.0 o.1 (grind (e, o.1))
+  | inr z ↦ absurd (grind (e, z))
+]
+
+pub typeof-node1 : (store : List Node) (c x : ℕ) (n : Node) → get_elem? store c ≡ some n → typeof_of n ≡ some x
+    → (get_elem? store c ≡ some (TypeOf x)) ⊎ ((k : ℕ) × (get_elem? store c ≡ some (TypeEgal k x)))
+typeof-node1 store c x (TypeOf t) at e = let tx : t ≡ x = grind (e) in inl (subst (λ q. get_elem? store c ≡ some (TypeOf q)) tx at)
+typeof-node1 store c x (TypeEgal k t) at e =
+  let tx : t ≡ x = grind (e) in inr (k, subst (λ q. get_elem? store c ≡ some (TypeEgal k q)) tx at)
+typeof-node1 store c x n at e = absurd (grind (e))
+
+-- A term with a `Type{x}`: one handle, holding `TypeOf x` or `TypeEgal k x`.
+pub typeof-node : (store : List Node) (ts : List ℕ) (x : ℕ) → typeof_t store ts ≡ some x
+    → (c : ℕ) × (ts ≡ c ∷ []) × ((get_elem? store c ≡ some (TypeOf x)) ⊎ ((k : ℕ) × (get_elem? store c ≡ some (TypeEgal k x))))
+typeof-node store ts x e = elim (dec_opt (single store ts)) [
+  | inl y ↦ let sa = single-at store ts y.0 y.1 in (sa.0, sa.1, typeof-node1 store sa.0 x y.0 sa.2 (grind (e, y.1)))
+  | inr z ↦ absurd (grind (e, z))
+]
+
+-- `Type{Union{}}`'s term: one handle holding `TypeOf x`, `x` the store's `Union{}`.
+pub typeof-bottom : (store : List Node) → EgalOk store → (ts : List ℕ) (x : ℕ) → typeof_t store ts ≡ some x → is_bottom store x ≡ true
+    → (c : ℕ) × (ts ≡ c ∷ []) × (get_elem? store c ≡ some (TypeOf x)) × (get_elem? store x ≡ some Bottom)
+typeof-bottom store eo ts x e b =
+  let tn = typeof-node store ts x e in
+  elim tn.2 [
+    | inl t ↦ (tn.0, tn.1, t, bottom-at store x b)
+    | inr q ↦ absurd (grind (eo tn.0 q.0 x q.1, b))
+  ]
+
+pub nominal-node1 : (store : List Node) (c d : ℕ) (n : Node) → get_elem? store c ≡ some n → nominal_of n ≡ some d
+    → get_elem? store c ≡ some (Nominal d)
+nominal-node1 store c d (Nominal e) at h = let ed : e ≡ d = grind (h) in subst (λ q. get_elem? store c ≡ some (Nominal q)) ed at
+nominal-node1 store c d n at h = absurd (grind (h))
+
+pub nominal-node : (store : List Node) (ts : List ℕ) (d : ℕ) → nominal_t store ts ≡ some d
+    → (c : ℕ) × (ts ≡ c ∷ []) × (get_elem? store c ≡ some (Nominal d))
+nominal-node store ts d e = elim (dec_opt (single store ts)) [
+  | inl y ↦ let sa = single-at store ts y.0 y.1 in (sa.0, sa.1, nominal-node1 store sa.0 d y.0 sa.2 (grind (e, y.1)))
+  | inr z ↦ absurd (grind (e, z))
+]
+
+-- Two terms of one handle each, holding the same node, are the same.
+pub same-node : (store : List Node) → Interned store → (ts us : List ℕ) (c d : ℕ) (n : Node) → ts ≡ c ∷ [] → us ≡ d ∷ []
+    → get_elem? store c ≡ some n → get_elem? store d ≡ some n → same_list ts us ≡ true
+same-node store it ts us c d n tc ud ac ad =
+  let cd : c ≡ d = it c d n ac ad in
+  let s : same_list (c ∷ []) (c ∷ []) ≡ true = same_list-refl (c ∷ []) in
+  grind (tc, ud, cd, s)
+
+-- ---- `Type{Union{}}` on the right
+
+-- Under `inv`, nothing beats `Union{}`.
+pub q-bot : (store : List Node) (ds : List Decl) (f : ℕ) (ys : List ℕ) (x : ℕ) → get_elem? store x ≡ some Bottom
+    → ms f store ds true ys (x ∷ []) ≡ false
+q-bot store ds zero ys x at = refl
+q-bot store ds (suc f) ys x at = elim (dec (is_union ys)) [
+  | inl u ↦
+    let e1 = q-bot store ds f (arm_a store ys) x at in
+    let e2 = q-bot store ds f (arm_b ys) x at in
+    grind (at, u, e1, e2)
+  | inr nu ↦ elim (dec_opt (typeof_t store ys)) [
+    | inl ty ↦ grind (at, nu, ty.1)
+    | inr nt ↦ grind (at, nu, nt)
+  ]
+]
+
+-- Covariantly, nothing beats `Type{Union{}}`: what takes the `Type{Union{}}` rule is itself.
+pub q-tb : (store : List Node) (ds : List Decl) → Interned store → EgalOk store → (f : ℕ) (ts : List ℕ) (c x : ℕ)
+    → get_elem? store c ≡ some (TypeOf x) → get_elem? store x ≡ some Bottom → ms f store ds false ts (c ∷ []) ≡ false
+q-tb store ds it eo zero ts c x atc atx = refl
+q-tb store ds it eo (suc f) ts c x atc atx = elim (dec (same_list ts (c ∷ []))) [
+  | inl s ↦ grind (s)
+  | inr ns ↦ elim (dec (is_union ts)) [
+    | inl u ↦
+      let e1 = q-tb store ds it eo f (arm_a store ts) c x atc atx in
+      let e2 = q-tb store ds it eo f (arm_b ts) c x atc atx in
+      grind (ns, u, atc, e1, e2)
+    | inr nu ↦ elim (dec_opt (typeof_t store ts)) [
+      | inl ty ↦
+        let tn = typeof-node store ts ty.0 ty.1 in
+        elim (dec (is_bottom store ty.0)) [
+          | inl bt ↦
+            let tb = typeof-bottom store eo ts ty.0 ty.1 bt in
+            let yx : ty.0 ≡ x = it ty.0 x Bottom tb.3 atx in
+            let at2 : get_elem? store tb.0 ≡ some (TypeOf x) = subst (λ q. get_elem? store tb.0 ≡ some (TypeOf q)) yx tb.2 in
+            absurd (grind (ns, same-node store it ts (c ∷ []) tb.0 c (TypeOf x) tb.1 refl at2 atc))
+          | inr nb ↦
+            let e = q-bot store ds f (term store ty.0) x atx in
+            elim tn.2 [
+              | inl t ↦ grind (ns, nu, atc, atx, ty.1, nb, e, tn.1, t)
+              | inr q ↦ grind (ns, nu, atc, atx, ty.1, nb, e, tn.1, q.1)
+            ]
+        ]
+      | inr nt ↦ elim (dec_opt (nominal_t store ts)) [
+        | inl nd ↦ grind (ns, nu, atc, nt, nd.1)
+        | inr nn ↦ grind (ns, nu, atc, nt, nn)
+      ]
+    ]
+  ]
+]
+
+-- ---- Neither side a union
+
+-- Two declarations: a proper ancestor loses, so not both ways (`nominal-antisym`); `TypeofBottom`
+-- beats the kinds and `Core.AnyType`, none of which is under it (`Declared`); and it is held once.
+pub datatypes-asym : (store : List Node) (ds : List Decl) → Interned store → DeclsOk ds → DeclaredIn store ds → (ts us : List ℕ)
+    → same_list ts us ≡ false → datatypes store ds ts us ≡ true → datatypes store ds us ts ≡ true → ⊥
+datatypes-asym store ds it ok dc ts us ns a b = elim (dec_opt (nominal_t store ts)) [
+  | inl nd ↦ elim (dec_opt (nominal_t store us)) [
+    | inl ne ↦
+      let cn = nominal-node store ts nd.0 nd.1 in
+      let dn = nominal-node store us ne.0 ne.1 in
+      let dcd : declared_node ds (Nominal nd.0) ≡ true = dc cn.0 (Nominal nd.0) cn.2 in
+      let dce : declared_node ds (Nominal ne.0) ≡ true = dc dn.0 (Nominal ne.0) dn.2 in
+      elim (dec (eqb nd.0 builtins-TYPEOFBOTTOM)) [
+        | inl dt ↦ elim (dec (eqb ne.0 builtins-TYPEOFBOTTOM)) [
+          | inl et ↦
+            let de : nd.0 ≡ ne.0 = grind (dt, et) in
+            let at2 : get_elem? store dn.0 ≡ some (Nominal nd.0) = subst (λ q. get_elem? store dn.0 ≡ some (Nominal q)) (sym de) dn.2 in
+            absurd (grind (ns, same-node store it ts us cn.0 dn.0 (Nominal nd.0) cn.1 dn.1 cn.2 at2))
+          | inr ef ↦ absurd (grind (b, nd.1, ne.1, dt, ef, dce))
+        ]
+        | inr df ↦ elim (dec (eqb ne.0 builtins-TYPEOFBOTTOM)) [
+          | inl et ↦ absurd (grind (a, nd.1, ne.1, df, et, dcd))
+          | inr ef ↦
+            let de : nominal_le ds nd.0 ne.0 ≡ true = grind (a, nd.1, ne.1, df) in
+            let ed : nominal_le ds ne.0 nd.0 ≡ true = grind (b, nd.1, ne.1, ef) in
+            let eq : nd.0 ≡ ne.0 = nominal-antisym ds nd.0 ne.0 ok de ed in
+            absurd (grind (a, nd.1, ne.1, df, eq))
+        ]
+      ]
+    | inr ze ↦ absurd (grind (a, nd.1, ze))
+  ]
+  | inr zd ↦ absurd (grind (a, zd))
+]
+
+-- `type_a` both ways, neither side a union: two `Type{…}`s by their parameters under `inv` (`ih`), with
+-- `Type{Union{}}` held once and beating the others' parameters never (`qb`); declarations by
+-- `datatypes-asym`; a `Type{…}` and not, `false` on the other side.
+pub tv-asym : (r : R) (store : List Node) (ds : List Decl) → Interned store → EgalOk store → DeclsOk ds → DeclaredIn store ds
+    → (inv : Bool) (ts us : List ℕ) → same_list ts us ≡ false → is_union ts ≡ false → is_union us ≡ false
+    → ((x y : ℕ) → typeof_t store ts ≡ some x → typeof_t store us ≡ some y → r true (term store x) (term store y) ≡ true
+        → r true (term store y) (term store x) ≡ true → ⊥)
+    → ((ys : List ℕ) (x : ℕ) → get_elem? store x ≡ some Bottom → r true ys (x ∷ []) ≡ false)
+    → type_a r store ds inv ts us ≡ true → type_a r store ds inv us ts ≡ true → ⊥
+tv-asym r store ds it eo ok dc inv ts us ns nt nu ih qb a b = elim (dec_opt (typeof_t store ts)) [
+  | inl tx ↦
+    let nx = typeof-node store ts tx.0 tx.1 in
+    elim (dec_opt (typeof_t store us)) [
+      | inl ty ↦
+        let ny = typeof-node store us ty.0 ty.1 in
+        let fx : (on_single tob_node store ts ≡ false) × (on_single kind_node store ts ≡ false) =
+          elim nx.2 [ | inl t ↦ (grind (nx.1, t), grind (nx.1, t)) | inr q ↦ (grind (nx.1, q.1), grind (nx.1, q.1)) ] in
+        let fy : (on_single tob_node store us ≡ false) × (on_single kind_node store us ≡ false) =
+          elim ny.2 [ | inl t ↦ (grind (ny.1, t), grind (ny.1, t)) | inr q ↦ (grind (ny.1, q.1), grind (ny.1, q.1)) ] in
+        elim (dec inv) [
+          | inl iv ↦
+            ih tx.0 ty.0 tx.1 ty.1 (grind (a, iv, tx.1, ty.1, nu)) (grind (b, iv, tx.1, ty.1, nt))
+          | inr iv ↦ elim (dec (is_bottom store tx.0)) [
+            | inl bx ↦ elim (dec (is_bottom store ty.0)) [
+              | inl by ↦
+                let cx = typeof-bottom store eo ts tx.0 tx.1 bx in
+                let cy = typeof-bottom store eo us ty.0 ty.1 by in
+                let xy : tx.0 ≡ ty.0 = it tx.0 ty.0 Bottom cx.3 cy.3 in
+                let at2 : get_elem? store cy.0 ≡ some (TypeOf tx.0) = subst (λ q. get_elem? store cy.0 ≡ some (TypeOf q)) (sym xy) cy.2 in
+                absurd (grind (ns, same-node store it ts us cx.0 cy.0 (TypeOf tx.0) cx.1 cy.1 cx.2 at2))
+              | inr ny2 ↦
+                let cx = typeof-bottom store eo ts tx.0 tx.1 bx in
+                let q = qb (term store ty.0) tx.0 cx.3 in
+                let tm : term store tx.0 ≡ tx.0 ∷ [] = grind (cx.3) in
+                absurd (grind (b, iv, ty.1, tx.1, ny2, fx.0, fx.1, nt, q, tm))
+            ]
+            | inr nx2 ↦ elim (dec (is_bottom store ty.0)) [
+              | inl by ↦
+                let cy = typeof-bottom store eo us ty.0 ty.1 by in
+                let q = qb (term store tx.0) ty.0 cy.3 in
+                let tm : term store ty.0 ≡ ty.0 ∷ [] = grind (cy.3) in
+                absurd (grind (a, iv, tx.1, ty.1, nx2, fy.0, fy.1, nu, q, tm))
+              | inr ny2 ↦
+                ih tx.0 ty.0 tx.1 ty.1 (grind (a, iv, tx.1, ty.1, nx2, fy.0, fy.1, nu))
+                  (grind (b, iv, ty.1, tx.1, ny2, fx.0, fx.1, nt))
+            ]
+          ]
+        ]
+      | inr zy ↦
+        let nn : nominal_t store ts ≡ none = elim nx.2 [ | inl t ↦ grind (nx.1, t) | inr q ↦ grind (nx.1, q.1) ] in
+        absurd (grind (b, zy, nt, nn))
+    ]
+  | inr zx ↦ elim (dec_opt (typeof_t store us)) [
+    | inl ty ↦
+      let ny = typeof-node store us ty.0 ty.1 in
+      let nn : nominal_t store us ≡ none = elim ny.2 [ | inl t ↦ grind (ny.1, t) | inr q ↦ grind (ny.1, q.1) ] in
+      absurd (grind (a, zx, nu, nn))
+    | inr zy ↦ datatypes-asym store ds it ok dc ts us ns (grind (a, zx, nu)) (grind (b, zy, nt))
+  ]
+]
+
+-- A union on the left and not on the right: `union_b`'s `not (r ts us)` fails where `r ts us` holds
+-- (`rs`), and `Type{Union{}}`'s rule is met by no arm beating it (`qt`).
+pub iv-asym : (r : R) (store : List Node) (ds : List Decl) (inv : Bool) (ts us : List ℕ) → is_union ts ≡ true → is_union us ≡ false
+    → r inv ts us ≡ true
+    → (inv ≡ false → (x : ℕ) → typeof_t store us ≡ some x → is_bottom store x ≡ true → (t : List ℕ) → r false t us ≡ false)
+    → union_a r store ds inv ts us ≡ true → type_a r store ds inv us ts ≡ true → ⊥
+iv-asym r store ds inv ts us t nu rs qt a b =
+  let sh : (on_single tob_node store ts ≡ false) × (on_single kind_node store ts ≡ false) = (grind (t), grind (t)) in
+  elim (dec_opt (typeof_t store us)) [
+    | inl ty ↦ elim (dec inv) [
+      | inl iv ↦ absurd (grind (b, iv, ty.1, t, rs))
+      | inr iv ↦ elim (dec (is_bottom store ty.0)) [
+        | inl bt ↦
+          let e1 = qt iv ty.0 ty.1 bt (arm_a store ts) in
+          let e2 = qt iv ty.0 ty.1 bt (arm_b ts) in
+          absurd (grind (a, iv, e1, e2))
+        | inr nb ↦ absurd (grind (b, iv, ty.1, nb, sh.0, sh.1, t, rs))
+      ]
+    ]
+    | inr zy ↦ absurd (grind (b, zy, t, rs))
+  ]
+
+-- ---- `ms`, and the entry
+
+-- A handle's term below a one-handle term's handle measures less.
+pub inner-mu : (store : List Node) → WellFormed store → Narrow store → (c x : ℕ) → c < length store → x < c
+    → (mu (length store) (term store x) < mu (length store) (c ∷ [])) × Ok (length store) (term store x)
+inner-mu store wf nw c x cl xc =
+  let t = term-mu store wf nw x (grind (xc, cl)) in
+  let s = mul-step x c (length store) xc in
+  let n1 : 1 ≤ length store = grind (cl) in
+  let mc : mu (length store) (c ∷ []) ≡ c * length store + 1 = grind in
+  (grind (t.0, s, n1, mc), t.1)
+
+-- `fuel store` is past twice two handles' terms' measures.
+pub fuel-past : (store : List Node) → WellFormed store → Narrow store → (a b : ℕ) → a < length store → b < length store
+    → (2 * (mu (length store) (term store a) + mu (length store) (term store b)) + 1 < fuel store)
+      × Ok (length store) (term store a) × Ok (length store) (term store b)
+fuel-past store wf nw a b al bl =
+  let N = length store in
+  let ta = term-mu store wf nw a al in
+  let tb = term-mu store wf nw b bl in
+  let sa = mul-step a N N al in
+  let sb = mul-step b N N bl in
+  let dp : fuel store ≡ 4 * suc (N * N + N) = grind in
+  (grind (ta.0, tb.0, sa, sb, dp, al), ta.1, tb.1)
+
+-- `ms` is asymmetric on every pair of `Ok` terms, given fuel past twice their measures.
+pub ms-asym : (store : List Node) (ds : List Decl) → AsymOk store ds → (f : ℕ) (inv : Bool) (ts us : List ℕ)
+    → Ok (length store) ts → Ok (length store) us → 2 * (mu (length store) ts + mu (length store) us) + 1 < f
+    → ms f store ds inv ts us ≡ true → ms f store ds inv us ts ≡ true → ⊥
+ms-asym store ds ok zero inv ts us ot ou lt a b = absurd (grind (a))
+ms-asym store ds ok (suc f) inv ts us ot ou lt a b =
+  let wf : WellFormed store = ok.0 in
+  let nw : Narrow store = ok.1 in
+  let it : Interned store = ok.2 in
+  let eo : EgalOk store = ok.3 in
+  let dk : DeclsOk ds = ok.4 in
+  let dc : DeclaredIn store ds = ok.5 in
+  let N = length store in
+  let r : R = λ i x y. ms f store ds i x y in
+  -- `ms` at `f` is `ms` at `suc f` on a pair with a union on the left (`ms-stable`).
+  let stab : (xs ys : List ℕ) → Ok N xs → Ok N ys → is_union xs ≡ true → 2 * (mu N xs + mu N ys) + 1 < suc f
+        → ms (suc f) store ds inv xs ys ≡ true → ms f store ds inv xs ys ≡ true = λ xs ys ox oy u l e.
+    let me : meas N xs ys ≡ 2 * (mu N xs + mu N ys) = grind (u) in
+    let k = suc (meas N xs ys) in
+    ms-stable store ds wf nw k inv xs ys ox oy (grind) f (grind (me, l))
+      ∙ sym (ms-stable store ds wf nw k inv xs ys ox oy (grind) (suc f) (grind (me, l))) ∙ e in
+  let qt : (ys : List ℕ) → inv ≡ false → (x : ℕ) → typeof_t store ys ≡ some x → is_bottom store x ≡ true → (t : List ℕ)
+        → ms f store ds false t ys ≡ false = λ ys iv x ty bt t.
+    let tb = typeof-bottom store eo ys x ty bt in
+    subst (λ q. ms f store ds false t q ≡ false) (sym tb.1) (q-tb store ds it eo f t tb.0 x tb.2 tb.3) in
+  elim (dec (same_list ts us)) [
+    | inl s ↦ absurd (grind (a, s))
+    | inr ns ↦ elim (dec (same_list us ts)) [
+      | inl s2 ↦ absurd (grind (b, s2))
+      | inr ns2 ↦ elim (dec (on_single is_tuple_node store ts && on_single is_tuple_node store us)) [
+        | inl tp ↦
+          let tp2 : (on_single is_tuple_node store us && on_single is_tuple_node store ts) ≡ true = grind (tp) in
+          tuples-asym r store ds inv ts us (grind (a, ns, tp)) (grind (b, ns2, tp2))
+        | inr ntp ↦
+          let ntp2 : (on_single is_tuple_node store us && on_single is_tuple_node store ts) ≡ false = grind (ntp) in
+          elim (dec (not inv && on_single is_any_node store ts)) [
+            | inl an ↦ absurd (grind (a, ns, ntp, an))
+            | inr nan ↦ elim (dec (not inv && on_single is_any_node store us)) [
+              | inl an2 ↦ absurd (grind (b, ns2, ntp2, an2))
+              | inr nan2 ↦ elim (dec (is_union ts)) [
+                | inl ut ↦ elim (dec (is_union us)) [
+                  | inl uu ↦ uu-asym r store ds inv ts us uu (grind (a, ns, ntp, nan, nan2, ut)) (grind (b, ns2, ntp2, nan2, nan, uu))
+                  | inr nu ↦
+                    iv-asym r store ds inv ts us ut nu (stab ts us ot ou ut (grind (lt)) a) (qt us)
+                      (grind (a, ns, ntp, nan, nan2, ut)) (grind (b, ns2, ntp2, nan2, nan, nu))
+                ]
+                | inr nt ↦ elim (dec (is_union us)) [
+                  | inl uu ↦
+                    iv-asym r store ds inv us ts uu nt (stab us ts ou ot uu (grind (lt)) b) (qt ts)
+                      (grind (b, ns2, ntp2, nan2, nan, uu)) (grind (a, ns, ntp, nan, nan2, nt))
+                  | inr nu ↦
+                    let ih : (x y : ℕ) → typeof_t store ts ≡ some x → typeof_t store us ≡ some y
+                          → r true (term store x) (term store y) ≡ true → r true (term store y) (term store x) ≡ true → ⊥ =
+                      λ x y tx ty e1 e2.
+                        let bx = typeof-below store wf ts x tx in
+                        let by = typeof-below store wf us y ty in
+                        let ox : Ok N (bx.0 ∷ []) = subst (λ q. Ok N q) bx.1 ot in
+                        let oy : Ok N (by.0 ∷ []) = subst (λ q. Ok N q) by.1 ou in
+                        let ix = inner-mu store wf nw bx.0 x (grind (ox.0)) bx.2 in
+                        let iy = inner-mu store wf nw by.0 y (grind (oy.0)) by.2 in
+                        let mt : mu N ts ≡ mu N (bx.0 ∷ []) = ap (mu N) bx.1 in
+                        let mu2 : mu N us ≡ mu N (by.0 ∷ []) = ap (mu N) by.1 in
+                        ms-asym store ds ok f true (term store x) (term store y) ix.1 iy.1 (grind (ix.0, iy.0, mt, mu2, lt)) e1 e2 in
+                    tv-asym r store ds it eo dk dc inv ts us ns nt nu ih (λ ys x at. q-bot store ds f ys x at)
+                      (grind (a, ns, ntp, nan, nan2, nt)) (grind (b, ns2, ntp2, nan2, nan, nu))
+                ]
+              ]
+            ]
+          ]
+      ]
+    ]
+  ]
+
+-- Specificity is asymmetric: the entry asks `ms` both ways only where neither side is under the other.
+pub more_specific-asym : (store : List Node) (ds : List Decl) → AsymOk store ds → (a b : ℕ) → a < length store → b < length store
+    → more_specific store ds a b ≡ true → more_specific store ds b a ≡ true → ⊥
+more_specific-asym store ds ok a b al bl h1 h2 =
+  let fe = fuel-past store ok.0 ok.1 a b al bl in
+  let s1 : is_sub store ds a b ≡ false = grind (h2) in
+  let s2 : is_sub store ds b a ≡ false = grind (h1) in
+  let m1 : ms (fuel store) store ds false (term store a) (term store b) ≡ true = grind (h1, s1) in
+  let m2 : ms (fuel store) store ds false (term store b) (term store a) ≡ true = grind (h2, s2) in
+  ms-asym store ds ok (fuel store) false (term store a) (term store b) fe.1 fe.2 fe.0 m1 m2

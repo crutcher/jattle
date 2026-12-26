@@ -1,0 +1,1511 @@
+-- Every slot lowering's code names is among its slots (#2035, part 2 of `well_formed`): a local's (binding
+-- `k`'s slot `k + 1`), a merge slot (past the bindings', below the count of `extra`), and a constructor's
+-- field's; and its argument count is at most its slots'. That rests on the resolved tree's slots being
+-- below its bindings' count (`slots_in`), which `resolve` gives; a method's or closure's body below its own
+-- names', its argument count at most theirs, and a struct's field types at most its fields.
+-- - `l_slots` is `ir`'s `stmt_slots` before renumbering (`l_slots-stmt`), and `items_slots` every item's.
+-- - A build is good (`Good S`) when its items' slots are below its bindings' `S` plus its `extra`, and its
+--   bodies (`defs_ok`) have their slots and arguments in range. A step only grows `extra` (`Up`), keeps a
+--   build good (`Fine`), and gives an operand that is no slot (`not_slot`): lowering never gives a slot as
+--   a value, it reads one into a statement. So the slots a statement names are checked against the build
+--   it is emitted into, and an earlier merge slot stays in range as `extra` grows (`slot_ok-mono`).
+-- - `cmp-slots` is the induction on the fuel, over every tree; `lower-slots` and `body-slots` the theorem.
+from RattleGenerated.Prelude use ThisTarget, inl, inr
+mod Slots ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌≤◌
+from native.List use get_or, get_elem?, length, take, drop, replicate, lengths
+from native.Bool use eqb, ltb, leb
+from Rattle.facts.specs.Lemmas.Cases use dec, and-both, and-l, and-r
+from std.Bool use Bool, true, false, ◌&&◌, ◌||◌, cond, not, false≢true
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Option use Option, some, none
+from std.Path use refl, ◌≡◌, ◌∙◌, sym, subst
+from text.TextBytes use bytes
+from Rattle.base.specs use ok, thrown, bool, int
+from Rattle.ast.specs use Lit
+from Rattle.ir.specs use main, base, core, CodeInfo, slot_ok
+from Rattle.ir.specs.Lemmas.WellFormed use op_slots, ops_slots, rhs_slots, stmt_slots, stmts_slots
+from Rattle.ir.specs.Linear use
+    LOperand, l_slot, l_temp, l_global, l_literal, LStmt, l_call, l_atom, l_assign, l_goto, l_gotoifnot, l_ret, l_unreachable,
+    l_newvar, l_isdefined, l_define_method, l_declare_struct, l_new_struct, l_declare_type, l_declare_function, l_latestworld,
+    l_rhs_atom, l_rhs_call, LRhs, l_to_slot, l_to_global, LTarget, Item, item, label, stmt, stmts, operand, operands, rhs, Linear,
+    renumber, tables
+from Rattle.lower.crate.proofs.Operands use cond-of
+from Rattle.syntax.types use tree-Head as Head, Call, Block, Toplevel, Comparison, Token as HeadToken, Tuple, Ref, Curly, StringLit
+from Rattle.lexer.types use AmpAmp, BarBar, KwIf, KwElseif, KwWhile, KwBreak, KwContinue, KwReturn, Dot
+from Rattle.syntax.specs.Classes use same_head
+from Rattle.lexer.specs.Lex use same
+from Rattle.lower.specs.Desugar use PType, tname, tcurly, tva_any, tva, tcore
+from Rattle.lower.specs.Scopes use Res
+from Rattle.eval.specs.EvalIr use core_value
+use Rattle.eval.specs.Eval as e
+use Rattle.lower.specs.Lower as lw
+use Rattle.lower.specs.Scopes as sc
+
+-- ---- Statements
+
+abbrev pub lop_slots : ℕ → LOperand → Bool
+lop_slots n (l_slot s) = slot_ok n s
+lop_slots n other = true
+
+abbrev pub lops_slots : ℕ → List LOperand → Bool
+lops_slots n [] = true
+lops_slots n (x ∷ xs) = lop_slots n x && lops_slots n xs
+
+abbrev pub lrhs_slots : ℕ → LRhs → Bool
+lrhs_slots n (l_rhs_call xs) = lops_slots n xs
+lrhs_slots n (l_rhs_atom x) = lop_slots n x
+
+-- `stmt_slots` before renumbering.
+abbrev pub l_slots : ℕ → LStmt → Bool
+l_slots n (l_call xs) = lops_slots n xs
+l_slots n (l_atom x) = lop_slots n x
+l_slots n (l_assign (l_to_slot s) r) = slot_ok n s && lrhs_slots n r
+l_slots n (l_assign (l_to_global m x) r) = lrhs_slots n r
+l_slots n (l_gotoifnot x l) = lop_slots n x
+l_slots n (l_ret x) = lop_slots n x
+l_slots n (l_newvar s) = slot_ok n s
+l_slots n (l_isdefined s) = slot_ok n s
+l_slots n (l_declare_type t s) = lop_slots n s
+l_slots n (l_declare_struct t s m fs xs ps) = lop_slots n s && lops_slots n xs && lops_slots n ps
+l_slots n (l_new_struct xs) = lops_slots n xs
+l_slots n (l_define_method f xs k) = lops_slots n xs
+l_slots n other = true
+
+abbrev pub items_slots : ℕ → List Item → Bool
+items_slots n [] = true
+items_slots n (item t s ∷ rest) = l_slots n s && items_slots n rest
+items_slots n (label l ∷ rest) = items_slots n rest
+
+pub lop-op : (n : ℕ) (ts : List ℕ) (x : LOperand) → op_slots n (operand ts x) ≡ lop_slots n x
+lop-op n ts (l_slot s) = refl
+lop-op n ts (l_temp t) = refl
+lop-op n ts (l_global m x) = refl
+lop-op n ts (l_literal v) = refl
+
+pub lops-ops : (n : ℕ) (ts : List ℕ) (xs : List LOperand) → ops_slots n (operands ts xs) ≡ lops_slots n xs
+lops-ops n ts [] = refl
+lops-ops n ts (x ∷ xs) = λ i. lop-op n ts x i && lops-ops n ts xs i
+
+pub lrhs-rhs : (n : ℕ) (ts : List ℕ) (r : LRhs) → rhs_slots n (rhs ts r) ≡ lrhs_slots n r
+lrhs-rhs n ts (l_rhs_call xs) = lops-ops n ts xs
+lrhs-rhs n ts (l_rhs_atom x) = lop-op n ts x
+
+pub l_slots-stmt : (n : ℕ) (ts ls : List ℕ) (s : LStmt) → stmt_slots n (stmt ts ls s) ≡ l_slots n s
+l_slots-stmt n ts ls (l_call xs) = lops-ops n ts xs
+l_slots-stmt n ts ls (l_atom x) = lop-op n ts x
+l_slots-stmt n ts ls (l_assign (l_to_slot s) r) = λ i. slot_ok n s && lrhs-rhs n ts r i
+l_slots-stmt n ts ls (l_assign (l_to_global m x) r) = lrhs-rhs n ts r
+l_slots-stmt n ts ls (l_gotoifnot x l) = lop-op n ts x
+l_slots-stmt n ts ls (l_ret x) = lop-op n ts x
+l_slots-stmt n ts ls (l_declare_type t s) = lop-op n ts s
+l_slots-stmt n ts ls (l_declare_struct t s m fs xs ps) = λ i. (lop-op n ts s i && lops-ops n ts xs i) && lops-ops n ts ps i
+l_slots-stmt n ts ls (l_new_struct xs) = lops-ops n ts xs
+l_slots-stmt n ts ls (l_define_method f xs k) = lops-ops n ts xs
+l_slots-stmt n ts ls other = refl
+
+pub items-slots-stmts : (n : ℕ) (ts ls : List ℕ) (xs : List Item) → stmts_slots n (stmts ts ls xs) ≡ items_slots n xs
+items-slots-stmts n ts ls [] = refl
+items-slots-stmts n ts ls (item t s ∷ xs) = λ i. l_slots-stmt n ts ls s i && items-slots-stmts n ts ls xs i
+items-slots-stmts n ts ls (label l ∷ xs) = items-slots-stmts n ts ls xs
+
+pub items-slots-snoc : (n : ℕ) (xs : List Item) (t : ℕ) (s : LStmt) → items_slots n xs ≡ true → l_slots n s ≡ true
+    → items_slots n (xs ++ (item t s ∷ [])) ≡ true
+items-slots-snoc n [] t s h k = and-both (l_slots n s) true k refl
+items-slots-snoc n (item u st ∷ xs) t s h k =
+  and-both (l_slots n st) (items_slots n (xs ++ (item t s ∷ []))) (and-l (l_slots n st) (items_slots n xs) h)
+    (items-slots-snoc n xs t s (and-r (l_slots n st) (items_slots n xs) h) k)
+items-slots-snoc n (label l ∷ xs) t s h k = items-slots-snoc n xs t s h k
+
+pub items-slots-label : (n : ℕ) (xs : List Item) (l : ℕ) → items_slots n xs ≡ true → items_slots n (xs ++ (label l ∷ [])) ≡ true
+items-slots-label n [] l h = refl
+items-slots-label n (item u st ∷ xs) l h =
+  and-both (l_slots n st) (items_slots n (xs ++ (label l ∷ []))) (and-l (l_slots n st) (items_slots n xs) h)
+    (items-slots-label n xs l (and-r (l_slots n st) (items_slots n xs) h))
+items-slots-label n (label k ∷ xs) l h = items-slots-label n xs l h
+
+-- ---- More slots
+
+pub slot_ok-mono : (m m' s : ℕ) → m ≤ m' → slot_ok m s ≡ true → slot_ok m' s ≡ true
+slot_ok-mono m m' s le h = grind (le, h)
+
+pub lop-mono : (m m' : ℕ) (x : LOperand) → m ≤ m' → lop_slots m x ≡ true → lop_slots m' x ≡ true
+lop-mono m m' (l_slot s) le h = slot_ok-mono m m' s le h
+lop-mono m m' other le h = refl
+
+pub lops-mono : (m m' : ℕ) (xs : List LOperand) → m ≤ m' → lops_slots m xs ≡ true → lops_slots m' xs ≡ true
+lops-mono m m' [] le h = refl
+lops-mono m m' (x ∷ xs) le h =
+  and-both (lop_slots m' x) (lops_slots m' xs) (lop-mono m m' x le (and-l (lop_slots m x) (lops_slots m xs) h))
+    (lops-mono m m' xs le (and-r (lop_slots m x) (lops_slots m xs) h))
+
+pub lrhs-mono : (m m' : ℕ) (r : LRhs) → m ≤ m' → lrhs_slots m r ≡ true → lrhs_slots m' r ≡ true
+lrhs-mono m m' (l_rhs_call xs) le h = lops-mono m m' xs le h
+lrhs-mono m m' (l_rhs_atom x) le h = lop-mono m m' x le h
+
+pub l_slots-mono : (m m' : ℕ) (s : LStmt) → m ≤ m' → l_slots m s ≡ true → l_slots m' s ≡ true
+l_slots-mono m m' (l_call xs) le h = lops-mono m m' xs le h
+l_slots-mono m m' (l_atom x) le h = lop-mono m m' x le h
+l_slots-mono m m' (l_assign (l_to_slot s) r) le h =
+  and-both (slot_ok m' s) (lrhs_slots m' r) (slot_ok-mono m m' s le (and-l (slot_ok m s) (lrhs_slots m r) h))
+    (lrhs-mono m m' r le (and-r (slot_ok m s) (lrhs_slots m r) h))
+l_slots-mono m m' (l_assign (l_to_global md x) r) le h = lrhs-mono m m' r le h
+l_slots-mono m m' (l_gotoifnot x l) le h = lop-mono m m' x le h
+l_slots-mono m m' (l_ret x) le h = lop-mono m m' x le h
+l_slots-mono m m' (l_newvar s) le h = slot_ok-mono m m' s le h
+l_slots-mono m m' (l_isdefined s) le h = slot_ok-mono m m' s le h
+l_slots-mono m m' (l_declare_type t s) le h = lop-mono m m' s le h
+l_slots-mono m m' (l_declare_struct t s md fs xs ps) le h =
+  let hl = and-l (lop_slots m s && lops_slots m xs) (lops_slots m ps) h in
+  and-both (lop_slots m' s && lops_slots m' xs) (lops_slots m' ps)
+    (and-both (lop_slots m' s) (lops_slots m' xs) (lop-mono m m' s le (and-l (lop_slots m s) (lops_slots m xs) hl))
+      (lops-mono m m' xs le (and-r (lop_slots m s) (lops_slots m xs) hl)))
+    (lops-mono m m' ps le (and-r (lop_slots m s && lops_slots m xs) (lops_slots m ps) h))
+l_slots-mono m m' (l_new_struct xs) le h = lops-mono m m' xs le h
+l_slots-mono m m' (l_define_method f xs k) le h = lops-mono m m' xs le h
+l_slots-mono m m' other le h = refl
+
+pub items-mono : (m m' : ℕ) (xs : List Item) → m ≤ m' → items_slots m xs ≡ true → items_slots m' xs ≡ true
+items-mono m m' [] le h = refl
+items-mono m m' (item t s ∷ xs) le h =
+  and-both (l_slots m' s) (items_slots m' xs) (l_slots-mono m m' s le (and-l (l_slots m s) (items_slots m xs) h))
+    (items-mono m m' xs le (and-r (l_slots m s) (items_slots m xs) h))
+items-mono m m' (label l ∷ xs) le h = items-mono m m' xs le h
+
+-- An operand that is no slot.
+abbrev pub not_slot : LOperand → Bool
+not_slot (l_slot s) = false
+not_slot other = true
+
+abbrev pub all_not_slot : List LOperand → Bool
+all_not_slot [] = true
+all_not_slot (x ∷ xs) = not_slot x && all_not_slot xs
+
+pub ns-lop : (m : ℕ) (x : LOperand) → not_slot x ≡ true → lop_slots m x ≡ true
+ns-lop m (l_slot s) h = absurd (false≢true h)
+ns-lop m other h = refl
+
+pub ns-lops : (m : ℕ) (xs : List LOperand) → all_not_slot xs ≡ true → lops_slots m xs ≡ true
+ns-lops m [] h = refl
+ns-lops m (x ∷ xs) h =
+  and-both (lop_slots m x) (lops_slots m xs) (ns-lop m x (and-l (not_slot x) (all_not_slot xs) h))
+    (ns-lops m xs (and-r (not_slot x) (all_not_slot xs) h))
+
+pub ns-append : (xs ys : List LOperand) → all_not_slot xs ≡ true → all_not_slot ys ≡ true → all_not_slot (xs ++ ys) ≡ true
+ns-append [] ys h k = k
+ns-append (x ∷ xs) ys h k =
+  and-both (not_slot x) (all_not_slot (xs ++ ys)) (and-l (not_slot x) (all_not_slot xs) h)
+    (ns-append xs ys (and-r (not_slot x) (all_not_slot xs) h) k)
+
+pub ns-take : (n : ℕ) (xs : List LOperand) → all_not_slot xs ≡ true → all_not_slot (take n xs) ≡ true
+ns-take zero xs h = refl
+ns-take (suc n) [] h = refl
+ns-take (suc n) (x ∷ xs) h =
+  and-both (not_slot x) (all_not_slot (take n xs)) (and-l (not_slot x) (all_not_slot xs) h)
+    (ns-take n xs (and-r (not_slot x) (all_not_slot xs) h))
+
+pub ns-drop : (n : ℕ) (xs : List LOperand) → all_not_slot xs ≡ true → all_not_slot (drop n xs) ≡ true
+ns-drop zero xs h = h
+ns-drop (suc n) [] h = refl
+ns-drop (suc n) (x ∷ xs) h = ns-drop n xs (and-r (not_slot x) (all_not_slot xs) h)
+
+pub ns-get_or : (xs : List LOperand) (i : ℕ) (d : LOperand) → all_not_slot xs ≡ true → not_slot d ≡ true → not_slot (get_or xs i d) ≡ true
+ns-get_or [] i d h k = k
+ns-get_or (x ∷ xs) zero d h k = and-l (not_slot x) (all_not_slot xs) h
+ns-get_or (x ∷ xs) (suc i) d h k = ns-get_or xs i d (and-r (not_slot x) (all_not_slot xs) h) k
+
+abbrev pub opt_ns : Option LOperand → Bool
+opt_ns (some o) = not_slot o
+opt_ns none = true
+
+pub ns-get_elem : (xs : List LOperand) (i : ℕ) → all_not_slot xs ≡ true → opt_ns (get_elem? xs i) ≡ true
+ns-get_elem [] i h = refl
+ns-get_elem (x ∷ xs) zero h = and-l (not_slot x) (all_not_slot xs) h
+ns-get_elem (x ∷ xs) (suc i) h = ns-get_elem xs i (and-r (not_slot x) (all_not_slot xs) h)
+
+-- ---- Trees whose slots are in range
+
+abbrev pub ids_below : ℕ → List ℕ → Bool
+ids_below n [] = true
+ids_below n (k ∷ ks) = ltb k n && ids_below n ks
+
+-- A resolved tree's slots below `n`, its bindings' count; a method's or closure's body below its own names'
+-- count, which is at least its argument count; a constructor's fields' slots (from 2) too; a struct's
+-- field types at most its fields.
+abbrev pub slots_in : ℕ → Res → Bool
+slots_in n (sc.slot k) = ltb k n
+slots_in n (sc.set_slot k v) = ltb k n && slots_in n v
+slots_in n (sc.set_global x v) = slots_in n v
+slots_in n (sc.init k v body) = ltb k n && (slots_in n v && slots_in n body)
+slots_in n (sc.take_slot k) = ltb k n
+slots_in n (sc.block ids body) = ids_below n ids && slots_in n body
+slots_in n (sc.r_new t ns cs) = leb (length ns) (n - 1)
+slots_in n (sc.r_method f at ns ts body) = slots_in (length ns) body && leb (lw.sat_add (length ts) 1) (length ns)
+slots_in n (sc.r_closure t at ns ts cs body) = slots_in (length ns) body && leb (lw.sat_add (length ts) 1) (length ns)
+slots_in n (sc.r_more t a at ns ts cs body) = slots_in (length ns) body && leb (lw.sat_add (length ts) 1) (length ns)
+slots_in n (sc.r_struct_decl at t s m ns ts) = leb (length ts) (length ns)
+slots_in n (sc.r_app f a) = slots_in n f && slots_in n a
+slots_in n (sc.loop l it body) = slots_in n it && slots_in n body
+slots_in n (sc.r_seq x y) = slots_in n x && slots_in n y
+slots_in n (sc.r_ssa_let x v body) = slots_in n v && slots_in n body
+slots_in n (sc.r_destructure p v) = slots_in n p && slots_in n v
+slots_in n other = true
+
+abbrev pub all_in : ℕ → List Res → Bool
+all_in n [] = true
+all_in n (r ∷ rs) = slots_in n r && all_in n rs
+
+pub rspine_go-in : (n : ℕ) (f : Res) (acc : List Res) → slots_in n f ≡ true → all_in n acc ≡ true
+    → (slots_in n (lw.rspine_go f acc).0 ≡ true) × (all_in n (lw.rspine_go f acc).1 ≡ true)
+rspine_go-in n (sc.r_app f a) acc h k =
+  rspine_go-in n f (a ∷ acc) (and-l (slots_in n f) (slots_in n a) h)
+    (and-both (slots_in n a) (all_in n acc) (and-r (slots_in n f) (slots_in n a) h) k)
+rspine_go-in n other acc h k = (h, k)
+
+pub rspine-in : (n : ℕ) (r : Res) → slots_in n r ≡ true → (slots_in n (lw.rspine r).0 ≡ true) × (all_in n (lw.rspine r).1 ≡ true)
+rspine-in n r h = rspine_go-in n r [] h refl
+
+abbrev pub opt_in : ℕ → Option Res → Bool
+opt_in n (some v) = slots_in n v
+opt_in n none = true
+
+pub kw_of-in : (n : ℕ) (sp : Res × List Res) → all_in n sp.1 ≡ true → opt_in n (lw.kw_of sp) ≡ true
+kw_of-in n (sc.r_kw, (k ∷ v ∷ [])) h = and-l (slots_in n v) true (and-r (slots_in n k) (slots_in n v && true) h)
+kw_of-in n other h = refl
+
+pub entry-on : (n : ℕ) (en : Res) (o : Option Res) → opt_in n o ≡ true → slots_in n en ≡ true
+    → slots_in n (elim o [ | some v ↦ v | none ↦ en ]) ≡ true
+entry-on n en (some v) h k = h
+entry-on n en none h k = k
+
+pub entry_val-in : (n : ℕ) (en : Res) → slots_in n en ≡ true → slots_in n (lw.entry_val en) ≡ true
+entry_val-in n en h = entry-on n en (lw.kw_of (lw.rspine en)) (kw_of-in n (lw.rspine en) (rspine-in n en h).1) h
+
+pub entries-in : (n : ℕ) (es : List Res) → all_in n es ≡ true → all_in n (map lw.entry_val es) ≡ true
+entries-in n [] h = refl
+entries-in n (x ∷ xs) h =
+  and-both (slots_in n (lw.entry_val x)) (all_in n (map lw.entry_val xs)) (entry_val-in n x (and-l (slots_in n x) (all_in n xs) h))
+    (entries-in n xs (and-r (slots_in n x) (all_in n xs) h))
+
+abbrev pub ca_in : ℕ → lw.CallArg → Bool
+ca_in n (lw.i_kw v) = slots_in n v
+ca_in n (lw.i_pos a) = slots_in n a
+ca_in n (lw.i_blk es) = all_in n es
+
+abbrev pub cas_in : ℕ → List lw.CallArg → Bool
+cas_in n [] = true
+cas_in n (x ∷ xs) = ca_in n x && cas_in n xs
+
+pub sort-on : (n : ℕ) (a : Res) (o : Option Res) → opt_in n o ≡ true → slots_in n a ≡ true
+    → ca_in n (elim o [
+        | some v ↦ lw.i_kw v
+        | none ↦ cond (lw.is_block (lw.rspine a).0) (lw.i_blk (map lw.entry_val (lw.rspine a).1)) (lw.i_pos a)
+      ]) ≡ true
+sort-on n a (some v) h k = h
+sort-on n a none h k =
+  cond-of (λ (x : lw.CallArg). ca_in n x ≡ true) (lw.is_block (lw.rspine a).0) _ _ (entries-in n (lw.rspine a).1 (rspine-in n a k).1) k
+
+pub classify-in : (n : ℕ) (xs : List Res) → all_in n xs ≡ true → cas_in n (lw.classify xs) ≡ true
+classify-in n [] h = refl
+classify-in n (a ∷ rest) h =
+  let ha = and-l (slots_in n a) (all_in n rest) h in
+  and-both (ca_in n (lw.sort_arg a)) (cas_in n (lw.classify rest))
+    (sort-on n a (lw.kw_of (lw.rspine a)) (kw_of-in n (lw.rspine a) (rspine-in n a ha).1) ha)
+    (classify-in n rest (and-r (slots_in n a) (all_in n rest) h))
+
+pub all_in-append : (n : ℕ) (xs ys : List Res) → all_in n xs ≡ true → all_in n ys ≡ true → all_in n (xs ++ ys) ≡ true
+all_in-append n [] ys h k = k
+all_in-append n (x ∷ xs) ys h k =
+  and-both (slots_in n x) (all_in n (xs ++ ys)) (and-l (slots_in n x) (all_in n xs) h)
+    (all_in-append n xs ys (and-r (slots_in n x) (all_in n xs) h) k)
+
+pub pos_of-in : (n : ℕ) (xs : List lw.CallArg) → cas_in n xs ≡ true → all_in n (lw.pos_of xs) ≡ true
+pos_of-in n [] h = refl
+pos_of-in n (lw.i_pos a ∷ xs) h =
+  and-both (slots_in n a) (all_in n (lw.pos_of xs)) (and-l (slots_in n a) (cas_in n xs) h) (pos_of-in n xs (and-r (slots_in n a) (cas_in n xs) h))
+pos_of-in n (x ∷ xs) h = pos_of-in n xs (and-r (ca_in n x) (cas_in n xs) h)
+
+pub blocks_of-in : (n : ℕ) (xs : List lw.CallArg) → cas_in n xs ≡ true → all_in n (lw.blocks_of xs) ≡ true
+blocks_of-in n [] h = refl
+blocks_of-in n (lw.i_blk es ∷ xs) h =
+  all_in-append n es (lw.blocks_of xs) (and-l (all_in n es) (cas_in n xs) h) (blocks_of-in n xs (and-r (all_in n es) (cas_in n xs) h))
+blocks_of-in n (x ∷ xs) h = blocks_of-in n xs (and-r (ca_in n x) (cas_in n xs) h)
+
+abbrev pub opts_in : ℕ → Option (List Res) → Bool
+opts_in n (some vs) = all_in n vs
+opts_in n none = true
+
+pub tuple-on : (n : ℕ) (sp : Res × List Res) → all_in n sp.1 ≡ true
+    → opts_in n (elim sp.0 [ | sc.r_head h ↦ cond (same_head h Tuple) (some sp.1) none | other ↦ none ]) ≡ true
+tuple-on n (sc.r_head h, xs) k = cond-of (λ (o : Option (List Res)). opts_in n o ≡ true) (same_head h Tuple) _ _ k refl
+tuple-on n other k = refl
+
+pub tuple_lit-in : (n : ℕ) (v : Res) → slots_in n v ≡ true → opts_in n (lw.tuple_lit v) ≡ true
+tuple_lit-in n v h = tuple-on n (lw.rspine v) (rspine-in n v h).1
+
+pub strip-in : (n : ℕ) (r : Res) → slots_in n r ≡ true → slots_in n (lw.strip r) ≡ true
+strip-in n (sc.r_closure t at ns ts cs body) h = cond-of (λ (x : Res). slots_in n x ≡ true) (lw.closure_ok ts cs) _ _ (grind) refl
+strip-in n (sc.r_more t a at ns ts cs body) h = cond-of (λ (x : Res). slots_in n x ≡ true) (lw.closure_ok ts cs) _ _ (grind) refl
+strip-in n (sc.r_app f a) h =
+  and-both (slots_in n (lw.strip f)) (slots_in n (lw.strip a)) (strip-in n f (and-l (slots_in n f) (slots_in n a) h))
+    (strip-in n a (and-r (slots_in n f) (slots_in n a) h))
+strip-in n (sc.set_slot k v) h =
+  and-both (ltb k n) (slots_in n (lw.strip v)) (and-l (ltb k n) (slots_in n v) h) (strip-in n v (and-r (ltb k n) (slots_in n v) h))
+strip-in n (sc.set_global x v) h = strip-in n v h
+strip-in n (sc.block ids body) h =
+  and-both (ids_below n ids) (slots_in n (lw.strip body)) (and-l (ids_below n ids) (slots_in n body) h)
+    (strip-in n body (and-r (ids_below n ids) (slots_in n body) h))
+strip-in n (sc.init k v body) h =
+  let rest = and-r (ltb k n) (slots_in n v && slots_in n body) h in
+  and-both (ltb k n) (slots_in n (lw.strip v) && slots_in n (lw.strip body)) (and-l (ltb k n) (slots_in n v && slots_in n body) h)
+    (and-both (slots_in n (lw.strip v)) (slots_in n (lw.strip body)) (strip-in n v (and-l (slots_in n v) (slots_in n body) rest))
+      (strip-in n body (and-r (slots_in n v) (slots_in n body) rest)))
+strip-in n (sc.loop l it body) h =
+  and-both (slots_in n (lw.strip it)) (slots_in n (lw.strip body)) (strip-in n it (and-l (slots_in n it) (slots_in n body) h))
+    (strip-in n body (and-r (slots_in n it) (slots_in n body) h))
+strip-in n (sc.r_seq x y) h =
+  and-both (slots_in n (lw.strip x)) (slots_in n (lw.strip y)) (strip-in n x (and-l (slots_in n x) (slots_in n y) h))
+    (strip-in n y (and-r (slots_in n x) (slots_in n y) h))
+strip-in n (sc.r_ssa_let x v body) h =
+  and-both (slots_in n (lw.strip v)) (slots_in n (lw.strip body)) (strip-in n v (and-l (slots_in n v) (slots_in n body) h))
+    (strip-in n body (and-r (slots_in n v) (slots_in n body) h))
+strip-in n (sc.r_destructure p v) h =
+  and-both (slots_in n (lw.strip p)) (slots_in n (lw.strip v)) (strip-in n p (and-l (slots_in n p) (slots_in n v) h))
+    (strip-in n v (and-r (slots_in n p) (slots_in n v) h))
+strip-in n other h = h
+
+-- ---- The builder
+
+-- A method's body whose slots are below its names' count, which is at least its argument count.
+abbrev pub def_ok : lw.Def → Bool
+def_ok d = slots_in (length (lw.Def.names d)) (lw.Def.body d) && leb (lw.Def.nargs d) (length (lw.Def.names d))
+
+abbrev pub defs_ok : List lw.Def → Bool
+defs_ok [] = true
+defs_ok (d ∷ ds) = def_ok d && defs_ok ds
+
+pub defs-snoc : (ds : List lw.Def) (d : lw.Def) → defs_ok ds ≡ true → def_ok d ≡ true → defs_ok (ds ++ (d ∷ [])) ≡ true
+defs-snoc [] d h k = and-both (def_ok d) true k refl
+defs-snoc (x ∷ xs) d h k =
+  and-both (def_ok x) (defs_ok (xs ++ (d ∷ []))) (and-l (def_ok x) (defs_ok xs) h) (defs-snoc xs d (and-r (def_ok x) (defs_ok xs) h) k)
+
+abbrev pub Good : ℕ → lw.Build → Type 0
+Good S b = (items_slots (S + lw.Build.extra b) (lw.Build.items b) ≡ true) × (defs_ok (lw.Build.defs b) ≡ true)
+
+-- `extra` only grows, within `top`.
+abbrev pub Up : lw.Build → lw.Build → Type 0
+Up b b' = (lw.Build.extra b ≤ lw.Build.extra b') × (lw.Build.extra b' ≤ lw.top)
+
+abbrev pub Fine : ℕ → lw.Build → lw.Build → Type 0
+Fine S b b' = Up b b' × (Good S b → Good S b')
+
+abbrev pub Ok : ℕ → lw.Build → LOperand × lw.Build → Type 0
+Ok S b r = (not_slot r.0 ≡ true) × Fine S b r.1
+
+abbrev pub Oks : ℕ → lw.Build → List LOperand × lw.Build → Type 0
+Oks S b r = (all_not_slot r.0 ≡ true) × Fine S b r.1
+
+abbrev pub Code : ℕ → (lw.Build → LOperand × lw.Build) → Type 0
+Code S k = (b : lw.Build) → lw.Build.extra b ≤ lw.top → Ok S b (k b)
+
+abbrev pub Stays : ℕ → (lw.Build → lw.Build) → Type 0
+Stays S k = (b : lw.Build) → lw.Build.extra b ≤ lw.top → Fine S b (k b)
+
+pub fine-refl : (S : ℕ) (b : lw.Build) → lw.Build.extra b ≤ lw.top → Fine S b b
+fine-refl S b e = ((grind, e), λ g. g)
+
+pub fine-then : (S : ℕ) (b b1 b2 : lw.Build) → Fine S b b1 → Fine S b1 b2 → Fine S b b2
+fine-then S b b1 b2 h1 h2 = ((grind (h1.0.0, h2.0.0), h2.0.1), λ g. h2.1 (h1.1 g))
+
+pub ok-then : (S : ℕ) (b b1 : lw.Build) (r : LOperand × lw.Build) → Fine S b b1 → Ok S b1 r → Ok S b r
+ok-then S b b1 r h1 h2 = (h2.0, fine-then S b b1 r.1 h1 h2.1)
+
+pub emit-fine : (S : ℕ) (s : LStmt) (b : lw.Build) → lw.Build.extra b ≤ lw.top → l_slots (S + lw.Build.extra b) s ≡ true
+    → Fine S b (lw.emit_ s b)
+emit-fine S s b e h = ((grind, e), λ g. (items-slots-snoc (S + lw.Build.extra b) (lw.Build.items b) (lw.Build.temps b) s g.0 h, g.1))
+
+pub emit-ok : (S : ℕ) (s : LStmt) (b : lw.Build) → lw.Build.extra b ≤ lw.top → l_slots (S + lw.Build.extra b) s ≡ true
+    → Ok S b (lw.emit s b)
+emit-ok S s b e h = (refl, emit-fine S s b e h)
+
+pub place-fine : (S : ℕ) (l : ℕ) (b : lw.Build) → lw.Build.extra b ≤ lw.top → Fine S b (lw.place l b)
+place-fine S l b e = ((grind, e), λ g. (items-slots-label (S + lw.Build.extra b) (lw.Build.items b) l g.0, g.1))
+
+pub unsupported-ok : (S : ℕ) → Code S lw.unsupported
+unsupported-ok S b e = (refl, emit-fine S l_unreachable b e refl)
+
+-- A merge slot: `extra` grows by one, and the slot is below the bindings' plus it.
+pub merge-fine : (c : lw.Ctx) (b : lw.Build) → lw.Build.extra b ≤ lw.top → Fine (lw.Ctx.slots c) b (lw.merge_slot c b).1
+merge-fine c b e =
+  ((grind (e), grind),
+   λ g. (items-mono (lw.Ctx.slots c + lw.Build.extra b) (lw.Ctx.slots c + lw.sat_add (lw.Build.extra b) 1) (lw.Build.items b) (grind (e)) g.0, g.1))
+
+pub merge-slot : (c : lw.Ctx) (b : lw.Build) → lw.Build.extra b ≤ lw.top
+    → slot_ok (lw.Ctx.slots c + lw.Build.extra (lw.merge_slot c b).1) (lw.merge_slot c b).0 ≡ true
+merge-slot c b e = grind (e)
+
+-- A slot from an earlier build, in a later one.
+pub slot-later : (S s : ℕ) (b b' : lw.Build) → lw.Build.extra b ≤ lw.Build.extra b' → slot_ok (S + lw.Build.extra b) s ≡ true
+    → slot_ok (S + lw.Build.extra b') s ≡ true
+slot-later S s b b' le h = slot_ok-mono (S + lw.Build.extra b) (S + lw.Build.extra b') s (grind (le)) h
+
+-- A local's slot, binding `k` below `S`, among `m` at least `S`.
+pub local-slot : (S m k : ℕ) → ltb k S ≡ true → S ≤ m → slot_ok m (lw.sat_add k 1) ≡ true
+local-slot S m k h le = grind (h, le)
+
+pub set_to-fine : (S s : ℕ) (v : LOperand) (b : lw.Build) → lw.Build.extra b ≤ lw.top → slot_ok (S + lw.Build.extra b) s ≡ true
+    → not_slot v ≡ true → Fine S b (lw.set_to s v b)
+set_to-fine S s v b e hs hv =
+  emit-fine S (l_assign (l_to_slot s) (l_rhs_atom v)) b e (and-both (slot_ok (S + lw.Build.extra b) s) (lop_slots (S + lw.Build.extra b) v) hs (ns-lop (S + lw.Build.extra b) v hv))
+
+pub meet-ok : (S s l : ℕ) (b : lw.Build) → lw.Build.extra b ≤ lw.top → slot_ok (S + lw.Build.extra b) s ≡ true → Ok S b (lw.meet s l b)
+meet-ok S s l b e hs = ok-then S b (lw.place l b) (lw.meet s l b) (place-fine S l b e) (emit-ok S (l_atom (l_slot s)) (lw.place l b) e hs)
+
+pub call_of-ok : (S : ℕ) (f : LOperand) (xs : List LOperand) (b : lw.Build) → lw.Build.extra b ≤ lw.top → not_slot f ≡ true
+    → all_not_slot xs ≡ true → Ok S b (lw.call_of f xs b)
+call_of-ok S f xs b e hf hx = emit-ok S (l_call (f ∷ xs)) b e (ns-lops (S + lw.Build.extra b) (f ∷ xs) (and-both (not_slot f) (all_not_slot xs) hf hx))
+
+pub newvars-fine : (S : ℕ) (ks : List ℕ) → ids_below S ks ≡ true → Stays S (lw.newvars ks)
+newvars-fine S [] h b e = fine-refl S b e
+newvars-fine S (k ∷ ks) h b e =
+  let b1 = lw.emit_ (l_newvar (lw.sat_add k 1)) b in
+  fine-then S b b1 (lw.newvars ks b1)
+    (emit-fine S (l_newvar (lw.sat_add k 1)) b e (local-slot S (S + lw.Build.extra b) k (and-l (ltb k S) (ids_below S ks) h) (grind)))
+    (newvars-fine S ks (and-r (ltb k S) (ids_below S ks) h) b1 e)
+
+pub literal-ok : (S : ℕ) (l : Lit) → Code S (lw.literal l)
+literal-ok S l b ex =
+  elim (e.lit_value l) as (λ o. Ok S b (elim o [ | ok v ↦ (l_literal v, b) | thrown x ↦ lw.unsupported b ])) [
+    | ok v ↦ (refl, fine-refl S b ex)
+    | thrown x ↦ unsupported-ok S b ex
+  ]
+
+pub core_op-ok : (S : ℕ) (x : List ℕ) → Code S (lw.core_op x)
+core_op-ok S x b e =
+  elim (core_value x) as (λ o. Ok S b (elim o [ | some v ↦ (l_global core x, b) | none ↦ lw.unsupported b ])) [
+    | some v ↦ (refl, fine-refl S b e)
+    | none ↦ unsupported-ok S b e
+  ]
+
+-- ---- Contexts
+
+abbrev pub ssa_ns : List (List ℕ × LOperand) → Bool
+ssa_ns [] = true
+ssa_ns (p ∷ ps) = not_slot p.1 && ssa_ns ps
+
+-- A context whose operands are no slots: the element, an index's target, and the names' values.
+abbrev pub CtxOK : lw.Ctx → Type 0
+CtxOK c = (not_slot (lw.Ctx.elem c) ≡ true) × (opt_ns (lw.Ctx.target c) ≡ true) × (ssa_ns (lw.Ctx.ssa c) ≡ true)
+
+-- What a form is given for its parts: `go`'s code for a tree whose slots are below the context's.
+abbrev pub Go : (lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Type 0
+Go go = (c : lw.Ctx) → CtxOK c → (r : Res) → slots_in (lw.Ctx.slots c) r ≡ true → Code (lw.Ctx.slots c) (go c r)
+
+pub ssa_op-ns : (x : List ℕ) (ps : List (List ℕ × LOperand)) → ssa_ns ps ≡ true → opt_ns (lw.ssa_op x ps) ≡ true
+ssa_op-ns x [] h = refl
+ssa_op-ns x (p ∷ ps) h =
+  cond-of (λ o. opt_ns o ≡ true) (same p.0 x) (some p.1) (lw.ssa_op x ps) (and-l (not_slot p.1) (ssa_ns ps) h)
+    (ssa_op-ns x ps (and-r (not_slot p.1) (ssa_ns ps) h))
+
+pub ssa_ref-ok : (S : ℕ) (o : Option LOperand) → opt_ns o ≡ true → Code S (λ b. elim o [ | some p ↦ (p, b) | none ↦ lw.unsupported b ])
+ssa_ref-ok S (some p) h b e = (h, fine-refl S b e)
+ssa_ref-ok S none h b e = unsupported-ok S b e
+
+-- ---- Reads
+
+pub index_end-ok : (S : ℕ) (f : List ℕ) (t : LOperand) (c : lw.Ctx) (b : lw.Build) → lw.Build.extra b ≤ lw.top → not_slot t ≡ true
+    → Ok S b (lw.index_end f t c b)
+index_end-ok S f t c b e h =
+  cond-of (Ok S b) (eqb (lw.Ctx.count c) 1) _ _
+    (call_of-ok S (l_global base f) (t ∷ []) b e refl (and-both (not_slot t) true h refl))
+    (call_of-ok S (l_global base f) (t ∷ l_literal (int (lw.Ctx.pos c)) ∷ []) b e refl (and-both (not_slot t) true h refl))
+
+pub read_global-on : (S : ℕ) (x : List ℕ) (c : lw.Ctx) (b : lw.Build) (o : Option LOperand) → lw.Build.extra b ≤ lw.top → opt_ns o ≡ true
+    → Ok S b (elim o [
+        | some t ↦ cond (same x (bytes "end")) (lw.index_end (bytes "lastindex") t c b)
+            (cond (same x (bytes "begin")) (lw.index_end (bytes "firstindex") t c b) (lw.emit (l_atom (l_global main x)) b))
+        | none ↦ lw.emit (l_atom (l_global main x)) b
+      ])
+read_global-on S x c b (some t) e h =
+  cond-of (Ok S b) (same x (bytes "end")) _ _ (index_end-ok S (bytes "lastindex") t c b e h)
+    (cond-of (Ok S b) (same x (bytes "begin")) _ _ (index_end-ok S (bytes "firstindex") t c b e h) (emit-ok S (l_atom (l_global main x)) b e refl))
+read_global-on S x c b none e h = emit-ok S (l_atom (l_global main x)) b e refl
+
+-- ---- Lists of parts
+
+pub values-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (xs : List Res)
+    → all_in (lw.Ctx.slots c) xs ≡ true → (b : lw.Build) → lw.Build.extra b ≤ lw.top → Oks (lw.Ctx.slots c) b (lw.values go c xs b)
+values-ok go ih c cc [] hs b e = (refl, fine-refl (lw.Ctx.slots c) b e)
+values-ok go ih c cc (x ∷ xs) hs b e =
+  let S = lw.Ctx.slots c in
+  let r = ih c cc x (and-l (slots_in S x) (all_in S xs) hs) b e in
+  let rs = values-ok go ih c cc xs (and-r (slots_in S x) (all_in S xs) hs) (go c x b).1 r.1.0.1 in
+  (and-both (not_slot (go c x b).0) (all_not_slot (lw.values go c xs (go c x b).1).0) r.0 rs.0,
+   fine-then S b (go c x b).1 (lw.values go c xs (go c x b).1).1 r.1 rs.1)
+
+pub seq_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (xs : List Res)
+    → all_in (lw.Ctx.slots c) xs ≡ true → Code (lw.Ctx.slots c) (lw.seq_node go c xs)
+seq_node-ok go ih c cc [] hs b e = (refl, fine-refl (lw.Ctx.slots c) b e)
+seq_node-ok go ih c cc (x ∷ []) hs b e = ih c cc x (and-l (slots_in (lw.Ctx.slots c) x) true hs) b e
+seq_node-ok go ih c cc (x ∷ y ∷ zs) hs b e =
+  let S = lw.Ctx.slots c in
+  let r = ih c cc x (and-l (slots_in S x) (all_in S (y ∷ zs)) hs) b e in
+  ok-then S b (go c x b).1 (lw.seq_node go c (y ∷ zs) (go c x b).1) r.1
+    (seq_node-ok go ih c cc (y ∷ zs) (and-r (slots_in S x) (all_in S (y ∷ zs)) hs) (go c x b).1 r.1.0.1)
+
+-- ---- Calls
+
+abbrev pub arg_in : ℕ → lw.Arg → Bool
+arg_in n (lw.arg_now o) = not_slot o
+arg_in n (lw.arg_later r) = slots_in n r
+
+abbrev pub args_in : ℕ → List lw.Arg → Bool
+args_in n [] = true
+args_in n (a ∷ rest) = arg_in n a && args_in n rest
+
+pub first_pass-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (a : Res)
+    → slots_in (lw.Ctx.slots c) a ≡ true → (b : lw.Build) → lw.Build.extra b ≤ lw.top
+    → (arg_in (lw.Ctx.slots c) (lw.first_pass go c a b).0 ≡ true) × Fine (lw.Ctx.slots c) b (lw.first_pass go c a b).1
+first_pass-ok go ih c cc a ha b e =
+  cond-of (λ (p : lw.Arg × lw.Build). (arg_in (lw.Ctx.slots c) p.0 ≡ true) × Fine (lw.Ctx.slots c) b p.1) (lw.is_simple a) _ _
+    (ha, fine-refl (lw.Ctx.slots c) b e) (ih c cc a ha b e)
+
+pub prep-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (xs : List lw.CallArg)
+    → cas_in (lw.Ctx.slots c) xs ≡ true → (b : lw.Build) → lw.Build.extra b ≤ lw.top
+    → (args_in (lw.Ctx.slots c) (lw.prep go c xs b).0.0 ≡ true) × (args_in (lw.Ctx.slots c) (lw.prep go c xs b).0.1 ≡ true)
+      × Fine (lw.Ctx.slots c) b (lw.prep go c xs b).1
+prep-ok go ih c cc [] hs b e = (refl, refl, fine-refl (lw.Ctx.slots c) b e)
+prep-ok go ih c cc (lw.i_kw v ∷ xs) hs b e =
+  let S = lw.Ctx.slots c in
+  let r = first_pass-ok go ih c cc v (and-l (slots_in S v) (cas_in S xs) hs) b e in
+  let b1 = (lw.first_pass go c v b).1 in
+  let p = prep-ok go ih c cc xs (and-r (slots_in S v) (cas_in S xs) hs) b1 r.1.0.1 in
+  (and-both (arg_in S (lw.first_pass go c v b).0) (args_in S (lw.prep go c xs b1).0.0) r.0 p.0, p.1,
+   fine-then S b b1 (lw.prep go c xs b1).1 r.1 p.2)
+prep-ok go ih c cc (lw.i_pos a ∷ xs) hs b e =
+  let S = lw.Ctx.slots c in
+  let r = first_pass-ok go ih c cc a (and-l (slots_in S a) (cas_in S xs) hs) b e in
+  let b1 = (lw.first_pass go c a b).1 in
+  let p = prep-ok go ih c cc xs (and-r (slots_in S a) (cas_in S xs) hs) b1 r.1.0.1 in
+  (p.0, and-both (arg_in S (lw.first_pass go c a b).0) (args_in S (lw.prep go c xs b1).0.1) r.0 p.1,
+   fine-then S b b1 (lw.prep go c xs b1).1 r.1 p.2)
+prep-ok go ih c cc (lw.i_blk es ∷ xs) hs b e =
+  prep-ok go ih c cc xs (and-r (all_in (lw.Ctx.slots c) es) (cas_in (lw.Ctx.slots c) xs) hs) b e
+
+pub arg_op-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (a : lw.Arg)
+    → arg_in (lw.Ctx.slots c) a ≡ true → Code (lw.Ctx.slots c) (lw.arg_op go c a)
+arg_op-ok go ih c cc (lw.arg_now o) h b e = (h, fine-refl (lw.Ctx.slots c) b e)
+arg_op-ok go ih c cc (lw.arg_later v) h b e = ih c cc v h b e
+
+pub arg_ops-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (xs : List lw.Arg)
+    → args_in (lw.Ctx.slots c) xs ≡ true → (b : lw.Build) → lw.Build.extra b ≤ lw.top → Oks (lw.Ctx.slots c) b (lw.arg_ops go c xs b)
+arg_ops-ok go ih c cc [] h b e = (refl, fine-refl (lw.Ctx.slots c) b e)
+arg_ops-ok go ih c cc (a ∷ xs) h b e =
+  let S = lw.Ctx.slots c in
+  let r = arg_op-ok go ih c cc a (and-l (arg_in S a) (args_in S xs) h) b e in
+  let b1 = (lw.arg_op go c a b).1 in
+  let rs = arg_ops-ok go ih c cc xs (and-r (arg_in S a) (args_in S xs) h) b1 r.1.0.1 in
+  (and-both (not_slot (lw.arg_op go c a b).0) (all_not_slot (lw.arg_ops go c xs b1).0) r.0 rs.0, fine-then S b b1 (lw.arg_ops go c xs b1).1 r.1 rs.1)
+
+-- A callee's operand: Main's global, or a local's slot, in range for any count past the bindings'.
+abbrev pub Callee : ℕ → LOperand → Type 0
+Callee S f = (m : ℕ) → S ≤ m → lop_slots m f ≡ true
+
+pub kw_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (f : LOperand)
+    → Callee (lw.Ctx.slots c) f → (items : List lw.CallArg) → cas_in (lw.Ctx.slots c) items ≡ true → Code (lw.Ctx.slots c) (lw.kw_node go c f items)
+kw_node-ok go ih c cc f hf items hs b e =
+  let S = lw.Ctx.slots c in
+  let p = lw.prep go c items b in
+  let hp = prep-ok go ih c cc items hs b e in
+  let ki = lw.arg_ops go c p.0.0 p.1 in
+  let hki = arg_ops-ok go ih c cc p.0.0 hp.0 p.1 hp.2.0.1 in
+  let kb = lw.values go c (lw.blocks_of items) ki.1 in
+  let hkb = values-ok go ih c cc (lw.blocks_of items) (blocks_of-in S items hs) ki.1 hki.1.0.1 in
+  let nt = lw.call_of (l_global core (bytes "tuple")) (ki.0 ++ kb.0) kb.1 in
+  let hnt = call_of-ok S (l_global core (bytes "tuple")) (ki.0 ++ kb.0) kb.1 hkb.1.0.1 refl (ns-append ki.0 kb.0 hki.0 hkb.0) in
+  let rp = lw.arg_ops go c p.0.1 nt.1 in
+  let hrp = arg_ops-ok go ih c cc p.0.1 hp.1 nt.1 hnt.1.0.1 in
+  let gg = lw.emit (l_atom f) rp.1 in
+  let hg = emit-ok S (l_atom f) rp.1 hrp.1.0.1 (hf (S + lw.Build.extra rp.1) (grind)) in
+  let hcall = emit-ok S (l_call (l_global core (bytes "kwcall") ∷ nt.0 ∷ gg.0 ∷ rp.0)) gg.1 hrp.1.0.1 (ns-lops (S + lw.Build.extra rp.1) rp.0 hrp.0) in
+  let R : LOperand × lw.Build = lw.kw_node go c f items b in
+  ok-then S b p.1 (lw.kw_node go c f items b) hp.2 (ok-then S p.1 ki.1 R hki.1 (ok-then S ki.1 kb.1 R hkb.1 (ok-then S kb.1 nt.1 R hnt.1
+    (ok-then S nt.1 rp.1 R hrp.1 (ok-then S rp.1 gg.1 R hg.1 hcall)))))
+
+pub call_read-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (f : LOperand)
+    → Callee (lw.Ctx.slots c) f → (args : List Res) → all_in (lw.Ctx.slots c) args ≡ true → Code (lw.Ctx.slots c) (lw.call_read go c f args)
+call_read-ok go ih c cc f hf args hs b e =
+  let S = lw.Ctx.slots c in
+  let hcl = classify-in S args hs in
+  let gg = lw.emit (l_atom f) b in
+  let hg = emit-ok S (l_atom f) b e (hf (S + lw.Build.extra b) (grind)) in
+  let r = lw.values go c (lw.pos_of (lw.classify args)) gg.1 in
+  let hr = values-ok go ih c cc (lw.pos_of (lw.classify args)) (pos_of-in S (lw.classify args) hcl) gg.1 e in
+  let R : LOperand × lw.Build = lw.emit (l_call (gg.0 ∷ r.0)) r.1 in
+  cond-of (Ok S b) (lw.has_kw (lw.classify args)) _ _ (kw_node-ok go ih c cc f hf (lw.classify args) hcl b e)
+    (ok-then S b gg.1 R hg.1 (ok-then S gg.1 r.1 R hr.1
+      (emit-ok S (l_call (gg.0 ∷ r.0)) r.1 hr.1.0.1 (ns-lops (S + lw.Build.extra r.1) (gg.0 ∷ r.0) (and-both true (all_not_slot r.0) refl hr.0)))))
+
+-- A call of a global of Base or Core on the values.
+pub values-call-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (f : LOperand)
+    → not_slot f ≡ true → (args : List Res) → all_in (lw.Ctx.slots c) args ≡ true → (b : lw.Build) → lw.Build.extra b ≤ lw.top
+    → Ok (lw.Ctx.slots c) b (lw.emit (l_call (f ∷ (lw.values go c args b).0)) (lw.values go c args b).1)
+values-call-ok go ih c cc f hf args hs b e =
+  let S = lw.Ctx.slots c in
+  let r = lw.values go c args b in
+  let hr = values-ok go ih c cc args hs b e in
+  let R : LOperand × lw.Build = lw.call_of f r.0 r.1 in
+  ok-then S b r.1 R hr.1 (call_of-ok S f r.0 r.1 hr.1.0.1 hf hr.0)
+
+pub core_call-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (f : List ℕ)
+    → (args : List Res) → all_in (lw.Ctx.slots c) args ≡ true → Code (lw.Ctx.slots c) (lw.core_call go c f args)
+core_call-ok go ih c cc f args hs b e =
+  cond-of (Ok (lw.Ctx.slots c) b) (lw.core_callable f) _ _
+    (values-call-ok go ih c cc (l_global core (lw.core_callee (lw.Ctx.toplevel c) f)) refl args hs b e) (unsupported-ok (lw.Ctx.slots c) b e)
+
+-- A call of a callee bound to a name (#1659): its operand, which isn't a slot, read; or `unsupported`.
+pub ssa_call-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (o : Option LOperand)
+    → opt_ns o ≡ true → (args : List Res) → all_in (lw.Ctx.slots c) args ≡ true
+    → Code (lw.Ctx.slots c) (λ b. elim o [ | some p ↦ lw.call_read go c p args b | none ↦ lw.unsupported b ])
+ssa_call-ok go ih c cc (some p) ho args hs b e = call_read-ok go ih c cc p (λ m le. ns-lop m p ho) args hs b e
+ssa_call-ok go ih c cc none ho args hs b e = unsupported-ok (lw.Ctx.slots c) b e
+
+pub call_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (args : List Res)
+    → all_in (lw.Ctx.slots c) args ≡ true → Code (lw.Ctx.slots c) (lw.call_node go c args)
+call_node-ok go ih c cc (sc.global f ∷ args) hs b e =
+  call_read-ok go ih c cc (l_global main f) (λ m le. refl) args (and-r true (all_in (lw.Ctx.slots c) args) hs) b e
+call_node-ok go ih c cc (sc.slot k ∷ args) hs b e =
+  let S = lw.Ctx.slots c in
+  call_read-ok go ih c cc (l_slot (lw.sat_add k 1)) (λ m le. local-slot S m k (and-l (ltb k S) (all_in S args) hs) le) args
+    (and-r (ltb k S) (all_in S args) hs) b e
+call_node-ok go ih c cc (sc.r_core f ∷ args) hs b e = core_call-ok go ih c cc f args (and-r true (all_in (lw.Ctx.slots c) args) hs) b e
+call_node-ok go ih c cc (sc.r_ssa_ref x ∷ args) hs b e =
+  ssa_call-ok go ih c cc (lw.ssa_op x (lw.Ctx.ssa c)) (ssa_op-ns x (lw.Ctx.ssa c) cc.2) args
+    (and-r (slots_in (lw.Ctx.slots c) (sc.r_ssa_ref x)) (all_in (lw.Ctx.slots c) args) hs) b e
+call_node-ok go ih c cc other hs b e = unsupported-ok (lw.Ctx.slots c) b e
+
+pub tuple_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (args : List Res)
+    → all_in (lw.Ctx.slots c) args ≡ true → Code (lw.Ctx.slots c) (lw.tuple_node go c args)
+tuple_node-ok go ih c cc args hs b e =
+  cond-of (Ok (lw.Ctx.slots c) b) (lw.has_assign args) _ _ (unsupported-ok (lw.Ctx.slots c) b e)
+    (values-call-ok go ih c cc (l_global core (bytes "tuple")) refl args hs b e)
+
+pub curly_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (args : List Res)
+    → all_in (lw.Ctx.slots c) args ≡ true → Code (lw.Ctx.slots c) (lw.curly_node go c args)
+curly_node-ok go ih c cc args hs b e =
+  cond-of (Ok (lw.Ctx.slots c) b) (lw.has_assign args) _ _ (unsupported-ok (lw.Ctx.slots c) b e)
+    (values-call-ok go ih c cc (l_global core (bytes "apply_type")) refl args hs b e)
+
+pub string_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (args : List Res)
+    → all_in (lw.Ctx.slots c) args ≡ true → Code (lw.Ctx.slots c) (lw.string_node go c args)
+string_node-ok go ih c cc args hs b e = values-call-ok go ih c cc (l_global base (bytes "string")) refl args hs b e
+
+pub dot_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (args : List Res)
+    → all_in (lw.Ctx.slots c) args ≡ true → Code (lw.Ctx.slots c) (lw.dot_node go c args)
+dot_node-ok go ih c cc args hs b e =
+  let S = lw.Ctx.slots c in
+  let r = lw.values go c args b in
+  let hr = values-ok go ih c cc args hs b e in
+  let set = values-call-ok go ih c cc (l_global base (bytes "setproperty!")) refl args hs b e in
+  cond-of (Ok S b) (eqb (length args) 3) _ _ (ns-get_or r.0 2 lw.nothing_op hr.0 refl, set.1)
+    (values-call-ok go ih c cc (l_global base (bytes "getproperty")) refl args hs b e)
+
+pub indices-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (t : LOperand)
+    → not_slot t ≡ true → (k m : ℕ) (is : List Res) → all_in (lw.Ctx.slots c) is ≡ true → (b : lw.Build) → lw.Build.extra b ≤ lw.top
+    → Oks (lw.Ctx.slots c) b (lw.indices go c t k m is b)
+indices-ok go ih c cc t ht k m [] hs b e = (refl, fine-refl (lw.Ctx.slots c) b e)
+indices-ok go ih c cc t ht k m (i ∷ is) hs b e =
+  let S = lw.Ctx.slots c in
+  let c1 = lw.at_index c t k m in
+  let r = ih c1 (cc.0, ht, cc.2) i (and-l (slots_in S i) (all_in S is) hs) b e in
+  let b1 = (go c1 i b).1 in
+  let rs = indices-ok go ih c cc t ht (lw.sat_add k 1) m is (and-r (slots_in S i) (all_in S is) hs) b1 r.1.0.1 in
+  (and-both (not_slot (go c1 i b).0) (all_not_slot (lw.indices go c t (lw.sat_add k 1) m is b1).0) r.0 rs.0,
+   fine-then S b b1 (lw.indices go c t (lw.sat_add k 1) m is b1).1 r.1 rs.1)
+
+pub ref_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (args : List Res)
+    → all_in (lw.Ctx.slots c) args ≡ true → Code (lw.Ctx.slots c) (lw.ref_node go c args)
+ref_node-ok go ih c cc [] hs b e = call_of-ok (lw.Ctx.slots c) (l_global base (bytes "getindex")) [] b e refl refl
+ref_node-ok go ih c cc (x ∷ is) hs b e =
+  let S = lw.Ctx.slots c in
+  let r = go c x b in
+  let hr = ih c cc x (and-l (slots_in S x) (all_in S is) hs) b e in
+  let rs = lw.indices go c r.0 1 (length is) is r.1 in
+  let hrs = indices-ok go ih c cc r.0 hr.0 1 (length is) is (and-r (slots_in S x) (all_in S is) hs) r.1 hr.1.0.1 in
+  let R : LOperand × lw.Build = lw.call_of (l_global base (bytes "getindex")) (r.0 ∷ rs.0) rs.1 in
+  ok-then S b r.1 R hr.1 (ok-then S r.1 rs.1 R hrs.1
+    (call_of-ok S (l_global base (bytes "getindex")) (r.0 ∷ rs.0) rs.1 hrs.1.0.1 refl (and-both (not_slot r.0) (all_not_slot rs.0) hr.0 hrs.0)))
+
+-- ---- Branches
+
+pub call_op-ok : (S : ℕ) (op : Res) (x y : LOperand) (b : lw.Build) → lw.Build.extra b ≤ lw.top → not_slot x ≡ true → not_slot y ≡ true
+    → Ok S b (lw.call_op op x y b)
+call_op-ok S (sc.global f) x y b e hx hy =
+  call_of-ok S (l_global base f) (x ∷ y ∷ []) b e refl (and-both (not_slot x) (not_slot y && true) hx (and-both (not_slot y) true hy refl))
+call_op-ok S other x y b e hx hy = unsupported-ok S b e
+
+-- The end of a branching form after its merge slot `s` (from `bs`): the last value set, `goto` the end, the
+-- other label placed, a constant set, and the end's read; as `&&` and a chain end.
+pub branch-end : (S s : ℕ) (bs : lw.Build) (r : LOperand × lw.Build) (le lf : ℕ) (v : LOperand)
+    → lw.Build.extra bs ≤ lw.Build.extra r.1 → lw.Build.extra r.1 ≤ lw.top → slot_ok (S + lw.Build.extra bs) s ≡ true
+    → not_slot r.0 ≡ true → not_slot v ≡ true
+    → Ok S r.1 (lw.meet s le (lw.set_to s v (lw.place lf (lw.emit_ (l_goto le) (lw.set_to s r.0 r.1)))))
+branch-end S s bs r le lf v up e hs hr hv =
+  let ms = slot-later S s bs r.1 up hs in
+  let b1 = lw.set_to s r.0 r.1 in
+  let b2 = lw.emit_ (l_goto le) b1 in
+  let b3 = lw.place lf b2 in
+  let b4 = lw.set_to s v b3 in
+  let f : Fine S r.1 b4 = fine-then S r.1 b1 b4 (set_to-fine S s r.0 r.1 e ms hr)
+    (fine-then S b1 b2 b4 (emit-fine S (l_goto le) b1 e refl) (fine-then S b2 b3 b4 (place-fine S lf b2 e) (set_to-fine S s v b3 e ms hv))) in
+  ok-then S r.1 b4 (lw.meet s le b4) f (meet-ok S s le b4 e ms)
+
+pub and_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (args : List Res)
+    → all_in (lw.Ctx.slots c) args ≡ true → Code (lw.Ctx.slots c) (lw.and_node go c args)
+and_node-ok go ih c cc (x ∷ y ∷ []) hs b e =
+  let S = lw.Ctx.slots c in
+  let rx = go c x b in
+  let hx = ih c cc x (and-l (slots_in S x) (slots_in S y && true) hs) b e in
+  let lf = lw.new_label rx.1 in
+  let le = lw.new_label lf.1 in
+  let s = lw.merge_slot c le.1 in
+  let hm = merge-fine c le.1 hx.1.0.1 in
+  let hms = merge-slot c le.1 hx.1.0.1 in
+  let b0 = lw.emit_ (l_gotoifnot rx.0 lf.0) s.1 in
+  let h0 = emit-fine S (l_gotoifnot rx.0 lf.0) s.1 hm.0.1 (ns-lop (S + lw.Build.extra s.1) rx.0 hx.0) in
+  let ry = go c y b0 in
+  let hy = ih c cc y (and-l (slots_in S y) true (and-r (slots_in S x) (slots_in S y && true) hs)) b0 hm.0.1 in
+  let R : LOperand × lw.Build = lw.meet s.0 le.0 (lw.set_to s.0 (l_literal (bool false)) (lw.place lf.0 (lw.emit_ (l_goto le.0) (lw.set_to s.0 ry.0 ry.1)))) in
+  ok-then S b rx.1 R hx.1 (ok-then S rx.1 s.1 R hm (ok-then S s.1 b0 R h0 (ok-then S b0 ry.1 R hy.1
+    (branch-end S s.0 s.1 ry le.0 lf.0 (l_literal (bool false)) hy.1.0.0 hy.1.0.1 hms hy.0 refl))))
+and_node-ok go ih c cc other hs b e = unsupported-ok (lw.Ctx.slots c) b e
+
+pub or_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (args : List Res)
+    → all_in (lw.Ctx.slots c) args ≡ true → Code (lw.Ctx.slots c) (lw.or_node go c args)
+or_node-ok go ih c cc (x ∷ y ∷ []) hs b e =
+  let S = lw.Ctx.slots c in
+  let rx = go c x b in
+  let hx = ih c cc x (and-l (slots_in S x) (slots_in S y && true) hs) b e in
+  let lr = lw.new_label rx.1 in
+  let le = lw.new_label lr.1 in
+  let s = lw.merge_slot c le.1 in
+  let hm = merge-fine c le.1 hx.1.0.1 in
+  let hms = merge-slot c le.1 hx.1.0.1 in
+  let ex = hm.0.1 in
+  let b0 = lw.emit_ (l_gotoifnot rx.0 lr.0) s.1 in
+  let b1 = lw.set_to s.0 (l_literal (bool true)) b0 in
+  let b2 = lw.emit_ (l_goto le.0) b1 in
+  let b3 = lw.place lr.0 b2 in
+  let f03 : Fine S s.1 b3 =
+    fine-then S s.1 b0 b3 (emit-fine S (l_gotoifnot rx.0 lr.0) s.1 ex (ns-lop (S + lw.Build.extra s.1) rx.0 hx.0))
+      (fine-then S b0 b1 b3 (set_to-fine S s.0 (l_literal (bool true)) b0 ex hms refl)
+        (fine-then S b1 b2 b3 (emit-fine S (l_goto le.0) b1 ex refl) (place-fine S lr.0 b2 ex))) in
+  let ry = go c y b3 in
+  let hy = ih c cc y (and-l (slots_in S y) true (and-r (slots_in S x) (slots_in S y && true) hs)) b3 ex in
+  let ms = slot-later S s.0 s.1 ry.1 hy.1.0.0 hms in
+  let b4 = lw.set_to s.0 ry.0 ry.1 in
+  let R : LOperand × lw.Build = lw.meet s.0 le.0 b4 in
+  ok-then S b rx.1 R hx.1 (ok-then S rx.1 s.1 R hm (ok-then S s.1 b3 R f03 (ok-then S b3 ry.1 R hy.1
+    (ok-then S ry.1 b4 R (set_to-fine S s.0 ry.0 ry.1 hy.1.0.1 ms hy.0) (meet-ok S s.0 le.0 b4 hy.1.0.1 ms)))))
+or_node-ok go ih c cc other hs b e = unsupported-ok (lw.Ctx.slots c) b e
+
+pub links-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (prev t : LOperand)
+    → not_slot prev ≡ true → not_slot t ≡ true → (rest : List Res) → all_in (lw.Ctx.slots c) rest ≡ true → (lf : ℕ)
+    → Code (lw.Ctx.slots c) (lw.links go c prev t rest lf)
+links-ok go ih c cc prev t hp ht [] hs lf b e = (ht, fine-refl (lw.Ctx.slots c) b e)
+links-ok go ih c cc prev t hp ht (op ∷ z ∷ rest) hs lf b e =
+  let S = lw.Ctx.slots c in
+  let b0 = lw.emit_ (l_gotoifnot t lf) b in
+  let h0 = emit-fine S (l_gotoifnot t lf) b e (ns-lop (S + lw.Build.extra b) t ht) in
+  let hrest = and-r (slots_in S op) (slots_in S z && all_in S rest) hs in
+  let rz = go c z b0 in
+  let hz = ih c cc z (and-l (slots_in S z) (all_in S rest) hrest) b0 e in
+  let t2 = lw.call_op op prev rz.0 rz.1 in
+  let h2 = call_op-ok S op prev rz.0 rz.1 hz.1.0.1 hp hz.0 in
+  let R : LOperand × lw.Build = lw.links go c rz.0 t2.0 rest lf t2.1 in
+  ok-then S b b0 R h0 (ok-then S b0 rz.1 R hz.1 (ok-then S rz.1 t2.1 R h2.1
+    (links-ok go ih c cc rz.0 t2.0 hz.0 h2.0 rest (and-r (slots_in S z) (all_in S rest) hrest) lf t2.1 h2.1.0.1)))
+links-ok go ih c cc prev t hp ht other hs lf b e = unsupported-ok (lw.Ctx.slots c) b e
+
+pub chain_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (args : List Res)
+    → all_in (lw.Ctx.slots c) args ≡ true → Code (lw.Ctx.slots c) (lw.chain_node go c args)
+chain_node-ok go ih c cc (a ∷ op ∷ y ∷ rest) hs b e =
+  let S = lw.Ctx.slots c in
+  let h1s = and-r (slots_in S a) (slots_in S op && (slots_in S y && all_in S rest)) hs in
+  let h2s = and-r (slots_in S op) (slots_in S y && all_in S rest) h1s in
+  let ra = go c a b in
+  let ha = ih c cc a (and-l (slots_in S a) (slots_in S op && (slots_in S y && all_in S rest)) hs) b e in
+  let ry = go c y ra.1 in
+  let hy = ih c cc y (and-l (slots_in S y) (all_in S rest) h2s) ra.1 ha.1.0.1 in
+  let t1 = lw.call_op op ra.0 ry.0 ry.1 in
+  let h1 = call_op-ok S op ra.0 ry.0 ry.1 hy.1.0.1 ha.0 hy.0 in
+  let lf = lw.new_label t1.1 in
+  let le = lw.new_label lf.1 in
+  let s = lw.merge_slot c le.1 in
+  let hm = merge-fine c le.1 h1.1.0.1 in
+  let hms = merge-slot c le.1 h1.1.0.1 in
+  let r = lw.links go c ry.0 t1.0 rest lf.0 s.1 in
+  let hr = links-ok go ih c cc ry.0 t1.0 hy.0 h1.0 rest (and-r (slots_in S y) (all_in S rest) h2s) lf.0 s.1 hm.0.1 in
+  let R : LOperand × lw.Build = lw.meet s.0 le.0 (lw.set_to s.0 (l_literal (bool false)) (lw.place lf.0 (lw.emit_ (l_goto le.0) (lw.set_to s.0 r.0 r.1)))) in
+  ok-then S b ra.1 R ha.1 (ok-then S ra.1 ry.1 R hy.1 (ok-then S ry.1 t1.1 R h1.1 (ok-then S t1.1 s.1 R hm (ok-then S s.1 r.1 R hr.1
+    (branch-end S s.0 s.1 r le.0 lf.0 (l_literal (bool false)) hr.1.0.0 hr.1.0.1 hms hr.0 refl)))))
+chain_node-ok go ih c cc other hs b e = unsupported-ok (lw.Ctx.slots c) b e
+
+pub else_part-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (args : List Res)
+    → all_in (lw.Ctx.slots c) args ≡ true → Code (lw.Ctx.slots c) (lw.else_part go c args)
+else_part-ok go ih c cc [] hs b e = (refl, fine-refl (lw.Ctx.slots c) b e)
+else_part-ok go ih c cc (x ∷ xs) hs b e = ih c cc x (and-l (slots_in (lw.Ctx.slots c) x) (all_in (lw.Ctx.slots c) xs) hs) b e
+
+pub if_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (args : List Res)
+    → all_in (lw.Ctx.slots c) args ≡ true → Code (lw.Ctx.slots c) (lw.if_node go c args)
+if_node-ok go ih c cc (k ∷ t ∷ rest) hs b e =
+  let S = lw.Ctx.slots c in
+  let h1s = and-r (slots_in S k) (slots_in S t && all_in S rest) hs in
+  let rk = go c k b in
+  let hk = ih c cc k (and-l (slots_in S k) (slots_in S t && all_in S rest) hs) b e in
+  let lx = lw.new_label rk.1 in
+  let le = lw.new_label lx.1 in
+  let s = lw.merge_slot c le.1 in
+  let hm = merge-fine c le.1 hk.1.0.1 in
+  let hms = merge-slot c le.1 hk.1.0.1 in
+  let b0 = lw.emit_ (l_gotoifnot rk.0 lx.0) s.1 in
+  let h0 = emit-fine S (l_gotoifnot rk.0 lx.0) s.1 hm.0.1 (ns-lop (S + lw.Build.extra s.1) rk.0 hk.0) in
+  let rt = go c t b0 in
+  let ht = ih c cc t (and-l (slots_in S t) (all_in S rest) h1s) b0 hm.0.1 in
+  let ms1 = slot-later S s.0 s.1 rt.1 ht.1.0.0 hms in
+  let et = ht.1.0.1 in
+  let b1 = lw.set_to s.0 rt.0 rt.1 in
+  let b2 = lw.emit_ (l_goto le.0) b1 in
+  let b3 = lw.place lx.0 b2 in
+  let f13 : Fine S rt.1 b3 =
+    fine-then S rt.1 b1 b3 (set_to-fine S s.0 rt.0 rt.1 et ms1 ht.0) (fine-then S b1 b2 b3 (emit-fine S (l_goto le.0) b1 et refl) (place-fine S lx.0 b2 et)) in
+  let rx = lw.else_part go c rest b3 in
+  let hx = else_part-ok go ih c cc rest (and-r (slots_in S t) (all_in S rest) h1s) b3 et in
+  let ms2 = slot-later S s.0 rt.1 rx.1 hx.1.0.0 ms1 in
+  let b4 = lw.set_to s.0 rx.0 rx.1 in
+  let R : LOperand × lw.Build = lw.meet s.0 le.0 b4 in
+  ok-then S b rk.1 R hk.1 (ok-then S rk.1 s.1 R hm (ok-then S s.1 b0 R h0 (ok-then S b0 rt.1 R ht.1 (ok-then S rt.1 b3 R f13 (ok-then S b3 rx.1 R hx.1
+    (ok-then S rx.1 b4 R (set_to-fine S s.0 rx.0 rx.1 hx.1.0.1 ms2 hx.0) (meet-ok S s.0 le.0 b4 hx.1.0.1 ms2)))))))
+if_node-ok go ih c cc other hs b e = unsupported-ok (lw.Ctx.slots c) b e
+
+pub while_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (args : List Res)
+    → all_in (lw.Ctx.slots c) args ≡ true → Code (lw.Ctx.slots c) (lw.while_node go c args)
+while_node-ok go ih c cc (k ∷ body ∷ []) hs b e =
+  let S = lw.Ctx.slots c in
+  let top = lw.new_label b in
+  let ex = lw.new_label top.1 in
+  let b0 = lw.place top.0 ex.1 in
+  let rk = go c k b0 in
+  let hk = ih c cc k (and-l (slots_in S k) (slots_in S body && true) hs) b0 e in
+  let inner : lw.Ctx = record { slots = lw.Ctx.slots c; loops = (top.0, ex.0) ∷ lw.Ctx.loops c; elem = lw.Ctx.elem c;
+    target = lw.Ctx.target c; pos = lw.Ctx.pos c; count = lw.Ctx.count c; ssa = lw.Ctx.ssa c; toplevel = lw.Ctx.toplevel c } in
+  let b1 = lw.emit_ (l_gotoifnot rk.0 ex.0) rk.1 in
+  let h1 = emit-fine S (l_gotoifnot rk.0 ex.0) rk.1 hk.1.0.1 (ns-lop (S + lw.Build.extra rk.1) rk.0 hk.0) in
+  let rb = go inner body b1 in
+  let hb = ih inner (cc.0, cc.1, cc.2) body (and-l (slots_in S body) true (and-r (slots_in S k) (slots_in S body && true) hs)) b1 hk.1.0.1 in
+  let eb = hb.1.0.1 in
+  let b2 = lw.emit_ (l_goto top.0) rb.1 in
+  (refl, fine-then S b b0 (lw.place ex.0 b2) (place-fine S top.0 ex.1 e) (fine-then S b0 rk.1 (lw.place ex.0 b2) hk.1
+    (fine-then S rk.1 b1 (lw.place ex.0 b2) h1 (fine-then S b1 rb.1 (lw.place ex.0 b2) hb.1
+      (fine-then S rb.1 b2 (lw.place ex.0 b2) (emit-fine S (l_goto top.0) rb.1 eb refl) (place-fine S ex.0 b2 eb))))))
+while_node-ok go ih c cc other hs b e = unsupported-ok (lw.Ctx.slots c) b e
+
+pub jump-on : (S : ℕ) (ic : Bool) (b : lw.Build) (o : List (ℕ × ℕ)) → lw.Build.extra b ≤ lw.top
+    → Ok S b (elim o [ | [] ↦ lw.unsupported b | l ∷ ls ↦ (lw.nothing_op, lw.emit_ (l_goto (cond ic l.0 l.1)) b) ])
+jump-on S ic b [] e = unsupported-ok S b e
+jump-on S ic b (l ∷ ls) e = (refl, emit-fine S (l_goto (cond ic l.0 l.1)) b e refl)
+
+pub return_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (args : List Res)
+    → all_in (lw.Ctx.slots c) args ≡ true → Code (lw.Ctx.slots c) (lw.return_node go c args)
+return_node-ok go ih c cc [] hs b e = (refl, emit-fine (lw.Ctx.slots c) (l_ret lw.nothing_op) b e refl)
+return_node-ok go ih c cc (x ∷ xs) hs b e =
+  let S = lw.Ctx.slots c in
+  let hr = ih c cc x (and-l (slots_in S x) (all_in S xs) hs) b e in
+  let R : lw.Build = lw.emit_ (l_ret (go c x b).0) (go c x b).1 in
+  (refl, fine-then S b (go c x b).1 R hr.1
+    (emit-fine S (l_ret (go c x b).0) (go c x b).1 hr.1.0.1 (ns-lop (S + lw.Build.extra (go c x b).1) (go c x b).0 hr.0)))
+
+pub node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (h : Head) (args : List Res)
+    → all_in (lw.Ctx.slots c) args ≡ true → Code (lw.Ctx.slots c) (lw.node go c h args)
+node-ok go ih c cc h args hs b e =
+  let O = Ok (lw.Ctx.slots c) b in
+  cond-of O (same_head h Call) _ _ (call_node-ok go ih c cc args hs b e) (
+  cond-of O (same_head h Block || same_head h Toplevel) _ _ (seq_node-ok go ih c cc args hs b e) (
+  cond-of O (same_head h (HeadToken AmpAmp)) _ _ (and_node-ok go ih c cc args hs b e) (
+  cond-of O (same_head h (HeadToken BarBar)) _ _ (or_node-ok go ih c cc args hs b e) (
+  cond-of O (same_head h Comparison) _ _ (chain_node-ok go ih c cc args hs b e) (
+  cond-of O (same_head h (HeadToken KwIf) || same_head h (HeadToken KwElseif)) _ _ (if_node-ok go ih c cc args hs b e) (
+  cond-of O (same_head h (HeadToken KwWhile)) _ _ (while_node-ok go ih c cc args hs b e) (
+  cond-of O (same_head h (HeadToken KwBreak)) _ _ (jump-on (lw.Ctx.slots c) false b (lw.Ctx.loops c) e) (
+  cond-of O (same_head h (HeadToken KwContinue)) _ _ (jump-on (lw.Ctx.slots c) true b (lw.Ctx.loops c) e) (
+  cond-of O (same_head h (HeadToken KwReturn)) _ _ (return_node-ok go ih c cc args hs b e) (
+  cond-of O (same_head h Tuple) _ _ (tuple_node-ok go ih c cc args hs b e) (
+  cond-of O (same_head h Ref) _ _ (ref_node-ok go ih c cc args hs b e) (
+  cond-of O (same_head h Curly) _ _ (curly_node-ok go ih c cc args hs b e) (
+  cond-of O (same_head h (HeadToken Dot)) _ _ (dot_node-ok go ih c cc args hs b e) (
+  cond-of O (same_head h StringLit) _ _ (string_node-ok go ih c cc args hs b e) (unsupported-ok (lw.Ctx.slots c) b e)))))))))))))))
+
+pub app_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (sp : Res × List Res)
+    → all_in (lw.Ctx.slots c) sp.1 ≡ true → Code (lw.Ctx.slots c) (lw.app_node go c sp)
+app_node-ok go ih c cc (sc.r_head h, args) hs b e = node-ok go ih c cc h args hs b e
+app_node-ok go ih c cc other hs b e = unsupported-ok (lw.Ctx.slots c) b e
+
+-- ---- Destructuring
+
+pub field_op-ok : (S : ℕ) (p : LOperand) (k : ℕ) (b : lw.Build) → lw.Build.extra b ≤ lw.top → not_slot p ≡ true → Ok S b (lw.field_op p k b)
+field_op-ok S p k b e h = call_of-ok S (l_global core (bytes "getfield")) (p ∷ l_literal (int k) ∷ []) b e refl (and-both (not_slot p) true h refl)
+
+pub state_args-ns : (s : Option LOperand) → opt_ns s ≡ true → all_not_slot (lw.state_args s) ≡ true
+state_args-ns none h = refl
+state_args-ns (some s) h = and-both (not_slot s) true h refl
+
+-- What a destructuring is given to destructure an element: a pattern whose slots are in range, taking an
+-- operand that is no slot.
+abbrev pub Unp : ℕ → (Res → LOperand → lw.Build → lw.Build) → Type 0
+Unp S unp = (q : Res) (x : LOperand) → slots_in S q ≡ true → not_slot x ≡ true → Stays S (unp q x)
+
+pub unpack_args-fine : (S : ℕ) (unp : Res → LOperand → lw.Build → lw.Build) → Unp S unp → (qs : List Res) (x : LOperand) (i : ℕ)
+    (s : Option LOperand) → all_in S qs ≡ true → not_slot x ≡ true → opt_ns s ≡ true → Stays S (lw.unpack_args unp qs x i s)
+unpack_args-fine S unp hu [] x i s hq hx hs b e = fine-refl S b e
+unpack_args-fine S unp hu (q ∷ qs) x i s hq hx hs b e =
+  let p = lw.iterate_op x i s b in
+  let hp = call_of-ok S (l_global base (bytes "indexed_iterate")) (x ∷ l_literal (int i) ∷ lw.state_args s) b e refl
+    (and-both (not_slot x) (all_not_slot (lw.state_args s)) hx (state_args-ns s hs)) in
+  let ee = lw.field_op p.0 1 p.1 in
+  let he = field_op-ok S p.0 1 p.1 hp.1.0.1 hp.0 in
+  let b2 = unp q ee.0 ee.1 in
+  let g2 = hu q ee.0 (and-l (slots_in S q) (all_in S qs) hq) he.0 ee.1 he.1.0.1 in
+  let st = lw.field_op p.0 2 b2 in
+  let hst = field_op-ok S p.0 2 b2 g2.0.1 hp.0 in
+  let f2 : Fine S b b2 = fine-then S b p.1 b2 hp.1 (fine-then S p.1 ee.1 b2 he.1 g2) in
+  let R : lw.Build = lw.unpack_args unp qs x (lw.sat_add i 1) (some st.0) st.1 in
+  cond-of (Fine S b) (lw.is_empty qs) _ _ f2
+    (fine-then S b st.1 R (fine-then S b b2 st.1 f2 hst.1)
+      (unpack_args-fine S unp hu qs x (lw.sat_add i 1) (some st.0) (and-r (slots_in S q) (all_in S qs) hq) hx hst.0 st.1 hst.1.0.1))
+
+pub unpack-fine : (S : ℕ) (n : ℕ) → Unp S (lw.unpack n)
+unpack-fine S zero p x hp hx b e = (unsupported-ok S b e).1
+unpack-fine S (suc n) (sc.slot k) x hp hx b e =
+  emit-fine S (l_assign (l_to_slot (lw.sat_add k 1)) (l_rhs_atom x)) b e
+    (and-both (slot_ok (S + lw.Build.extra b) (lw.sat_add k 1)) (lop_slots (S + lw.Build.extra b) x) (local-slot S (S + lw.Build.extra b) k hp (grind))
+      (ns-lop (S + lw.Build.extra b) x hx))
+unpack-fine S (suc n) (sc.global y) x hp hx b e = emit-fine S (l_assign (l_to_global main y) (l_rhs_atom x)) b e (ns-lop (S + lw.Build.extra b) x hx)
+unpack-fine S (suc n) other x hp hx b e = unpack_args-fine S (lw.unpack n) (unpack-fine S n) (lw.rspine other).1 x 1 none (rspine-in S other hp).1 hx refl b e
+
+pub assign_each-fine : (S : ℕ) (unp : Res → LOperand → lw.Build → lw.Build) → Unp S unp → (qs : List Res) (xs : List LOperand)
+    → all_in S qs ≡ true → all_not_slot xs ≡ true → Stays S (lw.assign_each unp qs xs)
+assign_each-fine S unp hu (q ∷ qs) (x ∷ xs) hq h b e =
+  let f1 = hu q x (and-l (slots_in S q) (all_in S qs) hq) (and-l (not_slot x) (all_not_slot xs) h) b e in
+  let R : lw.Build = lw.assign_each unp qs xs (unp q x b) in
+  fine-then S b (unp q x b) R f1
+    (assign_each-fine S unp hu qs xs (and-r (slots_in S q) (all_in S qs) hq) (and-r (not_slot x) (all_not_slot xs) h) (unp q x b) f1.0.1)
+assign_each-fine S unp hu qs xs hq h b e = fine-refl S b e
+
+pub whole_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (unp : Res → LOperand → lw.Build → lw.Build)
+    → (c : lw.Ctx) → Unp (lw.Ctx.slots c) unp → CtxOK c → (ps : List Res) (v : Res) → all_in (lw.Ctx.slots c) ps ≡ true
+    → slots_in (lw.Ctx.slots c) v ≡ true → Code (lw.Ctx.slots c) (lw.whole_node go unp c ps v)
+whole_node-ok go ih unp c hu cc ps v hps hv b e =
+  let S = lw.Ctx.slots c in
+  let hx = ih c cc v hv b e in
+  let R : lw.Build = lw.unpack_args unp ps (go c v b).0 1 none (go c v b).1 in
+  (hx.0, fine-then S b (go c v b).1 R hx.1 (unpack_args-fine S unp hu ps (go c v b).0 1 none hps hx.0 refl (go c v b).1 hx.1.0.1))
+
+pub destructure-on : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (unp : Res → LOperand → lw.Build → lw.Build)
+    → (c : lw.Ctx) → Unp (lw.Ctx.slots c) unp → CtxOK c → (p v : Res) → all_in (lw.Ctx.slots c) (lw.rspine p).1 ≡ true
+    → slots_in (lw.Ctx.slots c) v ≡ true → (b : lw.Build) → lw.Build.extra b ≤ lw.top → (o : Option (List Res)) → opts_in (lw.Ctx.slots c) o ≡ true
+    → Ok (lw.Ctx.slots c) b (elim o [
+        | some vs ↦ cond (eqb (length vs) (length (lw.rspine p).1) && not (lw.has_assign vs))
+            (lw.call_of (l_global core (bytes "tuple")) (lw.values go c vs b).0
+              (lw.assign_each unp (lw.rspine p).1 (lw.values go c vs b).0 (lw.values go c vs b).1))
+            (lw.whole_node go unp c (lw.rspine p).1 v b)
+        | none ↦ lw.whole_node go unp c (lw.rspine p).1 v b
+      ])
+destructure-on go ih unp c hu cc p v hps hv b e (some vs) ho =
+  let S = lw.Ctx.slots c in
+  let r = lw.values go c vs b in
+  let hr = values-ok go ih c cc vs ho b e in
+  let ha = assign_each-fine S unp hu (lw.rspine p).1 r.0 hps hr.0 r.1 hr.1.0.1 in
+  let ba = lw.assign_each unp (lw.rspine p).1 r.0 r.1 in
+  let R : LOperand × lw.Build = lw.call_of (l_global core (bytes "tuple")) r.0 ba in
+  cond-of (Ok S b) (eqb (length vs) (length (lw.rspine p).1) && not (lw.has_assign vs)) _ _
+    (ok-then S b ba R (fine-then S b r.1 ba hr.1 ha) (call_of-ok S (l_global core (bytes "tuple")) r.0 ba ha.0.1 refl hr.0))
+    (whole_node-ok go ih unp c hu cc (lw.rspine p).1 v hps hv b e)
+destructure-on go ih unp c hu cc p v hps hv b e none ho = whole_node-ok go ih unp c hu cc (lw.rspine p).1 v hps hv b e
+
+pub destructure_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (unp : Res → LOperand → lw.Build → lw.Build)
+    → (c : lw.Ctx) → Unp (lw.Ctx.slots c) unp → CtxOK c → (p v : Res) → slots_in (lw.Ctx.slots c) p ≡ true → slots_in (lw.Ctx.slots c) v ≡ true
+    → Code (lw.Ctx.slots c) (lw.destructure_node go unp c p v)
+destructure_node-ok go ih unp c hu cc p v hp hv b e =
+  destructure-on go ih unp c hu cc p v (rspine-in (lw.Ctx.slots c) p hp).1 hv b e (lw.tuple_lit v) (tuple_lit-in (lw.Ctx.slots c) v hv)
+
+-- ---- `for`
+
+pub for_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (later : Bool)
+    → (it body : Res) → slots_in (lw.Ctx.slots c) it ≡ true → slots_in (lw.Ctx.slots c) body ≡ true → Code (lw.Ctx.slots c) (lw.for_node go c later it body)
+for_node-ok go ih c cc later it body hit hbody b e =
+  let S = lw.Ctx.slots c in
+  let ri = go c it b in
+  let hi = ih c cc it hit b e in
+  let m = lw.merge_slot c ri.1 in
+  let hm = merge-fine c ri.1 hi.1.0.1 in
+  let hms = merge-slot c ri.1 hi.1.0.1 in
+  let ex0 = hm.0.1 in
+  let s0 = lw.call_of (l_global base (bytes "iterate")) (ri.0 ∷ []) m.1 in
+  let hs0 = call_of-ok S (l_global base (bytes "iterate")) (ri.0 ∷ []) m.1 ex0 refl (and-both (not_slot ri.0) true hi.0 refl) in
+  let top = lw.new_label (lw.set_to m.0 s0.0 s0.1) in
+  let cont = lw.new_label top.1 in
+  let ex = lw.new_label cont.1 in
+  let fs : Fine S s0.1 ex.1 = set_to-fine S m.0 s0.0 s0.1 ex0 hms refl in
+  let b0 = lw.place top.0 ex.1 in
+  let n = lw.emit (l_atom (l_slot m.0)) b0 in
+  let hn = emit-ok S (l_atom (l_slot m.0)) b0 ex0 hms in
+  let done = lw.call_of (l_global base (bytes "===")) (n.0 ∷ lw.nothing_op ∷ []) n.1 in
+  let hdone = call_of-ok S (l_global base (bytes "===")) (n.0 ∷ lw.nothing_op ∷ []) n.1 ex0 refl refl in
+  let going = lw.call_of (l_global base (bytes "!")) (done.0 ∷ []) done.1 in
+  let hgoing = call_of-ok S (l_global base (bytes "!")) (done.0 ∷ []) done.1 ex0 refl refl in
+  let b1 = lw.emit_ (l_gotoifnot going.0 ex.0) going.1 in
+  let ee = lw.field_op n.0 1 b1 in
+  let he = field_op-ok S n.0 1 b1 ex0 refl in
+  let st = lw.field_op n.0 2 ee.1 in
+  let hst = field_op-ok S n.0 2 ee.1 ex0 refl in
+  let f0 : Fine S b st.1 =
+    fine-then S b ri.1 st.1 hi.1 (fine-then S ri.1 m.1 st.1 hm (fine-then S m.1 s0.1 st.1 hs0.1 (fine-then S s0.1 ex.1 st.1 fs
+      (fine-then S ex.1 b0 st.1 (place-fine S top.0 ex.1 ex0) (fine-then S b0 n.1 st.1 hn.1 (fine-then S n.1 done.1 st.1 hdone.1
+        (fine-then S done.1 going.1 st.1 hgoing.1 (fine-then S going.1 b1 st.1 (emit-fine S (l_gotoifnot going.0 ex.0) going.1 ex0 refl)
+          (fine-then S b1 ee.1 st.1 he.1 hst.1))))))))) in
+  let inner : lw.Ctx = record { slots = lw.Ctx.slots c; loops = (cont.0, lw.break_of later c ex.0) ∷ lw.Ctx.loops c; elem = ee.0;
+    target = lw.Ctx.target c; pos = lw.Ctx.pos c; count = lw.Ctx.count c; ssa = lw.Ctx.ssa c; toplevel = lw.Ctx.toplevel c } in
+  let rb = go inner body st.1 in
+  let hb = ih inner (refl, cc.1, cc.2) body hbody st.1 ex0 in
+  let eb = hb.1.0.1 in
+  let b2 = lw.place cont.0 rb.1 in
+  let s1 = lw.call_of (l_global base (bytes "iterate")) (ri.0 ∷ st.0 ∷ []) b2 in
+  let hs1 = call_of-ok S (l_global base (bytes "iterate")) (ri.0 ∷ st.0 ∷ []) b2 eb refl (and-both (not_slot ri.0) true hi.0 refl) in
+  let ms = slot-later S m.0 m.1 rb.1 hb.1.0.0 hms in
+  let b3 = lw.set_to m.0 s1.0 s1.1 in
+  let b4 = lw.emit_ (l_goto top.0) b3 in
+  let R : lw.Build = lw.place ex.0 b4 in
+  (refl, fine-then S b st.1 R f0 (fine-then S st.1 rb.1 R hb.1 (fine-then S rb.1 b2 R (place-fine S cont.0 rb.1 eb) (fine-then S b2 s1.1 R hs1.1
+    (fine-then S s1.1 b3 R (set_to-fine S m.0 s1.0 s1.1 eb ms refl) (fine-then S b3 b4 R (emit-fine S (l_goto top.0) b3 eb refl) (place-fine S ex.0 b4 eb)))))))
+
+-- ---- Definitions
+
+pub main_read-ok : (S : ℕ) (x : List ℕ) → Code S (lw.main_read x)
+main_read-ok S x b e = emit-ok S (l_atom (l_global main x)) b e refl
+
+pub curly_ops-ok : (S : ℕ) (ns : List (List ℕ × Option ℕ)) (st : List LOperand) (b : lw.Build) → lw.Build.extra b ≤ lw.top
+    → all_not_slot st ≡ true → Oks S b (lw.curly_ops ns st b)
+curly_ops-ok S [] st b e h = (h, fine-refl S b e)
+curly_ops-ok S ((x, none) ∷ rest) st b e h =
+  let r = lw.main_read x b in
+  let hr = main_read-ok S x b e in
+  let k = curly_ops-ok S rest (st ++ (r.0 ∷ [])) r.1 e (ns-append st (r.0 ∷ []) h refl) in
+  let R : lw.Build = (lw.curly_ops rest (st ++ (r.0 ∷ [])) r.1).1 in
+  (k.0, fine-then S b r.1 R hr.1 k.1)
+curly_ops-ok S ((x, some n) ∷ rest) st b e h =
+  let keep = length st - (n + 1) in
+  let r = lw.emit (l_call (l_global core (bytes "apply_type") ∷ drop keep st)) b in
+  let hr = emit-ok S (l_call (l_global core (bytes "apply_type") ∷ drop keep st)) b e (ns-lops (S + lw.Build.extra b) (l_global core (bytes "apply_type") ∷ drop keep st) (ns-drop keep st h)) in
+  let k = curly_ops-ok S rest (take keep st ++ (r.0 ∷ [])) r.1 e (ns-append (take keep st) (r.0 ∷ []) (ns-take keep st h) refl) in
+  let R : lw.Build = (lw.curly_ops rest (take keep st ++ (r.0 ∷ [])) r.1).1 in
+  (k.0, fine-then S b r.1 R hr.1 k.1)
+
+pub top-of : (g : Option LOperand) → opt_ns g ≡ true → not_slot (elim g [ | some o ↦ o | none ↦ l_global core (bytes "Any") ]) ≡ true
+top-of (some o) h = h
+top-of none h = refl
+
+pub type_op-ok : (S : ℕ) (t : Option PType) → Code S (lw.type_op t)
+type_op-ok S (some (tname t)) b e = main_read-ok S t b e
+type_op-ok S (some (tcurly ns)) b e =
+  let r = curly_ops-ok S ns [] b e refl in
+  (top-of (get_elem? (lw.curly_ops ns [] b).0 (length (lw.curly_ops ns [] b).0 - 1))
+     (ns-get_elem (lw.curly_ops ns [] b).0 (length (lw.curly_ops ns [] b).0 - 1) r.0), r.1)
+type_op-ok S (some tva_any) b e = (refl, fine-refl S b e)
+type_op-ok S (some (tva t)) b e = main_read-ok S t b e
+type_op-ok S (some (tcore t)) b e = (refl, fine-refl S b e)
+type_op-ok S none b e = (refl, fine-refl S b e)
+
+pub type_ops-ok : (S : ℕ) (ts : List (Option PType)) (b : lw.Build) → lw.Build.extra b ≤ lw.top → Oks S b (lw.type_ops ts b)
+type_ops-ok S [] b e = (refl, fine-refl S b e)
+type_ops-ok S (t ∷ ts) b e =
+  let r = type_op-ok S t b e in
+  let rs = type_ops-ok S ts (lw.type_op t b).1 r.1.0.1 in
+  let R : lw.Build = (lw.type_ops ts (lw.type_op t b).1).1 in
+  (and-both (not_slot (lw.type_op t b).0) (all_not_slot (lw.type_ops ts (lw.type_op t b).1).0) r.0 rs.0, fine-then S b (lw.type_op t b).1 R r.1 rs.1)
+
+pub sup_operand-ok : (S : ℕ) (s : Option (List ℕ)) → Code S (lw.sup_operand s)
+sup_operand-ok S (some x) b e = main_read-ok S x b e
+sup_operand-ok S none b e = (refl, fine-refl S b e)
+
+pub declared-fine : (S : ℕ) (f : List ℕ) → Stays S (lw.declared f)
+declared-fine S f b e =
+  let R : lw.Build = lw.emit_ l_latestworld (lw.emit_ (l_declare_function f) b) in
+  fine-then S b (lw.emit_ (l_declare_function f) b) R (emit-fine S (l_declare_function f) b e refl)
+    (emit-fine S l_latestworld (lw.emit_ (l_declare_function f) b) e refl)
+
+-- A method's argument count (a call method's one less, #1850) is at most its names', when one more than
+-- its types is.
+pub nargs-le : (f : List ℕ) (ts : List (Option PType)) (n : ℕ) → leb (lw.sat_add (length ts) 1) n ≡ true
+    → leb (cond (eqb (length f) 0) (lw.sat_add (length ts) 0) (lw.sat_add (length ts) 1)) n ≡ true
+nargs-le f ts n h = elim (dec (eqb (length f) 0)) [
+  | inl z ↦ let e : leb (lw.sat_add (length ts) 0) n ≡ true = grind (h) in grind (z, e)
+  | inr nz ↦ grind (nz, h)
+]
+
+pub method_def-fine : (S : ℕ) (f : List ℕ) (at : ℕ) (ns : List (List ℕ)) (ts : List (Option PType)) (body : Res)
+    → slots_in (length ns) body ≡ true → leb (lw.sat_add (length ts) 1) (length ns) ≡ true → Stays S (lw.method_def f at ns ts body)
+method_def-fine S f at ns ts body hb hn b e =
+  let to = lw.type_ops ts b in
+  let hto = type_ops-ok S ts b e in
+  let k = lw.sat_add (lw.Build.base to.1) (length (lw.Build.defs to.1)) in
+  let b2 = lw.emit_ (l_define_method f to.0 k) to.1 in
+  let f2 = emit-fine S (l_define_method f to.0 k) to.1 hto.1.0.1 (ns-lops (S + lw.Build.extra to.1) to.0 hto.0) in
+  let d : lw.Def = record { names = ns; nargs = cond (eqb (length f) 0) (lw.sat_add (length ts) 0) (lw.sat_add (length ts) 1); isva = lw.last_va ts; body = body; site = at } in
+  let b3 = lw.add_def d b2 in
+  let hd = nargs-le f ts (length ns) hn in
+  let f3 : Fine S b2 b3 = ((grind, hto.1.0.1), λ g. (g.0, defs-snoc (lw.Build.defs b2) d g.1 (and-both (slots_in (length ns) body) (leb (cond (eqb (length f) 0) (lw.sat_add (length ts) 0) (lw.sat_add (length ts) 1)) (length ns)) hb hd))) in
+  let R : lw.Build = lw.emit_ l_latestworld b3 in
+  fine-then S b to.1 R hto.1 (fine-then S to.1 b2 R f2 (fine-then S b2 b3 R f3 (emit-fine S l_latestworld b3 hto.1.0.1 refl)))
+
+pub struct_decl-ok : (S : ℕ) (at : ℕ) (t : List ℕ) (s : Option (List ℕ)) (m : Bool) (ns : List (List ℕ)) (ts : List (Option PType))
+    → leb (length ts) (length ns) ≡ true → Code S (lw.struct_decl_node at t s m ns ts)
+struct_decl-ok S at t s m ns ts hl b e =
+  let so = lw.sup_operand s b in
+  let hso = sup_operand-ok S s b e in
+  let to = lw.type_ops ts so.1 in
+  let hto = type_ops-ok S ts so.1 hso.1.0.1 in
+  let et = hto.1.0.1 in
+  let b0 = lw.emit_ (l_declare_struct t so.0 m ns to.0 []) to.1 in
+  let b1 = lw.emit_ l_latestworld b0 in
+  let f1 : Fine S to.1 b1 =
+    fine-then S to.1 b0 b1
+      (emit-fine S (l_declare_struct t so.0 m ns to.0 []) to.1 et
+        (and-both (lop_slots (S + lw.Build.extra to.1) so.0 && lops_slots (S + lw.Build.extra to.1) to.0) true
+          (and-both (lop_slots (S + lw.Build.extra to.1) so.0) (lops_slots (S + lw.Build.extra to.1) to.0)
+            (ns-lop (S + lw.Build.extra to.1) so.0 hso.0) (ns-lops (S + lw.Build.extra to.1) to.0 hto.0)) refl))
+      (emit-fine S l_latestworld b0 et refl) in
+  let ns1 = bytes "#self#" ∷ ns in
+  let hnew : slots_in (length ns1) (sc.r_new t ns []) ≡ true = grind in
+  let b2 = lw.method_def t at ns1 ts (sc.r_new t ns []) b1 in
+  let f2 = method_def-fine S t at ns1 ts (sc.r_new t ns []) hnew (grind (hl)) b1 et in
+  let hnew2 : slots_in (length ns1) (sc.r_new t ns (lw.conv_flags ts)) ≡ true = grind in
+  let f3 = method_def-fine S t at ns1 (replicate (length ts) none) (sc.r_new t ns (lw.conv_flags ts)) hnew2 (grind (hl, lengths)) b2 f2.0.1 in
+  let R : lw.Build = cond (lw.any_flag (lw.conv_flags ts)) (lw.method_def t at ns1 (replicate (length ts) none) (sc.r_new t ns (lw.conv_flags ts)) b2) b2 in
+  (refl, fine-then S b so.1 R hso.1 (fine-then S so.1 to.1 R hto.1 (fine-then S to.1 b1 R f1 (fine-then S b1 b2 R f2
+    (cond-of (Fine S b2) (lw.any_flag (lw.conv_flags ts)) _ _ f3 (fine-refl S b2 f2.0.1))))))
+
+-- `new`'s fields, field `i` in slot `k` (from 1), each within the bindings' `S`.
+pub new_fields-ok : (S : ℕ) (t : List ℕ) (i k : ℕ) (ns : List (List ℕ)) (cs : List Bool) (b : lw.Build) → lw.Build.extra b ≤ lw.top
+    → 1 ≤ k → length ns ≤ S + 1 - k → (lops_slots S (lw.new_fields t i k ns cs b).0 ≡ true) × Fine S b (lw.new_fields t i k ns cs b).1
+new_fields-ok S t i k [] cs b e h1 hl = (refl, fine-refl S b e)
+new_fields-ok S t i k (x ∷ xs) [] b e h1 hl =
+  let r = new_fields-ok S t (lw.sat_add i 1) (lw.sat_add k 1) xs [] b e (grind) (grind (hl, h1, lengths)) in
+  (and-both (slot_ok S k) (lops_slots S (lw.new_fields t (lw.sat_add i 1) (lw.sat_add k 1) xs [] b).0) (grind (hl, h1, lengths)) r.0, r.1)
+new_fields-ok S t i k (x ∷ xs) (false ∷ cs) b e h1 hl =
+  let r = new_fields-ok S t (lw.sat_add i 1) (lw.sat_add k 1) xs cs b e (grind) (grind (hl, h1, lengths)) in
+  (and-both (slot_ok S k) (lops_slots S (lw.new_fields t (lw.sat_add i 1) (lw.sat_add k 1) xs cs b).0) (grind (hl, h1, lengths)) r.0, r.1)
+new_fields-ok S t i k (x ∷ xs) (true ∷ cs) b e h1 hl =
+  let tr = lw.main_read t b in
+  let htr = main_read-ok S t b e in
+  let f = lw.emit (l_call (l_global core (bytes "fieldtype") ∷ tr.0 ∷ l_literal (int i) ∷ [])) tr.1 in
+  let hf = emit-ok S (l_call (l_global core (bytes "fieldtype") ∷ tr.0 ∷ l_literal (int i) ∷ [])) tr.1 e refl in
+  let sk : slot_ok S k ≡ true = grind (hl, h1, lengths) in
+  let v = lw.emit (l_call (l_global base (bytes "convert") ∷ f.0 ∷ l_slot k ∷ [])) f.1 in
+  let hv = emit-ok S (l_call (l_global base (bytes "convert") ∷ f.0 ∷ l_slot k ∷ [])) f.1 e
+    (and-both true (lop_slots (S + lw.Build.extra f.1) (l_slot k) && true) refl
+      (and-both (slot_ok (S + lw.Build.extra f.1) k) true (slot_ok-mono S (S + lw.Build.extra f.1) k (grind) sk) refl)) in
+  let r = new_fields-ok S t (lw.sat_add i 1) (lw.sat_add k 1) xs cs v.1 e (grind) (grind (hl, h1, lengths)) in
+  (and-both true (lops_slots S (lw.new_fields t (lw.sat_add i 1) (lw.sat_add k 1) xs cs v.1).0) refl r.0,
+  let R : lw.Build = (lw.new_fields t (lw.sat_add i 1) (lw.sat_add k 1) xs cs v.1).1 in
+   fine-then S b tr.1 R htr.1 (fine-then S tr.1 f.1 R hf.1 (fine-then S f.1 v.1 R hv.1 r.1)))
+
+pub new-ok : (S : ℕ) (t : List ℕ) (ns : List (List ℕ)) (cs : List Bool) (b : lw.Build) → lw.Build.extra b ≤ lw.top
+    → leb (length ns) (S - 1) ≡ true
+    → Ok S b (lw.emit (l_new_struct ((lw.main_read t b).0 ∷ (lw.new_fields t 1 2 ns cs (lw.main_read t b).1).0)) (lw.new_fields t 1 2 ns cs (lw.main_read t b).1).1)
+new-ok S t ns cs b e hl =
+  let tr = lw.main_read t b in
+  let htr = main_read-ok S t b e in
+  let fs = lw.new_fields t 1 2 ns cs tr.1 in
+  let hfs = new_fields-ok S t 1 2 ns cs tr.1 e (grind) (grind (hl)) in
+  let R : LOperand × lw.Build = lw.emit (l_new_struct (tr.0 ∷ fs.0)) fs.1 in
+  ok-then S b tr.1 R htr.1 (ok-then S tr.1 fs.1 R hfs.1
+    (emit-ok S (l_new_struct (tr.0 ∷ fs.0)) fs.1 hfs.1.0.1 (and-both true (lops_slots (S + lw.Build.extra fs.1) fs.0) refl
+      (lops-mono S (S + lw.Build.extra fs.1) fs.0 (grind) hfs.0))))
+
+pub closure_type-fine : (S : ℕ) (t : List ℕ) → Stays S (lw.closure_type t)
+closure_type-fine S t b e =
+  fine-then S b (lw.emit_ (l_declare_struct t (l_global core (bytes "Function")) false [] [] []) b) (lw.closure_type t b)
+    (emit-fine S (l_declare_struct t (l_global core (bytes "Function")) false [] [] []) b e refl)
+    (emit-fine S l_latestworld (lw.emit_ (l_declare_struct t (l_global core (bytes "Function")) false [] [] []) b) e refl)
+
+pub closure_method-fine : (S : ℕ) (t : List ℕ) (at : ℕ) (ns : List (List ℕ)) (ts : List (Option PType)) (body : Res)
+    → slots_in (length ns) body ≡ true → leb (lw.sat_add (length ts) 1) (length ns) ≡ true → Stays S (lw.closure_method t at ns ts body)
+closure_method-fine S t at ns ts body hb hn b0 e =
+  let tr = lw.main_read t b0 in
+  let htr = main_read-ok S t b0 e in
+  let to = lw.type_ops ts tr.1 in
+  let hto = type_ops-ok S ts tr.1 e in
+  let b1 = to.1 in
+  let k = lw.sat_add (lw.Build.base b1) (length (lw.Build.defs b1)) in
+  let b2 = lw.emit_ (l_define_method [] (tr.0 ∷ to.0) k) b1 in
+  let f2 = emit-fine S (l_define_method [] (tr.0 ∷ to.0) k) b1 hto.1.0.1
+    (ns-lops (S + lw.Build.extra b1) (tr.0 ∷ to.0) (and-both true (all_not_slot to.0) refl hto.0)) in
+  let d : lw.Def = record { names = ns; nargs = lw.sat_add (length ts) 1; isva = lw.last_va ts; body = lw.strip body; site = at } in
+  let b3 = lw.add_def d b2 in
+  let f3 : Fine S b2 b3 = ((grind, hto.1.0.1), λ g. (g.0, defs-snoc (lw.Build.defs b2) d g.1
+    (and-both (slots_in (length ns) (lw.strip body)) (leb (lw.sat_add (length ts) 1) (length ns)) (strip-in (length ns) body hb) hn))) in
+  let R : lw.Build = lw.emit_ l_latestworld b3 in
+  fine-then S b0 tr.1 R htr.1 (fine-then S tr.1 b1 R hto.1 (fine-then S b1 b2 R f2 (fine-then S b2 b3 R f3 (emit-fine S l_latestworld b3 hto.1.0.1 refl))))
+
+-- The closures' types and methods, in a tree whose slots are below any count: each closure's body below its
+-- own names'.
+pub hoist-fine : (S n : ℕ) (r : Res) → slots_in n r ≡ true → Stays S (lw.hoist r)
+hoist-fine S n (sc.r_closure t at ns ts cs body) h b e =
+  let hb = and-l (slots_in (length ns) body) (leb (lw.sat_add (length ts) 1) (length ns)) h in
+  let hn = and-r (slots_in (length ns) body) (leb (lw.sat_add (length ts) 1) (length ns)) h in
+  let b1 = lw.closure_type t b in
+  let f1 = closure_type-fine S t b e in
+  let b2 = lw.hoist body b1 in
+  let f2 = hoist-fine S (length ns) body hb b1 e in
+  let R : lw.Build = lw.closure_method t at ns ts body b2 in
+  cond-of (Fine S b) (lw.closure_ok ts cs) _ _
+    (fine-then S b b1 R f1 (fine-then S b1 b2 R f2 (closure_method-fine S t at ns ts body hb hn b2 f2.0.1))) (fine-refl S b e)
+hoist-fine S n (sc.r_more t a at ns ts cs body) h b e =
+  let hb = and-l (slots_in (length ns) body) (leb (lw.sat_add (length ts) 1) (length ns)) h in
+  let hn = and-r (slots_in (length ns) body) (leb (lw.sat_add (length ts) 1) (length ns)) h in
+  let b2 = lw.hoist body b in
+  let f2 = hoist-fine S (length ns) body hb b e in
+  let R : lw.Build = lw.closure_method t at ns ts body b2 in
+  cond-of (Fine S b) (lw.closure_ok ts cs) _ _
+    (fine-then S b b2 R f2 (closure_method-fine S t at ns ts body hb hn b2 f2.0.1)) (fine-refl S b e)
+hoist-fine S n (sc.r_app f a) h b e =
+  let f1 = hoist-fine S n f (and-l (slots_in n f) (slots_in n a) h) b e in
+  let R : lw.Build = lw.hoist a (lw.hoist f b) in
+  fine-then S b (lw.hoist f b) R f1 (hoist-fine S n a (and-r (slots_in n f) (slots_in n a) h) (lw.hoist f b) f1.0.1)
+hoist-fine S n (sc.set_slot k v) h b e = hoist-fine S n v (and-r (ltb k n) (slots_in n v) h) b e
+hoist-fine S n (sc.set_global x v) h b e = hoist-fine S n v h b e
+hoist-fine S n (sc.block ids body) h b e = hoist-fine S n body (and-r (ids_below n ids) (slots_in n body) h) b e
+hoist-fine S n (sc.init k v body) h b e =
+  let rest = and-r (ltb k n) (slots_in n v && slots_in n body) h in
+  let f1 = hoist-fine S n v (and-l (slots_in n v) (slots_in n body) rest) b e in
+  let R : lw.Build = lw.hoist body (lw.hoist v b) in
+  fine-then S b (lw.hoist v b) R f1 (hoist-fine S n body (and-r (slots_in n v) (slots_in n body) rest) (lw.hoist v b) f1.0.1)
+hoist-fine S n (sc.loop l it body) h b e =
+  let f1 = hoist-fine S n it (and-l (slots_in n it) (slots_in n body) h) b e in
+  let R : lw.Build = lw.hoist body (lw.hoist it b) in
+  fine-then S b (lw.hoist it b) R f1 (hoist-fine S n body (and-r (slots_in n it) (slots_in n body) h) (lw.hoist it b) f1.0.1)
+hoist-fine S n (sc.r_seq x y) h b e =
+  let f1 = hoist-fine S n x (and-l (slots_in n x) (slots_in n y) h) b e in
+  let R : lw.Build = lw.hoist y (lw.hoist x b) in
+  fine-then S b (lw.hoist x b) R f1 (hoist-fine S n y (and-r (slots_in n x) (slots_in n y) h) (lw.hoist x b) f1.0.1)
+hoist-fine S n (sc.r_ssa_let x v body) h b e =
+  let f1 = hoist-fine S n v (and-l (slots_in n v) (slots_in n body) h) b e in
+  let R : lw.Build = lw.hoist body (lw.hoist v b) in
+  fine-then S b (lw.hoist v b) R f1 (hoist-fine S n body (and-r (slots_in n v) (slots_in n body) h) (lw.hoist v b) f1.0.1)
+hoist-fine S n (sc.r_destructure pt v) h b e =
+  let f1 = hoist-fine S n pt (and-l (slots_in n pt) (slots_in n v) h) b e in
+  let R : lw.Build = lw.hoist v (lw.hoist pt b) in
+  fine-then S b (lw.hoist pt b) R f1 (hoist-fine S n v (and-r (slots_in n pt) (slots_in n v) h) (lw.hoist pt b) f1.0.1)
+hoist-fine S n other h b e = fine-refl S b e
+
+pub closure_node-ok : (S : ℕ) (t : List ℕ) (at : ℕ) (ns : List (List ℕ)) (ts : List (Option PType)) (cs : List (List ℕ × ℕ × ℕ)) (body : Res)
+    → slots_in S (sc.r_closure t at ns ts cs body) ≡ true → Code S (lw.closure_node t at ns ts cs body)
+closure_node-ok S t at ns ts cs body h b e =
+  let hb = lw.hoist (sc.r_closure t at ns ts cs body) b in
+  let fh = hoist-fine S S (sc.r_closure t at ns ts cs body) h b e in
+  let tr = lw.main_read t hb in
+  let htr = main_read-ok S t hb fh.0.1 in
+  let R : LOperand × lw.Build = lw.emit (l_new_struct (tr.0 ∷ [])) tr.1 in
+  cond-of (Ok S b) (lw.closure_ok ts cs) _ _
+    (ok-then S b hb R fh (ok-then S hb tr.1 R htr.1 (emit-ok S (l_new_struct (tr.0 ∷ [])) tr.1 fh.0.1 refl)))
+    (unsupported-ok S b e)
+
+-- A local function's later method (#1732): its method hoisted, then an instance of its type.
+pub more_node-ok : (S : ℕ) (t : List ℕ) (a at : ℕ) (ns : List (List ℕ)) (ts : List (Option PType)) (cs : List (List ℕ × ℕ × ℕ)) (body : Res)
+    → slots_in S (sc.r_more t a at ns ts cs body) ≡ true → Code S (lw.more_node t a at ns ts cs body)
+more_node-ok S t a at ns ts cs body h b e =
+  let hb = lw.hoist (sc.r_more t a at ns ts cs body) b in
+  let fh = hoist-fine S S (sc.r_more t a at ns ts cs body) h b e in
+  let tr = lw.main_read t hb in
+  let htr = main_read-ok S t hb fh.0.1 in
+  let R : LOperand × lw.Build = lw.emit (l_new_struct (tr.0 ∷ [])) tr.1 in
+  cond-of (Ok S b) (lw.closure_ok ts cs) _ _
+    (ok-then S b hb R fh (ok-then S hb tr.1 R htr.1 (emit-ok S (l_new_struct (tr.0 ∷ [])) tr.1 fh.0.1 refl)))
+    (unsupported-ok S b e)
+
+-- A method built: a call method (#1850) declares nothing and is `nothing`; any other is its function.
+pub method_built-ok : (S : ℕ) (f : List ℕ) (at : ℕ) (ns : List (List ℕ)) (ts : List (Option PType)) (body : Res)
+    → slots_in (length ns) body ≡ true → leb (lw.sat_add (length ts) 1) (length ns) ≡ true → Code S (lw.method_built f at ns ts body)
+method_built-ok S f at ns ts body hb hn b e =
+  let b0 = lw.declared f b in
+  let f0 = declared-fine S f b e in
+  let b1 = lw.hoist body b0 in
+  let f1 = hoist-fine S (length ns) body hb b0 e in
+  let b2 = lw.method_def f at ns ts (lw.strip body) b1 in
+  let f2 = method_def-fine S f at ns ts (lw.strip body) (strip-in (length ns) body hb) hn b1 f1.0.1 in
+  let R : LOperand × lw.Build = lw.emit (l_atom (l_global main f)) b2 in
+  let c1 = lw.hoist body b in
+  let k1 = hoist-fine S (length ns) body hb b e in
+  let c2 = lw.method_def f at ns ts (lw.strip body) c1 in
+  let k2 = method_def-fine S f at ns ts (lw.strip body) (strip-in (length ns) body hb) hn c1 k1.0.1 in
+  cond-of (Ok S b) (eqb (length f) 0) _ _
+    (refl, fine-then S b c1 c2 k1 k2)
+    (ok-then S b b2 R (fine-then S b b0 b2 f0 (fine-then S b0 b1 b2 f1 f2)) (emit-ok S (l_atom (l_global main f)) b2 f2.0.1 refl))
+
+pub method_node-ok : (S : ℕ) (f : List ℕ) (at : ℕ) (ns : List (List ℕ)) (ts : List (Option PType)) (body : Res)
+    → slots_in S (sc.r_method f at ns ts body) ≡ true → Code S (lw.method_node f at ns ts body)
+method_node-ok S f at ns ts body h b e =
+  let hb = and-l (slots_in (length ns) body) (leb (lw.sat_add (length ts) 1) (length ns)) h in
+  let hn = and-r (slots_in (length ns) body) (leb (lw.sat_add (length ts) 1) (length ns)) h in
+  cond-of (Ok S b) (lw.va_ok ts) _ _ (method_built-ok S f at ns ts body hb hn b e) (unsupported-ok S b e)
+
+-- ---- The pass
+
+-- Every tree's code, at any fuel, its slots below the context's bindings': by induction on the fuel.
+pub cmp-slots : (n : ℕ) → Go (lw.cmp n)
+cmp-slots zero c cc r hr b e = unsupported-ok (lw.Ctx.slots c) b e
+cmp-slots (suc n) c cc (sc.r_lit l) hr b e = literal-ok (lw.Ctx.slots c) l b e
+cmp-slots (suc n) c cc (sc.r_quoted x) hr b e = (refl, fine-refl (lw.Ctx.slots c) b e)
+cmp-slots (suc n) c cc (sc.r_core x) hr b e = core_op-ok (lw.Ctx.slots c) x b e
+cmp-slots (suc n) c cc (sc.slot k) hr b e =
+  emit-ok (lw.Ctx.slots c) (l_atom (l_slot (lw.sat_add k 1))) b e (local-slot (lw.Ctx.slots c) (lw.Ctx.slots c + lw.Build.extra b) k hr (grind))
+cmp-slots (suc n) c cc (sc.global x) hr b e = read_global-on (lw.Ctx.slots c) x c b (lw.Ctx.target c) e cc.1
+cmp-slots (suc n) c cc (sc.set_slot k v) hr b e =
+  let S = lw.Ctx.slots c in
+  let r = lw.cmp n c v b in
+  let h = cmp-slots n c cc v (and-r (ltb k S) (slots_in S v) hr) b e in
+  ok-then S b r.1 (lw.assigned (l_to_slot (lw.sat_add k 1)) r) h.1
+    (h.0, emit-fine S (l_assign (l_to_slot (lw.sat_add k 1)) (l_rhs_atom r.0)) r.1 h.1.0.1
+      (and-both (slot_ok (S + lw.Build.extra r.1) (lw.sat_add k 1)) (lop_slots (S + lw.Build.extra r.1) r.0)
+        (local-slot S (S + lw.Build.extra r.1) k (and-l (ltb k S) (slots_in S v) hr) (grind)) (ns-lop (S + lw.Build.extra r.1) r.0 h.0)))
+cmp-slots (suc n) c cc (sc.set_global x v) hr b e =
+  let S = lw.Ctx.slots c in
+  let r = lw.cmp n c v b in
+  let h = cmp-slots n c cc v hr b e in
+  ok-then S b r.1 (lw.assigned (l_to_global main x) r) h.1
+    (h.0, emit-fine S (l_assign (l_to_global main x) (l_rhs_atom r.0)) r.1 h.1.0.1 (ns-lop (S + lw.Build.extra r.1) r.0 h.0))
+cmp-slots (suc n) c cc (sc.block ids body) hr b e =
+  let S = lw.Ctx.slots c in
+  let f1 = newvars-fine S ids (and-l (ids_below S ids) (slots_in S body) hr) b e in
+  let R : LOperand × lw.Build = lw.cmp n c body (lw.newvars ids b) in
+  ok-then S b (lw.newvars ids b) R f1 (cmp-slots n c cc body (and-r (ids_below S ids) (slots_in S body) hr) (lw.newvars ids b) f1.0.1)
+cmp-slots (suc n) c cc (sc.init k v (sc.block ids body)) hr b e =
+  let S = lw.Ctx.slots c in
+  let hk = and-l (ltb k S) (slots_in S v && (ids_below S ids && slots_in S body)) hr in
+  let rest = and-r (ltb k S) (slots_in S v && (ids_below S ids && slots_in S body)) hr in
+  let hblk = and-r (slots_in S v) (ids_below S ids && slots_in S body) rest in
+  let r = lw.cmp n c v b in
+  let h = cmp-slots n c cc v (and-l (slots_in S v) (ids_below S ids && slots_in S body) rest) b e in
+  let er = h.1.0.1 in
+  let bn = lw.newvars ids r.1 in
+  let fn = newvars-fine S ids (and-l (ids_below S ids) (slots_in S body) hblk) r.1 er in
+  let ba = lw.emit_ (l_assign (l_to_slot (lw.sat_add k 1)) (l_rhs_atom r.0)) bn in
+  let fa = emit-fine S (l_assign (l_to_slot (lw.sat_add k 1)) (l_rhs_atom r.0)) bn fn.0.1
+    (and-both (slot_ok (S + lw.Build.extra bn) (lw.sat_add k 1)) (lop_slots (S + lw.Build.extra bn) r.0)
+      (local-slot S (S + lw.Build.extra bn) k hk (grind)) (ns-lop (S + lw.Build.extra bn) r.0 h.0)) in
+  let R : LOperand × lw.Build = lw.cmp n c body ba in
+  ok-then S b r.1 R h.1 (ok-then S r.1 bn R fn (ok-then S bn ba R fa
+    (cmp-slots n c cc body (and-r (ids_below S ids) (slots_in S body) hblk) ba fn.0.1)))
+cmp-slots (suc n) c cc (sc.init k v body) hr b e =
+  let S = lw.Ctx.slots c in
+  let hk = and-l (ltb k S) (slots_in S v && slots_in S body) hr in
+  let rest = and-r (ltb k S) (slots_in S v && slots_in S body) hr in
+  let r = lw.cmp n c v b in
+  let h = cmp-slots n c cc v (and-l (slots_in S v) (slots_in S body) rest) b e in
+  let er = h.1.0.1 in
+  let ba = lw.emit_ (l_assign (l_to_slot (lw.sat_add k 1)) (l_rhs_atom r.0)) r.1 in
+  let fa = emit-fine S (l_assign (l_to_slot (lw.sat_add k 1)) (l_rhs_atom r.0)) r.1 er
+    (and-both (slot_ok (S + lw.Build.extra r.1) (lw.sat_add k 1)) (lop_slots (S + lw.Build.extra r.1) r.0)
+      (local-slot S (S + lw.Build.extra r.1) k hk (grind)) (ns-lop (S + lw.Build.extra r.1) r.0 h.0)) in
+  let R : LOperand × lw.Build = lw.cmp n c body ba in
+  ok-then S b r.1 R h.1 (ok-then S r.1 ba R fa (cmp-slots n c cc body (and-r (slots_in S v) (slots_in S body) rest) ba er))
+cmp-slots (suc n) c cc (sc.r_seq x y) hr b e =
+  let S = lw.Ctx.slots c in
+  let h = cmp-slots n c cc x (and-l (slots_in S x) (slots_in S y) hr) b e in
+  let R : LOperand × lw.Build = lw.cmp n c y (lw.cmp n c x b).1 in
+  ok-then S b (lw.cmp n c x b).1 R h.1 (cmp-slots n c cc y (and-r (slots_in S x) (slots_in S y) hr) (lw.cmp n c x b).1 h.1.0.1)
+cmp-slots (suc n) c cc (sc.r_ssa_let x v body) hr b e =
+  let S = lw.Ctx.slots c in
+  let r = lw.cmp n c v b in
+  let h = cmp-slots n c cc v (and-l (slots_in S v) (slots_in S body) hr) b e in
+  let R : LOperand × lw.Build = lw.cmp n (lw.with_ssa c x r.0) body r.1 in
+  ok-then S b r.1 R h.1
+    (cmp-slots n (lw.with_ssa c x r.0) (cc.0, cc.1, and-both (not_slot r.0) (ssa_ns (lw.Ctx.ssa c)) h.0 cc.2) body
+      (and-r (slots_in S v) (slots_in S body) hr) r.1 h.1.0.1)
+cmp-slots (suc n) c cc (sc.r_ssa_ref x) hr b e = ssa_ref-ok (lw.Ctx.slots c) (lw.ssa_op x (lw.Ctx.ssa c)) (ssa_op-ns x (lw.Ctx.ssa c) cc.2) b e
+cmp-slots (suc n) c cc sc.void hr b e = (refl, fine-refl (lw.Ctx.slots c) b e)
+cmp-slots (suc n) c cc (sc.r_head h) hr b e = node-ok (lw.cmp n) (cmp-slots n) c cc h [] refl b e
+cmp-slots (suc n) c cc (sc.r_app f a) hr b e =
+  app_node-ok (lw.cmp n) (cmp-slots n) c cc (lw.rspine (sc.r_app f a)) (rspine-in (lw.Ctx.slots c) (sc.r_app f a) hr).1 b e
+cmp-slots (suc n) c cc (sc.r_destructure p v) hr b e =
+  let S = lw.Ctx.slots c in
+  destructure_node-ok (lw.cmp n) (cmp-slots n) (lw.unpack n) c (unpack-fine S n) cc p v (and-l (slots_in S p) (slots_in S v) hr)
+    (and-r (slots_in S p) (slots_in S v) hr) b e
+cmp-slots (suc n) c cc (sc.loop l it body) hr b e =
+  let S = lw.Ctx.slots c in
+  for_node-ok (lw.cmp n) (cmp-slots n) c cc l it body (and-l (slots_in S it) (slots_in S body) hr) (and-r (slots_in S it) (slots_in S body) hr) b e
+cmp-slots (suc n) c cc (sc.take_slot k) hr b e =
+  let S = lw.Ctx.slots c in
+  (refl, emit-fine S (l_assign (l_to_slot (lw.sat_add k 1)) (l_rhs_atom (lw.Ctx.elem c))) b e
+    (and-both (slot_ok (S + lw.Build.extra b) (lw.sat_add k 1)) (lop_slots (S + lw.Build.extra b) (lw.Ctx.elem c))
+      (local-slot S (S + lw.Build.extra b) k hr (grind)) (ns-lop (S + lw.Build.extra b) (lw.Ctx.elem c) cc.0)))
+cmp-slots (suc n) c cc sc.r_elem hr b e = (cc.0, fine-refl (lw.Ctx.slots c) b e)
+cmp-slots (suc n) c cc (sc.take_global x) hr b e =
+  (refl, emit-fine (lw.Ctx.slots c) (l_assign (l_to_global main x) (l_rhs_atom (lw.Ctx.elem c))) b e
+    (ns-lop (lw.Ctx.slots c + lw.Build.extra b) (lw.Ctx.elem c) cc.0))
+cmp-slots (suc n) c cc (sc.r_fn_decl f) hr b e =
+  let S = lw.Ctx.slots c in
+  let f0 = declared-fine S f b e in
+  let R : LOperand × lw.Build = lw.emit (l_atom (l_global main f)) (lw.declared f b) in
+  ok-then S b (lw.declared f b) R f0 (emit-ok S (l_atom (l_global main f)) (lw.declared f b) e refl)
+cmp-slots (suc n) c cc (sc.r_type_decl t s) hr b e =
+  let S = lw.Ctx.slots c in
+  let so = lw.sup_operand s b in
+  let hso = sup_operand-ok S s b e in
+  let R : lw.Build = lw.emit_ (l_declare_type t so.0) so.1 in
+  (refl, fine-then S b so.1 R hso.1 (emit-fine S (l_declare_type t so.0) so.1 hso.1.0.1 (ns-lop (S + lw.Build.extra so.1) so.0 hso.0)))
+cmp-slots (suc n) c cc (sc.r_struct_decl at t s m ns ts) hr b e = struct_decl-ok (lw.Ctx.slots c) at t s m ns ts hr b e
+cmp-slots (suc n) c cc (sc.r_new t ns cs) hr b e = new-ok (lw.Ctx.slots c) t ns cs b e hr
+cmp-slots (suc n) c cc (sc.r_method f at ns ts body) hr b e = method_node-ok (lw.Ctx.slots c) f at ns ts body hr b e
+cmp-slots (suc n) c cc (sc.r_closure t at ns ts cs body) hr b e = closure_node-ok (lw.Ctx.slots c) t at ns ts cs body hr b e
+cmp-slots (suc n) c cc (sc.r_more t a at ns ts cs body) hr b e = more_node-ok (lw.Ctx.slots c) t a at ns ts cs body hr b e
+cmp-slots (suc n) c cc other hr b e = unsupported-ok (lw.Ctx.slots c) b e
+
+-- A top-level statement's or a method body's build, its tree's slots below its bindings'.
+pub lower_build-slots : (names : List (List ℕ)) (k : ℕ) (t : Bool) (r : Res) → slots_in (length names) r ≡ true
+    → Good (length names) (lw.lower_build names k t r)
+lower_build-slots names k t r hr =
+  let c0 : lw.Ctx = record { slots = length names; loops = []; elem = lw.nothing_op; target = none; pos = 0; count = 0; ssa = []; toplevel = t } in
+  let res = lw.cmp lw.fuel c0 r (lw.empty_at k) in
+  let h = cmp-slots lw.fuel c0 (refl, refl, refl) r hr (lw.empty_at k) (grind) in
+  (emit-fine (length names) (l_ret res.0) res.1 h.1.0.1 (ns-lop (length names + lw.Build.extra res.1) res.0 h.0)).1 (h.1.1 (refl, refl))
+
+-- The code's slots: the bindings', then a merge slot for each `extra`.
+pub slots-of : (names : List (List ℕ)) (nargs : ℕ) (isva : Bool) (site : Option ℕ) (b : lw.Build) → Good (length names) b
+    → stmts_slots (length (CodeInfo.slotnames (renumber (lw.linear_of names nargs isva site b))))
+        (CodeInfo.code (renumber (lw.linear_of names nargs isva site b))) ≡ true
+slots-of names nargs isva site b g =
+  let lin = lw.linear_of names nargs isva site b in
+  let len : length (names ++ replicate (lw.Build.extra b) []) ≡ length names + lw.Build.extra b = grind (lengths) in
+  items-slots-stmts (length (Linear.slotnames lin)) (tables lin).0 (tables lin).1 (Linear.items lin)
+    ∙ subst (λ m. items_slots m (lw.Build.items b) ≡ true) (sym len) g.0
+
+-- **Part 2 of `well_formed`** (#2035): a lowered top-level statement's slots, renumbered, are among its
+-- slots, and its methods' bodies are good (`defs_ok`), when its tree's slots are below its bindings'.
+pub lower-slots : (names : List (List ℕ)) (k : ℕ) (r : Res) → slots_in (length names) r ≡ true
+    → (stmts_slots (length (CodeInfo.slotnames (renumber (lw.lower_at names k r)))) (CodeInfo.code (renumber (lw.lower_at names k r))) ≡ true)
+      × (defs_ok (lw.defs_at names k r) ≡ true)
+lower-slots names k r hr =
+  let g = lower_build-slots names k true r hr in
+  (slots-of names 0 false none (lw.lower_build names k true r) g, g.1)
+
+-- And a good method's body: its slots, and its argument count at most its slots'.
+pub body-slots : (d : lw.Def) → def_ok d ≡ true
+    → (stmts_slots (length (CodeInfo.slotnames (renumber (lw.body_of d)))) (CodeInfo.code (renumber (lw.body_of d))) ≡ true)
+      × (leb (CodeInfo.nargs (renumber (lw.body_of d))) (length (CodeInfo.slotnames (renumber (lw.body_of d)))) ≡ true)
+body-slots d h =
+  let b = lw.lower_build (lw.Def.names d) 0 false (lw.Def.body d) in
+  let g = lower_build-slots (lw.Def.names d) 0 false (lw.Def.body d) (and-l (slots_in (length (lw.Def.names d)) (lw.Def.body d)) (leb (lw.Def.nargs d) (length (lw.Def.names d))) h) in
+  (slots-of (lw.Def.names d) (lw.Def.nargs d) (lw.Def.isva d) (some (lw.Def.site d)) b g,
+   grind (and-r (slots_in (length (lw.Def.names d)) (lw.Def.body d)) (leb (lw.Def.nargs d) (length (lw.Def.names d))) h, lengths))

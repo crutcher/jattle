@@ -11,8 +11,8 @@ interpreter of M4 (#286) evaluates it, and M5's lowering will take it as input.
 Julia's order, symbols, and literal values.
 
 **Not for** the bytes of a parse (use `syntax`'s nodes), or where Verne's `Expr` differs from Julia's
-on purpose: an integer wider than 64 bits keeps its value (#293), an interpolated string literal is
-joined into the text around it (#1508), and a node keeps its span instead of a `LineNumberNode`.
+on purpose: an integer wider than 64 bits keeps its value (#293), and a node keeps its span instead
+of a `LineNumberNode`.
 
 ## Modules
 
@@ -48,7 +48,11 @@ The rules for strings and characters (#70), JuliaSyntax's `_string_to_Expr`: a `
 its adjacent `Str` literals into one, over both their spans (`glue`, `join_strs`); its chunks are
 split where a triple-quoted string's indentation or a backslash before a newline is trivia, and
 the parser has marked those already. One literal left alone is the string's value, over the node's
-span (`string_of`); anything else, as with an interpolation, is `string` over its parts. A `char`
+span (`string_of`); anything else, as with an interpolation, is `string` over its parts. A string
+literal in parentheses, `"a$("b")c"`, is not joined: it is `(string "b")`, over the literal's span, as
+`_string_to_Expr` wraps it (JuliaLang/julia#38501). Parentheses give what they hold before the
+`string` rule runs, so the stack machine tells it which arguments they were: `take_args` reads each
+entry's `Expr` as its node does (`arg_of`, `interp`, `wrap_str`; #1508). A `char`
 node gives what it holds, as parentheses do. A command (`cmdstring`) is `Core.@cmd`'s call on its
 string (layer 6, below).
 
@@ -142,6 +146,11 @@ is smaller than `e`, the measure a pass recurses by) and `spine-head-size`.
 
 ## How it is checked
 
+- **Mutants:** `tools/python/mutants.py ast --all` (#1484): 396 of 401 killed, by the proofs (each
+  function is proved equal to its spec) and the tests. The 5 that survive still prove `result ≡ spec`, so
+  each computes the same function; `tests/mutants/ast.txt` gives the reasons (a `% 257` of a value
+  below 256, bounds whose arms agree at equality, and `/ 513` for `/ 512` where the two differ only on
+  flags whose `parens` bit is clear).
 - **Tests** (`src/tests.rt`, #1189): `to_expr`, through `from_source`, on a statement of each rule
   above: infix and prefix calls, parentheses, `parameters` moved second, a glued sign, hex and float
   literals, `Bool`s, `+=` and `?:`; strings and characters (#70: escapes, a triple-quoted string's
@@ -189,7 +198,7 @@ is smaller than `e`, the measure a pass recurses by) and `spine-head-size`.
   `(+)(x)`; and type definitions, #740: `abstract type`, `struct` and `mutable struct`, fields with
   docstrings; and docstrings before definitions); string and character literals (`gen_string_program`, #70: strings
   dense with escapes, good and bad, triple-quoted ones indented, a backslash before a newline,
-  interpolations of names and calls, and characters); and the rest
+  interpolations of names, calls and string literals (#1508), and characters); and the rest
   `m5prog`: half M4's (`m4expr`: numbers with and without signs,
   names, `true`, `false`, `nothing`, arithmetic, comparisons and their chains, `!`, `&&`, `||`,
   parentheses, calls, assignment, statements), half M5's statements around them (`if`, `elseif`,
@@ -199,9 +208,9 @@ is smaller than `e`, the measure a pass recurses by) and `spine-head-size`.
 
 ## Pitfalls
 
-- **An interpolated string literal is joined into the text around it** (#70, #1508): `"a$("b")c"` is the
-  literal `"abc"`, where Julia's `Expr` is `(string "a" (string "b") "c")`. Parentheses give what
-  they hold before the `string` rule sees them, so it can't tell `$("b")` from a chunk. The value is
-  the same once `string` runs; only the `Expr` differs, and the differential test doesn't generate it.
+- **Parentheses are gone before the parent's rule runs** (#1508). JuliaSyntax keeps `parens` until the
+  parent's `fixup_Expr_child`, and `_string_to_Expr` reads them; here a rule that must know which
+  arguments were parenthesized learns it from the entries, in `take_args` (`interp`), not from the
+  `Expr`s, which are the same either way.
 - **A literal's text includes its sign.** The first run of the differential test found that `-1`
   read as 0, here and in `syntax`'s `float_check` (#294). Read a number past `sign_width`.

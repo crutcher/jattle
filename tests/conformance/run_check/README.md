@@ -9,7 +9,7 @@ Each program in [`tests/conformance/run`](../run) runs through `cli::interpret` 
   statement lowered, #335) and `eval`.
 - **Which claims:** a program's printed output (byte for byte, or by the float relation for a `float` program), lowering's warnings as Julia's console
   logger renders them (`cli::render_logs`, the file named `FILE`; the binary names it by its absolute path, as Julia
-  does, #487, and `tools/python/binary_check.py` checks that), and how it ends: `ok`, or Julia's whole
+  does, #487, and `tools/typescript/src/binary_check.ts` checks that), and how it ends: `ok`, or Julia's whole
   first `ERROR:` line after `ERROR: LoadError: ` (#367), such as `MethodError: no method matching
   +(::Nothing, ::Int64)`, against `cli::report`'s text, which `verne` prints.
 - **On what data:** hand-written programs over M4's and M5's subsets. They cover:
@@ -42,7 +42,7 @@ Each program in [`tests/conformance/run`](../run) runs through `cli::interpret` 
 
   The folder's default comparison modes are `paths merged` ([`compare_defaults.txt`](../compare_defaults.txt),
   #1535): the file's path written `FILE`, and, for a program that writes to stderr before it ends (one
-  that warns), a `.merged` file, which `tools/python/binary_check.py` uses: Julia's output with both
+  that warns), a `.merged` file, which `tools/typescript/src/binary_check.ts` uses: Julia's output with both
   streams in one pipe, in order, up to its first `ERROR: ` (#957). A program's `# compare:`
   header names other modes (`tools/typescript/src/compare.ts`).
 - **How Verne's text is held to Julia's** ([`src/compare.rt`](src/compare.rt), #1634, #1571): by the
@@ -55,8 +55,11 @@ Each program in [`tests/conformance/run`](../run) runs through `cli::interpret` 
   other text byte for byte. Here a Float32 agrees only with its own text, which is stricter; Verne
   prints none yet. The renaming modes, `worlds`, `gensyms` and `addresses` (#1571), rename Verne's
   text as compare.ts renamed Julia's when it was recorded; both sides run the cases of
-  [`rename_cases.txt`](../rename_cases.txt). `paths`, `frames` and `merged` already hold (Verne names the file `FILE` and writes no stack trace; `merged` is
-  `binary_check.py`'s).
+  [`rename_cases.txt`](../rename_cases.txt). `paths` and `merged` already hold (Verne names the file
+  `FILE`; `merged` is `binary_check.ts`'s). **`frames` and `untraced` (#1544):** a `reports/`
+  expectation records the user's frames of Julia's stack trace. Verne writes no trace yet (#1699), so
+  those programs are `untraced` by their folder's default, and the expectation's trace is cut before
+  the comparison (`without_trace`); a trace on Verne's side fails, as a stale mark.
   Each `.out` file is the status line, then the warnings (none for most), then what the program printed. `tests/conformance/regenerate.sh` writes it by running
   `julia FILE`, and presubmit checks that regenerating changes nothing.
 - **Both evaluators** (#921, #1566): every program runs by the recursion and by the machine

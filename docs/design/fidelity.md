@@ -3,9 +3,10 @@
 The decision is [ADR 0008](../../adr/0008-fidelity-contract/README.md), from RFC 08 (#923), adopted by
 the maintainer on 2026-12-25. This page is the contract it adopts: the reference profile, the classes
 of observables, the claim Verne makes, the rules for numerics, version as data, and the conformance
-profiles and structural tests the maintainer asked for. The RFC's evidence and measurements are in
-its draft PRs, #929 and #1499 (`docs/frontier/rfcs/08-fidelity-charter.md` and
-`docs/frontier/reviews/08/` on their branches); this page cites them as "the RFC".
+profiles and structural tests the maintainer asked for. The RFC's evidence and measurements are its
+record on `main`: [`docs/frontier/rfcs/08-fidelity-charter.md`](../frontier/rfcs/08-fidelity-charter.md)
+and [`docs/frontier/reviews/08/`](../frontier/reviews/08/), from its draft PRs #929 and #1499; this page
+cites them as "the RFC".
 
 **In one paragraph.** Julia doesn't print one thing: the same 1.14.0-rc1 binary on one machine gives
 three different float `sum`s, orders stdout and stderr differently on a file and on a pipe, fuses some
@@ -121,7 +122,7 @@ comment, in place of the ad hoc `sed` in `tests/conformance/regenerate.sh` and
 `tools/shell/compare_julia.sh`:
 
 ```julia
-# compare: exact | worlds | gensyms | addresses | paths | frames | merged | float | structure
+# compare: exact | worlds | gensyms | addresses | paths | frames | untraced | merged | float | structure
 ```
 
 `exact` is the default. Each other mode is one named normalisation of the Relation class, applied to
@@ -130,9 +131,9 @@ both sides. The harness runs Julia with the profile's command line.
 As built (#1535): the header is a comment before the program's first line of code, and lists its modes
 (`# compare: paths frames`). It names all of them, so it replaces the folder's default, which
 `tests/conformance/compare_defaults.txt` gives where one rule covers a whole folder (`run/`: `paths
-merged`; `syntax_errors/`: `paths`; `reports/`: `paths frames`). One library,
+merged`; `syntax_errors/`: `paths`; `reports/`: `paths frames untraced`). One library,
 `tools/typescript/src/compare.ts`, reads the headers and applies the modes for `regenerate.sh`,
-`tools/shell/compare_julia.sh` and `tools/python/binary_check.py`, and says exactly what each does.
+`tools/shell/compare_julia.sh` and `tools/typescript/src/binary_check.ts`, and says exactly what each does.
 `merged` is the merged-stream mode: stdout and stderr through one pipe, in the order they happen (#957),
 up to Julia's first `ERROR: `, recorded as `.merged` where that holds more than stdout alone.
 `structure` is the relation of "Structural result tests", below.
@@ -193,6 +194,21 @@ anywhere else.
 **Stack traces** are compared on the error line, `in expression starting at`, and the *user* frames:
 name, signature, `file:line:column`. Base frames, `[inlined]` markers and `repeated N times` counts are
 normalised away. Verne can't match Base's frames with its own prelude.
+
+As built (#1544, the harness's half): `frames` reduces each trace, on both sides, to the frames in the
+program's own file, renumbered from 1, with `[inlined]` dropped; a fold keeps its frames once, then
+` (repeated)` with no count, since the count is Julia's 80,000-entry buffer. `reports/*.err` record
+those frames. Verne prints no trace yet (#1699), so `reports/` is `paths frames untraced` by default:
+`untraced` marks a program whose recorded frames Verne can't give yet, the comparison sets them aside,
+and it fails if Verne's side has a trace after all. `compare.ts untraced` lists the marked programs. A
+program Verne can trace gets `# compare: paths frames`, and is compared frame for frame.
+- **RFC 13** (#1641) decides what Verne's trace will be: a function of the machine's state, live frames
+  only from `stacktrace()`, and, with tail calls on, a printed record of the dropped calls that lives on
+  the machine only. That record is one more normalisation of this Relation: `frames` will read its
+  line as it reads Julia's fold, and no new mode is needed.
+- **Not settled:** an overflow's trace. Julia's buffer loses the outer frames, and where a mutual
+  recursion's trace starts depends on the depth, which is Profile class. Those programs stay
+  `untraced` until #1699 has a trace to hold to a relation.
 
 **Structural result tests** (the maintainer, on #923). Some tests compare the *value* a program
 computes, not the bytes it prints:

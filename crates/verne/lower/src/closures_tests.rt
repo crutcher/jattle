@@ -69,6 +69,17 @@ fn text(t: &str) -> String {
     s
 }
 
+/// The `MethodError` of an object called (#1661): its type's text, the arguments, the closest
+/// candidates, and its name if it is a closure's.
+fn not_callable_as(t: &[u8], vs: Vec<Value>, cs: Vec<(Vec<u8>, usize)>, f: &[u8]) -> Exception {
+    hinted(t, vs, cs, f, 0)
+}
+
+/// The same, with rc1's hint (#1801): 1 an array's, 2 a number's.
+fn hinted(t: &[u8], vs: Vec<Value>, cs: Vec<(Vec<u8>, usize)>, f: &[u8], h: u8) -> Exception {
+    Exception::MethodInstance(t.to_vec(), vs, Box::new((cs, f.to_vec(), h)))
+}
+
 fn printed(t: &[u8]) -> Option<(Run, Vec<u8>)> {
     Some((Run::returned(Value::Nothing), t.to_vec()))
 }
@@ -93,10 +104,64 @@ fn runs_closures() -> u8
         expect_that_pure!(log, ended(b"f = x -> (g = y -> y + 1; g(x) * 2)\nprintln(f(3))\n"), eq(printed(b"8\n")));
         // Typed parameters dispatch: a closure has one method, so a call of another type has none.
         expect_that_pure!(log, ended(b"f = (x::Int) -> x + 1\nprintln(f(1))\n"), eq(printed(b"2\n")));
-        // A closure called with the wrong number of arguments: Julia's `MethodError`, not shown yet.
-        expect_that_pure!(log, ended(b"f = x -> x\nf(1, 2)\n"), eq(Some((Run::threw(Exception::Unsupported), Vec::new()))));
+        // A closure called with the wrong number of arguments: Julia's `MethodError` (#1661), its type
+        // `var"#1#2"`, the closest candidate `(::var"#1#2")(::Any)` (defined at byte 4), and its name `#1`.
+        expect_that_pure!(log, ended(b"f = x -> x\nf(1, 2)\n"), eq(Some((Run::threw(not_callable_as(b"var\"#1#2\"",
+            [Value::Int(1), Value::Int(2)].to_vec(), [(b"(::var\"#1#2\")(::Any)".to_vec(), 4)].to_vec(), b"#1")), Vec::new()))));
+        // A local function's: `The function `sq` exists…`, its type `var"#sq#sq##0"`.
+        expect_that_pure!(log, ended(b"let\n  sq(z) = z * z\n  sq(1, 2)\nend\n"), eq(Some((Run::threw(not_callable_as(b"var\"#sq#sq##0\"",
+            [Value::Int(1), Value::Int(2)].to_vec(), [(b"(::var\"#sq#sq##0\")(::Any)".to_vec(), 6)].to_vec(), b"sq")), Vec::new()))));
+        // An instance of a struct with no methods: not callable.
+        expect_that_pure!(log, ended(b"struct P end\nP()(1)\n"), eq(Some((Run::threw(not_callable_as(b"P",
+            [Value::Int(1)].to_vec(), Vec::new(), b"")), Vec::new()))));
         // A closure that uses a variable of an enclosing scope: captures come in a later layer.
         expect_that_pure!(log, ended(b"let\n  a = 1\n  f = x -> x + a\n  f(1)\nend\n"), eq(Some((Run::threw(Exception::Unsupported), Vec::new()))));
+        Ok(())
+    }).finish()
+}
+
+/// A call whose callee is an expression (#1659): the callee first, then the arguments, then its value
+/// called, by either evaluator, as Julia 1.14.0-rc1 prints them.
+#[test]
+#[partial]
+fn calls_an_expression() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        expect_that_pure!(log, ended(b"println((x -> x - 1)(1))\n"), eq(printed(b"0\n")));
+        expect_that_pure!(log, ended(b"k(a) = b -> b + 10\nprintln(k(1)(5))\n"), eq(printed(b"15\n")));
+        expect_that_pure!(log, ended(b"pair = (x -> x + 1, x -> x * 2)\nprintln(pair[2](21))\n"), eq(printed(b"42\n")));
+        expect_that_pure!(log, ended(b"println((false ? div : rem)(17, 5))\n"), eq(printed(b"2\n")));
+        // The callee's value before the arguments': `-1` is printed first.
+        expect_that_pure!(log, ended(b"function s(v)\n  println(v)\n  v\nend\nfunction p()\n  println(-1)\n  x -> x * 100\nend\nprintln(p()(s(1)))\n"),
+            eq(printed(b"-1\n1\n100\n")));
+        // A closure where the callee stands is named first, as rc1 names it: `#1#2`, then the argument's `#3#4`.
+        expect_that_pure!(log, ended(b"h = (x -> x)(y -> y)\nprintln(typeof(h))\n"), eq(printed(b"var\"#3#4\"\n")));
+        // A value that isn't callable (#1801): its objects aren't callable, a number's and a range's with
+        // rc1's hints; the arguments are evaluated first. With no definition there are no method bodies
+        // and no dispatch: `not_callable`, the same.
+        expect_that_pure!(log, ended(b"(:x)(1)\n"), eq(Some((Run::threw(not_callable_as(b"Symbol", [Value::Int(1)].to_vec(), Vec::new(), b"")), Vec::new()))));
+        expect_that_pure!(log, ended(b"x = 2\nx(println(7), 2.5)\n"), eq(Some((Run::threw(hinted(b"Int64", [Value::Nothing, Value::Float(2.5)].to_vec(), Vec::new(), b"", 2)), b"7\n".to_vec()))));
+        expect_that_pure!(log, ended(b"(1:3)(2)\n"), eq(Some((Run::threw(hinted(b"UnitRange{Int64}", [Value::Int(2)].to_vec(), Vec::new(), b"", 1)), Vec::new()))));
+        expect_that_pure!(log, ended(b"(1, Int64)(2)\n"), eq(Some((Run::threw(not_callable_as(b"Tuple{Int64, DataType}", [Value::Int(2)].to_vec(), Vec::new(), b"")), Vec::new()))));
+        expect_that_pure!(log, ended(b"nothing(1)\n"), eq(Some((Run::threw(not_callable_as(b"Nothing", [Value::Int(1)].to_vec(), Vec::new(), b"")), Vec::new()))));
+        expect_that_pure!(log, ended(b"f() = 0\n(:x)(1)\n"), eq(Some((Run::threw(not_callable_as(b"Symbol", [Value::Int(1)].to_vec(), Vec::new(), b"")), Vec::new()))));
+        expect_that_pure!(log, ended(b"f() = 0\nx = 2\nx(println(7))\n"), eq(Some((Run::threw(hinted(b"Int64", [Value::Nothing].to_vec(), Vec::new(), b"", 2)), b"7\n".to_vec()))));
+        expect_that_pure!(log, ended(b"f() = 0\n(1:3)(2)\n"), eq(Some((Run::threw(hinted(b"UnitRange{Int64}", [Value::Int(2)].to_vec(), Vec::new(), b"", 1)), Vec::new()))));
+        expect_that_pure!(log, ended(b"f() = 0\n(1, 2.5)(3)\n"), eq(Some((Run::threw(not_callable_as(b"Tuple{Int64, Float64}", [Value::Int(3)].to_vec(), Vec::new(), b"")), Vec::new()))));
+        expect_that_pure!(log, ended(b"struct N <: Number end\nN()()\n"), eq(Some((Run::threw(hinted(b"N", Vec::new(), Vec::new(), b"", 2)), Vec::new()))));
+        expect_that_pure!(log, ended(b"g(v) = v(1)\ng(nothing)\n"), eq(Some((Run::threw(not_callable_as(b"Nothing", [Value::Int(1)].to_vec(), Vec::new(), b"")), Vec::new()))));
+        let progs: [&[u8]; 3] = [
+            b"println((x -> x - 1)(1))\n",
+            b"k(a) = b -> b + 10\nprintln(k(1)(5))\n",
+            b"nest() = () -> () -> 42\nprintln(nest()()())\n",
+        ];
+        for src in progs {
+            expect_that_pure!(log, ended_by(Root::Machine, src), eq(ended_by(Root::Recursion, src)));
+        }
         Ok(())
     }).finish()
 }
@@ -177,6 +242,64 @@ fn names_closures_as_rc1_does() -> u8
         expect_that_pure!(log, hashed(src), eq(text("#1#2 #3#4 #outer##0#outer##1 #sq#sq##0 #5#6 #7#8")));
         // A closure's body's closure, named after it: rc1 gives `#1#2`, then `#3#4`.
         expect_that_pure!(log, hashed(b"f = x -> (y -> y)\n"), eq(text("#1#2 #3#4")));
+        Ok(())
+    }).finish()
+}
+
+/// A local function of more than one method (#1732): one closure type, named once as rc1 names it
+/// (`#f#f##0`), every method on it; a closure in a later method's body named after `f` (`#f##1#f##2`).
+#[test]
+#[partial]
+fn local_functions_have_one_type() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        expect_that_pure!(log, ended(b"let\n  f(x) = 1\n  f(x, y) = 2\n  println(f(1))\n  println(f(1, 2))\n  println(typeof(f))\n  println(f)\nend\n"),
+            eq(printed(b"1\n2\nvar\"#f#f##0\"\nf\n")));
+        let src: &[u8] = b"let\n  g = y -> y\n  f(x) = 1\n  h = z -> z\n  f(x, y) = (w -> w)(2)\n  k = q -> q\n  println(typeof(g))\n  println(typeof(f))\n  println(typeof(h))\n  println(typeof(k))\n  println(f(1) + f(1, 2))\nend\n";
+        expect_that_pure!(log, ended(src), eq(printed(b"var\"#1#2\"\nvar\"#f#f##0\"\nvar\"#3#4\"\nvar\"#5#6\"\n3\n")));
+        // In a method's body, where its closures' types and methods are defined before the method.
+        let src2: &[u8] = b"function outer(n)\n  f(x) = x\n  f(x, y) = x + y\n  f(n) + f(n, n)\nend\nprintln(outer(2))\n";
+        expect_that_pure!(log, ended(src2), eq(printed(b"6\n")));
+        let progs: [&[u8]; 2] = [src, src2];
+        for p in progs {
+            expect_that_pure!(log, ended_by(Root::Machine, p), eq(ended_by(Root::Recursion, p)));
+        }
+        Ok(())
+    }).finish()
+}
+
+/// Methods on a type's objects (#1850): no name, the callee the first argument under its own name (`q`,
+/// or `#self#`), the definition's value `nothing`; dispatch, recursion through the object, and a
+/// `MethodError` naming the callee `(::Q)`; defaults, each shorter method calling the object. Below the
+/// top scope, refused for now.
+#[test]
+#[partial]
+fn runs_call_methods() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let src: &[u8] = b"struct Q\n  k::Int\nend\n(q::Q)(x::Int) = q.k + x\nfunction (q::Q)(x, y)\n  q.k * x - y\nend\nprintln(Q(2)(3), Q(4)(5, 6))\nstruct Inc end\nr = ((::Inc)(x) = x + 1)\nprintln(r, Inc()(41))\n";
+        expect_that_pure!(log, ended(src), eq(printed(b"514\nnothing42\n")));
+        let rec: &[u8] = b"struct R end\n(q::R)(n::Int) = n == 0 ? 0 : q(n - 1) + 2\n(q::R)(x::Bool) = !x\nprintln(R()(4), R()(true))\n";
+        expect_that_pure!(log, ended(rec), eq(printed(b"8false\n")));
+        let cands = vec![(b"(::Q)(!Matched::Int64)".to_vec(), 13)];
+        expect_that_pure!(log, ended(b"struct Q end\n(q::Q)(x::Int) = x\nQ()(\"a\")\n"),
+            eq(Some((Run::threw(not_callable_as(b"Q", vec![base::values::string(b"a".to_vec())], cands, b"")), Vec::new()))));
+        // With defaults (layer 2): the methods split, each with fewer arguments calling the object.
+        let dflt: &[u8] = b"struct Q\n  k::Int\nend\n(q::Q)(x, y = 2) = q.k + x * y\n(q::Q)(x::Bool, y = q.k) = y\nstruct Inc end\n(::Inc)(x = 41) = x + 1\nprintln(Q(1)(3), Q(1)(3, 4), Q(5)(true), Inc()())\n";
+        expect_that_pure!(log, ended(dflt), eq(printed(b"713542\n")));
+        expect_that_pure!(log, ended(b"struct Q end\nfunction f()\n  (q::Q)(x) = x\nend\nf()\n"), eq(Some((Run::threw(Exception::Unsupported), Vec::new()))));
+        let progs: [&[u8]; 3] = [src, rec, dflt];
+        for p in progs {
+            expect_that_pure!(log, ended_by(Root::Machine, p), eq(ended_by(Root::Recursion, p)));
+        }
         Ok(())
     }).finish()
 }

@@ -5,7 +5,7 @@
 from Prim.Native.Nat use ℕ, zero, suc
 from native.Bool use eqb, leb, ltb
 from Rattle.types.types use build_ids-MODULE_BASE, build_ids-MODULE_CORE
-from Rattle.types.types use Decl, NO_WRAPPER, builtins-COUNT, builtins-FUNCTION, builtins-FLOAT64, builtins-INT64, builtins-BOOL, builtins-CHAR, builtins-BUILTIN,
+from Rattle.types.types use Decl, NO_WRAPPER, builtins-COUNT, builtins-FUNCTION, builtins-FLOAT64, builtins-INT64, builtins-BOOL, builtins-CHAR, builtins-SYMBOL, builtins-BUILTIN,
     builtins-UNSIGNED, builtins-SIGNED, builtins-UINT8, builtins-INT8, builtins-UINT16, builtins-INT16, builtins-UINT32, builtins-INT32, builtins-UINT64, builtins-INT128, builtins-UINT128
 from Rattle.types.specs.Typeof use function_decl
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
@@ -15,7 +15,7 @@ from native.List use length, get_elem?, take, drop
 from Prim.Native.Nat use ◌-◌, ◌+◌
 from text.TextBytes use bytes
 from Rattle.base.specs use
-    Value, Values, tuple, range, function, typ, ty_a, ty_g, instance, symbol, ref, str, chr, vnil, vcons, of_list, to_list, bounds_error, type_error, int, float, bool, nothing, Outcome, ok, thrown, method_error, divide_error, inexact_error, unsupported, identical, string_index_error, construct_error, fixed, kind_bits, kind_signed, typed, of_typed, inexact_to,
+    Value, Values, tuple, range, function, typ, ty_a, ty_g, instance, symbol, ref, str, chr, vnil, vcons, of_list, to_list, bounds_error, type_error, int, float, bool, nothing, Outcome, ok, thrown, method_error, divide_error, inexact_error, unsupported, identical, string_index_error, construct_error, fixed, substr, sub_text, kind_bits, kind_signed, typed, of_typed, inexact_to,
     IntKind, kind_name, kind_of, u8k, i8k, u16k, i16k, u32k, i32k, u64k, i128k, u128k
 from Rattle.lexer.specs.Lex use same
 use Rattle.base.specs.Int64 as i
@@ -26,15 +26,16 @@ from RattleIeee.Float use Float, is_nan
 from Rattle.core.specs.Numbers.F64 use to_bits
 from RattleIeee.Bits use of_bits
 from RattleIeee.Float use binary64
-from Prim.Native.Nat use ◌^◌, ◌/◌, ◌%◌
+from Prim.Native.Nat use ◌^◌, ◌/◌, ◌%◌, ◌*◌
 use Rattle.base.specs.Print as p
 -- Julia's `repr` of a string and of a character (#744), as `syntax`'s error messages already write them.
 from Rattle.syntax.specs.Validate use repr_invalid, repr_char
 use Rattle.eval.specs.Text as tx
 use Rattle.eval.specs.Chars as ch
-use Rattle.eval.specs.BaseMethods as bm
-from Rattle.lexer.specs.Widths use char_count
+use Rattle.eval.specs.Candidates as cd
+from Rattle.lexer.specs.Widths use char_count, text_width
 from Rattle.facts.specs.Lemmas.State use map_step
+from Rattle.facts.specs.Lemmas.Lists use every
 -- The table and what is read off it, generated from `builtins.tsv` (#1766).
 use Rattle.eval.specs.Ops as ops
 pub from Rattle.eval.specs.Ops use Builtin, entry, table, lookup, op_of, OPS, fn_names, intrinsic_names, is_intrinsic_op, canon, proc_op, core_op, fn_op
@@ -153,7 +154,7 @@ kind_op h = cond (eqb h builtins-UINT8) ops.OP_UINT8 (cond (eqb h builtins-INT8)
 -- any other value. A call of the value is a call of the operation by its name (`canon`).
 abbrev pub value_op : Value → ℕ
 value_op (function d n) = cond (op_decl d) (suc d - builtins-COUNT) 0
-value_op (typ (ty_a h) n) = cond (eqb h builtins-FLOAT64) ops.OP_FLOAT64 (cond (eqb h builtins-INT64) ops.OP_INT64 (cond (eqb h builtins-BOOL) ops.OP_BOOL (cond (eqb h builtins-CHAR) ops.OP_CHAR (kind_op h))))
+value_op (typ (ty_a h) n) = cond (eqb h builtins-FLOAT64) ops.OP_FLOAT64 (cond (eqb h builtins-INT64) ops.OP_INT64 (cond (eqb h builtins-BOOL) ops.OP_BOOL (cond (eqb h builtins-CHAR) ops.OP_CHAR (cond (eqb h builtins-SYMBOL) ops.OP_SYMBOL (kind_op h)))))
 value_op (instance d n t) = cond (is_intrinsic_decl d) (intrinsic_op t) 0
 value_op other = 0
 
@@ -214,6 +215,23 @@ fixed_equal a b = elim (typed a) [
   | none ↦ fixed_float_equal a b
 ]
 
+-- A value as a string where only its text counts: a `SubString`'s text as a `String`, any other value as it is.
+abbrev pub flat : Value → Value
+flat (substr b o n) = str (sub_text b o n)
+flat other = other
+
+abbrev pub flats : List Value → List Value
+flats [] = []
+flats (v ∷ vs) = flat v ∷ flats vs
+
+abbrev pub is_sub : Value → Bool
+is_sub (substr b o n) = true
+is_sub other = false
+
+abbrev pub subs_in : List Value → Bool
+subs_in [] = false
+subs_in (v ∷ vs) = is_sub v || subs_in vs
+
 -- `==` of values that aren't both tuples: numbers by their value, exactly with a float, anything
 -- else as `===`.
 abbrev pub number_equal : Value → Value → Bool
@@ -230,7 +248,7 @@ abbrev mutual
   pub equal : Value → Value → Bool
   equal (tuple xs) (tuple ys) = equal_all xs ys
   equal (range a b) (range c d) = (i.less b a && i.less d c) || (eqb a c && eqb b d)
-  equal a b = number_equal a b
+  equal a b = number_equal (flat a) (flat b)
   pub equal_all : Values → Values → Bool
   equal_all vnil vnil = true
   equal_all (vcons x xs) (vcons y ys) = equal x y && equal_all xs ys
@@ -336,6 +354,7 @@ numbers o name a b = on_ints o name a b
 abbrev pub is_text : Value → Bool
 is_text (str b) = true
 is_text (chr c) = true
+is_text (substr b o n) = true
 is_text other = false
 
 -- ---- Integers of every width (#1645, layer 3): base's methods across types (`it.arith`, `it.divs`, …)
@@ -355,12 +374,14 @@ shifted_bits n = cond (eqb n 1) 64 n
 abbrev pub shifted_signed : ℕ → Bool → Bool
 shifted_signed n s = cond (eqb n 1) true s
 
--- `/` of two integers at their promoted type, given as its width and signedness and their words there
--- (`float(x) / float(y)` after `promote`, so `-1 / 0x02` is `UInt64`'s `2^64 - 1` halved): for words that an
--- `Int64` holds, as `Int64`'s `/`; others need a conversion to `Float64` that Verne hasn't yet.
-abbrev pub quotient : ℕ → Bool → ℕ → ℕ → Outcome
-quotient w s a b = elim (fits64 (w, s, a)) [
-  | some p ↦ elim (fits64 (w, s, b)) [ | some q ↦ ok (float (f.fdiv (f.to_float p) (f.to_float q))) | none ↦ thrown unsupported ]
+-- `/` of two integers, not both `Int64`s or `Bool`s, each given as its width, signedness and word: each is
+-- converted to `Float64` at its own type and value (base/int.jl's `float(x) / float(y)` on two `BitInteger`s,
+-- so `Int8(-70) / UInt8(2)` is `-35.0` and `-1 / 0x02` is `-0.5`, #2166), never at the promoted type, where a
+-- negative operand beside an unsigned one would wrap. For values that an `Int64` holds, as `Int64`'s `/`;
+-- others need a conversion to `Float64` that Verne hasn't yet.
+abbrev pub quotient : ℕ × Bool × ℕ → ℕ × Bool × ℕ → Outcome
+quotient x y = elim (fits64 x) [
+  | some p ↦ elim (fits64 y) [ | some q ↦ ok (float (f.fdiv (f.to_float p) (f.to_float q))) | none ↦ thrown unsupported ]
   | none ↦ thrown unsupported
 ]
 
@@ -381,7 +402,7 @@ typed_op o name x y =
   cond (eqb o 18) (ok (bool (not (it.lt y.0 y.1 y.2 x.0 x.1 x.2)))) (
   cond (eqb o 19) (ok (bool (it.lt y.0 y.1 y.2 x.0 x.1 x.2))) (
   cond (eqb o 20) (ok (bool (not (it.lt x.0 x.1 x.2 y.0 y.1 y.2)))) (
-  cond (eqb o 27) (quotient (it.wider x.0 y.0) (it.promoted x.0 x.1 y.0 y.1) (it.at (it.wider x.0 y.0) x.0 x.1 x.2) (it.at (it.wider x.0 y.0) y.0 y.1 y.2))
+  cond (eqb o 27) (quotient x y)
     (thrown (method_error name [])))))))))
 
 abbrev pub fixed_other : ℕ → List ℕ → Value → Value → Outcome
@@ -443,6 +464,13 @@ abbrev mutual
   less_all (vcons x xs) (vcons y ys) = cond (equal x y) (less_all xs ys) (less x y)
 
 -- Whether a value is a tuple or a range, which `<` orders as `less` does.
+-- A `UnitRange`: `+`, `-` and `*` of one and a number are Base's range arithmetic, whose results
+-- (`StepRange`, `StepRangeLen`) verne has no values for, so refused (#2120 found it), never a
+-- `MethodError`.
+abbrev pub is_range : Value → Bool
+is_range (range a z) = true
+is_range other = false
+
 abbrev pub is_seq : Value → Bool
 is_seq (tuple xs) = true
 is_seq (range a z) = true
@@ -475,9 +503,10 @@ binary o name a b =
   cond (eqb o 16) (ok (bool (not (equal a b)))) (
   cond (eqb o 21) (ok (bool (identical a b))) (
   cond (eqb o 22) (ok (bool (not (identical a b)))) (
+  cond ((eqb o 1 || eqb o 2 || eqb o 3) && (is_range a || is_range b)) (thrown unsupported) (
   cond (leb 17 o && leb o 20 && (is_seq a || is_seq b)) (ordered o a b)
     (cond (is_fixed a || is_fixed b) (fixeds o name a b)
-      (cond (is_float a || is_float b) (floats o name a b) (numbers o name a b)))))))))
+      (cond (is_float a || is_float b) (floats o name a b) (numbers o name a b))))))))))
 
 -- A conversion of one value (28 `Float64`, 29 `Int64`, 30 `Bool`): exact, or `InexactError`; `nothing`
 -- is a `MethodError`.
@@ -494,24 +523,6 @@ convert o name v = elim (as_int v) [
 ]
 
 -- ---- A builtin type's constructor (#1649)
-
--- Whether a value's type meets no parameter of any of Base's methods of `Float64`, `Int64` and `Bool`, at
--- any position (each method's signature intersected with each kind of value Verne has, probed in Julia
--- 1.14.0-rc1): all but the numbers, the characters, and instances, whose type may be under `Number` (then
--- `(::Type{T})(x::T) where T<:Number` meets it), which a builtin's call doesn't see.
-abbrev pub foreign : Value → Bool
-foreign (int w) = false
-foreign (float x) = false
-foreign (bool b) = false
-foreign (chr c) = false
-foreign (instance d n t) = false
-foreign (ref d c n) = false
-foreign (fixed k w) = false
-foreign other = true
-
-abbrev pub all_foreign : List Value → Bool
-all_foreign [] = true
-all_foreign (v ∷ vs) = foreign v && all_foreign vs
 
 -- `Float64(x)`, `Int64(x)` or `Bool(x)` (28 to 30) of an integer of another width (#1645): as of the `Int64`
 -- that holds it; `Int64(x)` of one out of range is `InexactError: convert(Int64, x)` from a `UInt64`, and
@@ -535,14 +546,12 @@ convert_one o name (bool b ∷ []) = convert o name (bool b)
 convert_one o name (fixed k w ∷ []) = fixed_convert o name (fixed k w)
 convert_one o name other = thrown unsupported
 
--- A call of `Float64` (28), `Int64` (29) or `Bool` (30), by its name. When no argument's type meets a
--- parameter of the type's methods (`Int64(nothing)`, `Bool()`, `Float64("a", :b)`), every method's score
--- among Julia's closest candidates is the same, so they are listed in the method table's order, the same
--- first three for every such call: `construct_error`, whose text names them. Of one number, `convert`.
--- Any other call is refused: the candidates then depend on which arguments meet which methods; `Bool(c)`
--- of a character names a `UInt32`; and an instance's type may be under `Number`.
+-- A call of `Float64` (28), `Int64` (29) or `Bool` (30), by its name. When Julia has no method for it and
+-- `Candidates` has its closest candidates (`Int64(nothing)`, `Bool()`, `Float64("a", :b)`, #1682), that
+-- `MethodError` (`construct_error`). Of one number, `convert`. Any other call is refused: `Bool(c)` of a
+-- character names a `UInt32`, and an instance's type may be under `Number`.
 abbrev pub conversion : ℕ → List ℕ → List Value → Outcome
-conversion o name vs = cond (all_foreign vs) (thrown (construct_error name vs)) (convert_one o name vs)
+conversion o name vs = cond (cd.listed o vs) (thrown (construct_error name vs)) (convert_one o name vs)
 
 -- An operation on one integer of another width (#1645): `+`, `*`, `&`, `|` and `⊻` give it back, `-` and `~`
 -- are `neg_int` and `not_int` at its width, and the conversions `fixed_convert`'s.
@@ -566,7 +575,7 @@ unary o name a = cond (is_fixed a) (fixed_unary o name a) (
   cond (eqb o 2) (elim (as_int a) [ | some x ↦ ok (int (i.neg x)) | none ↦ elim a [ | float x ↦ ok (float (f.fneg x)) | other ↦ thrown (method_error name []) ] ]) (
   cond (eqb o 3) (elim (as_int a) [ | some x ↦ ok a | none ↦ cond (is_float a) (ok a) (thrown (method_error name [])) ]) (
   cond (eqb o 9 || eqb o 10 || eqb o 11) (elim (as_int a) [ | some x ↦ ok a | none ↦ thrown (method_error name []) ]) (
-  cond (eqb o 23) (elim a [ | bool b ↦ ok (bool (not b)) | other ↦ thrown (method_error name []) ]) (
+  cond (eqb o 23) (elim a [ | bool b ↦ ok (bool (not b)) | function d n ↦ thrown unsupported | other ↦ thrown (method_error name []) ]) (
   cond (eqb o 24) (elim a [ | bool b ↦ ok (bool (not b)) | int w ↦ ok (int (i.bnot w)) | other ↦ thrown (method_error name []) ]) (
   cond (leb 28 o && leb o 30) (convert o name a) (
   cond (leb 15 o && leb o 21) (thrown unsupported) (thrown (method_error name []))))))))))
@@ -633,6 +642,8 @@ close other = 41 ∷ []
 abbrev pub show_pick : Value → List ℕ → List ℕ
 show_pick (symbol x) q = 58 ∷ q
 show_pick (str b) q = repr_invalid b
+-- A `SubString` as a string of its text (#2199): `q` is that text.
+show_pick (substr b o n) q = repr_invalid q
 show_pick (chr c) q = repr_char (p.char_bytes c)
 show_pick (instance d n t) q = cond (eqb d INTRINSIC_DECL) (bytes "Core.Intrinsics." ++ q) q
 -- An unsigned integer (#1645): `0x0f`; a signed one as `print` writes it.
@@ -667,6 +678,8 @@ abbrev mutual
   print_value (chr c) = p.char_bytes c
   -- An integer of another width (#1645): its value in decimal.
   print_value (fixed k w) = p.print_word (kind_bits k) (kind_signed k) w
+  -- A `SubString` (#2199): its text, as a string's.
+  print_value (substr b o n) = sub_text b o n
   pub elems : Values → List ℕ
   elems vnil = []
   elems (vcons x xs) = show_pick x (print_value x) ++ more xs
@@ -727,9 +740,12 @@ index_plain name v i = elim (as_int i) [
     ]
 ]
 
--- A range's element at position `k`, from 1 (#338).
+-- A range's element at position `k`, from 1 (#338), as Julia's `_getindex` of a `UnitRange{Int}`: `a + (k - 1)`,
+-- wrapping, when `k > 0` and it lies within `a` to `z` (`_in_unit_range`), so that a range whose length overflows
+-- still has its elements (#2201).
 abbrev pub range_at : ℕ → ℕ → ℕ → Outcome
-range_at a z k = cond (i.less k 1 || i.less (range_length a z) k) (thrown (bounds_error (range a z) (int k ∷ []))) (ok (int (i.add a (i.sub k 1))))
+range_at a z k = cond (i.less k 1 || i.less z (i.add a (i.sub k 1)) || i.less (i.add a (i.sub k 1)) a) (thrown (bounds_error (range a z) (int k ∷ [])))
+  (ok (int (i.add a (i.sub k 1))))
 
 -- A range takes only an `Int64` position here: Julia's `Bool` or float position into a range is an
 -- `ArgumentError` (unsupported), and a range of positions a slice, which M5 doesn't have.
@@ -766,9 +782,10 @@ rebound c ks o = o
 
 -- `v[]` and `v[i, j, ...]` (#405), as Julia's arrays index: trailing indices must be `1`. A range
 -- takes only `Int64` indices (another is Julia's `ArgumentError`, unsupported), the first in range;
--- a number takes integers, each `1`, and none; a tuple or `nothing` takes exactly one.
+-- a number takes integers, each `1`, and none; a tuple or `nothing` takes exactly one. `r[]` of a range is
+-- its element when it has one, else a `BoundsError`.
 abbrev pub index_many : List ℕ → Value → List Value → Outcome
-index_many name (range a z) [] = thrown (bounds_error (range a z) [])
+index_many name (range a z) [] = cond (eqb a z) (ok (int a)) (thrown (bounds_error (range a z) []))
 index_many name (range a z) (int w ∷ rest) =
   cond (all_int rest) (cond (all_one rest) (rebound (range a z) (int w ∷ words rest) (range_at a z w)) (thrown (bounds_error (range a z) (int w ∷ words rest))))
     (thrown unsupported)
@@ -1115,25 +1132,39 @@ ordering o = (leb 17 o && leb o 20) || eqb o 56
 -- integer added (1) or subtracted (2), an integer and a character added, two characters subtracted
 -- (#1582); or `isequal` (55) of any two, one a string or a character.
 abbrev pub text_pair : ℕ → Value → Value → Bool
-text_pair o (str b) (int k) = eqb o 33 || eqb o 39 || eqb o 53 || eqb o 54 || eqb o 55 || eqb o 69 || eqb o 70
-text_pair o (str a) (str b) = ordering o || eqb o 55
-text_pair o (chr a) (chr b) = ordering o || eqb o 2 || eqb o 55
-text_pair o (chr c) (int k) = eqb o 1 || eqb o 2 || eqb o 55
+text_pair o (str b) (int k) = eqb o 33 || eqb o 39 || eqb o 53 || eqb o 54 || eqb o 55 || eqb o 69 || eqb o 70 || eqb o 49 || eqb o 79 || eqb o 80
+text_pair o (str b) (range a z) = eqb o 33 || eqb o 55
+text_pair o (str a) (str b) = ordering o || eqb o 55 || (leb 71 o && leb o 75)
+text_pair o (str b) (chr c) = eqb o 55 || eqb o 72 || eqb o 73
+text_pair o (chr c) (str b) = eqb o 55 || eqb o 74 || eqb o 75
+text_pair o (chr a) (chr b) = ordering o || eqb o 2 || eqb o 55 || eqb o 71
+text_pair o (chr c) (int k) = eqb o 1 || eqb o 2 || eqb o 55 || eqb o 49 || eqb o 79 || eqb o 80
 text_pair o (chr c) (bool k) = eqb o 1 || eqb o 2 || eqb o 55
 text_pair o (int k) (chr c) = eqb o 1 || eqb o 55
 text_pair o (bool k) (chr c) = eqb o 1 || eqb o 55
 text_pair o x y = eqb o 55 && (is_text x || is_text y)
 
+-- Three arguments (#2120): `findnext` of a string or a character, a string and an index.
+abbrev pub text_triple : ℕ → Value → Value → Value → Bool
+text_triple o (str t) (str h) (int k) = eqb o 76
+text_triple o (chr c) (str h) (int k) = eqb o 76
+text_triple o (str s) (int n) (str q) = eqb o 79 || eqb o 80
+text_triple o (str s) (int n) (chr q) = eqb o 79 || eqb o 80
+text_triple o (chr s) (int n) (str q) = eqb o 79 || eqb o 80
+text_triple o (chr s) (int n) (chr q) = eqb o 79 || eqb o 80
+text_triple o x y z = false
+
 -- The operation is tested first, so that another's call computes without its arguments.
 abbrev pub text_args : ℕ → List Value → Bool
-text_args o (str b ∷ []) = eqb o 32 || eqb o 39 || eqb o 40 || eqb o 41 || eqb o 52
+text_args o (str b ∷ []) = eqb o 32 || eqb o 39 || eqb o 40 || eqb o 41 || eqb o 52 || eqb o 77 || eqb o 78 || eqb o 81 || eqb o 82
 text_args o (chr c ∷ []) = eqb o 32 || eqb o 52 || eqb o 28 || eqb o 29
 text_args o (x ∷ y ∷ []) = text_pair o x y
+text_args o (x ∷ y ∷ z ∷ []) = text_triple o x y z
 text_args o other = false
 
 abbrev pub text_shape : ℕ → List Value → Bool
 text_shape o vs = (eqb o 1 || eqb o 2 || eqb o 28 || eqb o 29 || eqb o 32 || eqb o 33 || eqb o 39 || eqb o 40 || eqb o 41
-  || ordering o || (leb 52 o && leb o 56) || eqb o 69 || eqb o 70)
+  || ordering o || (leb 52 o && leb o 56) || eqb o 49 || (leb 69 o && leb o 82))
   && text_args o vs
 
 -- Byte strings in order (#744), as Julia's `cmp(a::String, b::String)`: by the first byte that differs,
@@ -1171,6 +1202,97 @@ str_thisind b k = cond (eqb k 0) (ok (int 0)) (cond (eqb k (length b + 1)) (ok (
 -- `nextind(s, k)`: 1 after 0.
 -- `prevind(s, k)` (#2120), as `strings/basic.jl`'s `prevind(s, i, 1)`: a `BoundsError` unless
 -- `0 < k ≤ ncodeunits(s) + 1`; 0 for 1; else `thisind(s, k - 1)`, the start of the character before `k`.
+-- `cmp`'s answer from `a < b` and `b < a` (#2120): -1, 1 or 0, an `Int64`.
+abbrev pub cmp_of : Bool → Bool → Value
+cmp_of l g = cond l (int 18446744073709551615) (cond g (int 1) (int 0))
+
+-- The longest string `^` makes (#2120): a longer one is refused, where Julia's would be made, memory
+-- allowing.
+abbrev pub REPEAT_MAX : ℕ
+REPEAT_MAX = 16777216
+
+-- `s ^ r` of a string's bytes `b`: `substring.jl`'s `repeat(s, r)`. A negative `r` is Julia's
+-- `ArgumentError`, which verne has no value for yet, so refused; an empty `b` gives an empty string
+-- whatever `r`; a result past `REPEAT_MAX` is refused.
+abbrev pub str_repeat : List ℕ → ℕ → Outcome
+str_repeat b k = cond (leb 9223372036854775808 k) (thrown unsupported) (cond (eqb (length b) 0) (ok (str []))
+  (cond (ltb REPEAT_MAX (length b * k)) (thrown unsupported) (ok (str (tx.rep b k)))))
+
+-- `occursin(t, h)` of two strings (`search.jl`'s `_searchindex`): by character when `t` is one
+-- (`lastindex(t) == 1`), else by bytes.
+abbrev pub str_occurs : List ℕ → List ℕ → Bool
+str_occurs t h = cond (eqb (tx.last_index t) 1) (tx.has_char h (tx.iterate_in t 1).0) (tx.occurs t h)
+
+-- `startswith(s, c)` (`!isempty(s) && first(s) == c`) and `endswith(s, c)` (`last(s) == c`), of a
+-- string's bytes and a character's word.
+abbrev pub starts_char : List ℕ → ℕ → Bool
+starts_char b c = not (eqb (length b) 0) && eqb (tx.iterate_in b 1).0 c
+
+abbrev pub ends_char : List ℕ → ℕ → Bool
+ends_char b c = not (eqb (length b) 0) && eqb (tx.iterate_in b (tx.last_index b)).0 c
+
+-- What `findnext(==(c), s, k)` checks before it looks (`search.jl`): `nothing` one past the end,
+-- `BoundsError` outside, `StringIndexError` inside a character; none when it looks.
+abbrev pub find_check : List ℕ → ℕ → Option Outcome
+find_check b k = cond (eqb k (length b + 1)) (some (ok nothing)) (cond (not (leb 1 k && leb k (length b))) (some (str_bounds b k))
+  (cond (not (tx.isvalid b k)) (some (thrown (string_index_error (str b) k))) none))
+
+-- `findnext(c, s, k)` and `findfirst(c, s)` (`k` 1) of a character: the index, or `nothing`.
+abbrev pub str_find_char : List ℕ → ℕ → ℕ → Outcome
+str_find_char b c k = elim (find_check b k) [
+  | some r ↦ r
+  | none ↦ cond (eqb (tx.find_char b c k) 0) (ok nothing) (ok (int (tx.find_char b c k)))
+  ]
+
+-- `findnext(t, s, k)` and `findfirst(t, s)` of a string (`_search`): the range of the first match from
+-- `k`, or `nothing`. A one-character `t` is looked for as a character; any other by bytes, where an
+-- index out of `1 ≤ k ≤ length s + 1` is a `BoundsError` of `codeunits(s)`, a value verne hasn't, so
+-- refused. An empty `t` is found at `k` (`k:k-1`). The range's end is `idx + lastindex(t) - 1` in
+-- `Int64`'s words.
+abbrev pub str_find : List ℕ → List ℕ → ℕ → Outcome
+str_find t h k = cond (eqb (tx.last_index t) 1)
+  (elim (find_check h k) [
+    | some r ↦ r
+    | none ↦ cond (eqb (tx.find_char h (tx.iterate_in t 1).0 k) 0) (ok nothing)
+        (ok (range (tx.find_char h (tx.iterate_in t 1).0 k) (tx.find_char h (tx.iterate_in t 1).0 k)))
+    ])
+  (cond (not (leb 1 k && leb k (length h + 1))) (thrown unsupported)
+  (cond (not (eqb (length t) 0) && leb k (length h) && not (tx.isvalid h k)) (thrown (string_index_error (str h) k))
+  (cond (eqb (length t) 0) (ok (range k (k - 1)))
+  (cond (eqb (tx.find_bytes t h k) 0) (ok nothing)
+    (ok (range (tx.find_bytes t h k) (i.add (i.add (tx.find_bytes t h k) (tx.last_index t)) 18446744073709551615)))))))
+
+-- Whether `k` is an index of the bytes as an `Int64`'s word (`checkbounds(Bool, s, k)`).
+abbrev pub int_index : List ℕ → ℕ → Bool
+int_index b k = leb 1 k && ltb k 9223372036854775808 && leb k (length b)
+
+-- `s[a:z]` (`string.jl`'s `getindex(s::String, r::UnitRange{Int})`, #2120): "" for an empty range; a
+-- `BoundsError` with the range unless both ends are indices; a `StringIndexError` at `a`, then at `z`,
+-- unless a character's start; else the bytes from `a` through the end of `z`'s character.
+abbrev pub str_slice : List ℕ → ℕ → ℕ → Outcome
+str_slice b a z = cond (i.less z a) (ok (str [])) (cond (not (int_index b a && int_index b z)) (thrown (bounds_error (str b) (range a z ∷ [])))
+  (cond (not (tx.isvalid b a)) (thrown (string_index_error (str b) a)) (cond (not (tx.isvalid b z)) (thrown (string_index_error (str b) z))
+  (ok (str (take (tx.nextind_in b z - a) (drop (a - 1) b)))))))
+
+-- `Symbol(s)`: the symbol; a name with a zero byte is Julia's `ArgumentError`, refused.
+abbrev pub symbol_of : List ℕ → Outcome
+symbol_of b = cond (tx.no_zero b) (ok (symbol b)) (thrown unsupported)
+
+-- `lpad`'s and `rpad`'s fill (`util.jl`): `p`, `q` times, then `_pad_remainder(p, r)`: a character whole,
+-- a string through the character that reaches `r` columns.
+abbrev pub pad_fill : List ℕ → ℕ → ℕ → Bool → List ℕ
+pad_fill pb q r pchar = tx.rep pb q ++ cond (eqb r 0) [] (cond pchar pb (tx.pad_rem pb r))
+
+-- `lpad(s, n, p)` (`left`) and `rpad(s, n, p)` of a string's or a character's bytes `s`, with `p`'s bytes
+-- (`pchar`: `p` is a character): `s` when it is `n` columns already (`m ≤ 0`); else filled with `p` to
+-- `n` columns. A `p` of no width is Julia's `ArgumentError`, and a fill past `REPEAT_MAX`, refused.
+abbrev pub pad : Bool → List ℕ → ℕ → List ℕ → Bool → Outcome
+pad left s n pb pchar = cond (not (i.less 0 (i.sub n (text_width s)))) (ok (str s))
+  (cond (eqb (text_width pb) 0) (thrown unsupported)
+  (cond (ltb REPEAT_MAX (length pb * (i.sub n (text_width s) / text_width pb))) (thrown unsupported)
+  (ok (str (cond left (pad_fill pb (i.sub n (text_width s) / text_width pb) (i.sub n (text_width s) % text_width pb) pchar ++ s)
+    (s ++ pad_fill pb (i.sub n (text_width s) / text_width pb) (i.sub n (text_width s) % text_width pb) pchar))))))
+
 abbrev pub str_prevind : List ℕ → ℕ → Outcome
 str_prevind b k = cond (leb 1 k && leb k (length b + 1)) (cond (eqb k 1) (ok (int 0)) (ok (int (tx.thisind_in b (k - 1)))))
   (str_bounds b k)
@@ -1203,14 +1325,24 @@ char_number o c = elim (ch.codepoint c) [
 -- Two arguments: `isequal` (55) of a string or a character is `===` (`isequal(x, y) = x == y`, and `==` of
 -- one is `===`).
 abbrev pub text_call2 : ℕ → Value → Value → Outcome
-text_call2 o (str b) (int k) = cond (eqb o 55) (ok (bool (identical (str b) (int k)))) (cond (eqb o 33) (str_index b k) (cond (eqb o 39) (str_iterate b k)
+text_call2 o (str b) (int k) = cond (eqb o 55) (ok (bool (identical (str b) (int k)))) (cond (eqb o 49) (str_repeat b k)
+  (cond (eqb o 79 || eqb o 80) (pad (eqb o 79) b k (32 ∷ []) true) (cond (eqb o 33) (str_index b k) (cond (eqb o 39) (str_iterate b k)
   (cond (eqb o 53) (str_thisind b k) (cond (eqb o 69) (str_prevind b k) (cond (eqb o 70) (ok (bool (tx.isvalid b k)))
-  (str_nextind b k))))))
+  (str_nextind b k))))))))
+text_call2 o (str b) (range a z) = cond (eqb o 33) (str_slice b a z) (ok (bool (identical (str b) (range a z))))
 text_call2 o (str a) (str b) = cond (eqb o 55) (ok (bool (identical (str a) (str b))))
-  (ok (bool (ordered_by o (bytes_less a b) (bytes_less b a))))
+  (cond (eqb o 71) (ok (cmp_of (bytes_less a b) (bytes_less b a))) (cond (eqb o 72) (ok (bool (tx.starts a b)))
+  (cond (eqb o 73) (ok (bool (tx.ends a b))) (cond (eqb o 74) (ok (bool (str_occurs a b)))
+  (cond (eqb o 75) (str_find a b 1) (ok (bool (ordered_by o (bytes_less a b) (bytes_less b a)))))))))
+text_call2 o (str b) (chr c) = cond (eqb o 72) (ok (bool (starts_char b c))) (cond (eqb o 73) (ok (bool (ends_char b c)))
+  (ok (bool (identical (str b) (chr c)))))
+text_call2 o (chr c) (str b) = cond (eqb o 74) (ok (bool (tx.has_char b c))) (cond (eqb o 75) (str_find_char b c 1)
+  (ok (bool (identical (chr c) (str b)))))
 text_call2 o (chr a) (chr b) = cond (eqb o 55) (ok (bool (identical (chr a) (chr b))))
-  (cond (eqb o 2) (char_diff a b) (ok (bool (ordered_by o (ltb a b) (ltb b a)))))
-text_call2 o (chr c) (int k) = cond (eqb o 55) (ok (bool (identical (chr c) (int k)))) (char_shift_out (eqb o 2) false c k)
+  (cond (eqb o 2) (char_diff a b) (cond (eqb o 71) (ok (cmp_of (ltb a b) (ltb b a))) (ok (bool (ordered_by o (ltb a b) (ltb b a))))))
+text_call2 o (chr c) (int k) = cond (eqb o 55) (ok (bool (identical (chr c) (int k))))
+  (cond (eqb o 49) (str_repeat (p.char_bytes c) k) (cond (eqb o 79 || eqb o 80) (pad (eqb o 79) (p.char_bytes c) k (32 ∷ []) true)
+  (char_shift_out (eqb o 2) false c k)))
 text_call2 o (chr c) (bool k) = cond (eqb o 55) (ok (bool (identical (chr c) (bool k)))) (char_shift_out (eqb o 2) true c (cond k 1 0))
 text_call2 o (int k) (chr c) = cond (eqb o 55) (ok (bool (identical (int k) (chr c)))) (char_shift_out false false c k)
 text_call2 o (bool k) (chr c) = cond (eqb o 55) (ok (bool (identical (bool k) (chr c)))) (char_shift_out false true c (cond k 1 0))
@@ -1298,24 +1430,225 @@ widths_call o (chr c ∷ []) = cond (eqb o 59) (elim (ch.codepoint c) [ | thrown
 widths_call o (v ∷ []) = cond (leb 60 o) (int_ctor (ctor_kind o) v) (thrown unsupported)
 widths_call o other = thrown unsupported
 
+-- Three arguments (#2120): `findnext`.
+abbrev pub text_call3 : ℕ → Value → Value → Value → Outcome
+text_call3 o (str t) (str h) (int k) = str_find t h k
+text_call3 o (chr c) (str h) (int k) = str_find_char h c k
+text_call3 o (str s) (int n) (str q) = pad (eqb o 79) s n q false
+text_call3 o (str s) (int n) (chr q) = pad (eqb o 79) s n (p.char_bytes q) true
+text_call3 o (chr s) (int n) (str q) = pad (eqb o 79) (p.char_bytes s) n q false
+text_call3 o (chr s) (int n) (chr q) = pad (eqb o 79) (p.char_bytes s) n (p.char_bytes q) true
+text_call3 o x y z = thrown unsupported
+
 abbrev pub text_call : ℕ → List Value → Outcome
-text_call o (str b ∷ []) = cond (eqb o 32) (ok (int (char_count b))) (cond (eqb o 39) (str_iterate b 1)
-  (cond (eqb o 40) (ok (int (tx.last_index b))) (cond (eqb o 41) (ok (int 1)) (ok (int (length b))))))
-text_call o (chr c ∷ []) = cond (eqb o 32) (ok (int 1)) (cond (eqb o 28 || eqb o 29) (char_number o c) (ok (int (length (p.char_bytes c)))))
 text_call o (x ∷ y ∷ []) = text_call2 o x y
+text_call o (x ∷ y ∷ z ∷ []) = text_call3 o x y z
+text_call o (str b ∷ []) = cond (eqb o 77) (ok (str (tx.rev_upto b (length b)))) (cond (eqb o 78) (symbol_of b) (cond (eqb o 81) (ok (str (tx.escape_str (length b) b)))
+  (cond (eqb o 82) (elim (tx.unescape b) [ | none ↦ thrown unsupported | some r ↦ ok (str r) ])
+  (cond (eqb o 32) (ok (int (char_count b))) (cond (eqb o 39) (str_iterate b 1)
+  (cond (eqb o 40) (ok (int (tx.last_index b))) (cond (eqb o 41) (ok (int 1)) (ok (int (length b))))))))))
+text_call o (chr c ∷ []) = cond (eqb o 32) (ok (int 1)) (cond (eqb o 28 || eqb o 29) (char_number o c) (ok (int (length (p.char_bytes c)))))
 text_call o other = thrown unsupported
+
+-- The functions a call of which `Candidates` may list, a bit each: those with a row (`tabled_mask`), and
+-- the comparisons, which report `isless`; but the constructors (28 to 30). Bits 1 to 14, 17
+-- to 20, 23, 24, 27, 49 and 56 (`call_mask-bits` checks it against the tables).
+abbrev pub call_mask : ℕ
+call_mask = 72620544152731646
+
+-- The rest of `text_no_method`, past its mask and its text: whether Julia's report of the call lists the
+-- candidates `Candidates` has (`<`, `<=`, `>` and `>=` report `isless`, their arguments swapped for `>`).
+unfoldable pub listed_rest : ℕ → List Value → Bool
+listed_rest o vs = cond (leb 17 o && leb o 20)
+    (eqb (length vs) 2 && cond (leb o 18) (cd.listed_kinds 56 2 (cd.kind_at vs 0) (cd.kind_at vs 1)) (cd.listed_kinds 56 2 (cd.kind_at vs 1) (cd.kind_at vs 0)))
+    (cd.listed o vs)
+
+-- Whether any of the values is a string or a character, not inside another value (#744).
+abbrev pub texts_in : List Value → Bool
+texts_in [] = false
+texts_in (v ∷ vs) = is_text v || texts_in vs
+
+-- A call of a string or a character that has no method in Julia, whose report lists Base's candidates as
+-- `Candidates` has them (#1682): its `MethodError`, before any operation's own answer. The function is the
+-- one Julia reports (`reported`: `<` reports `isless`) and its arguments are listed; `!` too (#1735). Not a
+-- type's constructor (28 to 30), whose `MethodError` is `conversion`'s.
+-- It is one bit of `call_mask`, whether a value is text, then the opaque `listed_rest`, in that order: a
+-- call of a function outside the mask (`tuple`, `iterate`), or of numbers alone, computes to `false`, and
+-- one that no proof knows is a few atoms, not a case for each function and kind (`lower`'s proofs, #1682).
+-- Where a value no proof knows meets a function in the mask (`lower`'s `for` calls `!` on `===`'s answer),
+-- the spec that calls it shuts the call (`Reval.not_r`, #1735).
+abbrev pub text_no_method : ℕ → List Value → Bool
+text_no_method o vs = cd.in_mask call_mask o && (texts_in vs && listed_rest o vs)
+
+-- ---- `SubString{String}` (#2199)
+
+-- The operations whose answer, on strings, is their text's alone, with no error that names the string:
+-- the order of two (17 to 20, `isless`, `cmp`), `length`, `lastindex`, `firstindex`, `^`, `ncodeunits`,
+-- `isequal`, `isvalid`, `startswith`, `endswith`, `occursin`, `findfirst`, `reverse`, `Symbol`, `lpad`, `rpad`,
+-- `escape_string` and `unescape_string`. `==` reads a `SubString`'s text itself (`equal`), and `print`,
+-- `string`, `repr` and `*` print it (`print_value`). Indexing, `iterate`, `thisind`, `nextind`, `prevind`,
+-- `findnext` and `codeunit` name the `SubString` or its parent's indices in their errors, and refuse one.
+abbrev pub view_op : ℕ → Bool
+view_op o = ordering o || eqb o 32 || eqb o 40 || eqb o 41 || eqb o 49 || eqb o 52 || eqb o 55 || (leb 70 o && leb o 75)
+  || (leb 77 o && leb o 82)
+
+-- Whether a call reads its `SubString` arguments as their text: such an operation, and arguments that, so
+-- read, are a shape `text_call` answers.
+abbrev pub viewing : ℕ → List Value → Bool
+viewing o vs = view_op o && subs_in vs && text_shape o (flats vs)
+
+abbrev pub viewed : ℕ → List Value → List Value
+viewed o vs = cond (viewing o vs) (flats vs) vs
+
+-- `SubString{String}(s, i, j)` (substring.jl): empty, at offset 0, when `i > j`; else `checkbounds(s, i:j)`,
+-- each end a character's start, and the view from `i` through `j`'s character.
+abbrev pub sub_new : List ℕ → ℕ → ℕ → Outcome
+sub_new b p q = cond (i.less q p) (ok (substr b 0 0))
+  (cond (not (int_index b p && int_index b q)) (thrown (bounds_error (str b) (range p q ∷ [])))
+  (cond (not (tx.isvalid b p)) (thrown (string_index_error (str b) p))
+  (cond (not (tx.isvalid b q)) (thrown (string_index_error (str b) q))
+  (ok (substr b (p - 1) (tx.nextind_in b q - p))))))
+
+-- An index of `n` code units, as an `Int64`'s word: `1` to `n`.
+abbrev pub unit_index : ℕ → ℕ → Bool
+unit_index n k = leb 1 k && ltb k 9223372036854775808 && leb k n
+
+-- `SubString(s::SubString, i, j)`: `checkbounds(s, i:j)` when `i ≤ j`, then a view of the parent from
+-- `offset + i` to `offset + j`, the sums wrapping as `Int64`'s.
+abbrev pub sub_of : List ℕ → ℕ → ℕ → ℕ → ℕ → Outcome
+sub_of b o n p q = cond (not (i.less q p) && not (unit_index n p && unit_index n q)) (thrown (bounds_error (substr b o n) (range p q ∷ [])))
+  (sub_new b (i.add o p) (i.add o q))
+
+-- `SubString(s)`, `SubString(s, i)`, `SubString(s, r)` and `SubString(s, i, j)` of a `String` or a
+-- `SubString{String}`, `Int64` indices and a `UnitRange{Int64}`. Any other call is refused: Julia converts
+-- other integers with `Int`, and its `MethodError` lists the closest of Base's methods, which Verne doesn't
+-- hold for `SubString`.
+abbrev pub substring_call : List Value → Outcome
+substring_call (str b ∷ []) = ok (substr b 0 (length b))
+substring_call (substr b o n ∷ []) = ok (substr b o n)
+substring_call (str b ∷ int i ∷ []) = sub_new b i (tx.last_index b)
+substring_call (substr b o n ∷ int i ∷ []) = sub_of b o n i (tx.last_index (sub_text b o n))
+substring_call (str b ∷ range i j ∷ []) = sub_new b i j
+substring_call (substr b o n ∷ range i j ∷ []) = sub_of b o n i j
+substring_call (str b ∷ int i ∷ int j ∷ []) = sub_new b i j
+substring_call (substr b o n ∷ int i ∷ int j ∷ []) = sub_of b o n i j
+substring_call other = thrown unsupported
+
+-- `String(s)` of a string, a `SubString`'s text, or a symbol's name. Any other call is refused, as
+-- `substring_call` refuses.
+abbrev pub string_ctor : List Value → Outcome
+string_ctor (str b ∷ []) = ok (str b)
+string_ctor (substr b o n ∷ []) = ok (str (sub_text b o n))
+string_ctor (symbol x ∷ []) = ok (str x)
+string_ctor other = thrown unsupported
+
+-- ---- `strip`, `lstrip`, `rstrip`, `chop` and `chomp` (#2199, layer 4), as `base/strings/util.jl` has them
+
+-- `SubString(s, i, j)` of a `String` or a `SubString`. Julia's callers make it `@inbounds`; their indices
+-- pass its checks anyway.
+abbrev pub sub_cut : Value → ℕ → ℕ → Outcome
+sub_cut (str b) p q = sub_new b p q
+sub_cut (substr b o n) p q = sub_of b o n p q
+sub_cut v p q = thrown unsupported
+
+-- `SubString(s)`: a `String` whole, a `SubString` itself.
+abbrev pub whole : Value → Outcome
+whole (str b) = ok (substr b 0 (length b))
+whole (substr b o n) = ok (substr b o n)
+whole v = thrown unsupported
+
+-- `raw_substring(s, 1, k)`: the first `k` code units, a `SubString`'s at its own offset, even when `k` is 0.
+abbrev pub raw_prefix : Value → ℕ → Outcome
+raw_prefix (str b) k = ok (substr b 0 k)
+raw_prefix (substr b o n) k = ok (substr b o k)
+raw_prefix v k = thrown unsupported
+
+-- `prevind(s, k)` of an index `k ≥ 1`: 0 at the first character, else the start of the one before `k`.
+abbrev pub prev_start : List ℕ → ℕ → ℕ
+prev_start t k = cond (leb k 1) 0 (tx.thisind_in t (k - 1))
+
+-- Operation `o` (85 to 89) of `v`, whose text is `t`. `strip(s)`, Julia's `lstrip(rstrip(s))`, is the view
+-- from the first character that isn't dropped (`ch.dropped sp cs`: white space when `sp`, else one of the
+-- characters `cs`) through the last; `lstrip` keeps the end and `rstrip` the start. `chop(s)` is
+-- `SubString(s)` when `s` is empty, else `s` without its last character. `chomp` drops a final `\n` and a
+-- `\r` before it.
+abbrev pub trim : ℕ → Bool → Value → Value → List ℕ → Outcome
+trim o sp cs v t = cond (eqb o 85) (sub_cut v (tx.first_kept t sp cs) (tx.last_kept t sp cs))
+  (cond (eqb o 86) (sub_cut v (tx.first_kept t sp cs) (tx.last_index t))
+  (cond (eqb o 87) (sub_cut v 1 (tx.last_kept t sp cs))
+  (cond (eqb o 88) (cond (eqb (length t) 0) (whole v) (sub_cut v 1 (prev_start t (tx.last_index t))))
+  (raw_prefix v (tx.chomp_len t)))))
+
+-- `strip`, `lstrip`, `rstrip`, `chop` and `chomp`.
+abbrev pub strip_op : ℕ → Bool
+strip_op o = leb 85 o && leb o 89
+
+-- Operation `o` of a `String` or a `SubString` `v`, dropping as `trim` does.
+abbrev pub strip_one : ℕ → Bool → Value → Value → Outcome
+strip_one o sp cs (str b) = trim o sp cs (str b) b
+strip_one o sp cs (substr b p n) = trim o sp cs (substr b p n) (sub_text b p n)
+strip_one o sp cs v = thrown unsupported
+
+-- Whether a value is a `Char`.
+abbrev pub is_chr : Value → Bool
+is_chr (chr w) = true
+is_chr other = false
+
+-- `strip(s, chars)`, `lstrip(s, chars)` or `rstrip(s, chars)` (#2199, layer 5): `chars` a `Char` or a tuple
+-- of them, as Julia's `Chars` has it (vectors and sets aren't values here yet). Other values are refused:
+-- Julia's `MethodError` lists candidates that aren't modelled, and a string's `ArgumentError` isn't an
+-- exception here yet.
+abbrev pub strip_with : ℕ → Value → Value → Outcome
+strip_with o v (chr w) = strip_one o false (chr w) v
+strip_with o v (tuple xs) = cond (every is_chr (to_list xs)) (strip_one o false (tuple xs) v) (thrown unsupported)
+strip_with o v c = thrown unsupported
+
+-- Of one `String` or `SubString` (its white space dropped, `v` standing for no characters), or `strip`,
+-- `lstrip` and `rstrip` of one and its characters. The predicate forms (`strip(f, s)`) and `chop`'s
+-- keywords are refused for now.
+abbrev pub strip_call : ℕ → List Value → Outcome
+strip_call o (v ∷ []) = strip_one o true v v
+strip_call o (v ∷ c ∷ []) = cond (leb o 87) (strip_with o v c) (thrown unsupported)
+strip_call o other = thrown unsupported
+
+-- `Base.literal_pow(^, x, Val(p))` (#940), what Julia lowers `x^p` to for a literal integer `p`, given p as its
+-- word (`intfuncs.jl:458-488` at rc1). For Base's `^` (`f`): on an `Int64` or a `Float64`, -1 is `inv(x)`,
+-- `one(x)/x`, and -2 is `inv(x)` squared, `i*i`; on a `Bool`, any negative p is `inv(x)^-p`, which is
+-- `inv(x)` itself, 1.0 or Inf, the fixed points of a positive power. Lowering emits it only for a negative
+-- literal. The other negative literals take `Float64 ^ Integer` (#793), and another `^` is called as
+-- `f(x, p)`: not supported yet.
+abbrev pub inv_of : List ℕ → Value → Outcome
+inv_of n x = apply ops.OP_DIVIDE n (int 1 ∷ x ∷ [])
+
+abbrev pub inv_sq : List ℕ → Value → Outcome
+inv_sq n x = elim (inv_of n x) [ | ok i ↦ apply ops.OP_TIMES n (i ∷ i ∷ []) | thrown e ↦ thrown e ]
+
+abbrev pub lit_pow : List ℕ → Value → ℕ → Outcome
+lit_pow n (int w) p = cond (eqb p 18446744073709551615) (inv_of n (int w)) (cond (eqb p 18446744073709551614) (inv_sq n (int w)) (thrown unsupported))
+lit_pow n (float f) p = cond (eqb p 18446744073709551615) (inv_of n (float f)) (cond (eqb p 18446744073709551614) (inv_sq n (float f)) (thrown unsupported))
+lit_pow n (bool b) p = cond (leb 9223372036854775808 p) (inv_of n (bool b)) (thrown unsupported)
+lit_pow n other p = thrown unsupported
+
+-- (The name it was called by is passed on, as `fold` passes it, so that a `MethodError` is raised under it.)
+abbrev pub literal_pow_of : List ℕ → List Value → Outcome
+literal_pow_of n (f ∷ x ∷ int p ∷ []) = cond (ops.is_pow (value_op f)) (lit_pow n x p) (thrown unsupported)
+literal_pow_of n other = thrown unsupported
 
 -- A call of a builtin: its outcome.
 unfoldable pub call : List ℕ → List Value → Outcome
 call name vs = cond (eqb (op_of name) 0) (thrown unsupported)
   (cond (eqb (op_of name) 25 || eqb (op_of name) 26) (ok nothing)
+  (cond (text_no_method (op_of name) vs) (thrown (method_error name []))
   (cond (eqb (op_of name) 50) (string_of vs)
   (cond (eqb (op_of name) 51) (repr_of name vs)
   (cond (concat_call (op_of name) vs) (ok (str (print_all vs)))
   (cond (text_shape (op_of name) vs) (text_call (op_of name) vs)
   (cond (eqb (op_of name) 57) (char_call vs)
   (cond (leb 58 (op_of name) && leb (op_of name) 68) (widths_call (op_of name) vs)
-  (cond ((leb 52 (op_of name) && leb (op_of name) 56) || eqb (op_of name) 69 || eqb (op_of name) 70) (thrown unsupported)
+  (cond (eqb (op_of name) 83) (substring_call vs)
+  (cond (eqb (op_of name) 84) (string_ctor vs)
+  (cond (strip_op (op_of name)) (strip_call (op_of name) vs)
+  (cond ((leb 52 (op_of name) && leb (op_of name) 56) || (leb 69 (op_of name) && leb (op_of name) 82)) (thrown unsupported)
   (cond (leb 28 (op_of name) && leb (op_of name) 30) (conversion (op_of name) name vs)
   (cond (eqb (op_of name) 31) (ok (tuple (of_list vs)))
   (cond (eqb (op_of name) 32) (length_of name vs)
@@ -1328,18 +1661,14 @@ call name vs = cond (eqb (op_of name) 0) (thrown unsupported)
   (cond (eqb (op_of name) 39) (iterate_call name vs)
   (cond (eqb (op_of name) 40) (index_end false name vs)
   (cond (eqb (op_of name) 41) (index_end true name vs)
+  (cond (ops.is_literal_pow (op_of name)) (literal_pow_of name vs)
   (cond (leb 100 (op_of name)) (intrinsic_named name (op_of name) vs)
-  (apply (op_of name) name vs))))))))))))))))))))))
+  (apply (op_of name) name vs)))))))))))))))))))))))))))
 
 -- A call's outcome, a `MethodError` naming the arguments (#367): what eval_ir and the tree evaluator call.
 -- `print` or `println` of a mutable instance (#740): not supported until printing reads the heap.
 abbrev pub print_refusing : List ℕ → List Value → Bool
 print_refusing name vs = (eqb (op_of name) 25 || eqb (op_of name) 26) && refs_in vs
-
--- Whether any of the values is a string or a character, not inside another value (#744).
-abbrev pub texts_in : List Value → Bool
-texts_in [] = false
-texts_in (v ∷ vs) = is_text v || texts_in vs
 
 -- Whether operation `k` reads a string or a character as Julia does (#744): `==` and `!=` (by its bytes,
 -- `identical`, as Julia's methods for them compare), `===`, `!==`, `print`, `println`, `tuple`, `string`
@@ -1348,27 +1677,185 @@ texts_in (v ∷ vs) = is_text v || texts_in vs
 -- (`typeof`, `isa` and the other process operations are `Reflect`'s.)
 abbrev pub text_op : ℕ → Bool
 text_op k = eqb k 15 || eqb k 16 || eqb k 21 || eqb k 22 || eqb k 25 || eqb k 26 || eqb k 31 || eqb k 50 || eqb k 51 || eqb k 57
-  || (leb 28 k && leb k 30) || (leb 58 k && leb k 68)
+  || (leb 28 k && leb k 30) || (leb 58 k && leb k 68) || eqb k 83 || eqb k 84 || (leb 85 k && leb k 89)
 
 -- A call of another operation on a string or a character (#744): not supported yet, where Julia has
 -- methods (`'a' + 1`, `"a" * "b"`, `length`, indexing) that the operations here would answer wrongly. A call
--- whose arguments are all foreign to the operation (`"a" - "b"`, `'a' / nothing`, #1675) runs: it has no
--- method, and its report lists Base's candidates (`BaseMethods.foreign_call`).
+-- that has no method in Julia, and whose candidates `Candidates` lists (`"a" - "b"`, `"a" < 'b'`, #1675,
+-- #1682), runs to its `MethodError`.
 abbrev pub text_refusing : List ℕ → List Value → Bool
-text_refusing name vs = not (text_op (op_of name) || concat_call (op_of name) vs || text_shape (op_of name) vs || bm.foreign_call (op_of name) vs)
-  && texts_in vs
+text_refusing name vs = not (text_op (op_of name) || concat_call (op_of name) vs || text_shape (op_of name) vs
+  || text_no_method (op_of name) vs) && texts_in vs
 
--- What a call refuses before running (#740, #744).
+-- Whether a value is of a kind Base's methods for a number don't take (#2057): a function, a type, a
+-- struct's instance (mutable or not) or a symbol. A number is its own one element (`5[1]`, `first(5)`,
+-- `for x in 5`), and these operations answer so for whatever they don't know; Julia has no method for
+-- one of these kinds.
+abbrev pub unscalar : Value → Bool
+unscalar (function d n) = true
+unscalar (typ h s) = true
+unscalar (instance d n t) = true
+unscalar (symbol s) = true
+unscalar (ref d c n) = true
+unscalar other = false
+
+-- The operations that treat a value they don't know as a number (#2057): `length` (32), `getindex` (33),
+-- `indexed_iterate` (35), and `first`, `last`, `iterate`, `lastindex` and `firstindex` (37 to 41).
+abbrev pub scalar_op : ℕ → Bool
+scalar_op o = eqb o 32 || eqb o 33 || eqb o 35 || (leb 37 o && leb o 41)
+
+-- A call of one of them on such a value first (#2057): Julia has no method, and `fill` reports it as
+-- Julia does (`first(x)` as `iterate(x)`, …).
+-- Written operation first, so that a call of any other operation computes without its arguments.
+abbrev pub head_unscalar : List Value → Bool
+head_unscalar [] = false
+head_unscalar (v ∷ vs) = unscalar v
+
+abbrev pub no_scalar : ℕ → List Value → Bool
+no_scalar o vs = scalar_op o && head_unscalar vs
+
+-- A value's kind, for `kind_refusing` (#2057): a range 1, a function 2, a type 3, a symbol 4, an integer of
+-- another width than `Int64`'s 5, anything else 0. It never reads a number's value, so a call of a
+-- symbolic number still computes (`Claims.eval-is`).
+abbrev pub arg_kind : Value → ℕ
+arg_kind (range a z) = 1
+arg_kind (function d n) = 2
+arg_kind (typ h s) = 3
+arg_kind (symbol s) = 4
+arg_kind (fixed k w) = 5
+arg_kind other = 0
+
+-- The kinds of a call's first three arguments, 9 where there is none.
+abbrev pub kind0 : List Value → ℕ
+kind0 [] = 9
+kind0 (a ∷ vs) = arg_kind a
+
+abbrev pub kind1 : List Value → ℕ
+kind1 (a ∷ b ∷ vs) = arg_kind b
+kind1 other = 9
+
+abbrev pub kind2 : List Value → ℕ
+kind2 (a ∷ b ∷ c ∷ vs) = arg_kind c
+kind2 other = 9
+
+-- Whether no argument is a range.
+abbrev pub no_range : List Value → Bool
+no_range [] = true
+no_range (range a z ∷ vs) = false
+no_range (v ∷ vs) = no_range vs
+
+-- Whether a call's second argument is a negative `Int64`.
+abbrev pub negative_count : List Value → Bool
+negative_count (a ∷ int w ∷ vs) = i.less w 0
+negative_count other = false
+
+-- Calls Julia has a method for (or an error of its own) that the operations here would answer with a
+-- `MethodError`, or wrongly (#2057): refused, until each is built. Written operation first, so that a call
+-- of any other operation computes without its arguments.
+-- - an index, a count or a state that is an integer of another width (`x[0x01]`, `first(r, 0x01)`);
+-- - `T[…]`, a `Vector{T}` (#2061);
+-- - `first(x, n)` and `last(x, n)` of a negative `n`, an `ArgumentError`;
+-- - `rem(x, T)`, `x % T` and `mod(x, T)`, a conversion;
+-- - `-`, `/` and `mod` with a range (`r / 2`, `-r`, `mod(x, r)`), and `+` and `*` with one among any
+--   number of arguments (`r * 2`, `1 + 2 + r`);
+-- - `<`, `<=`, `>` and `>=` of two symbols.
+abbrev pub kind_refusing : ℕ → List Value → Bool
+kind_refusing o vs =
+  (scalar_op o && (eqb (kind1 vs) 5 || eqb (kind2 vs) 5))
+  || (eqb o 33 && eqb (kind0 vs) 3)
+  || ((eqb o 37 || eqb o 38) && negative_count vs)
+  || ((eqb o 5 || eqb o 6) && eqb (kind1 vs) 3)
+  || ((eqb o 2 || eqb o 6 || eqb o 27) && (eqb (kind0 vs) 1 || eqb (kind1 vs) 1))
+  || ((eqb o 1 || eqb o 3) && not (no_range vs))
+  || ((leb 17 o && leb o 20) && eqb (kind0 vs) 4 && eqb (kind1 vs) 4)
+
+-- What a call refuses before running (#740, #744, #2057).
 abbrev pub refusing : List ℕ → List Value → Bool
-refusing name vs = print_refusing name vs || text_refusing name vs
+refusing name vs = kind_refusing (op_of name) vs || print_refusing name vs || text_refusing name vs
 
+abbrev pub call_plain : List ℕ → List Value → Outcome
+call_plain name vs = cond (refusing name vs) (thrown unsupported)
+  (fill (op_of name) vs (cond (no_scalar (op_of name) vs) (thrown (method_error name [])) (call name vs)))
+
+-- ---- Indexing a `SubString` (#2199, layer 3)
+
+-- The operations whose answers are in a string's indices: `getindex`, `iterate`, `thisind`, `nextind`,
+-- `codeunit`, `prevind` and `findnext`. Of a `SubString`, their answers are in its own indices, as of its
+-- text, and their errors name the `SubString` (`checkbounds(s, i)`); but `s[i]`'s `StringIndexError`
+-- names the parent at `offset + i`, for `getindex(s::SubString, i)` indexes the parent (substring.jl).
+abbrev pub index_op : ℕ → Bool
+index_op o = eqb o 33 || eqb o 39 || eqb o 53 || eqb o 54 || eqb o 58 || eqb o 69 || eqb o 76
+
+-- `codeunit(s, i)`'s shape, which `widths_call` answers, outside `text_shape`.
+abbrev pub unit_shape : ℕ → List Value → Bool
+unit_shape o (str b ∷ int k ∷ []) = eqb o 58
+unit_shape o other = false
+
+-- Whether a call is such an operation of a `SubString`: of a shape the operation answers for strings.
+abbrev pub indexing : ℕ → List Value → Bool
+indexing o vs = index_op o && subs_in vs && (text_shape o (flats vs) || unit_shape o (flats vs))
+
+-- `checkbounds(s, k)` of a `SubString` failed: its `BoundsError`.
+abbrev pub sub_bounds : List ℕ → ℕ → ℕ → ℕ → Outcome
+sub_bounds b p n k = thrown (bounds_error (substr b p n) (int k ∷ []))
+
+-- `s[k]`: `checkbounds(s, k)`, then the parent's character at `offset + k`.
+abbrev pub sub_getindex : List ℕ → ℕ → ℕ → ℕ → Outcome
+sub_getindex b p n k = cond (unit_index n k) (str_index b (i.add p k)) (sub_bounds b p n k)
+
+-- `iterate(s, k)`: `nothing` at `ncodeunits(s) + 1`; else `checkbounds(s, k)`, then the parent's
+-- `iterate` at `offset + k`, its next index less the offset.
+abbrev pub sub_iterate : List ℕ → ℕ → ℕ → ℕ → Outcome
+sub_iterate b p n k = cond (eqb k (i.add n 1)) (ok nothing) (cond (not (unit_index n k)) (sub_bounds b p n k)
+  (cond (not (tx.inbounds b (i.add p k))) (ok nothing)
+    (ok (tuple (of_list (chr (tx.iterate_in b (i.add p k)).0 ∷ int (i.sub (tx.iterate_in b (i.add p k)).1 p) ∷ []))))))
+
+-- An error of the operation of a `SubString`'s text, which names that text, names the `SubString`.
+unfoldable pub relabel : List ℕ → ℕ → ℕ → Outcome → Outcome
+relabel b p n (thrown (bounds_error c ks)) = thrown (bounds_error (substr b p n) ks)
+relabel b p n (thrown (string_index_error c k)) = thrown (string_index_error (substr b p n) k)
+relabel b p n r = r
+
+-- `s[k]` and `iterate(s, k)`, and the rest of `(s, k)`; `s[r]`.
+abbrev pub sub_two : List ℕ → Value → Value → Outcome
+sub_two name (substr b p n) (int k) = cond (eqb (op_of name) 33) (sub_getindex b p n k)
+  (cond (eqb (op_of name) 39) (sub_iterate b p n k) (relabel b p n (call_plain name (str (sub_text b p n) ∷ int k ∷ []))))
+sub_two name (substr b p n) (range q r) = sub_of b p n q r
+sub_two name x y = thrown unsupported
+
+-- `findnext(t, s, k)`, by the string searched `s`, then `k`, then the pattern `t`: of a `SubString` `s`,
+-- its errors name it; of a `SubString` pattern alone, its text is searched for.
+abbrev pub sub_three : List ℕ → Value → Value → Value → Outcome
+sub_three name (substr b p n) (int k) t = relabel b p n (call_plain name (flat t ∷ str (sub_text b p n) ∷ int k ∷ []))
+sub_three name (str h) (int k) (substr b p n) = call_plain name (str (sub_text b p n) ∷ str h ∷ int k ∷ [])
+sub_three name s z t = thrown unsupported
+
+-- `iterate(s)`.
+abbrev pub sub_one : List ℕ → Value → Outcome
+sub_one name (substr b p n) = call_plain name (str (sub_text b p n) ∷ [])
+sub_one name x = thrown unsupported
+
+-- An index operation of a `SubString` (`indexing`): `s[k]` and `iterate(s, k)` as the view's own methods,
+-- `s[r]` a view (`SubString(s, r)`), and the rest the operation of its text, the errors of the string
+-- indexed (`findnext`'s second) naming the view. `indexing` admits only these shapes; any other is refused.
+abbrev pub sub_index : List ℕ → List Value → Outcome
+sub_index name (x ∷ y ∷ z ∷ []) = sub_three name y z x
+sub_index name (x ∷ y ∷ []) = sub_two name x y
+sub_index name (x ∷ []) = sub_one name x
+sub_index name other = thrown unsupported
+
+-- A call, its `SubString` arguments read as strings of their text where the operation's answer is its
+-- arguments' text alone (`viewed`, #2199), an index operation of one as `sub_index` answers.
 abbrev pub call_full : List ℕ → List Value → Outcome
-call_full name vs = cond (refusing name vs) (thrown unsupported) (fill (op_of name) vs (call name vs))
+call_full name vs = cond (indexing (op_of name) vs) (sub_index name vs) (call_plain name (viewed (op_of name) vs))
 
 -- And the bytes it prints.
 unfoldable pub printed_raw : List ℕ → List Value → List ℕ
 printed_raw name vs = cond (eqb (op_of name) 25) (print_all vs ++ (10 ∷ [])) (cond (eqb (op_of name) 26) (print_all vs) [])
 
 -- What a call prints: nothing when it refuses to print a mutable instance (#740).
+abbrev pub printed_plain : List ℕ → List Value → List ℕ
+printed_plain name vs = cond (refusing name vs) [] (printed_raw name vs)
+
 abbrev pub printed : List ℕ → List Value → List ℕ
-printed name vs = cond (refusing name vs) [] (printed_raw name vs)
+printed name vs = cond (indexing (op_of name) vs) [] (printed_plain name (viewed (op_of name) vs))

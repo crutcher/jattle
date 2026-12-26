@@ -5,14 +5,14 @@
 
 use base::values::{Exception, Outcome, Value, VarScope};
 use check::{check_kept_pure, Choices, Config, Property};
-use lower_testing::{program, statement};
+use lower_testing::{definition, program, statement};
 use eval::eval_ir::{eval_ir, run_ir, Run};
 use eval::process::{start, BindingKind, Event, Global, Observer, Process, Stream};
 use expect::{eq, note, quoted, Text, verify_that_why, expect_that_pure, Env, Failure, Log, Rng};
 use ir::well_formed;
 
 use crate::reval::{reval, Flow, RCtx, RState, Stop};
-use crate::{lower_first, lower_first_linear, parse_top, resolve_first, tree_run};
+use crate::{lower_first, lower_first_all, lower_first_linear, parse_top, resolve_first, tree_run};
 
 /// A program's first statement lowered and run: its ending, its process, and whether its code was
 /// well formed (none if it didn't lower).
@@ -35,6 +35,12 @@ fn stdout(p: &Process) -> Vec<u8> {
     let mut out = Vec::new();
     eval::process::stdout_of(&p.trace, &mut out);
     out
+}
+
+/// An `Int64` called on `vs` (`not_callable`, #1801): its objects aren't callable, with rc1's hint for a
+/// number.
+fn int_not_callable(vs: Vec<Value>) -> Exception {
+    Exception::MethodInstance(b"Int64".to_vec(), vs, Box::new((Vec::new(), Vec::new(), 2)))
 }
 
 /// Checks that `src` lowers to well-formed code whose run ends as `want` and prints `printed`.
@@ -69,9 +75,10 @@ fn lowers_calls_and_globals() -> u8
         runs_as(log, b"begin print(1); println(2, 3); 4 end", Run::returned(Value::Int(4)), b"123\n");
         // A call names Main (#656): a name Main binds isn't Base's builtin, and isn't callable yet; the
         // arguments run first.
-        runs_as(log, b"begin x = 1; x(2) end", Run::threw(Exception::Unsupported), b"");
-        runs_as(log, b"begin print = 3; print(1) end", Run::threw(Exception::Unsupported), b"");
-        runs_as(log, b"begin x = 1; x(print(5)) end", Run::threw(Exception::Unsupported), b"5");
+        // A number, called (#1801): rc1's `MethodError`, the arguments evaluated first.
+        runs_as(log, b"begin x = 1; x(2) end", Run::threw(int_not_callable(vec![Value::Int(2)])), b"");
+        runs_as(log, b"begin print = 3; print(1) end", Run::threw(int_not_callable(vec![Value::Int(1)])), b"");
+        runs_as(log, b"begin x = 1; x(print(5)) end", Run::threw(int_not_callable(vec![Value::Nothing])), b"5");
         Ok(())
     }).finish()
 }
@@ -337,7 +344,7 @@ fn lowers_calls_through_locals() -> u8
         runs_as(log, LOCAL_CALLS[3], Run::returned(Value::Int(u64::MAX - 3)), b"");
         // Undefined: before any argument. A value that isn't a function, after them: not supported yet.
         runs_as(log, LOCAL_CALLS[4], undefined(), b"");
-        runs_as(log, LOCAL_CALLS[5], Run::threw(Exception::Unsupported), b"1");
+        runs_as(log, LOCAL_CALLS[5], Run::threw(int_not_callable(vec![Value::Nothing])), b"1");
         runs_as(log, LOCAL_CALLS[6], Run::returned(Value::Nothing), b"84");
         runs_as(log, LOCAL_CALLS[7], Run::returned(Value::Nothing), b"1");
         // With keyword arguments the callee is read last, so one that assigns it changes the call.
@@ -628,6 +635,31 @@ impl Property for LowersWellFormed {
     }
 }
 
+/// Lowering a definition gives well-formed code, the methods' bodies too (#1925): a typed parameter's or
+/// field's type, a supertype, and the struct `new` builds are globals of `Main` read into statements of
+/// their own, never arguments as they are.
+struct DefinitionsLowerWellFormed;
+
+impl Property for DefinitionsLowerWellFormed {
+    fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+        let mut src: Vec<u8> = Vec::new();
+        definition(c, &mut src);
+        let shown = quoted(&src);
+        note!(why, shown);
+        if src.len() >= 0x1000000000000000 {
+            return true;
+        }
+        let Some(codes) = lower_first_all(&src) else {
+            return verify_that_why!(why, false, eq(true));
+        };
+        let mut ok = true;
+        for ci in &codes {
+            ok = ok & well_formed(ci);
+        }
+        verify_that_why!(why, ok, eq(true))
+    }
+}
+
 #[test]
 #[partial]
 fn lowering_m5_gives_well_formed_code() -> u8
@@ -638,6 +670,82 @@ fn lowering_m5_gives_well_formed_code() -> u8
         total_if { ⊤ }
     {
         check::check_pure(b"lowers_well_formed", &LowersWellFormed, Config { cases: 2000, seed: 2 }, log);
+        check::check_pure(b"definitions_lower_well_formed", &DefinitionsLowerWellFormed, Config { cases: 1000, seed: 2 }, log);
+        Ok(())
+    }).finish()
+}
+
+/// The reads and `Core.apply_type` calls of a program's first code, in order, each as the type it makes:
+/// a global of `Main` its name, a call its head's type and its parameters' (`Tuple{Bool, Nothing}`).
+fn type_reads(src: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    if src.len() >= 0x1000000000000000 {
+        return out;
+    }
+    let Some(codes) = lower_first_all(src) else { return out };
+    let Some(ci) = codes.get(0) else { return out };
+    let mut made: Vec<Vec<u8>> = Vec::new();
+    let named = |made: &Vec<Vec<u8>>, o: &ir::Operand| -> Vec<u8> {
+        match o {
+            ir::Operand::Ssa(j) => match made.get(j.saturating_sub(1)) {
+                Some(t) => t.clone(),
+                None => b"?".to_vec(),
+            },
+            _ => b"?".to_vec(),
+        }
+    };
+    for st in &ci.code {
+        let t: Vec<u8> = match st {
+            ir::Stmt::Atom(ir::Operand::Global(ir::Module::Main, x)) => x.clone(),
+            ir::Stmt::Call(xs) => match xs.get(0) {
+                Some(ir::Operand::Global(ir::Module::Core, f)) if f.as_slice() == b"apply_type" => {
+                    let mut t = match xs.get(1) {
+                        Some(h) => named(&made, h),
+                        None => b"?".to_vec(),
+                    };
+                    t.push(b'{');
+                    for k in 2..xs.len() {
+                        if k > 2 {
+                            t.extend_from_slice(b", ");
+                        }
+                        if let Some(a) = xs.get(k) {
+                            t.extend_from_slice(&named(&made, a));
+                        }
+                    }
+                    t.push(b'}');
+                    t
+                }
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+        if !t.is_empty() {
+            if !out.is_empty() {
+                out.extend_from_slice(b"; ");
+            }
+            out.extend_from_slice(&t);
+        }
+        made.push(t);
+    }
+    out
+}
+
+/// A curly's head is read before its parameters, and each `Core.apply_type` comes after its own
+/// parameters' (#1925), as 1.14 lowers a signature: `Union`, `Int`, `Tuple`, `Bool`, `Nothing`, then
+/// `Tuple{Bool, Nothing}` and `Union{…}`. (The last read is the definition's value, `Main.k`.)
+#[test]
+#[partial]
+fn curly_heads_are_read_first() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        expect_that_pure!(log, type_reads(b"k(x::Tuple{Int, Bool}) = x"), eq(b"Tuple; Int; Bool; Tuple{Int, Bool}; k".to_vec()));
+        expect_that_pure!(log, type_reads(b"k(x::Union{Int, Tuple{Bool, Nothing}}, y::Tuple{}) = x"),
+            eq(b"Union; Int; Tuple; Bool; Nothing; Tuple{Bool, Nothing}; Union{Int, Tuple{Bool, Nothing}}; Tuple; Tuple{}; k".to_vec()));
+        expect_that_pure!(log, type_reads(b"k(x::Type{Tuple{Int}}) = x"), eq(b"Type; Tuple; Int; Tuple{Int}; Type{Tuple{Int}}; k".to_vec()));
         Ok(())
     }).finish()
 }
@@ -1471,8 +1579,9 @@ fn runs_docstrings() -> u8
 }
 
 /// Annotation macros (#2077): a definition or an expression they annotate is kept, a hint alone is
-/// `nothing`, and a parameter under `@nospecialize` or `@specialize` is the parameter. `@boundscheck`,
-/// what Julia refuses to expand, and a macro `Main` doesn't see by a bare name stay refused.
+/// `nothing`, and a parameter under `@nospecialize` or `@specialize` is the parameter. `@boundscheck`'s
+/// block always runs, and `Base.@_boundscheck` is `true`. What Julia refuses to expand, and a macro `Main`
+/// doesn't see by a bare name, stay refused.
 #[test]
 #[partial]
 fn runs_annotations() -> u8
@@ -1519,9 +1628,26 @@ fn runs_annotations() -> u8
         expect_that_pure!(log, run_defs(b"l = (@nospecialize(x), y) -> x + y\nl(2, 1)\n"), eq(ran(3)));
         // A docstring on an annotated definition.
         expect_that_pure!(log, run_defs(b"\"doc\"\n@inline f(x) = 7\nf(0)\n"), eq(ran(7)));
-        // Refused: `@boundscheck`, whose block runs or not by inlining, and what Julia can't expand.
-        expect_that_pure!(log, run_defs(b"@boundscheck 1\n"), eq(refused()));
-        expect_that_pure!(log, run_defs(b"Base.@_boundscheck\n"), eq(refused()));
+        // `@boundscheck blk` is `blk`, the check always on (the maintainer's answer B), and
+        // `Base.@_boundscheck` is `true`; checked against rc1.
+        expect_that_pure!(log, run_defs(b"@boundscheck 3\n"), eq(ran(3)));
+        expect_that_pure!(log, run_defs(b"g(x) = (@boundscheck println(\"checked\"); x)\ng(1)\n"),
+            eq(Some((Run::returned(Value::Int(1)), b"checked\n".to_vec()))));
+        expect_that_pure!(log, run_defs(b"q(x) = @boundscheck begin\n  y = x + 1\n  y * 2\nend\nq(1)\n"), eq(ran(4)));
+        expect_that_pure!(log, run_defs(b"@noinline nb(x) = (@boundscheck println(\"nb\"); x)\nf2() = @inbounds nb(5)\nf2()\n"),
+            eq(Some((Run::returned(Value::Int(5)), b"nb\n".to_vec()))));
+        expect_that_pure!(log, run_defs(b"Base.@_boundscheck\n"), eq(Some((Run::returned(Value::Bool(true)), Vec::new()))));
+        expect_that_pure!(log, run_defs(b"m() = Base.@_boundscheck\nm()\n"), eq(Some((Run::returned(Value::Bool(true)), Vec::new()))));
+        // Refused: what Julia can't expand, and a macro `Main` doesn't see bare.
+        expect_that_pure!(log, run_defs(b"@boundscheck\n"), eq(refused()));
+        expect_that_pure!(log, run_defs(b"@boundscheck 1 2\n"), eq(refused()));
+        expect_that_pure!(log, run_defs(b"Base.@_boundscheck 1\n"), eq(refused()));
+        expect_that_pure!(log, run_defs(b"@_boundscheck\n"), eq(refused()));
+        // A docstring on a definition under `@inbounds` or `@boundscheck`, which expand to a block or an
+        // `if` that rc1's `Docs` can't document ("cannot document the following expression").
+        expect_that_pure!(log, run_defs(b"\"doc\"\n@boundscheck f(x) = 1\n"), eq(refused()));
+        expect_that_pure!(log, run_defs(b"\"doc\"\n@inbounds f(x) = 1\n"), eq(refused()));
+        expect_that_pure!(log, run_defs(b"\"doc\"\n@inline @boundscheck f(x) = 1\n"), eq(refused()));
         expect_that_pure!(log, run_defs(b"@propagate_inbounds h(x) = 1\n"), eq(refused()));
         expect_that_pure!(log, run_defs(b"Base.@constprop :wrong f(x) = 1\n"), eq(refused()));
         expect_that_pure!(log, run_defs(b"Base.@propagate_inbounds (1, 2)\n"), eq(refused()));

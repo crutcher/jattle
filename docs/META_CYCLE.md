@@ -60,7 +60,10 @@ The trajectory console (https://claude.ai/artifact/8M5YoTCGB9cj1wm864z7KA) shows
 Now, Next and Later, with each milestone's ETA and its margin from recent throughput, as of the last plan step. How the plan is
 kept, the work queue and plan steps: [PLANNING.md](PLANNING.md). The schedule project
 (https://github.com/users/crutcher/projects/4, read with `tools/python/schedule.py list`) holds the order
-to take it in, and the two-week iteration that order puts each issue in.
+to take it in, and the one-day iteration (Day N) that order puts each issue in, filled by each task's
+estimate (`Estimate (h)`, `Layers`) against the room a day measured from the actuals (agent-hours closed,
+layers merged); `sync` adds Days as the work needs them. The calibration (below) re-measures that room
+about every half day.
 
 ### Decisions: before every cycle
 
@@ -79,14 +82,16 @@ old, or there is none, run a pass (below) before picking feature work.
 
 ### Pick: choose the next item
 
-- Take the current iteration's highest-ranked open item whose blockers are closed, under the work in
-  progress: `tools/python/schedule.py list` prints the open issues in schedule order, first to last, each
+- Take the highest-ranked open item that can start (its blockers closed), whatever its Day, under the
+  work in progress: `tools/python/schedule.py list` prints the open issues in schedule order, first to last, each
   with its iteration. The order is the "Verne schedule" project
   (https://github.com/users/crutcher/projects/4), which an agent re-ranks at each plan step
   ([PLANNING.md](PLANNING.md)); it is
   separate from the "blocked by" links, which still say what can start (the tracker's Dependencies
-  view, leftmost column, "Can start now"). If nothing in the current iteration can start, take the
-  next iteration's highest-ranked item that can.
+  view, leftmost column, "Can start now"). The Day iterations are a forecast for modeling, relative
+  cost and visibility, not a quota or a gate: an agent never stops, waits or holds back because
+  today's items are done or taken (the maintainer, 2026-12-25;
+  [PLANNING.md](PLANNING.md#day-iterations-are-a-forecast)).
 - The iterations are derived from the order (`schedule.py sync --apply`; without `--apply` it only
   prints the plan). An issue ranked above an issue it
   waits on can land in an earlier iteration than its blocker: `sync` names it, and the tracker's
@@ -107,7 +112,13 @@ old, or there is none, run a pass (below) before picking feature work.
   - **Introspection** is the analysis of the process: what work costs, where time is lost (the spill
     log), which meta work would pay off, and whether past meta work did pay off.
   - **Meta** is harnesses, fuzzers, matchers, lemma libraries, proof tools, parsimony, proof debt and
-    process.
+    process. Unification, formalization and proof count as velocity investments, eligible for the
+    4-day pull-forward below. The maintainer (2026-12-25): "Proofs, formality and implementation
+    unification are a form of future cost reduction: they are cheap to reason about and manipulate,
+    and give strong confidence in system behaviour at reduced context. A variation into a special
+    case must therefore pay for itself in utility and velocity higher than the benefit of the
+    unification, counting the cost of context and of manipulating the special case." The design
+    rule that follows is in [AGENTS.md](../AGENTS.md#rules).
   - **Feature** is Julia's surface.
 
   The aim is to lower the cost of both meta and feature work, step by step, by addressing the largest
@@ -118,6 +129,16 @@ old, or there is none, run a pass (below) before picking feature work.
     that can start, `tools/python/schedule.py next --kind K`. Otherwise take the first item that can
     start, `schedule.py next`. Among meta items, prefer the ones introspection ranked highest by cost
     saved.
+  - **Meta work is an investment in velocity:** it changes the cost curve of development (the
+    maintainer, 2026-12-25). A meta item may be ranked ahead of the 10:50:40 order when evidence
+    shows it pays back within 4 days: its estimated hours are less than the agent-hours it saves a
+    day times 4. The evidence is measured cost: the spill log, cost-point reviews, presubmit and
+    merge timings, repeated repairs. Record the saving as the item's `Saves (h/day)` (`schedule.py
+    list` and `calibrate` show its payback), and cite each pull-forward, with its evidence, on #1340.
+  - **A hunch is enough for an experiment** (the maintainer, 2026-12-25): a small, bounded spike,
+    measurement or prototype toward a pull-forward needs only a stated intuition, not measured
+    payback. It names what it tests, and its result goes on #1340, as evidence for or against the
+    full pull-forward.
   - **A layer that mixes kinds** counts in each by its share of the time.
   - **The budget binds agents.** The maintainer chooses their own work, and it counts in the audits
     without being steered by them.
@@ -151,10 +172,12 @@ an issue or one step of it. Its exits:
 ### Check: the tests that apply
 
 - `bazel test //...`.
+- For a law or lemma in pure AnTT, where a false claim is worth keeping: a reject case, a file in the crate's
+  `fixtures/reject/` that presubmit runs (#843, `tools/typescript/src/law_fixtures.ts`).
 - Against Julia, where there is a driver: `bun tools/typescript/src/difftest.ts`, hand-picked edges, and conformance
   outputs regenerated with `tests/conformance/regenerate.sh`.
 - For a foundation library: its laws (`check`, `expect`) and a mutation run (`tools/python/mutants.py`),
-  with each survivor explained.
+  with each survivor explained; for a big crate, a file at a time (`--file F --all --record`, #1710).
 
 ### Land: one layer becomes a merge
 
@@ -230,6 +253,7 @@ Post a summary on #39. Run a parsimony pass with it if the last one is more than
 | Activity | Cadence | Runs as | Evidence of the last run |
 |---|---|---|---|
 | Plan step ([PLANNING.md](PLANNING.md#plan-steps)) | at a re-rank or when an issue's layers are planned; when a batch of issues is filed from a design; when a milestone or epic opens or closes; when a `decision` is filed or answered; at the end of a feature-order review or a parsimony pass. Never between them: the console isn't refreshed on merges (the maintainer, 2026-12-24, #1327) | inline: `tools/python/schedule.py audit` (fix what it lists), triage Handoff (`schedule.py handoff`; [FLOW.md](../FLOW.md#handoff)), re-rank, set Claimable on the items made Ready (a `claim:*` label: `any` when its scope and checks are self-contained, else `maintainer` or `local`; [PLANNING.md](PLANNING.md#claiming)), then `schedule.py sync --apply` (the iterations; the claim comments mirrored into Status and Agent, with expired leases released; Status Handoff for `handoff`-labelled PRs; the `claim:*` labels and the Claimable field in step), one comment on #1340, then `tools/python/trajectory.py build/trajectory/trajectory.json` and a republish of the console with `index.html` and `trajectory.json` | #1340's latest step; the console's build time |
+| Calibration (the maintainer, 2026-12-25): record the actuals of the issues closed in the last 7 days; post their table on #1340 with the drift since the last calibration and the issues whose actual ran more than 4x over or under their estimate (re-estimate the open ones like them); re-pack the iterations at the new room | about every half day | inline: `tools/python/schedule.py calibrate` (a dry run), then `calibrate --apply` (the actuals, the #1340 comment, `sync`); the console is rebuilt at the next plan step | #1340's latest "Calibration" comment |
 | Progress note on #39 | every few merges, and at natural checkpoints | inline | #39's comments |
 | Recheck of all open issues | every three to five merges, and at a session's start | inline | #39's "Recheck" comments |
 | Parsimony pass: unify, formalise, extract libraries (code, tests and AnTT proof mechanics) over what changed since the last pass; lift duplication that recurs across crates' `testing/` subcrates into a core (a shared Verne testing crate, or `expect`/`testkit`; [CRATES.md](CRATES.md#a-testing-subcrate)); and review `scratch/spill/` (first `bun tools/typescript/src/spill.ts collect`, then `count`, whose lines go in the pass's comment): act on each candidate's index fix (PITFALLS, a skill note, a group's README, the symbol index, a `findability` issue), then delete the entries handled | **every 12 hours at most** (the maintainer, 2026-12-22: "every few merges" let 2.6 days go by), and at layer and milestone boundaries; checked in Decisions, before every cycle; and earlier when a pass clearly changes the default trajectory, as before a large layer whose order an audit or the spill backlog could change (the maintainer, 2026-12-23) | read-only background agents, which report only their conclusions; quick fixes in one PR, the rest filed as `parsimony` issues | #39's "Parsimony pass" comments: the window covered, the issues filed, the fixes made, and the spills reviewed, by kind |

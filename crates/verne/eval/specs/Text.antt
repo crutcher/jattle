@@ -1,12 +1,19 @@
 -- A string's bytes by index, as Julia 1.14's `base/strings/string.jl` reads a `String` (#744): `thisind`,
 -- `nextind`, `iterate` and `getindex`, transcribed test for test. An index is 1-based; one in bounds is
 -- `1 ≤ i ≤ length bs`. A character is Julia's word, its bytes left-aligned (`Value`'s `chr`).
-from Prim.Native.Nat use ℕ, ◌^◌, ◌-◌, ◌+◌, ◌*◌
+from Prim.Native.Nat use ℕ, zero, suc, ◌^◌, ◌-◌, ◌+◌, ◌*◌
 from native.Bool use eqb, leb, ltb
-from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
-from std.List use List
+from std.Bool use Bool, cond, not, true, false, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
-from native.List use get_or, length
+from native.List use get_or, length, take, drop
+from Rattle.lexer.specs.Lex use same
+use Rattle.base.specs.Print as p
+from Rattle.lexer.specs.Widths use text_width
+from Rattle.syntax.specs.Validate use escape_char, hex_digits, oct_digits, c_escape, Digits
+use Rattle.eval.specs.Chars as ch
+from Rattle.base.specs use ok, thrown, Value
+from Rattle.utf8.specs use decode
 
 -- Byte `i` (1-based), or 0 outside the bytes.
 abbrev pub at : List ℕ → ℕ → ℕ
@@ -84,3 +91,161 @@ isvalid bs i = inbounds bs i && eqb (thisind_in bs i) i
 -- `lastindex(s)`: `thisind(s, ncodeunits(s))`, 0 for no bytes.
 abbrev pub last_index : List ℕ → ℕ
 last_index bs = cond (eqb (length bs) 0) 0 (thisind_in bs (length bs))
+
+-- ---- Searching and repeating (#2120), as Julia 1.14's `base/strings/util.jl`, `search.jl` and
+-- `substring.jl` do for a `String`.
+
+-- `bs`, `r` times: `repeat(s, r)`'s bytes.
+abbrev pub rep : List ℕ → ℕ → List ℕ
+rep bs zero = []
+rep bs (suc r) = rep bs r ++ bs
+
+-- `startswith(a, b)` (`DenseUTF8String`'s method): `b`'s bytes begin `a`'s, and `b`'s end isn't inside one
+-- of `a`'s characters (`nextind(a, cub) == cub + 1`, where `nextind(a, 0)` is 1).
+abbrev pub starts : List ℕ → List ℕ → Bool
+starts a b = cond (ltb (length a) (length b)) false
+  (same (take (length b) a) b && (eqb (length b) 0 || eqb (nextind_in a (length b)) (length b + 1)))
+
+-- `endswith(a, b)`: `b`'s bytes end `a`'s, and they start at one of `a`'s characters
+-- (`thisind(a, astart) == astart`; `astart` is one past the end when `b` is empty).
+abbrev pub ends : List ℕ → List ℕ → Bool
+ends a b = cond (ltb (length a) (length b)) false
+  (same (drop (length a - length b) a) b && eqb (thisind_in a (length a - length b + 1)) (length a - length b + 1))
+
+-- Whether `t`'s bytes are in `h`'s at one of the first `i` offsets.
+abbrev pub occurs_upto : List ℕ → List ℕ → ℕ → Bool
+occurs_upto t h zero = false
+occurs_upto t h (suc i) = occurs_upto t h i || same (take (length t) (drop i h)) t
+
+-- `_searchindex(codeunits(h), codeunits(t), 1) != 0`: `t`'s bytes are in `h`'s anywhere, byte by byte (an
+-- empty `t` is in any `h`).
+abbrev pub occurs : List ℕ → List ℕ → Bool
+occurs t h = cond (ltb (length h) (length t)) false (occurs_upto t h (length h - length t + 1))
+
+-- Whether a character's start among the first `j` bytes holds the character `c`.
+abbrev pub char_upto : List ℕ → ℕ → ℕ → Bool
+char_upto bs c zero = false
+char_upto bs c (suc j) = char_upto bs c j || (isvalid bs (suc j) && eqb (iterate_in bs (suc j)).0 c)
+
+-- `c in s` (`findnext(==(c), s, 1) !== nothing`, by `FwCharPosIter`): some character's start holds `c`.
+abbrev pub has_char : List ℕ → ℕ → Bool
+has_char bs c = char_upto bs c (length bs)
+
+-- The first character's start from `j`, among the next `f` indices, that holds `c`: 0 if none.
+abbrev pub char_from : List ℕ → ℕ → ℕ → ℕ → ℕ
+char_from bs c j zero = 0
+char_from bs c j (suc f) = cond (isvalid bs j && eqb (iterate_in bs j).0 c) j (char_from bs c (j + 1) f)
+
+-- `findnext(==(c), s, i)` past its checks (`search.jl`, by `FwCharPosIter`): the first character's start
+-- from `i` on that holds `c`, 0 if none.
+abbrev pub find_char : List ℕ → ℕ → ℕ → ℕ
+find_char bs c i = char_from bs c i (length bs + 1 - i)
+
+-- The first offset from `p` (0-based), among the next `f`, where `t`'s bytes are in `h`'s: one past it, 1-based;
+-- 0 if none.
+abbrev pub bytes_from : List ℕ → List ℕ → ℕ → ℕ → ℕ
+bytes_from t h p zero = 0
+bytes_from t h p (suc f) = cond (same (take (length t) (drop p h)) t) (p + 1) (bytes_from t h (p + 1) f)
+
+-- `_searchindex(codeunits(h), codeunits(t), i)` for `i` in `1 ≤ i ≤ length h + 1`: the first index from `i`
+-- where `t`'s bytes are in `h`'s, by bytes; 0 if none.
+abbrev pub find_bytes : List ℕ → List ℕ → ℕ → ℕ
+find_bytes t h i = cond (ltb (length h) (length t)) 0 (bytes_from t h (i - 1) (length h - length t + 1 - (i - 1)))
+
+-- `reverse(s)` (`substring.jl`): the characters, last first, each its bytes. Here by the characters'
+-- starts among the first `j` bytes, from the last: `isvalid`'s starts are where `iterate` stops.
+abbrev pub rev_upto : List ℕ → ℕ → List ℕ
+rev_upto bs zero = []
+rev_upto bs (suc j) = cond (isvalid bs (suc j)) (p.char_bytes (iterate_in bs (suc j)).0) [] ++ rev_upto bs j
+
+-- No zero byte: what `Symbol(s)` asks of a name.
+abbrev pub no_zero : List ℕ → Bool
+no_zero [] = true
+no_zero (x ∷ xs) = not (eqb x 0) && no_zero xs
+
+-- `_pad_remainder(p, r)` of a string (`util.jl`): `p` through the first character where the width so far
+-- reaches `r`, looked for at the character's starts among the `f` indices from `j`; all of `p` past them.
+abbrev pub pad_rem_from : List ℕ → ℕ → ℕ → ℕ → List ℕ
+pad_rem_from bs r j zero = bs
+pad_rem_from bs r j (suc f) = cond (isvalid bs j && leb r (text_width (take (nextind_in bs j - 1) bs))) (take (nextind_in bs j - 1) bs)
+  (pad_rem_from bs r (j + 1) f)
+
+abbrev pub pad_rem : List ℕ → ℕ → List ℕ
+pad_rem bs r = pad_rem_from bs r 1 (length bs)
+
+-- Julia's `escape_string(s)` (`io.jl`), whose `esc` is `('"',)`: each character as `print_quoted`
+-- writes it (`escape_char`, which escapes `"` and `$`), but `$` as itself; `f` is fuel.
+abbrev pub escape_str : ℕ → List ℕ → List ℕ
+escape_str zero bs = []
+escape_str (suc f) [] = []
+escape_str (suc f) (b ∷ rest) = cond (eqb b 36) [ 36 ] (escape_char b rest) ++ escape_str f (drop ((decode b rest).width - 1) rest)
+
+-- The bytes of `Char(n)` for a code point `n` below `0x110000`.
+abbrev pub point_bytes : ℕ → List ℕ
+point_bytes n = elim (ch.char_of_point n) [ | ok w ↦ p.char_bytes w | thrown e ↦ [] ]
+
+-- `\x`, `\u` or `\U` (`c`) at `i`: up to 2, 4 or 8 hex digits; none if there are none, or past U+10FFFF.
+abbrev pub unesc_hex : List ℕ → ℕ → ℕ → Option (List ℕ × ℕ)
+unesc_hex bs i c =
+  cond (eqb (Digits.k (hex_digits bs (cond (eqb c 120) 2 (cond (eqb c 117) 4 8)) (i + 1) (length bs) 0 0)) 1
+      || ltb 1114111 (Digits.n (hex_digits bs (cond (eqb c 120) 2 (cond (eqb c 117) 4 8)) (i + 1) (length bs) 0 0))) none
+    (some (cond (eqb c 120) (Digits.n (hex_digits bs 2 (i + 1) (length bs) 0 0) ∷ [])
+        (point_bytes (Digits.n (hex_digits bs (cond (eqb c 117) 4 8) (i + 1) (length bs) 0 0))),
+      Digits.i (hex_digits bs (cond (eqb c 120) 2 (cond (eqb c 117) 4 8)) (i + 1) (length bs) 0 0) + 1))
+
+-- `\` and an octal digit `c` at `i`: up to two more; none past 255.
+abbrev pub unesc_oct : List ℕ → ℕ → ℕ → Option (List ℕ × ℕ)
+unesc_oct bs i c =
+  cond (ltb 255 (Digits.n (oct_digits bs 2 (i + 1) (length bs) (c - 48)))) none
+    (some (Digits.n (oct_digits bs 2 (i + 1) (length bs) (c - 48)) ∷ [], Digits.i (oct_digits bs 2 (i + 1) (length bs) (c - 48)) + 1))
+
+-- One step of Julia's `unescape_string(s)` (`io.jl`) at byte `i` (from 0): the bytes written and where the
+-- next step starts, or none for Julia's `ArgumentError`. Every escape is ASCII, and an ASCII byte is a
+-- character of its own however the bytes around it group, so bytes stand for characters here. A `\` that
+-- ends the text is written as itself. The digits are read as syntax's literals read them (`hex_digits`,
+-- `oct_digits`); a letter as `c_escape`, but for `'`, `$` and a backquote, which only literals take.
+abbrev pub unesc_one : List ℕ → ℕ → Option (List ℕ × ℕ)
+unesc_one bs i =
+  cond (not (eqb (get_or bs i 0) 92) || leb (length bs) (i + 1)) (some (get_or bs i 0 ∷ [], i + 1))
+  (cond (eqb (get_or bs (i + 1) 0) 120 || eqb (get_or bs (i + 1) 0) 117 || eqb (get_or bs (i + 1) 0) 85)
+     (unesc_hex bs i (get_or bs (i + 1) 0))
+  (cond (leb 48 (get_or bs (i + 1) 0) && leb (get_or bs (i + 1) 0) 55)
+     (unesc_oct bs i (get_or bs (i + 1) 0))
+  (cond (eqb (get_or bs (i + 1) 0) 39 || eqb (get_or bs (i + 1) 0) 36 || eqb (get_or bs (i + 1) 0) 96) none
+     (elim (c_escape (get_or bs (i + 1) 0)) [ | none ↦ none | some v ↦ some (v ∷ [], i + 2) ]))))
+
+-- `unescape_string(s)`'s steps from `i`, after `out`, with `f` as fuel (one step reads a byte at least).
+abbrev pub unesc_go : ℕ → List ℕ → ℕ → List ℕ → Option (List ℕ)
+unesc_go zero bs i out = some out
+unesc_go (suc f) bs i out = cond (leb (length bs) i) (some out)
+  (elim (unesc_one bs i) [ | none ↦ none | some q ↦ unesc_go f bs q.1 (out ++ q.0) ])
+
+-- Julia's `unescape_string(s)`, or none for its `ArgumentError`.
+abbrev pub unescape : List ℕ → Option (List ℕ)
+unescape bs = unesc_go (length bs) bs 0 []
+
+-- ---- `strip`, `lstrip`, `rstrip` and `chomp` (#2199, layer 4), as `base/strings/util.jl` reads a string
+
+-- The first character's start from `j`, among the next `f` indices, whose character isn't dropped
+-- (`ch.dropped sp cs`: white space when `sp`, else one of the characters `cs`); `j + f` if none.
+abbrev pub kept_from : List ℕ → Bool → Value → ℕ → ℕ → ℕ
+kept_from bs sp cs j zero = j
+kept_from bs sp cs j (suc f) = cond (isvalid bs j && not (ch.dropped sp cs (iterate_in bs j).0)) j (kept_from bs sp cs (j + 1) f)
+
+-- Where `lstrip` starts: the first character that isn't dropped, `length bs + 1` if none.
+abbrev pub first_kept : List ℕ → Bool → Value → ℕ
+first_kept bs sp cs = kept_from bs sp cs 1 (length bs)
+
+-- The last character's start up to `j` whose character isn't dropped; 0 if none.
+abbrev pub kept_upto : List ℕ → Bool → Value → ℕ → ℕ
+kept_upto bs sp cs zero = 0
+kept_upto bs sp cs (suc j) = cond (isvalid bs (suc j) && not (ch.dropped sp cs (iterate_in bs (suc j)).0)) (suc j) (kept_upto bs sp cs j)
+
+-- Where `rstrip` ends: the last character that isn't dropped, 0 if none.
+abbrev pub last_kept : List ℕ → Bool → Value → ℕ
+last_kept bs sp cs = kept_upto bs sp cs (length bs)
+
+-- How many code units `chomp` keeps: less a final `\n`, and a `\r` before it.
+abbrev pub chomp_len : List ℕ → ℕ
+chomp_len bs = cond (eqb (at bs (length bs)) 10)
+  (cond (leb 2 (length bs) && eqb (at bs (length bs - 1)) 13) (length bs - 2) (length bs - 1)) (length bs)

@@ -2,7 +2,8 @@
 //! field by field, and `ir::well_formed` gives the same verdict on both. `lemmas/Embed.antt` proves both
 //! for every `CodeInfo`; these check the code against the specs on the code lowering makes: every
 //! top-level statement of the run corpus with its method bodies (`RoundTrips`), and `lower_testing`'s
-//! generated programs (`LoweredRoundTrips`). A crate of its own, apart from `xir`, since it needs
+//! generated programs (`LoweredRoundTrips`); and that eval's `XCode` roots run that code as its `CodeInfo`
+//! roots do, on both evaluators (`RunsAlike`, `GeneratedRunsAlike`, #1692). A crate of its own, apart from `xir`, since it needs
 //! `lower`, which will stand above `xir` (#1693).
 
 #![targets("x86_64-linux")]
@@ -11,6 +12,9 @@
 
 use check::{Choices, Property};
 use corpus::Checker;
+use eval::eval_ir::{eval_ir_by, Root};
+use eval::eval_x::eval_ir_x_by;
+use eval::process::{start, stdout_of, Process};
 use expect::{eq, note, quoted, verify_that_why};
 use ir::{well_formed, CodeInfo};
 use lower_testing::program;
@@ -64,6 +68,32 @@ pub fn all_round_trip(codes: Vec<CodeInfo>, why: &mut Text) -> bool {
     ok
 }
 
+/// What a run printed to stdout.
+fn printed(p: &Process) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    stdout_of(&p.trace, &mut out);
+    out
+}
+
+/// Whether `ci` run in a new process by `root` (`eval_ir_by`), and `embed(ci)` run so by the `XCode`
+/// root (`eval_ir_x_by`), end alike and print the same.
+pub fn runs_alike(root: Root, ci: CodeInfo, why: &mut Text) -> bool {
+    let x = embed(ci.clone());
+    let (want, p) = eval_ir_by(root, 100000, &ci, start());
+    let (got, q) = eval_ir_x_by(root, 100000, x, start());
+    verify_that_why!(why, got, eq(want)) && verify_that_why!(why, printed(&q), eq(printed(&p)))
+}
+
+/// Whether every code in `codes` runs alike on both roots, each as `CodeInfo` and as `XCode`.
+pub fn all_run_alike(codes: Vec<CodeInfo>, why: &mut Text) -> bool {
+    let mut ok = true;
+    for ci in codes {
+        let copy = ci.clone();
+        ok = ok && runs_alike(Root::Recursion, ci, why) && runs_alike(Root::Machine, copy, why);
+    }
+    ok
+}
+
 /// How many codes the files' programs lower to, all told.
 pub fn count_codes(files: &[(&[u8], &[u8])]) -> usize {
     let mut n: usize = 0;
@@ -83,6 +113,15 @@ impl Checker for RoundTrips {
     }
 }
 
+/// A corpus program's lowered code runs alike as `CodeInfo` and as `XCode`, on both roots (#1692).
+pub struct RunsAlike;
+
+impl Checker for RunsAlike {
+    fn agrees(&self, _path: &[u8], source: &[u8], _expected: &[u8], why: &mut Text) -> bool {
+        all_run_alike(lowered(source), why)
+    }
+}
+
 /// A generated program (`lower_testing::program`) lowers to code, and all of it round-trips.
 pub struct LoweredRoundTrips;
 
@@ -96,9 +135,21 @@ impl Property for LoweredRoundTrips {
     }
 }
 
+/// A generated program's lowered code runs alike as `CodeInfo` and as `XCode`, on both roots.
+pub struct GeneratedRunsAlike;
+
+impl Property for GeneratedRunsAlike {
+    fn holds(&self, c: &mut Choices, why: &mut Text) -> bool {
+        let src = program(c);
+        let shown = quoted(&src);
+        note!(why, shown);
+        all_run_alike(lowered(&src), why)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{count_codes, LoweredRoundTrips, RoundTrips};
+    use super::{count_codes, GeneratedRunsAlike, LoweredRoundTrips, RoundTrips, RunsAlike};
     use check::{check_pure, Config};
     use corpus::run;
     use expect::{eq, expect_that_pure, Env, Failure, Log, Rng};
@@ -143,6 +194,33 @@ mod tests {
             total_if { ⊤ }
         {
             check_pure(b"lowered_round_trips", &LoweredRoundTrips, Config { cases: 2000, seed: 1 }, log);
+            Ok(())
+        }).finish()
+    }
+
+    /// Every program of the run corpus: its lowered code runs alike as `CodeInfo` and as `XCode`.
+    #[test]
+    #[partial]
+    fn the_run_corpus_runs_alike_as_xcode() -> u8
+        requires io { [] ≡ io.old }
+        always io { ⊤ }
+    {
+        let mut recorder = Recorder::new();
+        run(b"run", FILES, b".jl", b".out", b"", &RunsAlike, &mut recorder);
+        recorder.finish()
+    }
+
+    /// Generated programs: their lowered code runs alike as `CodeInfo` and as `XCode`.
+    #[test]
+    #[partial]
+    fn generated_programs_run_alike_as_xcode() -> u8
+        requires io { [] ≡ io.old }
+        always io { ⊤ }
+    {
+        Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+            total_if { ⊤ }
+        {
+            check_pure(b"generated_runs_alike", &GeneratedRunsAlike, Config { cases: 500, seed: 1 }, log);
             Ok(())
         }).finish()
     }

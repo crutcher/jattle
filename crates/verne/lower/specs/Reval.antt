@@ -23,7 +23,7 @@ from native.List use length, get_or, set
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
-from Rattle.base.specs use Value, bool, int, nothing, Outcome, ok, thrown, Exception, undef_var_error, local_scope, type_error, unsupported, symbol
+from Rattle.base.specs use Value, bool, int, nothing, Outcome, ok, thrown, Exception, undef_var_error, local_scope, type_error, unsupported, symbol, not_callable
 from text.TextBytes use bytes
 from Rattle.syntax.types use tree-Head as Head, Call, Block, Toplevel, Comparison, Token as HeadToken, Tuple, Ref, Curly, StringLit
 from Rattle.lexer.types use AmpAmp, BarBar, KwIf, KwElseif, KwWhile, KwBreak, KwContinue, KwReturn, Dot
@@ -166,6 +166,12 @@ process_lens = record {
 abbrev pub invoke_r : List ℕ → List Value → RState → Flow × RState
 invoke_r n vs s = zoom process_lens (λ p. (flow_of (rf.run_builtin n vs p).0, (rf.run_builtin n vs p).1)) s
 
+-- `!` of a value, as `iter_r` calls it on `===`'s answer. Shut, so that `iter_r`'s proof doesn't unfold the
+-- call, whose tests of a string's candidates are stuck on a value the proof doesn't know (#1735); a proof
+-- that follows the call names it on its `unfolding` line.
+unfoldable pub not_r : Value → RState → Flow × RState
+not_r d s = invoke_r (bytes "!") (d ∷ []) s
+
 -- ---- The forms, given `go`, which runs a part
 
 -- Each in order, while each has a value: the values, or how one ended (#838: a step of reval's monad
@@ -216,7 +222,7 @@ call_vals n r = then_vals r (λ vs s. invoke_r n vs s)
 -- A call of a global of Main on the values (#656), as `eval_ir`'s `user_call` with no method bodies: the
 -- name's value (Base's if Main doesn't bind it or imports it), called (667c-1).
 abbrev pub value_call_r : Value → List Value → RState → Flow × RState
-value_call_r v vs s = elim (b.builtin_of v) [ | some n ↦ invoke_r n vs s | none ↦ (threw unsupported, s) ]
+value_call_r v vs s = elim (b.builtin_of v) [ | some n ↦ invoke_r n vs s | none ↦ (threw (not_callable v vs), s) ]
 
 abbrev pub value_vals : Value → Vals × RState → Flow × RState
 value_vals v r = then_vals r (λ vs s. value_call_r v vs s)
@@ -228,11 +234,13 @@ local_r c k s = elim (get_or (RState.locals s) k none) [
   | none ↦ thrown (undef_var_error (get_or (RCtx.names c) k []) local_scope)
 ]
 
--- What a call calls: a global of Main's value (Base's if Main doesn't bind the name or imports it), or a
--- local's (#745). Any other callee isn't supported yet (`call_r` doesn't read one).
+-- What a call calls: a global of Main's value (Base's if Main doesn't bind the name or imports it), a
+-- local's (#745), or the value bound to a name (#1659). Any other callee isn't supported yet (`call_r`
+-- doesn't read one).
 abbrev pub callee_r : RCtx → Res → RState → Outcome
 callee_r c (global f) s = read_global f (RState.process s)
 callee_r c (slot k) s = local_r c k s
+callee_r c (r_ssa_ref x) s = elim (ssa_val x (RCtx.ssa c)) [ | some w ↦ ok w | none ↦ thrown unsupported ]
 callee_r c other s = thrown unsupported
 
 -- ---- Keyword arguments (#379, #436), in `lower`'s order (`kw_node`)
@@ -322,11 +330,13 @@ read_call_r go c f args s = cond (has_kw (classify args)) (kw_r go c f (classify
 abbrev pub core_call_r : (RCtx → Res → RState → Flow × RState) → RCtx → List ℕ → List Res → RState → Flow × RState
 core_call_r go c g args s = cond (core_callable g) (call_vals (core_callee true g) (values_r go c args s)) (threw unsupported, s)
 
--- A call of a global of Main, or of a local (#745), or of a global of Core (#1235).
+-- A call of a global of Main, or of a local (#745), or of a global of Core (#1235), or of a value bound to a
+-- name (#1659), which `desugar` binds a callee that is any other expression to.
 abbrev pub call_r : (RCtx → Res → RState → Flow × RState) → RCtx → List Res → RState → Flow × RState
 call_r go c (global f ∷ args) s = read_call_r go c (global f) args s
 call_r go c (slot k ∷ args) s = read_call_r go c (slot k) args s
 call_r go c (r_core g ∷ args) s = core_call_r go c g args s
+call_r go c (r_ssa_ref x ∷ args) s = elim (ssa_val x (RCtx.ssa c)) [ | some w ↦ read_call_r go c (r_ssa_ref x) args s | none ↦ (threw unsupported, s) ]
 call_r go c other s = (threw unsupported, s)
 
 -- `(a, b, ...)`: `Core.tuple` of the values; with an assignment among them, unsupported.
@@ -488,7 +498,7 @@ abbrev pub iter_r : ℕ → (RCtx → Res → RState → Flow × RState) → RCt
 iter_r zero go c later iv body n s = (starved, s)
 iter_r (suc f) go c later iv body n s =
   then_r (invoke_r (bytes "===") (n ∷ nothing ∷ []) s) (λ d s1.
-  then_r (invoke_r (bytes "!") (d ∷ []) s1) (λ g s2. decide_r g
+  then_r (not_r d s1) (λ g s2. decide_r g
     (λ s3. then_r (invoke_r (bytes "getfield") (n ∷ int 1 ∷ []) s3) (λ ev s4.
       then_r (invoke_r (bytes "getfield") (n ∷ int 2 ∷ []) s4) (λ sv s5.
         bind_view loop_view (go (for_ctx_r c ev) body s5) (λ nx. loop_next nx

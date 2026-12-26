@@ -1,0 +1,845 @@
+-- Every operand lowering gives where an argument stands is one (#2035, part 1 of `well_formed`): a call's
+-- (and it has a callee), an assignment's value, a branch's condition, a return's value, a struct's field
+-- types, `new`'s and a method's types. So none is a global of `Main`, which lowering reads into an `atom`
+-- statement of its own first (`read_global`, `call_read`'s callee, `main_read`).
+-- - `l_ok` is `ir`'s `stmt_args` before renumbering (`l_ok-stmt`), and `items_ok` every item's
+--   (`items-stmts`).
+-- - A step of the builder keeps `items_ok` and gives an argument (`Code`); in a context whose operands are
+--   arguments (`CtxOK`: the element, an index's target, the names' values). Each form's lemma is given its
+--   parts' (`Go`), and `cmp-args` is the induction on the fuel, over every tree: no tree is left out.
+-- - `lower-args` and `body-args` are the theorem: every statement of a lowered top-level statement and of
+--   a method's body has `stmt_args`.
+from RattleGenerated.Prelude use ThisTarget
+mod Operands ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌
+from native.List use get_or, length, take, drop, replicate
+from native.Bool use eqb
+from std.Bool use Bool, true, false, ◌&&◌, ◌||◌, cond, not
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use refl, ◌≡◌, ◌∙◌
+from text.TextBytes use bytes
+from Rattle.base.specs use ok, thrown, bool, int
+from Rattle.ast.specs use Lit
+from Rattle.ir.specs use main, base, core, CodeInfo
+from Rattle.ir.specs.Lemmas.WellFormed use stmt_args, stmts_args
+from Rattle.ir.specs.Linear use
+    LOperand, l_slot, l_temp, l_global, l_literal, LStmt, l_call, l_atom, l_assign, l_goto, l_gotoifnot, l_ret, l_unreachable,
+    l_newvar, l_define_method, l_declare_struct, l_new_struct, l_declare_type, l_declare_function, l_latestworld, l_rhs_atom,
+    l_rhs_call, l_to_slot, l_to_global, LTarget, Item, item, label, stmt, stmts, Linear, renumber, tables
+from Rattle.lower.crate.proofs.Args use
+    l_arg, all_args, l_arg-is_arg, all_args-is_arg, args-append, args-take, args-drop,
+    type_ops-args, new_fields-args
+from Rattle.facts.specs.Lemmas.PlainState use modify
+from Rattle.facts.specs.Lemmas.PlainStateControl use keeps-pst-mapM_, keeps-pst-modify
+from Rattle.syntax.types use tree-Head as Head, Call, Block, Toplevel, Comparison, Token as HeadToken, Tuple, Ref, Curly, StringLit
+from Rattle.lexer.types use AmpAmp, BarBar, KwIf, KwElseif, KwWhile, KwBreak, KwContinue, KwReturn, Dot
+from Rattle.syntax.specs.Classes use same_head
+from Rattle.lexer.specs.Lex use same
+from Rattle.lower.specs.Desugar use PType, tname, tcurly, tva_any, tva, tcore
+from Rattle.lower.specs.Scopes use Res
+from Rattle.eval.specs.EvalIr use core_value
+use Rattle.eval.specs.Eval as e
+use Rattle.lower.specs.Lower as lw
+use Rattle.lower.specs.Scopes as sc
+from Rattle.facts.specs.Lemmas.Cases use and-both, and-l, and-r
+
+-- ---- Statements
+
+-- `stmt_args` before renumbering.
+abbrev pub l_ok : LStmt → Bool
+l_ok (l_call []) = false
+l_ok (l_call (x ∷ xs)) = all_args (x ∷ xs)
+l_ok (l_assign t (l_rhs_atom x)) = l_arg x
+l_ok (l_assign t (l_rhs_call [])) = false
+l_ok (l_assign t (l_rhs_call (x ∷ xs))) = all_args (x ∷ xs)
+l_ok (l_gotoifnot x l) = l_arg x
+l_ok (l_ret x) = l_arg x
+l_ok (l_define_method f xs k) = all_args xs
+l_ok (l_declare_struct t s m fs xs ps) = all_args xs
+l_ok (l_new_struct xs) = all_args xs
+l_ok other = true
+
+-- Every item's statement's.
+abbrev pub items_ok : List Item → Bool
+items_ok [] = true
+items_ok (item t s ∷ rest) = l_ok s && items_ok rest
+items_ok (label l ∷ rest) = items_ok rest
+
+pub l_ok-stmt : (ts ls : List ℕ) (s : LStmt) → stmt_args (stmt ts ls s) ≡ l_ok s
+l_ok-stmt ts ls (l_call []) = refl
+l_ok-stmt ts ls (l_call (x ∷ xs)) = all_args-is_arg ts (x ∷ xs)
+l_ok-stmt ts ls (l_assign t (l_rhs_atom x)) = l_arg-is_arg ts x
+l_ok-stmt ts ls (l_assign t (l_rhs_call [])) = refl
+l_ok-stmt ts ls (l_assign t (l_rhs_call (x ∷ xs))) = all_args-is_arg ts (x ∷ xs)
+l_ok-stmt ts ls (l_gotoifnot x l) = l_arg-is_arg ts x
+l_ok-stmt ts ls (l_ret x) = l_arg-is_arg ts x
+l_ok-stmt ts ls (l_define_method f xs k) = all_args-is_arg ts xs
+l_ok-stmt ts ls (l_declare_struct t s m fs xs ps) = all_args-is_arg ts xs
+l_ok-stmt ts ls (l_new_struct xs) = all_args-is_arg ts xs
+l_ok-stmt ts ls other = refl
+
+pub items-stmts : (ts ls : List ℕ) (xs : List Item) → stmts_args (stmts ts ls xs) ≡ items_ok xs
+items-stmts ts ls [] = refl
+items-stmts ts ls (item t s ∷ xs) = λ i. l_ok-stmt ts ls s i && items-stmts ts ls xs i
+items-stmts ts ls (label l ∷ xs) = items-stmts ts ls xs
+
+pub items-snoc : (xs : List Item) (t : ℕ) (s : LStmt) → items_ok xs ≡ true → l_ok s ≡ true → items_ok (xs ++ (item t s ∷ [])) ≡ true
+items-snoc [] t s h k = and-both (l_ok s) true k refl
+items-snoc (item u st ∷ xs) t s h k =
+  and-both (l_ok st) (items_ok (xs ++ (item t s ∷ []))) (and-l (l_ok st) (items_ok xs) h)
+    (items-snoc xs t s (and-r (l_ok st) (items_ok xs) h) k)
+items-snoc (label l ∷ xs) t s h k = items-snoc xs t s h k
+
+pub items-label : (xs : List Item) (l : ℕ) → items_ok xs ≡ true → items_ok (xs ++ (label l ∷ [])) ≡ true
+items-label [] l h = refl
+items-label (item u st ∷ xs) l h =
+  and-both (l_ok st) (items_ok (xs ++ (label l ∷ []))) (and-l (l_ok st) (items_ok xs) h)
+    (items-label xs l (and-r (l_ok st) (items_ok xs) h))
+items-label (label k ∷ xs) l h = items-label xs l h
+
+-- ---- The builder
+
+abbrev pub Good : lw.Build → Type 0
+Good b = items_ok (lw.Build.items b) ≡ true
+
+-- A step's result: an argument, and the items still good.
+abbrev pub Ok : LOperand × lw.Build → Type 0
+Ok r = (l_arg r.0 ≡ true) × Good r.1
+
+abbrev pub Oks : List LOperand × lw.Build → Type 0
+Oks r = (all_args r.0 ≡ true) × Good r.1
+
+abbrev pub Code : (lw.Build → LOperand × lw.Build) → Type 0
+Code k = (b : lw.Build) → Good b → Ok (k b)
+
+abbrev pub Stays : (lw.Build → lw.Build) → Type 0
+Stays k = (b : lw.Build) → Good b → Good (k b)
+
+-- Either branch's.
+pub cond-of : {A : Type 0} (P : A → Type 0) (q : Bool) (x y : A) → P x → P y → P (cond q x y)
+cond-of P true x y hx hy = hx
+cond-of P false x y hx hy = hy
+
+pub emit-good : (s : LStmt) (b : lw.Build) → l_ok s ≡ true → Good b → Good (lw.emit_ s b)
+emit-good s b k g = items-snoc (lw.Build.items b) (lw.Build.temps b) s g k
+
+pub emit-ok : (s : LStmt) (b : lw.Build) → l_ok s ≡ true → Good b → Ok (lw.emit s b)
+emit-ok s b k g = (refl, emit-good s b k g)
+
+pub place-good : (l : ℕ) (b : lw.Build) → Good b → Good (lw.place l b)
+place-good l b g = items-label (lw.Build.items b) l g
+
+pub unsupported-ok : Code lw.unsupported
+unsupported-ok b g = (refl, emit-good l_unreachable b refl g)
+
+pub set_to-good : (s : ℕ) (v : LOperand) (b : lw.Build) → l_arg v ≡ true → Good b → Good (lw.set_to s v b)
+set_to-good s v b h g = emit-good (l_assign (l_to_slot s) (l_rhs_atom v)) b h g
+
+pub assigned-ok : (t : LTarget) (r : LOperand × lw.Build) → Ok r → Ok (lw.assigned t r)
+assigned-ok t r h = (h.0, emit-good (l_assign t (l_rhs_atom r.0)) r.1 h.0 h.1)
+
+pub meet-ok : (s l : ℕ) (b : lw.Build) → Good b → Ok (lw.meet s l b)
+meet-ok s l b g = emit-ok (l_atom (l_slot s)) (lw.place l b) refl (place-good l b g)
+
+-- `call_of`'s call, of a global of Base or Core.
+pub call_of-ok : (f : LOperand) (xs : List LOperand) (b : lw.Build) → l_arg f ≡ true → all_args xs ≡ true → Good b
+    → Ok (lw.call_of f xs b)
+call_of-ok f xs b hf hx g = emit-ok (l_call (f ∷ xs)) b (and-both (l_arg f) (all_args xs) hf hx) g
+
+pub newvars-good : (ks : List ℕ) → Stays (lw.newvars ks)
+newvars-good ks b g =
+  keeps-pst-mapM_ (λ (x y : lw.Build). Good x → Good y) (λ s h. h) (λ x y z h k gx. k (h gx))
+    (λ k. modify (lw.emit_ (l_newvar (lw.sat_add k 1))))
+    (λ k. keeps-pst-modify (λ (x y : lw.Build). Good x → Good y) (lw.emit_ (l_newvar (lw.sat_add k 1)))
+      (λ s h. emit-good (l_newvar (lw.sat_add k 1)) s refl h)) ks b g
+
+pub literal-ok : (l : Lit) → Code (lw.literal l)
+literal-ok l b g =
+  elim (e.lit_value l) as (λ o. Ok (elim o [ | ok v ↦ (l_literal v, b) | thrown x ↦ lw.unsupported b ])) [
+    | ok v ↦ (refl, g)
+    | thrown x ↦ unsupported-ok b g
+  ]
+
+pub core_op-ok : (x : List ℕ) → Code (lw.core_op x)
+core_op-ok x b g =
+  elim (core_value x) as (λ o. Ok (elim o [ | some v ↦ (l_global core x, b) | none ↦ lw.unsupported b ])) [
+    | some v ↦ (refl, g)
+    | none ↦ unsupported-ok b g
+  ]
+
+-- ---- Contexts
+
+abbrev pub opt_arg : Option LOperand → Bool
+opt_arg (some o) = l_arg o
+opt_arg none = true
+
+abbrev pub ssa_args : List (List ℕ × LOperand) → Bool
+ssa_args [] = true
+ssa_args (p ∷ ps) = l_arg p.1 && ssa_args ps
+
+-- A context whose operands are arguments: the element, an index's target, and the names' values.
+abbrev pub CtxOK : lw.Ctx → Type 0
+CtxOK c = (l_arg (lw.Ctx.elem c) ≡ true) × (opt_arg (lw.Ctx.target c) ≡ true) × (ssa_args (lw.Ctx.ssa c) ≡ true)
+
+-- What a form is given for its parts: `go`'s code, in any such context.
+abbrev pub Go : (lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Type 0
+Go go = (c : lw.Ctx) → CtxOK c → (r : Res) → Code (go c r)
+
+pub ssa_op-arg : (x : List ℕ) (ps : List (List ℕ × LOperand)) → ssa_args ps ≡ true → opt_arg (lw.ssa_op x ps) ≡ true
+ssa_op-arg x [] h = refl
+ssa_op-arg x (p ∷ ps) h =
+  cond-of (λ o. opt_arg o ≡ true) (same p.0 x) (some p.1) (lw.ssa_op x ps) (and-l (l_arg p.1) (ssa_args ps) h)
+    (ssa_op-arg x ps (and-r (l_arg p.1) (ssa_args ps) h))
+
+pub ssa_ref-ok : (o : Option LOperand) → opt_arg o ≡ true → Code (λ b. elim o [ | some p ↦ (p, b) | none ↦ lw.unsupported b ])
+ssa_ref-ok (some p) h b g = (h, g)
+ssa_ref-ok none h b g = unsupported-ok b g
+
+-- ---- Reads
+
+pub index_end-ok : (f : List ℕ) (t : LOperand) (c : lw.Ctx) (b : lw.Build) → l_arg t ≡ true → Good b → Ok (lw.index_end f t c b)
+index_end-ok f t c b h g =
+  cond-of Ok (eqb (lw.Ctx.count c) 1) _ _
+    (emit-ok (l_call (l_global base f ∷ t ∷ [])) b (and-both (l_arg t) true h refl) g)
+    (emit-ok (l_call (l_global base f ∷ t ∷ l_literal (int (lw.Ctx.pos c)) ∷ [])) b (and-both (l_arg t) true h refl) g)
+
+pub read_global-on : (x : List ℕ) (c : lw.Ctx) (b : lw.Build) (o : Option LOperand) → opt_arg o ≡ true → Good b
+    → Ok (elim o [
+        | some t ↦ cond (same x (bytes "end")) (lw.index_end (bytes "lastindex") t c b)
+            (cond (same x (bytes "begin")) (lw.index_end (bytes "firstindex") t c b) (lw.emit (l_atom (l_global main x)) b))
+        | none ↦ lw.emit (l_atom (l_global main x)) b
+      ])
+read_global-on x c b (some t) h g =
+  cond-of Ok (same x (bytes "end")) _ _ (index_end-ok (bytes "lastindex") t c b h g)
+    (cond-of Ok (same x (bytes "begin")) _ _ (index_end-ok (bytes "firstindex") t c b h g) (emit-ok (l_atom (l_global main x)) b refl g))
+read_global-on x c b none h g = emit-ok (l_atom (l_global main x)) b refl g
+
+pub read_global-ok : (x : List ℕ) (c : lw.Ctx) → CtxOK c → Code (lw.read_global x c)
+read_global-ok x c cc b g = read_global-on x c b (lw.Ctx.target c) cc.1 g
+
+-- ---- Lists of parts
+
+pub values-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (xs : List Res)
+    → (b : lw.Build) → Good b → Oks (lw.values go c xs b)
+values-ok go ih c cc [] b g = (refl, g)
+values-ok go ih c cc (x ∷ xs) b g =
+  let r = ih c cc x b g in
+  let rs = values-ok go ih c cc xs (go c x b).1 r.1 in
+  (and-both (l_arg (go c x b).0) (all_args (lw.values go c xs (go c x b).1).0) r.0 rs.0, rs.1)
+
+pub seq_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (xs : List Res)
+    → Code (lw.seq_node go c xs)
+seq_node-ok go ih c cc [] b g = (refl, g)
+seq_node-ok go ih c cc (x ∷ []) b g = ih c cc x b g
+seq_node-ok go ih c cc (x ∷ y ∷ zs) b g = seq_node-ok go ih c cc (y ∷ zs) (go c x b).1 (ih c cc x b g).1
+
+-- ---- Calls
+
+-- An argument after Julia's first pass: an evaluated one's operand is an argument.
+abbrev pub arg_good : lw.Arg → Bool
+arg_good (lw.arg_now o) = l_arg o
+arg_good (lw.arg_later r) = true
+
+abbrev pub args_good : List lw.Arg → Bool
+args_good [] = true
+args_good (a ∷ rest) = arg_good a && args_good rest
+
+pub first_pass-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (a : Res)
+    → (b : lw.Build) → Good b → (arg_good (lw.first_pass go c a b).0 ≡ true) × Good (lw.first_pass go c a b).1
+first_pass-ok go ih c cc a b g =
+  cond-of (λ (p : lw.Arg × lw.Build). (arg_good p.0 ≡ true) × Good p.1) (lw.is_simple a) _ _ (refl, g) (ih c cc a b g)
+
+pub prep-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (xs : List lw.CallArg)
+    → (b : lw.Build) → Good b
+    → (args_good (lw.prep go c xs b).0.0 ≡ true) × (args_good (lw.prep go c xs b).0.1 ≡ true) × Good (lw.prep go c xs b).1
+prep-ok go ih c cc [] b g = (refl, refl, g)
+prep-ok go ih c cc (lw.i_kw v ∷ xs) b g =
+  let r = first_pass-ok go ih c cc v b g in
+  let p = prep-ok go ih c cc xs (lw.first_pass go c v b).1 r.1 in
+  (and-both (arg_good (lw.first_pass go c v b).0) (args_good (lw.prep go c xs (lw.first_pass go c v b).1).0.0) r.0 p.0, p.1, p.2)
+prep-ok go ih c cc (lw.i_pos a ∷ xs) b g =
+  let r = first_pass-ok go ih c cc a b g in
+  let p = prep-ok go ih c cc xs (lw.first_pass go c a b).1 r.1 in
+  (p.0, and-both (arg_good (lw.first_pass go c a b).0) (args_good (lw.prep go c xs (lw.first_pass go c a b).1).0.1) r.0 p.1, p.2)
+prep-ok go ih c cc (lw.i_blk es ∷ xs) b g = prep-ok go ih c cc xs b g
+
+pub arg_op-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (a : lw.Arg)
+    → arg_good a ≡ true → Code (lw.arg_op go c a)
+arg_op-ok go ih c cc (lw.arg_now o) h b g = (h, g)
+arg_op-ok go ih c cc (lw.arg_later v) h b g = ih c cc v b g
+
+pub arg_ops-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (xs : List lw.Arg)
+    → args_good xs ≡ true → (b : lw.Build) → Good b → Oks (lw.arg_ops go c xs b)
+arg_ops-ok go ih c cc [] h b g = (refl, g)
+arg_ops-ok go ih c cc (a ∷ xs) h b g =
+  let r = arg_op-ok go ih c cc a (and-l (arg_good a) (args_good xs) h) b g in
+  let rs = arg_ops-ok go ih c cc xs (and-r (arg_good a) (args_good xs) h) (lw.arg_op go c a b).1 r.1 in
+  (and-both (l_arg (lw.arg_op go c a b).0) (all_args (lw.arg_ops go c xs (lw.arg_op go c a b).1).0) r.0 rs.0, rs.1)
+
+pub kw_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (f : LOperand)
+    → (items : List lw.CallArg) → Code (lw.kw_node go c f items)
+kw_node-ok go ih c cc f items b g =
+  let p = lw.prep go c items b in
+  let hp = prep-ok go ih c cc items b g in
+  let ki = lw.arg_ops go c p.0.0 p.1 in
+  let hki = arg_ops-ok go ih c cc p.0.0 hp.0 p.1 hp.2 in
+  let kb = lw.values go c (lw.blocks_of items) ki.1 in
+  let hkb = values-ok go ih c cc (lw.blocks_of items) ki.1 hki.1 in
+  let nt = lw.call_of (l_global core (bytes "tuple")) (ki.0 ++ kb.0) kb.1 in
+  let hnt = call_of-ok (l_global core (bytes "tuple")) (ki.0 ++ kb.0) kb.1 refl (args-append ki.0 kb.0 hki.0 hkb.0) hkb.1 in
+  let rp = lw.arg_ops go c p.0.1 nt.1 in
+  let hrp = arg_ops-ok go ih c cc p.0.1 hp.1 nt.1 hnt.1 in
+  let gg = lw.emit (l_atom f) rp.1 in
+  emit-ok (l_call (l_global core (bytes "kwcall") ∷ nt.0 ∷ gg.0 ∷ rp.0)) gg.1 hrp.0 (emit-good (l_atom f) rp.1 refl hrp.1)
+
+pub call_read-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (f : LOperand)
+    → (args : List Res) → Code (lw.call_read go c f args)
+call_read-ok go ih c cc f args b g =
+  let gg = lw.emit (l_atom f) b in
+  let gg-ok : Good gg.1 = emit-good (l_atom f) b refl g in
+  let r = lw.values go c (lw.pos_of (lw.classify args)) gg.1 in
+  let hr = values-ok go ih c cc (lw.pos_of (lw.classify args)) gg.1 gg-ok in
+  cond-of Ok (lw.has_kw (lw.classify args)) _ _ (kw_node-ok go ih c cc f (lw.classify args) b g)
+    (emit-ok (l_call (gg.0 ∷ r.0)) r.1 hr.0 hr.1)
+
+pub core_call-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (f : List ℕ)
+    → (args : List Res) → Code (lw.core_call go c f args)
+core_call-ok go ih c cc f args b g =
+  let r = lw.values go c args b in
+  let hr = values-ok go ih c cc args b g in
+  cond-of Ok (lw.core_callable f) _ _ (emit-ok (l_call (l_global core (lw.core_callee (lw.Ctx.toplevel c) f) ∷ r.0)) r.1 hr.0 hr.1)
+    (unsupported-ok b g)
+
+-- A call of a callee bound to a name (#1659): its operand read, or `unsupported`.
+pub ssa_call-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (o : Option LOperand)
+    → (args : List Res) → Code (λ b. elim o [ | some p ↦ lw.call_read go c p args b | none ↦ lw.unsupported b ])
+ssa_call-ok go ih c cc (some p) args b g = call_read-ok go ih c cc p args b g
+ssa_call-ok go ih c cc none args b g = unsupported-ok b g
+
+pub call_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (args : List Res)
+    → Code (lw.call_node go c args)
+call_node-ok go ih c cc (sc.global f ∷ args) b g = call_read-ok go ih c cc (l_global main f) args b g
+call_node-ok go ih c cc (sc.slot k ∷ args) b g = call_read-ok go ih c cc (l_slot (lw.sat_add k 1)) args b g
+call_node-ok go ih c cc (sc.r_core f ∷ args) b g = core_call-ok go ih c cc f args b g
+call_node-ok go ih c cc (sc.r_ssa_ref x ∷ args) b g = ssa_call-ok go ih c cc (lw.ssa_op x (lw.Ctx.ssa c)) args b g
+call_node-ok go ih c cc other b g = unsupported-ok b g
+
+-- A call of a global of Base or Core on the values.
+pub values-call-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (f : LOperand)
+    → l_arg f ≡ true → (args : List Res) → (b : lw.Build) → Good b
+    → Ok (lw.emit (l_call (f ∷ (lw.values go c args b).0)) (lw.values go c args b).1)
+values-call-ok go ih c cc f hf args b g =
+  let hr = values-ok go ih c cc args b g in
+  emit-ok (l_call (f ∷ (lw.values go c args b).0)) (lw.values go c args b).1
+    (and-both (l_arg f) (all_args (lw.values go c args b).0) hf hr.0) hr.1
+
+pub tuple_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (args : List Res)
+    → Code (lw.tuple_node go c args)
+tuple_node-ok go ih c cc args b g =
+  cond-of Ok (lw.has_assign args) _ _ (unsupported-ok b g) (values-call-ok go ih c cc (l_global core (bytes "tuple")) refl args b g)
+
+pub curly_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (args : List Res)
+    → Code (lw.curly_node go c args)
+curly_node-ok go ih c cc args b g =
+  cond-of Ok (lw.has_assign args) _ _ (unsupported-ok b g) (values-call-ok go ih c cc (l_global core (bytes "apply_type")) refl args b g)
+
+pub string_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (args : List Res)
+    → Code (lw.string_node go c args)
+string_node-ok go ih c cc args b g = values-call-ok go ih c cc (l_global base (bytes "string")) refl args b g
+
+-- An element of a list of arguments, or an argument default, is one.
+pub get_or-arg : (xs : List LOperand) (i : ℕ) (d : LOperand) → all_args xs ≡ true → l_arg d ≡ true → l_arg (get_or xs i d) ≡ true
+get_or-arg [] i d h k = k
+get_or-arg (x ∷ xs) zero d h k = and-l (l_arg x) (all_args xs) h
+get_or-arg (x ∷ xs) (suc i) d h k = get_or-arg xs i d (and-r (l_arg x) (all_args xs) h) k
+
+pub dot_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (args : List Res)
+    → Code (lw.dot_node go c args)
+dot_node-ok go ih c cc args b g =
+  let r = lw.values go c args b in
+  let hr = values-ok go ih c cc args b g in
+  let set = values-call-ok go ih c cc (l_global base (bytes "setproperty!")) refl args b g in
+  cond-of Ok (eqb (length args) 3) _ _ (get_or-arg r.0 2 lw.nothing_op hr.0 refl, set.1)
+    (values-call-ok go ih c cc (l_global base (bytes "getproperty")) refl args b g)
+
+pub indices-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (t : LOperand)
+    → l_arg t ≡ true → (k m : ℕ) (is : List Res) (b : lw.Build) → Good b → Oks (lw.indices go c t k m is b)
+indices-ok go ih c cc t ht k m [] b g = (refl, g)
+indices-ok go ih c cc t ht k m (i ∷ is) b g =
+  let r = ih (lw.at_index c t k m) (cc.0, ht, cc.2) i b g in
+  let rs = indices-ok go ih c cc t ht (lw.sat_add k 1) m is (go (lw.at_index c t k m) i b).1 r.1 in
+  (and-both (l_arg (go (lw.at_index c t k m) i b).0) (all_args (lw.indices go c t (lw.sat_add k 1) m is (go (lw.at_index c t k m) i b).1).0)
+    r.0 rs.0, rs.1)
+
+pub ref_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (args : List Res)
+    → Code (lw.ref_node go c args)
+ref_node-ok go ih c cc [] b g = emit-ok (l_call (l_global base (bytes "getindex") ∷ [])) b refl g
+ref_node-ok go ih c cc (x ∷ is) b g =
+  let r = go c x b in
+  let hr = ih c cc x b g in
+  let rs = lw.indices go c r.0 1 (length is) is r.1 in
+  let hrs = indices-ok go ih c cc r.0 hr.0 1 (length is) is r.1 hr.1 in
+  emit-ok (l_call (l_global base (bytes "getindex") ∷ r.0 ∷ rs.0)) rs.1 (and-both (l_arg r.0) (all_args rs.0) hr.0 hrs.0) hrs.1
+
+-- ---- Branches
+
+pub call_op-ok : (op : Res) (x y : LOperand) (b : lw.Build) → l_arg x ≡ true → l_arg y ≡ true → Good b → Ok (lw.call_op op x y b)
+call_op-ok (sc.global f) x y b hx hy g =
+  emit-ok (l_call (l_global base f ∷ x ∷ y ∷ [])) b (and-both (l_arg x) (l_arg y && true) hx (and-both (l_arg y) true hy refl)) g
+call_op-ok other x y b hx hy g = unsupported-ok b g
+
+pub and_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (args : List Res)
+    → Code (lw.and_node go c args)
+and_node-ok go ih c cc (x ∷ y ∷ []) b g =
+  let rx = go c x b in
+  let hx = ih c cc x b g in
+  let lf = lw.new_label rx.1 in
+  let le = lw.new_label lf.1 in
+  let s = lw.merge_slot c le.1 in
+  let b0 = lw.emit_ (l_gotoifnot rx.0 lf.0) s.1 in
+  let ry = go c y b0 in
+  let hy = ih c cc y b0 (emit-good (l_gotoifnot rx.0 lf.0) s.1 hx.0 hx.1) in
+  let b1 = lw.emit_ (l_goto le.0) (lw.set_to s.0 ry.0 ry.1) in
+  let g1 : Good b1 = emit-good (l_goto le.0) (lw.set_to s.0 ry.0 ry.1) refl (set_to-good s.0 ry.0 ry.1 hy.0 hy.1) in
+  meet-ok s.0 le.0 (lw.set_to s.0 (l_literal (bool false)) (lw.place lf.0 b1))
+    (set_to-good s.0 (l_literal (bool false)) (lw.place lf.0 b1) refl (place-good lf.0 b1 g1))
+and_node-ok go ih c cc other b g = unsupported-ok b g
+
+pub or_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (args : List Res)
+    → Code (lw.or_node go c args)
+or_node-ok go ih c cc (x ∷ y ∷ []) b g =
+  let rx = go c x b in
+  let hx = ih c cc x b g in
+  let lr = lw.new_label rx.1 in
+  let le = lw.new_label lr.1 in
+  let s = lw.merge_slot c le.1 in
+  let b0 = lw.emit_ (l_gotoifnot rx.0 lr.0) s.1 in
+  let g0 : Good b0 = emit-good (l_gotoifnot rx.0 lr.0) s.1 hx.0 hx.1 in
+  let b1 = lw.emit_ (l_goto le.0) (lw.set_to s.0 (l_literal (bool true)) b0) in
+  let g1 : Good b1 = emit-good (l_goto le.0) (lw.set_to s.0 (l_literal (bool true)) b0) refl (set_to-good s.0 (l_literal (bool true)) b0 refl g0) in
+  let ry = go c y (lw.place lr.0 b1) in
+  let hy = ih c cc y (lw.place lr.0 b1) (place-good lr.0 b1 g1) in
+  meet-ok s.0 le.0 (lw.set_to s.0 ry.0 ry.1) (set_to-good s.0 ry.0 ry.1 hy.0 hy.1)
+or_node-ok go ih c cc other b g = unsupported-ok b g
+
+pub links-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (prev t : LOperand)
+    → l_arg prev ≡ true → l_arg t ≡ true → (rest : List Res) (lf : ℕ) → Code (lw.links go c prev t rest lf)
+links-ok go ih c cc prev t hp ht [] lf b g = (ht, g)
+links-ok go ih c cc prev t hp ht (op ∷ z ∷ rest) lf b g =
+  let b0 = lw.emit_ (l_gotoifnot t lf) b in
+  let rz = go c z b0 in
+  let hz = ih c cc z b0 (emit-good (l_gotoifnot t lf) b ht g) in
+  let t2 = lw.call_op op prev rz.0 rz.1 in
+  let h2 = call_op-ok op prev rz.0 rz.1 hp hz.0 hz.1 in
+  links-ok go ih c cc rz.0 t2.0 hz.0 h2.0 rest lf t2.1 h2.1
+links-ok go ih c cc prev t hp ht other lf b g = unsupported-ok b g
+
+pub chain_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (args : List Res)
+    → Code (lw.chain_node go c args)
+chain_node-ok go ih c cc (a ∷ op ∷ y ∷ rest) b g =
+  let ra = go c a b in
+  let ha = ih c cc a b g in
+  let ry = go c y ra.1 in
+  let hy = ih c cc y ra.1 ha.1 in
+  let t1 = lw.call_op op ra.0 ry.0 ry.1 in
+  let h1 = call_op-ok op ra.0 ry.0 ry.1 ha.0 hy.0 hy.1 in
+  let lf = lw.new_label t1.1 in
+  let le = lw.new_label lf.1 in
+  let s = lw.merge_slot c le.1 in
+  let r = lw.links go c ry.0 t1.0 rest lf.0 s.1 in
+  let hr = links-ok go ih c cc ry.0 t1.0 hy.0 h1.0 rest lf.0 s.1 h1.1 in
+  let b1 = lw.emit_ (l_goto le.0) (lw.set_to s.0 r.0 r.1) in
+  let g1 : Good b1 = emit-good (l_goto le.0) (lw.set_to s.0 r.0 r.1) refl (set_to-good s.0 r.0 r.1 hr.0 hr.1) in
+  meet-ok s.0 le.0 (lw.set_to s.0 (l_literal (bool false)) (lw.place lf.0 b1))
+    (set_to-good s.0 (l_literal (bool false)) (lw.place lf.0 b1) refl (place-good lf.0 b1 g1))
+chain_node-ok go ih c cc other b g = unsupported-ok b g
+
+pub else_part-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (args : List Res)
+    → Code (lw.else_part go c args)
+else_part-ok go ih c cc [] b g = (refl, g)
+else_part-ok go ih c cc (x ∷ xs) b g = ih c cc x b g
+
+pub if_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (args : List Res)
+    → Code (lw.if_node go c args)
+if_node-ok go ih c cc (k ∷ t ∷ rest) b g =
+  let rk = go c k b in
+  let hk = ih c cc k b g in
+  let lx = lw.new_label rk.1 in
+  let le = lw.new_label lx.1 in
+  let s = lw.merge_slot c le.1 in
+  let b0 = lw.emit_ (l_gotoifnot rk.0 lx.0) s.1 in
+  let rt = go c t b0 in
+  let ht = ih c cc t b0 (emit-good (l_gotoifnot rk.0 lx.0) s.1 hk.0 hk.1) in
+  let b1 = lw.place lx.0 (lw.emit_ (l_goto le.0) (lw.set_to s.0 rt.0 rt.1)) in
+  let g1 : Good b1 =
+    place-good lx.0 (lw.emit_ (l_goto le.0) (lw.set_to s.0 rt.0 rt.1))
+      (emit-good (l_goto le.0) (lw.set_to s.0 rt.0 rt.1) refl (set_to-good s.0 rt.0 rt.1 ht.0 ht.1)) in
+  let rx = lw.else_part go c rest b1 in
+  let hx = else_part-ok go ih c cc rest b1 g1 in
+  meet-ok s.0 le.0 (lw.set_to s.0 rx.0 rx.1) (set_to-good s.0 rx.0 rx.1 hx.0 hx.1)
+if_node-ok go ih c cc other b g = unsupported-ok b g
+
+pub while_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (args : List Res)
+    → Code (lw.while_node go c args)
+while_node-ok go ih c cc (k ∷ body ∷ []) b g =
+  let top = lw.new_label b in
+  let ex = lw.new_label top.1 in
+  let rk = go c k (lw.place top.0 ex.1) in
+  let hk = ih c cc k (lw.place top.0 ex.1) (place-good top.0 ex.1 g) in
+  let inner : lw.Ctx = record { slots = lw.Ctx.slots c; loops = (top.0, ex.0) ∷ lw.Ctx.loops c; elem = lw.Ctx.elem c;
+    target = lw.Ctx.target c; pos = lw.Ctx.pos c; count = lw.Ctx.count c; ssa = lw.Ctx.ssa c; toplevel = lw.Ctx.toplevel c } in
+  let b0 = lw.emit_ (l_gotoifnot rk.0 ex.0) rk.1 in
+  let rb = go inner body b0 in
+  let hb = ih inner (cc.0, cc.1, cc.2) body b0 (emit-good (l_gotoifnot rk.0 ex.0) rk.1 hk.0 hk.1) in
+  (refl, place-good ex.0 (lw.emit_ (l_goto top.0) rb.1) (emit-good (l_goto top.0) rb.1 refl hb.1))
+while_node-ok go ih c cc other b g = unsupported-ok b g
+
+pub jump-on : (ic : Bool) (b : lw.Build) (o : List (ℕ × ℕ)) → Good b
+    → Ok (elim o [ | [] ↦ lw.unsupported b | l ∷ ls ↦ (lw.nothing_op, lw.emit_ (l_goto (cond ic l.0 l.1)) b) ])
+jump-on ic b [] g = unsupported-ok b g
+jump-on ic b (l ∷ ls) g = (refl, emit-good (l_goto (cond ic l.0 l.1)) b refl g)
+
+pub return_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (args : List Res)
+    → Code (lw.return_node go c args)
+return_node-ok go ih c cc [] b g = (refl, emit-good (l_ret lw.nothing_op) b refl g)
+return_node-ok go ih c cc (x ∷ xs) b g =
+  let hr = ih c cc x b g in (refl, emit-good (l_ret (go c x b).0) (go c x b).1 hr.0 hr.1)
+
+pub node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (h : Head) (args : List Res)
+    → Code (lw.node go c h args)
+node-ok go ih c cc h args b g =
+  cond-of Ok (same_head h Call) _ _ (call_node-ok go ih c cc args b g) (
+  cond-of Ok (same_head h Block || same_head h Toplevel) _ _ (seq_node-ok go ih c cc args b g) (
+  cond-of Ok (same_head h (HeadToken AmpAmp)) _ _ (and_node-ok go ih c cc args b g) (
+  cond-of Ok (same_head h (HeadToken BarBar)) _ _ (or_node-ok go ih c cc args b g) (
+  cond-of Ok (same_head h Comparison) _ _ (chain_node-ok go ih c cc args b g) (
+  cond-of Ok (same_head h (HeadToken KwIf) || same_head h (HeadToken KwElseif)) _ _ (if_node-ok go ih c cc args b g) (
+  cond-of Ok (same_head h (HeadToken KwWhile)) _ _ (while_node-ok go ih c cc args b g) (
+  cond-of Ok (same_head h (HeadToken KwBreak)) _ _ (jump-on false b (lw.Ctx.loops c) g) (
+  cond-of Ok (same_head h (HeadToken KwContinue)) _ _ (jump-on true b (lw.Ctx.loops c) g) (
+  cond-of Ok (same_head h (HeadToken KwReturn)) _ _ (return_node-ok go ih c cc args b g) (
+  cond-of Ok (same_head h Tuple) _ _ (tuple_node-ok go ih c cc args b g) (
+  cond-of Ok (same_head h Ref) _ _ (ref_node-ok go ih c cc args b g) (
+  cond-of Ok (same_head h Curly) _ _ (curly_node-ok go ih c cc args b g) (
+  cond-of Ok (same_head h (HeadToken Dot)) _ _ (dot_node-ok go ih c cc args b g) (
+  cond-of Ok (same_head h StringLit) _ _ (string_node-ok go ih c cc args b g) (unsupported-ok b g)))))))))))))))
+
+pub app_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (sp : Res × List Res)
+    → Code (lw.app_node go c sp)
+app_node-ok go ih c cc (sc.r_head h, args) b g = node-ok go ih c cc h args b g
+app_node-ok go ih c cc other b g = unsupported-ok b g
+
+-- ---- Destructuring
+
+pub field_op-ok : (p : LOperand) (k : ℕ) (b : lw.Build) → l_arg p ≡ true → Good b → Ok (lw.field_op p k b)
+field_op-ok p k b h g = call_of-ok (l_global core (bytes "getfield")) (p ∷ l_literal (int k) ∷ []) b refl (and-both (l_arg p) true h refl) g
+
+pub state_args-ok : (s : Option LOperand) → opt_arg s ≡ true → all_args (lw.state_args s) ≡ true
+state_args-ok none h = refl
+state_args-ok (some s) h = and-both (l_arg s) true h refl
+
+-- What a destructuring is given to destructure an element: a pattern taking an argument keeps the items good.
+abbrev pub Unp : (Res → LOperand → lw.Build → lw.Build) → Type 0
+Unp unp = (q : Res) (x : LOperand) → l_arg x ≡ true → Stays (unp q x)
+
+pub unpack_args-good : (unp : Res → LOperand → lw.Build → lw.Build) → Unp unp → (qs : List Res) (x : LOperand) (i : ℕ)
+    (s : Option LOperand) → l_arg x ≡ true → opt_arg s ≡ true → Stays (lw.unpack_args unp qs x i s)
+unpack_args-good unp hu [] x i s hx hs b g = g
+unpack_args-good unp hu (q ∷ qs) x i s hx hs b g =
+  let p = lw.iterate_op x i s b in
+  let hp = call_of-ok (l_global base (bytes "indexed_iterate")) (x ∷ l_literal (int i) ∷ lw.state_args s) b refl
+    (and-both (l_arg x) (all_args (lw.state_args s)) hx (state_args-ok s hs)) g in
+  let ee = lw.field_op p.0 1 p.1 in
+  let he = field_op-ok p.0 1 p.1 hp.0 hp.1 in
+  let b2 = unp q ee.0 ee.1 in
+  let g2 = hu q ee.0 he.0 ee.1 he.1 in
+  let st = lw.field_op p.0 2 b2 in
+  let hst = field_op-ok p.0 2 b2 hp.0 g2 in
+  cond-of Good (lw.is_empty qs) _ _ g2 (unpack_args-good unp hu qs x (lw.sat_add i 1) (some st.0) hx hst.0 st.1 hst.1)
+
+pub unpack-on : (n : ℕ) (p : Res) (x : LOperand) (b : lw.Build) (o : Option LTarget) → l_arg x ≡ true → Good b → Unp (lw.unpack n)
+    → Good (elim o [ | some t ↦ lw.emit_ (l_assign t (l_rhs_atom x)) b | none ↦ lw.unpack_args (lw.unpack n) (lw.rspine p).1 x 1 none b ])
+unpack-on n p x b (some t) hx g hu = emit-good (l_assign t (l_rhs_atom x)) b hx g
+unpack-on n p x b none hx g hu = unpack_args-good (lw.unpack n) hu (lw.rspine p).1 x 1 none hx refl b g
+
+pub unpack-good : (n : ℕ) → Unp (lw.unpack n)
+unpack-good zero p x hx b g = (unsupported-ok b g).1
+unpack-good (suc n) p x hx b g = unpack-on n p x b (lw.target_of p) hx g (unpack-good n)
+
+pub assign_each-good : (unp : Res → LOperand → lw.Build → lw.Build) → Unp unp → (qs : List Res) (xs : List LOperand)
+    → all_args xs ≡ true → Stays (lw.assign_each unp qs xs)
+assign_each-good unp hu (q ∷ qs) (x ∷ xs) h b g =
+  assign_each-good unp hu qs xs (and-r (l_arg x) (all_args xs) h) (unp q x b) (hu q x (and-l (l_arg x) (all_args xs) h) b g)
+assign_each-good unp hu qs xs h b g = g
+
+pub whole_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (unp : Res → LOperand → lw.Build → lw.Build)
+    → Unp unp → (c : lw.Ctx) → CtxOK c → (ps : List Res) (v : Res) → Code (lw.whole_node go unp c ps v)
+whole_node-ok go ih unp hu c cc ps v b g =
+  let hx = ih c cc v b g in (hx.0, unpack_args-good unp hu ps (go c v b).0 1 none hx.0 refl (go c v b).1 hx.1)
+
+pub destructure-on : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (unp : Res → LOperand → lw.Build → lw.Build)
+    → Unp unp → (c : lw.Ctx) → CtxOK c → (p v : Res) (b : lw.Build) → Good b → (o : Option (List Res))
+    → Ok (elim o [
+        | some vs ↦ cond (eqb (length vs) (length (lw.rspine p).1) && not (lw.has_assign vs))
+            (lw.call_of (l_global core (bytes "tuple")) (lw.values go c vs b).0
+              (lw.assign_each unp (lw.rspine p).1 (lw.values go c vs b).0 (lw.values go c vs b).1))
+            (lw.whole_node go unp c (lw.rspine p).1 v b)
+        | none ↦ lw.whole_node go unp c (lw.rspine p).1 v b
+      ])
+destructure-on go ih unp hu c cc p v b g (some vs) =
+  let r = lw.values go c vs b in
+  let hr = values-ok go ih c cc vs b g in
+  cond-of Ok (eqb (length vs) (length (lw.rspine p).1) && not (lw.has_assign vs)) _ _
+    (call_of-ok (l_global core (bytes "tuple")) r.0 (lw.assign_each unp (lw.rspine p).1 r.0 r.1) refl hr.0
+      (assign_each-good unp hu (lw.rspine p).1 r.0 hr.0 r.1 hr.1))
+    (whole_node-ok go ih unp hu c cc (lw.rspine p).1 v b g)
+destructure-on go ih unp hu c cc p v b g none = whole_node-ok go ih unp hu c cc (lw.rspine p).1 v b g
+
+pub destructure_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (unp : Res → LOperand → lw.Build → lw.Build)
+    → Unp unp → (c : lw.Ctx) → CtxOK c → (p v : Res) → Code (lw.destructure_node go unp c p v)
+destructure_node-ok go ih unp hu c cc p v b g = destructure-on go ih unp hu c cc p v b g (lw.tuple_lit v)
+
+-- ---- `for`
+
+pub for_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (later : Bool)
+    → (it body : Res) → Code (lw.for_node go c later it body)
+for_node-ok go ih c cc later it body b g =
+  let ri = go c it b in
+  let hi = ih c cc it b g in
+  let m = lw.merge_slot c ri.1 in
+  let s0 = lw.call_of (l_global base (bytes "iterate")) (ri.0 ∷ []) m.1 in
+  let hs0 = call_of-ok (l_global base (bytes "iterate")) (ri.0 ∷ []) m.1 refl (and-both (l_arg ri.0) true hi.0 refl) hi.1 in
+  let top = lw.new_label (lw.set_to m.0 s0.0 s0.1) in
+  let cont = lw.new_label top.1 in
+  let ex = lw.new_label cont.1 in
+  let gx : Good ex.1 = set_to-good m.0 s0.0 s0.1 refl hs0.1 in
+  let n = lw.emit (l_atom (l_slot m.0)) (lw.place top.0 ex.1) in
+  let hn = emit-ok (l_atom (l_slot m.0)) (lw.place top.0 ex.1) refl (place-good top.0 ex.1 gx) in
+  let done = lw.call_of (l_global base (bytes "===")) (n.0 ∷ lw.nothing_op ∷ []) n.1 in
+  let hdone = call_of-ok (l_global base (bytes "===")) (n.0 ∷ lw.nothing_op ∷ []) n.1 refl refl hn.1 in
+  let going = lw.call_of (l_global base (bytes "!")) (done.0 ∷ []) done.1 in
+  let hgoing = call_of-ok (l_global base (bytes "!")) (done.0 ∷ []) done.1 refl refl hdone.1 in
+  let b0 = lw.emit_ (l_gotoifnot going.0 ex.0) going.1 in
+  let ee = lw.field_op n.0 1 b0 in
+  let he = field_op-ok n.0 1 b0 refl (emit-good (l_gotoifnot going.0 ex.0) going.1 refl hgoing.1) in
+  let st = lw.field_op n.0 2 ee.1 in
+  let hst = field_op-ok n.0 2 ee.1 refl he.1 in
+  let inner : lw.Ctx = record { slots = lw.Ctx.slots c; loops = (cont.0, lw.break_of later c ex.0) ∷ lw.Ctx.loops c; elem = ee.0;
+    target = lw.Ctx.target c; pos = lw.Ctx.pos c; count = lw.Ctx.count c; ssa = lw.Ctx.ssa c; toplevel = lw.Ctx.toplevel c } in
+  let rb = go inner body st.1 in
+  let hb = ih inner (refl, cc.1, cc.2) body st.1 hst.1 in
+  let s1 = lw.call_of (l_global base (bytes "iterate")) (ri.0 ∷ st.0 ∷ []) (lw.place cont.0 rb.1) in
+  let hs1 = call_of-ok (l_global base (bytes "iterate")) (ri.0 ∷ st.0 ∷ []) (lw.place cont.0 rb.1) refl
+    (and-both (l_arg ri.0) true hi.0 refl) (place-good cont.0 rb.1 hb.1) in
+  (refl, place-good ex.0 (lw.emit_ (l_goto top.0) (lw.set_to m.0 s1.0 s1.1))
+    (emit-good (l_goto top.0) (lw.set_to m.0 s1.0 s1.1) refl (set_to-good m.0 s1.0 s1.1 refl hs1.1)))
+
+-- ---- Definitions
+
+pub main_read-ok : (x : List ℕ) → Code (lw.main_read x)
+main_read-ok x b g = emit-ok (l_atom (l_global main x)) b refl g
+
+pub curly_ops-good : (ns : List (List ℕ × Option ℕ)) (st : List LOperand) (b : lw.Build) → all_args st ≡ true → Good b
+    → Good (lw.curly_ops ns st b).1
+curly_ops-good [] st b h g = g
+curly_ops-good ((x, none) ∷ rest) st b h g =
+  let r = lw.main_read x b in
+  curly_ops-good rest (st ++ (r.0 ∷ [])) r.1 (args-append st (r.0 ∷ []) h refl) (main_read-ok x b g).1
+curly_ops-good ((x, some n) ∷ rest) st b h g =
+  let keep = length st - (n + 1) in
+  let r = lw.emit (l_call (l_global core (bytes "apply_type") ∷ drop keep st)) b in
+  curly_ops-good rest (take keep st ++ (r.0 ∷ [])) r.1 (args-append (take keep st) (r.0 ∷ []) (args-take keep st h) refl)
+    (emit-good (l_call (l_global core (bytes "apply_type") ∷ drop keep st)) b (args-drop keep st h) g)
+
+pub type_op-good : (t : Option PType) → Stays (λ b. (lw.type_op t b).1)
+type_op-good (some (tname t)) b g = (main_read-ok t b g).1
+type_op-good (some (tcurly ns)) b g = curly_ops-good ns [] b refl g
+type_op-good (some tva_any) b g = g
+type_op-good (some (tva t)) b g = (main_read-ok t b g).1
+type_op-good (some (tcore t)) b g = g
+type_op-good none b g = g
+
+pub type_ops-good : (ts : List (Option PType)) → Stays (λ b. (lw.type_ops ts b).1)
+type_ops-good [] b g = g
+type_ops-good (t ∷ ts) b g = type_ops-good ts (lw.type_op t b).1 (type_op-good t b g)
+
+pub sup_operand-good : (s : Option (List ℕ)) → Stays (λ b. (lw.sup_operand s b).1)
+sup_operand-good (some x) b g = (main_read-ok x b g).1
+sup_operand-good none b g = g
+
+pub declared-good : (f : List ℕ) → Stays (lw.declared f)
+declared-good f b g = emit-good l_latestworld (lw.emit_ (l_declare_function f) b) refl (emit-good (l_declare_function f) b refl g)
+
+pub method_def-good : (f : List ℕ) (at : ℕ) (ns : List (List ℕ)) (ts : List (Option PType)) (body : Res) → Stays (lw.method_def f at ns ts body)
+method_def-good f at ns ts body b g =
+  let to = lw.type_ops ts b in
+  let b2 = lw.emit_ (l_define_method f to.0 (lw.sat_add (lw.Build.base to.1) (length (lw.Build.defs to.1)))) to.1 in
+  let g2 : Good b2 = emit-good (l_define_method f to.0 (lw.sat_add (lw.Build.base to.1) (length (lw.Build.defs to.1)))) to.1
+    (type_ops-args ts b) (type_ops-good ts b g) in
+  emit-good l_latestworld (lw.add_def (record { names = ns; nargs = cond (eqb (length f) 0) (lw.sat_add (length ts) 0) (lw.sat_add (length ts) 1); isva = lw.last_va ts; body = body; site = at }) b2) refl g2
+
+pub struct_decl-ok : (at : ℕ) (t : List ℕ) (s : Option (List ℕ)) (m : Bool) (ns : List (List ℕ)) (ts : List (Option PType))
+    → Code (lw.struct_decl_node at t s m ns ts)
+struct_decl-ok at t s m ns ts b g =
+  let so = lw.sup_operand s b in
+  let to = lw.type_ops ts so.1 in
+  let gt = type_ops-good ts so.1 (sup_operand-good s b g) in
+  let b1 = lw.emit_ l_latestworld (lw.emit_ (l_declare_struct t so.0 m ns to.0 []) to.1) in
+  let g1 : Good b1 = emit-good l_latestworld (lw.emit_ (l_declare_struct t so.0 m ns to.0 []) to.1) refl
+    (emit-good (l_declare_struct t so.0 m ns to.0 []) to.1 (type_ops-args ts so.1) gt) in
+  let b2 = lw.method_def t at (bytes "#self#" ∷ ns) ts (sc.r_new t ns []) b1 in
+  let g2 = method_def-good t at (bytes "#self#" ∷ ns) ts (sc.r_new t ns []) b1 g1 in
+  (refl, cond-of Good (lw.any_flag (lw.conv_flags ts)) _ _
+    (method_def-good t at (bytes "#self#" ∷ ns) (replicate (length ts) none) (sc.r_new t ns (lw.conv_flags ts)) b2 g2) g2)
+
+pub new_fields-good : (t : List ℕ) (i k : ℕ) (ns : List (List ℕ)) (cs : List Bool) → Stays (λ b. (lw.new_fields t i k ns cs b).1)
+new_fields-good t i k [] cs b g = g
+new_fields-good t i k (x ∷ xs) [] b g = new_fields-good t (lw.sat_add i 1) (lw.sat_add k 1) xs [] b g
+new_fields-good t i k (x ∷ xs) (false ∷ cs) b g = new_fields-good t (lw.sat_add i 1) (lw.sat_add k 1) xs cs b g
+new_fields-good t i k (x ∷ xs) (true ∷ cs) b g =
+  let tr = lw.main_read t b in
+  let f = lw.emit (l_call (l_global core (bytes "fieldtype") ∷ tr.0 ∷ l_literal (int i) ∷ [])) tr.1 in
+  let gf : Good f.1 = emit-good (l_call (l_global core (bytes "fieldtype") ∷ tr.0 ∷ l_literal (int i) ∷ [])) tr.1 refl (main_read-ok t b g).1 in
+  let v = lw.emit (l_call (l_global base (bytes "convert") ∷ f.0 ∷ l_slot k ∷ [])) f.1 in
+  new_fields-good t (lw.sat_add i 1) (lw.sat_add k 1) xs cs v.1 (emit-good (l_call (l_global base (bytes "convert") ∷ f.0 ∷ l_slot k ∷ [])) f.1 refl gf)
+
+pub new-ok : (t : List ℕ) (ns : List (List ℕ)) (cs : List Bool) (b : lw.Build) → Good b
+    → Ok (lw.emit (l_new_struct ((lw.main_read t b).0 ∷ (lw.new_fields t 1 2 ns cs (lw.main_read t b).1).0)) (lw.new_fields t 1 2 ns cs (lw.main_read t b).1).1)
+new-ok t ns cs b g =
+  let tr = lw.main_read t b in
+  emit-ok (l_new_struct (tr.0 ∷ (lw.new_fields t 1 2 ns cs tr.1).0)) (lw.new_fields t 1 2 ns cs tr.1).1 (new_fields-args t 1 2 ns cs tr.1)
+    (new_fields-good t 1 2 ns cs tr.1 (main_read-ok t b g).1)
+
+pub closure_type-good : (t : List ℕ) → Stays (lw.closure_type t)
+closure_type-good t b g =
+  emit-good l_latestworld (lw.emit_ (l_declare_struct t (l_global core (bytes "Function")) false [] [] []) b) refl
+    (emit-good (l_declare_struct t (l_global core (bytes "Function")) false [] [] []) b refl g)
+
+pub closure_method-good : (t : List ℕ) (at : ℕ) (ns : List (List ℕ)) (ts : List (Option PType)) (body : Res)
+    → Stays (lw.closure_method t at ns ts body)
+closure_method-good t at ns ts body b0 g =
+  let tr = lw.main_read t b0 in
+  let to = lw.type_ops ts tr.1 in
+  let b1 = to.1 in
+  let k = lw.sat_add (lw.Build.base b1) (length (lw.Build.defs b1)) in
+  let b2 = lw.emit_ (l_define_method [] (tr.0 ∷ to.0) k) b1 in
+  let g2 : Good b2 = emit-good (l_define_method [] (tr.0 ∷ to.0) k) b1 (type_ops-args ts tr.1) (type_ops-good ts tr.1 (main_read-ok t b0 g).1) in
+  emit-good l_latestworld (lw.add_def (record { names = ns; nargs = lw.sat_add (length ts) 1; isva = lw.last_va ts; body = lw.strip body; site = at }) b2) refl g2
+
+pub hoist-good : (r : Res) → Stays (lw.hoist r)
+hoist-good (sc.r_closure t at ns ts cs body) b g =
+  cond-of Good (lw.closure_ok ts cs) _ _
+    (closure_method-good t at ns ts body (lw.hoist body (lw.closure_type t b)) (hoist-good body (lw.closure_type t b) (closure_type-good t b g))) g
+hoist-good (sc.r_more t a at ns ts cs body) b g =
+  cond-of Good (lw.closure_ok ts cs) _ _ (closure_method-good t at ns ts body (lw.hoist body b) (hoist-good body b g)) g
+hoist-good (sc.r_app f a) b g = hoist-good a (lw.hoist f b) (hoist-good f b g)
+hoist-good (sc.set_slot k v) b g = hoist-good v b g
+hoist-good (sc.set_global x v) b g = hoist-good v b g
+hoist-good (sc.block ids body) b g = hoist-good body b g
+hoist-good (sc.init k v body) b g = hoist-good body (lw.hoist v b) (hoist-good v b g)
+hoist-good (sc.loop l it body) b g = hoist-good body (lw.hoist it b) (hoist-good it b g)
+hoist-good (sc.r_seq x y) b g = hoist-good y (lw.hoist x b) (hoist-good x b g)
+hoist-good (sc.r_ssa_let x v body) b g = hoist-good body (lw.hoist v b) (hoist-good v b g)
+hoist-good (sc.r_destructure pt v) b g = hoist-good v (lw.hoist pt b) (hoist-good pt b g)
+hoist-good other b g = g
+
+pub closure_node-ok : (t : List ℕ) (at : ℕ) (ns : List (List ℕ)) (ts : List (Option PType)) (cs : List (List ℕ × ℕ × ℕ)) (body : Res)
+    → Code (lw.closure_node t at ns ts cs body)
+closure_node-ok t at ns ts cs body b g =
+  let hb = lw.hoist (sc.r_closure t at ns ts cs body) b in
+  let tr = lw.main_read t hb in
+  cond-of Ok (lw.closure_ok ts cs) _ _
+    (emit-ok (l_new_struct (tr.0 ∷ [])) tr.1 refl (main_read-ok t hb (hoist-good (sc.r_closure t at ns ts cs body) b g)).1)
+    (unsupported-ok b g)
+
+-- A local function's later method (#1732): its method hoisted, then an instance of its type.
+pub more_node-ok : (t : List ℕ) (a at : ℕ) (ns : List (List ℕ)) (ts : List (Option PType)) (cs : List (List ℕ × ℕ × ℕ)) (body : Res)
+    → Code (lw.more_node t a at ns ts cs body)
+more_node-ok t a at ns ts cs body b g =
+  let hb = lw.hoist (sc.r_more t a at ns ts cs body) b in
+  let tr = lw.main_read t hb in
+  cond-of Ok (lw.closure_ok ts cs) _ _
+    (emit-ok (l_new_struct (tr.0 ∷ [])) tr.1 refl (main_read-ok t hb (hoist-good (sc.r_more t a at ns ts cs body) b g)).1)
+    (unsupported-ok b g)
+
+-- A method built: a call method (#1850) declares nothing and is `nothing`; any other is its function.
+pub method_built-ok : (f : List ℕ) (at : ℕ) (ns : List (List ℕ)) (ts : List (Option PType)) (body : Res) → Code (lw.method_built f at ns ts body)
+method_built-ok f at ns ts body b g =
+  let b1 = lw.hoist body (lw.declared f b) in
+  let g1 = hoist-good body (lw.declared f b) (declared-good f b g) in
+  let c1 = lw.hoist body b in
+  let h1 = hoist-good body b g in
+  cond-of Ok (eqb (length f) 0) _ _
+    (refl, method_def-good f at ns ts (lw.strip body) c1 h1)
+    (emit-ok (l_atom (l_global main f)) (lw.method_def f at ns ts (lw.strip body) b1) refl (method_def-good f at ns ts (lw.strip body) b1 g1))
+
+pub method_node-ok : (f : List ℕ) (at : ℕ) (ns : List (List ℕ)) (ts : List (Option PType)) (body : Res) → Code (lw.method_node f at ns ts body)
+method_node-ok f at ns ts body b g = cond-of Ok (lw.va_ok ts) _ _ (method_built-ok f at ns ts body b g) (unsupported-ok b g)
+
+-- ---- The pass
+
+-- Every tree's code, at any fuel, in a context whose operands are arguments: by induction on the fuel.
+pub cmp-args : (n : ℕ) → Go (lw.cmp n)
+cmp-args zero c cc r b g = unsupported-ok b g
+cmp-args (suc n) c cc (sc.r_lit l) b g = literal-ok l b g
+cmp-args (suc n) c cc (sc.r_quoted x) b g = (refl, g)
+cmp-args (suc n) c cc (sc.r_core x) b g = core_op-ok x b g
+cmp-args (suc n) c cc (sc.slot k) b g = emit-ok (l_atom (l_slot (lw.sat_add k 1))) b refl g
+cmp-args (suc n) c cc (sc.global x) b g = read_global-ok x c cc b g
+cmp-args (suc n) c cc (sc.set_slot k v) b g = assigned-ok (l_to_slot (lw.sat_add k 1)) (lw.cmp n c v b) (cmp-args n c cc v b g)
+cmp-args (suc n) c cc (sc.set_global x v) b g = assigned-ok (l_to_global main x) (lw.cmp n c v b) (cmp-args n c cc v b g)
+cmp-args (suc n) c cc (sc.block ids body) b g = cmp-args n c cc body (lw.newvars ids b) (newvars-good ids b g)
+cmp-args (suc n) c cc (sc.init k v (sc.block ids body)) b g =
+  let r = lw.cmp n c v b in
+  let hr = cmp-args n c cc v b g in
+  let a = assigned-ok (l_to_slot (lw.sat_add k 1)) (r.0, lw.newvars ids r.1) (hr.0, newvars-good ids r.1 hr.1) in
+  cmp-args n c cc body (lw.assigned (l_to_slot (lw.sat_add k 1)) (r.0, lw.newvars ids r.1)).1 a.1
+cmp-args (suc n) c cc (sc.init k v body) b g =
+  let a = assigned-ok (l_to_slot (lw.sat_add k 1)) (lw.cmp n c v b) (cmp-args n c cc v b g) in
+  cmp-args n c cc body (lw.assigned (l_to_slot (lw.sat_add k 1)) (lw.cmp n c v b)).1 a.1
+cmp-args (suc n) c cc (sc.r_seq x y) b g = cmp-args n c cc y (lw.cmp n c x b).1 (cmp-args n c cc x b g).1
+cmp-args (suc n) c cc (sc.r_ssa_let x v body) b g =
+  let r = lw.cmp n c v b in
+  let hr = cmp-args n c cc v b g in
+  cmp-args n (lw.with_ssa c x r.0) (cc.0, cc.1, and-both (l_arg r.0) (ssa_args (lw.Ctx.ssa c)) hr.0 cc.2) body r.1 hr.1
+cmp-args (suc n) c cc (sc.r_ssa_ref x) b g = ssa_ref-ok (lw.ssa_op x (lw.Ctx.ssa c)) (ssa_op-arg x (lw.Ctx.ssa c) cc.2) b g
+cmp-args (suc n) c cc sc.void b g = (refl, g)
+cmp-args (suc n) c cc (sc.r_head h) b g = node-ok (lw.cmp n) (cmp-args n) c cc h [] b g
+cmp-args (suc n) c cc (sc.r_app f a) b g = app_node-ok (lw.cmp n) (cmp-args n) c cc (lw.rspine (sc.r_app f a)) b g
+cmp-args (suc n) c cc (sc.r_destructure p v) b g = destructure_node-ok (lw.cmp n) (cmp-args n) (lw.unpack n) (unpack-good n) c cc p v b g
+cmp-args (suc n) c cc (sc.loop l it body) b g = for_node-ok (lw.cmp n) (cmp-args n) c cc l it body b g
+cmp-args (suc n) c cc (sc.take_slot k) b g = (refl, emit-good (l_assign (l_to_slot (lw.sat_add k 1)) (l_rhs_atom (lw.Ctx.elem c))) b cc.0 g)
+cmp-args (suc n) c cc sc.r_elem b g = (cc.0, g)
+cmp-args (suc n) c cc (sc.take_global x) b g = (refl, emit-good (l_assign (l_to_global main x) (l_rhs_atom (lw.Ctx.elem c))) b cc.0 g)
+cmp-args (suc n) c cc (sc.r_fn_decl f) b g = emit-ok (l_atom (l_global main f)) (lw.declared f b) refl (declared-good f b g)
+cmp-args (suc n) c cc (sc.r_type_decl t s) b g =
+  (refl, emit-good (l_declare_type t (lw.sup_operand s b).0) (lw.sup_operand s b).1 refl (sup_operand-good s b g))
+cmp-args (suc n) c cc (sc.r_struct_decl at t s m ns ts) b g = struct_decl-ok at t s m ns ts b g
+cmp-args (suc n) c cc (sc.r_new t ns cs) b g = new-ok t ns cs b g
+cmp-args (suc n) c cc (sc.r_method f at ns ts body) b g = method_node-ok f at ns ts body b g
+cmp-args (suc n) c cc (sc.r_closure t at ns ts cs body) b g = closure_node-ok t at ns ts cs body b g
+cmp-args (suc n) c cc (sc.r_more t a at ns ts cs body) b g = more_node-ok t a at ns ts cs body b g
+cmp-args (suc n) c cc other b g = unsupported-ok b g
+
+-- A top-level statement's or a method body's build: its code, and the return of its value.
+pub lower_build-good : (names : List (List ℕ)) (k : ℕ) (t : Bool) (r : Res) → Good (lw.lower_build names k t r)
+lower_build-good names k t r =
+  let c0 : lw.Ctx = record { slots = length names; loops = []; elem = lw.nothing_op; target = none; pos = 0; count = 0; ssa = []; toplevel = t } in
+  let res = lw.cmp lw.fuel c0 r (lw.empty_at k) in
+  let h = cmp-args lw.fuel c0 (refl, refl, refl) r (lw.empty_at k) refl in
+  emit-good (l_ret res.0) res.1 h.0 h.1
+
+-- **Part 1 of `well_formed`** (#2035): every statement of a lowered top-level statement, renumbered, has
+-- its arguments (`stmt_args`).
+pub lower-args : (names : List (List ℕ)) (k : ℕ) (r : Res) → stmts_args (CodeInfo.code (renumber (lw.lower_at names k r))) ≡ true
+lower-args names k r =
+  let lin = lw.lower_at names k r in
+  items-stmts (tables lin).0 (tables lin).1 (Linear.items lin) ∙ lower_build-good names k true r
+
+-- And of a method's body.
+pub body-args : (d : lw.Def) → stmts_args (CodeInfo.code (renumber (lw.body_of d))) ≡ true
+body-args d =
+  let lin = lw.body_of d in
+  items-stmts (tables lin).0 (tables lin).1 (Linear.items lin) ∙ lower_build-good (lw.Def.names d) 0 false (lw.Def.body d)

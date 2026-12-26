@@ -44,6 +44,9 @@ export const at = <T>(list: ArrayLike<T>, i: bigint): T => list[Number(i < 0n ? 
 /** A generator: an operand from choices. */
 export type Generator = (c: Choices) => bigint;
 
+/** A generator of several operands drawn together, where one depends on another (`x^n`'s, #793). */
+export type OperandsGenerator = (c: Choices) => bigint[];
+
 export const W = 1n << 64n;
 
 /** Whether a sequence goes on. A 0 ends it, so a sequence shrinks by deleting elements. */

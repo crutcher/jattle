@@ -1,0 +1,134 @@
+-- What lowering gives a definition as operands are arguments (#1925): none is a global of `Main`, which
+-- `ir`'s `well_formed` refuses as an argument (`is_arg`: such a global may be undefined, so it is read by a
+-- statement of its own first, as 1.14 reads it). `l_arg` is `is_arg` before renumbering (`l_arg-is_arg`).
+-- Each lemma is about the operands of one of lowering's definition statements:
+-- - `define_method`'s types, of a method or a constructor (`method_def`) and after a closure's own type
+--   (`closure_method`), are `type_ops`' (`type_ops-args`);
+-- - `declare_type`'s and `declare_struct`'s supertype is `sup_operand`'s (`sup_operand-arg`), and
+--   `declare_struct`'s field types are `type_ops`';
+-- - `new`'s operands are `main_read`'s, then `new_fields`' (`new_fields-args`).
+-- `Operands.antt` proves every argument of lowering's code is one, from these (#2035). The rest of
+-- `well_formed` (SSA values defined before their use, labels in range) is checked by
+-- `lowering_m5_gives_well_formed_code`, not proved yet.
+from RattleGenerated.Prelude use ThisTarget
+mod Args ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌-◌, ◌+◌
+from native.List use take, drop, length, get_elem?
+from std.Bool use Bool, true, false, ◌&&◌, false≢true
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use refl, ◌≡◌
+from text.TextBytes use bytes
+from Rattle.base.specs use int
+from Rattle.ir.specs use Operand, main, base, core, is_arg
+from Rattle.ir.specs.Lemmas.WellFormed use all_is_arg
+from Rattle.ir.specs.Linear use LOperand, l_slot, l_temp, l_global, l_literal, l_call, operand, operands
+from Rattle.lower.specs.Desugar use PType, tname, tcurly, tva_any, tva, tcore
+from Rattle.lower.specs.Lower use Build, emit, sat_add, main_read, curly_ops, top_op, type_op, type_ops, sup_operand, new_fields
+from Rattle.facts.specs.Lemmas.Cases use and-both, and-l, and-r
+
+-- An operand that can stand as an argument, before renumbering: any but a global of `Main`.
+abbrev pub l_arg : LOperand → Bool
+l_arg (l_global main x) = false
+l_arg other = true
+
+abbrev pub all_args : List LOperand → Bool
+all_args [] = true
+all_args (x ∷ xs) = l_arg x && all_args xs
+
+-- Renumbering keeps whether an operand is an argument.
+pub l_arg-is_arg : (ts : List ℕ) (x : LOperand) → is_arg (operand ts x) ≡ l_arg x
+l_arg-is_arg ts (l_slot s) = refl
+l_arg-is_arg ts (l_temp t) = refl
+l_arg-is_arg ts (l_global main n) = refl
+l_arg-is_arg ts (l_global base n) = refl
+l_arg-is_arg ts (l_global core n) = refl
+l_arg-is_arg ts (l_literal v) = refl
+
+pub all_args-is_arg : (ts : List ℕ) (xs : List LOperand) → all_is_arg (operands ts xs) ≡ all_args xs
+all_args-is_arg ts [] = refl
+all_args-is_arg ts (x ∷ xs) = λ i. l_arg-is_arg ts x i && all_args-is_arg ts xs i
+
+pub args-append : (xs ys : List LOperand) → all_args xs ≡ true → all_args ys ≡ true → all_args (xs ++ ys) ≡ true
+args-append [] ys _ k = k
+args-append (x ∷ xs) ys h k =
+    and-both (l_arg x) (all_args (xs ++ ys)) (and-l (l_arg x) (all_args xs) h)
+      (args-append xs ys (and-r (l_arg x) (all_args xs) h) k)
+
+pub args-take : (n : ℕ) (xs : List LOperand) → all_args xs ≡ true → all_args (take n xs) ≡ true
+args-take zero xs h = refl
+args-take (suc n) [] h = refl
+args-take (suc n) (x ∷ xs) h =
+    and-both (l_arg x) (all_args (take n xs)) (and-l (l_arg x) (all_args xs) h)
+      (args-take n xs (and-r (l_arg x) (all_args xs) h))
+
+pub args-drop : (n : ℕ) (xs : List LOperand) → all_args xs ≡ true → all_args (drop n xs) ≡ true
+args-drop zero xs h = h
+args-drop (suc n) [] h = refl
+args-drop (suc n) (x ∷ xs) h = args-drop n xs (and-r (l_arg x) (all_args xs) h)
+
+-- An element of a list of arguments is one.
+abbrev arg-at : Option LOperand → Bool
+arg-at (some o) = l_arg o
+arg-at none = true
+
+args-get : (xs : List LOperand) (i : ℕ) → all_args xs ≡ true → arg-at (get_elem? xs i) ≡ true
+args-get [] i h = refl
+args-get (x ∷ xs) zero h = and-l (l_arg x) (all_args xs) h
+args-get (x ∷ xs) (suc i) h = args-get xs i (and-r (l_arg x) (all_args xs) h)
+
+top-of : (g : Option LOperand) → arg-at g ≡ true →
+    l_arg (elim g [ | some o ↦ o | none ↦ l_global core (bytes "Any") ]) ≡ true
+top-of (some o) h = h
+top-of none h = refl
+
+pub top_op-arg : (st : List LOperand) → all_args st ≡ true → l_arg (top_op st) ≡ true
+top_op-arg st h = top-of (get_elem? st (length st - 1)) (args-get st (length st - 1) h)
+
+pub main_read-arg : (x : List ℕ) (b : Build) → l_arg (main_read x b).0 ≡ true
+main_read-arg x b = refl
+
+-- A curly's operands, its globals each read (#1925).
+pub curly_ops-args : (ns : List (List ℕ × Option ℕ)) (st : List LOperand) (b : Build) → all_args st ≡ true →
+    all_args (curly_ops ns st b).0 ≡ true
+curly_ops-args [] st b h = h
+curly_ops-args ((x, none) ∷ rest) st b h =
+    let r = main_read x b in
+    curly_ops-args rest (st ++ (r.0 ∷ [])) r.1 (args-append st (r.0 ∷ []) h refl)
+curly_ops-args ((x, some n) ∷ rest) st b h =
+    let keep = length st - (n + 1) in
+    let r = emit (l_call (l_global core (bytes "apply_type") ∷ drop keep st)) b in
+    curly_ops-args rest (take keep st ++ (r.0 ∷ [])) r.1 (args-append (take keep st) (r.0 ∷ []) (args-take keep st h) refl)
+
+pub type_op-arg : (t : Option PType) (b : Build) → l_arg (type_op t b).0 ≡ true
+type_op-arg (some (tname t)) b = refl
+type_op-arg (some (tcurly ns)) b = top_op-arg (curly_ops ns [] b).0 (curly_ops-args ns [] b refl)
+type_op-arg (some tva_any) b = refl
+type_op-arg (some (tva t)) b = refl
+type_op-arg (some (tcore t)) b = refl
+type_op-arg none b = refl
+
+-- A method's types, as `define_method` takes them.
+pub type_ops-args : (ts : List (Option PType)) (b : Build) → all_args (type_ops ts b).0 ≡ true
+type_ops-args [] b = refl
+type_ops-args (t ∷ ts) b =
+    and-both (l_arg (type_op t b).0) (all_args (type_ops ts (type_op t b).1).0) (type_op-arg t b)
+      (type_ops-args ts (type_op t b).1)
+
+-- A type's supertype, as `declare_type` and `declare_struct` take it.
+pub sup_operand-arg : (s : Option (List ℕ)) (b : Build) → l_arg (sup_operand s b).0 ≡ true
+sup_operand-arg (some x) b = refl
+sup_operand-arg none b = refl
+
+-- `new`'s field operands: slots, and converted values.
+pub new_fields-args : (t : List ℕ) (i k : ℕ) (ns : List (List ℕ)) (cs : List Bool) (b : Build) →
+    all_args (new_fields t i k ns cs b).0 ≡ true
+new_fields-args t i k [] cs b = refl
+new_fields-args t i k (x ∷ xs) [] b = new_fields-args t (sat_add i 1) (sat_add k 1) xs [] b
+new_fields-args t i k (x ∷ xs) (false ∷ cs) b = new_fields-args t (sat_add i 1) (sat_add k 1) xs cs b
+new_fields-args t i k (x ∷ xs) (true ∷ cs) b =
+    let tr = main_read t b in
+    let f = emit (l_call (l_global core (bytes "fieldtype") ∷ tr.0 ∷ l_literal (int i) ∷ [])) tr.1 in
+    let v = emit (l_call (l_global base (bytes "convert") ∷ f.0 ∷ l_slot k ∷ [])) f.1 in
+    new_fields-args t (sat_add i 1) (sat_add k 1) xs cs v.1

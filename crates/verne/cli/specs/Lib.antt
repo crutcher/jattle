@@ -11,8 +11,8 @@ pub mod Report
 pub mod Paths
 pub mod Session
 use Rattle.cli.specs.Report as rp
-use Rattle.limits.specs as lim
-from Rattle.limits.types use Limits
+use Rattle.semantics.specs as lim
+from Rattle.semantics.types use Limits
 from Prim.Native.Nat use ℕ, suc, zero, ◌^◌, ◌+◌, ◌-◌, ◌/◌, ◌%◌
 from native.Bool use leb, ltb, eqb
 from native.List use length, take, drop, get_elem?, get_or
@@ -20,8 +20,8 @@ from std.Bool use Bool, cond, true, false, not, ◌||◌, ◌&&◌
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from Rattle.base.specs use Outcome, ok, thrown, Exception, type_error_in, field_error, undef_var_error, main_scope, local_scope, divide_error, stack_overflow, exhausted, unsupported, type_name, error_exception,
-    type_error, type_of, lookup_of, inexact_error, domain_error, bounds_error, Value, typ, range, method_error, method_ambiguity, method_candidates, str, str_of, string_index_error,
-    inexact_to, invalid_char_error, code_point_error, construct_error
+    type_error, type_of, lookup_of, inexact_error, domain_error, bounds_error, Value, typ, range, method_error, method_ambiguity, method_candidates, str, str_of, text_of, substr, string_index_error,
+    inexact_to, invalid_char_error, code_point_error, construct_error, method_instance
 use Rattle.base.specs.Print as pr
 from text.TextBytes use bytes
 from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Error, ErrorInvalidEscapeSequence, ErrorNumericOverflow,
@@ -39,7 +39,7 @@ use Rattle.lower.specs.Run as rn
 use Rattle.lower.specs.Scopes as sc
 use Rattle.eval.specs.Builtins as Builtins
 use Rattle.eval.specs.Text as tx
-use Rattle.eval.specs.BaseMethods as bm
+use Rattle.eval.specs.Candidates as cd
 from Rattle.eval.specs.Process use Process, Event, write, stdout, log, Log, soft_scope
 use Rattle.eval.specs.Process as Process
 
@@ -377,6 +377,7 @@ abbrev pub described : Value → List ℕ
 described (range a z) = pr.print_int (Builtins.range_length a z) ++ bytes "-element UnitRange{Int64}"
 described (typ h n) = bytes "DataType"
 described (str b) = pr.print_int (length b) ++ bytes "-codeunit String"
+described (substr b o n) = pr.print_int n ++ bytes "-codeunit SubString{String}"
 described other = type_of other
 
 -- Its indices, as Julia lists them: integers, between `, `.
@@ -433,11 +434,11 @@ nearby bs i =
       (bytes ", valid nearby index " ++ nearby_at bs p))
     []
 
--- The whole line: the index, then, for a string, what is near it. (Julia's field is an `AbstractString`;
--- Verne makes this exception only of a `String`.)
+-- The whole line: the index, then, for a string, what is near it: a `String`'s, or a `SubString`'s text
+-- (#2199), its own indices.
 abbrev pub string_index_text : Value → ℕ → List ℕ
 string_index_text v i = bytes "StringIndexError: invalid index [" ++ pr.print_int i ++ bytes "]"
-  ++ elim (str_of v) [ | some b ↦ nearby b i | none ↦ [] ]
+  ++ elim (text_of v) [ | some b ↦ nearby b i | none ↦ [] ]
 
 -- A hexadecimal digit, lower case, as Julia's `show` of an unsigned integer writes it.
 abbrev pub hex_digit : ℕ → ℕ
@@ -488,6 +489,11 @@ render_uncaught (field_error t x (f ∷ fs)) = bytes "FieldError: type " ++ t ++
   ++ field_names (f ∷ fs)
 render_uncaught (method_error n vs) = bytes "MethodError: no method matching " ++ function_name n ++ bytes "(" ++ arg_types vs ++ bytes ")"
 render_uncaught (construct_error n vs) = no_method_line n vs
+-- A call of an instance with no method (#1661): `no method matching (::T)(…)`, as Julia's
+-- `show_signature_function` writes a callee that isn't a function's singleton; or, for a type with no
+-- methods that isn't a `Function`, that its objects aren't callable.
+render_uncaught (method_instance t vs [] [] h) = bytes "MethodError: objects of type " ++ t ++ bytes " are not callable."
+render_uncaught (method_instance t vs cs f h) = bytes "MethodError: no method matching (::" ++ t ++ bytes ")(" ++ arg_types vs ++ bytes ")"
 -- A type with no methods at all, called (#740): Julia says no constructor exists (its next line, #775).
 render_uncaught (method_candidates n vs [] true) = bytes "MethodError: no constructors have been defined for " ++ n
 render_uncaught (method_candidates n vs cs k) = bytes "MethodError: no method matching " ++ function_name n ++ bytes "(" ++ arg_types vs ++ bytes ")"
@@ -542,54 +548,68 @@ closest_block path src (c ∷ cs) =
   (10 ∷ []) ++ bytes "Closest candidates are:" ++ (10 ∷ []) ++ candidate_lines (bytes "   @ Main ") path src (take 3 (c ∷ cs))
     ++ cond (ltb 3 (length (c ∷ cs))) (bytes "  ..." ++ (10 ∷ [])) [] ++ (10 ∷ [])
 
--- The first three of Base's constructors of `Int64`, `Float64` or `Bool`, as Julia 1.14.0-rc1 lists them
--- for a call no argument of which meets any of them (#1649, probed: `Builtins.conversion` makes only those
--- calls): each with every parameter `!Matched`, in the method table's order, since all score alike.
--- julia>=1.14: Base's source lines and its method table's order, which every version moves
--- (docs/julia-versions.md, 1.14.0-rc1 → nightly).
-abbrev pub base_candidates : List ℕ → List ℕ
-base_candidates n =
-  cond (lx.same n (bytes "Int64"))
-    (bm.line (bytes "Int64(!Matched::Float64)") (bytes "float.jl:922")
-      ++ bm.line (bytes "Int64(!Matched::Float32)") (bytes "float.jl:922")
-      ++ bm.line (bytes "Int64(!Matched::Float16)") (bytes "float.jl:922")) (
-  cond (lx.same n (bytes "Float64"))
-    (bm.line (bytes "Float64(!Matched::UInt16)") (bytes "float.jl:252")
-      ++ bm.line (bytes "Float64(!Matched::UInt8)") (bytes "float.jl:252")
-      ++ bm.line (bytes "Float64(!Matched::Bool)") (bytes "float.jl:252")) (
-  cond (lx.same n (bytes "Bool"))
-    (bm.line (bytes "Bool(!Matched::BigFloat)") (bytes "mpfr.jl:486")
-      ++ bm.line (bytes "Bool(!Matched::Float16)") (bytes "float.jl:352")
-      ++ bm.line (bytes "Bool(!Matched::Rational)") (bytes "rational.jl:199")) []))
-
--- A builtin type's `MethodError` after its first line (#1649): that the type exists, then Base's closest
--- candidates, the first three of more.
-abbrev pub construct_body : List ℕ → List ℕ
-construct_body n =
-  bytes "The type `" ++ n ++ bytes "` exists, but no method is defined for this combination of argument types when trying to construct it." ++ (10 ∷ [])
-    ++ (10 ∷ []) ++ bytes "Closest candidates are:" ++ (10 ∷ []) ++ base_candidates n ++ bytes "  ..." ++ (10 ∷ []) ++ (10 ∷ [])
-
 -- Julia's hint after a `MethodError` of `+` whose arguments are all strings (`string_concatenation_hint_handler`,
--- #1675). Under `foreign_call` of `+`, every argument is a string, nothing, a symbol or a tuple, so `all_texts` is
--- that they are all strings.
+-- #1675).
 abbrev pub concat_hint : ℕ → List Value → List ℕ
-concat_hint o vs = cond (eqb o 1 && Builtins.all_texts vs)
+concat_hint o vs = cond (eqb o 1 && cd.strings vs)
   (bytes "String concatenation is performed with * (See also: https://docs.julialang.org/en/v1/manual/strings/#man-concatenation)." ++ (10 ∷ [])) []
 
--- A builtin's `MethodError` after the line that the function exists, when every argument is foreign to it
--- (#1675): the hint, and Base's closest candidates, the first three of more (`BaseMethods`). Any other call's
--- list needs Base's method tables (#1682), and is left out.
+-- A builtin's `MethodError` after the line that the function or type exists, when `Candidates` has its list
+-- (#1675, #1682): the hint, and Base's closest candidates, the first three of more.
 abbrev pub base_closest : ℕ → List Value → List ℕ
-base_closest o vs = cond (bm.foreign_call o vs)
-  (concat_hint o vs ++ (10 ∷ []) ++ bytes "Closest candidates are:" ++ (10 ∷ []) ++ bm.closest o (length vs) ++ bytes "  ..." ++ (10 ∷ []) ++ (10 ∷ []))
+base_closest o vs = cond (cd.listed o vs)
+  (concat_hint o vs ++ (10 ∷ []) ++ bytes "Closest candidates are:" ++ (10 ∷ []) ++ cd.closest o vs ++ bytes "  ..." ++ (10 ∷ []) ++ (10 ∷ []))
   []
 
--- A builtin's `MethodError` after its first line: that the function exists, then, when every argument is
--- foreign to it, Base's closest candidates.
+-- A builtin's `MethodError` after its first line: that the function exists, then Base's closest candidates.
 abbrev pub method_error_body : List ℕ → List Value → List ℕ
 method_error_body n vs =
   bytes "The function `" ++ n ++ bytes "` exists, but no method is defined for this combination of argument types." ++ (10 ∷ [])
     ++ base_closest (Builtins.op_of n) vs
+
+-- A builtin type's `MethodError` after its first line (#1649): that the type exists, then Base's closest
+-- candidates.
+abbrev pub construct_body : List ℕ → List Value → List ℕ
+construct_body n vs =
+  bytes "The type `" ++ n ++ bytes "` exists, but no method is defined for this combination of argument types when trying to construct it." ++ (10 ∷ [])
+    ++ base_closest (Builtins.op_of n) vs
+
+-- What rc1 says of an object of type `t` that no method lets be called with these arguments.
+abbrev pub object_line : List ℕ → List ℕ
+object_line t = bytes "The object of type `" ++ t
+  ++ bytes "` exists, but no method is defined for this combination of argument types when trying to treat it as a callable object."
+  ++ (10 ∷ [])
+
+-- What rc1 says of a closure, named `f`, that no method lets be called with these arguments: `anonymous`
+-- when its name starts with `#` (Julia's `isgensym`).
+abbrev pub is_gensym : List ℕ → Bool
+is_gensym [] = false
+is_gensym (c ∷ cs) = eqb c 35
+
+abbrev pub function_line : List ℕ → List ℕ
+function_line f = bytes "The " ++ cond (is_gensym f) (bytes "anonymous ") [] ++ bytes "function `" ++ f
+  ++ bytes "` exists, but no method is defined for this combination of argument types." ++ (10 ∷ [])
+
+-- rc1's second line for an object whose type has no methods and isn't a `Function`.
+abbrev pub not_callable_line : List ℕ → List ℕ
+not_callable_line t = bytes "In case you did not try calling it explicitly, check if a " ++ t
+  ++ bytes " has been passed as an argument to a method that expects a callable instead." ++ (10 ∷ [])
+
+-- The hints rc1 adds (#1801): an array's (1, errorshow.jl's `ft <: AbstractArray`), before the object's
+-- line; a number's (2, `noncallable_number_hint_handler`), after it.
+abbrev pub index_hint : ℕ → List ℕ
+index_hint h = cond (eqb h 1) (bytes "In case you're trying to index into the array, use square brackets [] instead of parentheses ()." ++ (10 ∷ [])) []
+
+abbrev pub number_hint : ℕ → List ℕ
+number_hint h = cond (eqb h 2) (bytes "Maybe you forgot to use an operator such as *, ^, %, / etc. ?" ++ (10 ∷ [])) []
+
+-- An object's `MethodError` after its first line, as rc1's `showerror` (#1661, #1801): that its objects
+-- aren't callable, when its type has no methods and it isn't a closure; an array's hint; a closure's line
+-- naming it, or the object's; a number's hint; then the closest candidates.
+abbrev pub instance_body : List ℕ → List ℕ → List ℕ → List (List ℕ × ℕ) → List ℕ → ℕ → List ℕ
+instance_body path src t cs f h =
+  cond (eqb (length cs) 0 && eqb (length f) 0) (not_callable_line t) [] ++ index_hint h
+    ++ cond (eqb (length f) 0) (object_line t) (function_line f) ++ number_hint h ++ closest_block path src cs
 
 abbrev pub uncaught_body : List ℕ → List ℕ → Exception → List ℕ
 uncaught_body path src (method_ambiguity n vs cs t) =
@@ -603,7 +623,9 @@ uncaught_body path src (method_candidates n vs cs k) =
   cond k (bytes "The type `" ++ n ++ bytes "` exists, but no method is defined for this combination of argument types when trying to construct it." ++ (10 ∷ []))
     (bytes "The function `" ++ n ++ bytes "` exists, but no method is defined for this combination of argument types." ++ (10 ∷ []))
     ++ closest_block path src cs
-uncaught_body path src (construct_error n vs) = construct_body n
+uncaught_body path src (construct_error n vs) = construct_body n vs
+-- An object's (#1661, #1801): `instance_body`.
+uncaught_body path src (method_instance t vs cs f h) = instance_body path src t cs f h
 uncaught_body path src other = []
 
 abbrev pub report_body : List ℕ → List ℕ → Ending → List ℕ

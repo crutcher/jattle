@@ -8,13 +8,16 @@
  *     bun tools/typescript/src/compare.ts normalize [--fallback MODES] [--as PATH] [--without MODES] [--merged] FILE
  *         stdin, the output of a run of FILE, normalised by FILE's modes, to stdout. `--as`: the path the
  *         run named FILE by (its absolute path by default); `--without`: modes the caller applies its
- *         own way (binary_check.py puts paths back into the expectation); `--merged`: stdin is the
+ *         own way (binary_check.ts puts paths back into the expectation); `--merged`: stdin is the
  *         merged stream, cut at its first `ERROR: ` (and refused if FILE isn't `merged`).
  *     bun tools/typescript/src/compare.ts agree [--fallback MODES] FILE EXPECTED ACTUAL
  *         whether ACTUAL, a run of FILE, agrees with EXPECTED, Julia's (both already normalised): FILE's
  *         profile differences (`tests/conformance/profile_differences.txt`) applied to EXPECTED, then
  *         byte for byte, or by the `float` relation if FILE is `float`, or the `structure` relation if
  *         it is `structure`. Exits 0 if they agree, and 1 with the first difference on stderr if not.
+ *     bun tools/typescript/src/compare.ts untraced
+ *         the `untraced` programs under `tests/conformance`, each with the number of user frames its
+ *         expectation records: the traces Verne doesn't print yet, as a list.
  *     bun tools/typescript/src/compare.ts structure-check [FILE...]
  *         holds the `structure` relation's reader sound against Julia's own parser: every line of each
  *         FILE that `readValue` reads as a value, `Meta.parse` in the reference Julia reads as the same
@@ -28,9 +31,9 @@
  *
  * A program's `# compare:` header, or its folder's default (`tests/conformance/compare_defaults.txt`),
  * names its modes, and each mode is one named normalisation of the Relation class, applied to both
- * sides alike. This is the one copy for the tools: `tests/conformance/regenerate.sh`,
- * `tools/shell/compare_julia.sh` and `tools/python/binary_check.py` all use it through the command line
- * above. The in-process check, `tests/conformance/run_check` (Rattle, `src/compare.rt`), reads the same
+ * sides alike. This is the one copy for the tools: `tests/conformance/regenerate.sh` and
+ * `tools/shell/compare_julia.sh` use it through the command line above, and
+ * `tools/typescript/src/binary_check.ts` calls its functions. The in-process check, `tests/conformance/run_check` (Rattle, `src/compare.rt`), reads the same
  * two files (embedded) and implements the same header reading, float relation, renaming modes and
  * profile differences; a change to either is made to both. The float relation's cases are one file,
  * `tests/conformance/compare_cases.txt`, and the renaming modes' another, `rename_cases.txt` (#1571):
@@ -44,8 +47,19 @@
  * - `exact`: nothing is normalised, byte for byte. Alone. A program with no header and no folder
  *   default is `exact`.
  * - `paths`: the program's own path, absolute or with `~` for the home directory, is written `FILE`.
- * - `frames`: a stack trace is cut, from `Stacktrace:` to the line before `in expression starting at`
- *   (Verne writes none; #1544 will keep the user's frames).
+ * - `frames` (#1544): a stack trace is reduced to the *user's* frames, on both sides. In each block
+ *   from `Stacktrace:` to the line before `in expression starting at`, a frame is two lines,
+ *   ` [N] name(signature)` and `   @ Module file:line:column`. Kept, in order and renumbered from 1:
+ *   each frame whose file is the program's own. Dropped: every other frame (Base's, and Verne's
+ *   prelude's), and the `[inlined]` marker. A fold (Julia's box around frames, ending `repeated N
+ *   times`) keeps its frames once, then one line ` (repeated)`: the count is Julia's 80,000-entry
+ *   buffer, not the program's. A block with no user frame is cut whole. The error line and `in
+ *   expression starting at` are outside the block. What an overflow's trace keeps (Julia's buffer
+ *   loses the outer frames) is not settled by this mode: such a program stays `untraced`.
+ * - `untraced` (#1544; with `frames`): Verne writes no stack trace for this program yet (#1699). The
+ *   expectation still records Julia's user frames; `agree` cuts its trace before comparing, and
+ *   fails if Verne's side has a `Stacktrace:` line after all, so a mark can't outlive its reason. A
+ *   program Verne can trace names `frames` without it, and is compared frame for frame.
  * - `worlds`: in each `@world(NAME, a:b)`, each distinct number is renamed by its order of first
  *   appearance, `1`, `2`, … (#956). Julia's world numbers count every world the process made.
  * - `gensyms`: in each `gensym` name, `##123` or `##x#123`, each distinct number is renamed the same way.
@@ -84,7 +98,7 @@ import { dump, readValue, structureAgreeBytes } from "../lib/structure.ts";
 import { ROOT } from "../lib/toolkit.ts";
 import { writeOut } from "../lib/output.ts";
 
-export const MODES = ["exact", "paths", "frames", "worlds", "gensyms", "addresses", "merged", "float", "structure"] as const;
+export const MODES = ["exact", "paths", "frames", "worlds", "gensyms", "addresses", "merged", "float", "structure", "untraced"] as const;
 export type Mode = (typeof MODES)[number];
 
 /** A header that can't be read, or a mode list that isn't one. */
@@ -101,6 +115,7 @@ export function parseModes(text: string): Mode[] {
     modes.push(w as Mode);
   }
   if (modes.includes("exact") && modes.length > 1) throw new BadModes("`exact` goes alone");
+  if (modes.includes("untraced") && !modes.includes("frames")) throw new BadModes("`untraced` goes with `frames`: it says Verne writes none of the frames that mode keeps");
   if (modes.includes("float") && modes.includes("structure")) throw new BadModes("`float` and `structure` don't go together: `structure` compares floats by their bits");
   return modes;
 }
@@ -142,7 +157,7 @@ export function folderDefaults(text?: string): Map<string, Mode[]> {
 }
 
 /** A program's name from the root, for messages. */
-const shown = (file: string) => (file.startsWith(ROOT + "/") ? file.slice(ROOT.length + 1) : file);
+export const shown = (file: string) => (file.startsWith(ROOT + "/") ? file.slice(ROOT.length + 1) : file);
 
 /**
  * A program's modes: its header's; else its folder's default, if it is in a conformance folder; else
@@ -173,7 +188,7 @@ export function normalize(text: string, modes: Mode[], place: Place): string {
   let out = text;
   if (modes.includes("merged")) out = cutAtError(out);
   if (modes.includes("paths")) out = writePaths(out, place);
-  if (modes.includes("frames")) out = cutFrames(out);
+  if (modes.includes("frames")) out = userFrames(out, place);
   if (modes.includes("worlds")) out = renameWorlds(out);
   if (modes.includes("gensyms")) out = renameGensyms(out);
   if (modes.includes("addresses")) out = renameAddresses(out);
@@ -191,7 +206,61 @@ export function writePaths(text: string, { path, home }: Place): string {
   return out;
 }
 
-/** `frames`: each `Stacktrace:` block cut, to the line before `in expression starting at` (or the end). */
+const FRAME = /^[ \x80-\xff]*\[\d+\] (.*)$/;
+const LOCATION = /^[ \x80-\xff]*@ (?:(\S+) )?(\S+?)(?: \[inlined\])?$/;
+const FOLD_END = /^[ \x80-\xff]*repeated \d+ times$/;
+
+/**
+ * `frames`: each `Stacktrace:` block reduced to the user's frames, those in the program's own file
+ * (`FILE` once `paths` has run, else its path, in full or with `~`). See the mode's text above. A
+ * line of a block that is no part of a frame or a fold is kept as it is, so that a trace this can't
+ * read shows up as a difference.
+ */
+export function userFrames(text: string, { path, home }: Place): string {
+  const own = new Set(["FILE", bytes(path)]);
+  const base = home.replace(/\/$/, "");
+  if (home !== "" && path.startsWith(base + "/")) own.add(bytes("~" + path.slice(base.length)));
+  const out: string[] = [];
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i] !== "Stacktrace:") {
+      out.push(lines[i] as string);
+      continue;
+    }
+    const block: string[] = [];
+    let n = 0;
+    let folded = 0; // the user frames kept since the open fold began
+    let inFold = false;
+    let j = i + 1;
+    for (; j < lines.length && !(lines[j] as string).startsWith("in expression starting at "); j++) {
+      const line = lines[j] as string;
+      const frame = FRAME.exec(line);
+      const where = frame ? LOCATION.exec(lines[j + 1] ?? "") : null;
+      if (frame && where) {
+        // A frame's lines inside a fold start with a box character, which is not ASCII.
+        const boxed = /^ ?[\x80-\xff]/.test(line);
+        if (boxed && !inFold) [inFold, folded] = [true, 0];
+        const file = (where[2] as string).replace(/(:\d+)+$/, "");
+        if (own.has(file)) {
+          n++;
+          if (inFold) folded++;
+          block.push(` [${n}] ${frame[1]}`, `   @ ${where[1] === undefined ? "" : `${where[1]} `}FILE${(where[2] as string).slice(file.length)}`);
+        }
+        j++;
+      } else if (FOLD_END.test(line)) {
+        if (folded > 0) block.push(" (repeated)");
+        [inFold, folded] = [false, 0];
+      } else if (line !== "") {
+        block.push(line);
+      }
+    }
+    if (block.length > 0) out.push("Stacktrace:", ...block);
+    i = j - 1;
+  }
+  return out.join("\n");
+}
+
+/** Each `Stacktrace:` block cut whole, to the line before `in expression starting at` (or the end): what `untraced` does to an expectation. */
 export function cutFrames(text: string): string {
   const kept: string[] = [];
   let cutting = false;
@@ -371,7 +440,11 @@ export function applyProfileDifferences(expected: string, program: string, entri
  * if they agree, else the first difference.
  */
 export function agree(expected: string, actual: string, modes: Mode[], program: string, entries = profileDifferences()): string | null {
-  const want = applyProfileDifferences(expected, program, entries);
+  let want = applyProfileDifferences(expected, program, entries);
+  if (modes.includes("untraced")) {
+    if (actual.split("\n").includes("Stacktrace:")) return "the program is `untraced`, and the output has a stack trace: compare it `frames` without `untraced`";
+    want = cutFrames(want);
+  }
   if (modes.includes("float")) return floatsAgree(want, actual);
   if (modes.includes("structure")) return structureAgreeBytes(want, actual);
   if (want === actual) return null;
@@ -383,7 +456,32 @@ export function agree(expected: string, actual: string, modes: Mode[], program: 
 const USAGE = `usage: bun tools/typescript/src/compare.ts modes [--fallback MODES] FILE...
        bun tools/typescript/src/compare.ts normalize [--fallback MODES] [--as PATH] [--without MODES] [--merged] FILE
        bun tools/typescript/src/compare.ts agree [--fallback MODES] FILE EXPECTED ACTUAL
-       bun tools/typescript/src/compare.ts structure-check [FILE...]`;
+       bun tools/typescript/src/compare.ts structure-check [FILE...]
+       bun tools/typescript/src/compare.ts untraced`;
+
+/** The `untraced` programs under `root`, each with the user frames its expectation records. */
+export function untraced(root: string = join(ROOT, "tests/conformance")): { program: string; frames: number }[] {
+  const out: { program: string; frames: number }[] = [];
+  for (const folder of readdirSync(root, { withFileTypes: true })) {
+    if (!folder.isDirectory()) continue;
+    for (const name of readdirSync(join(root, folder.name)).sort()) {
+      if (!name.endsWith(".jl")) continue;
+      const program = join(root, folder.name, name);
+      let modes: Mode[];
+      try {
+        modes = modesOf(program);
+      } catch (e) {
+        if (e instanceof BadModes) continue;
+        throw e;
+      }
+      if (!modes.includes("untraced")) continue;
+      const err = program.slice(0, -3) + ".err";
+      const text = existsSync(err) ? readFileSync(err).toString("latin1") : "";
+      out.push({ program: `${folder.name}/${name}`, frames: text.split("\n").filter((l) => /^ \[\d+\] /.test(l)).length });
+    }
+  }
+  return out;
+}
 
 /** The value lines the reader is held to Julia on, beside the corpus's own (`structure-check`). */
 export const STRUCTURE_CASES = join(ROOT, "tests/conformance/structure_cases.txt");
@@ -513,6 +611,13 @@ export function main(argv: string[], stdin: () => Buffer = () => readFileSync(0)
       modes = modes.filter((m) => !o.without.includes(m));
       const place = { path: o.as ?? resolve(file), home: process.env.HOME ?? "" };
       writeOut(Buffer.from(normalize(stdin().toString("latin1"), modes, place), "latin1"));
+      return 0;
+    }
+    if (command === "untraced" && o.files.length === 0) {
+      const all = untraced();
+      for (const u of all) console.log(`${u.program}\t${u.frames}`);
+      const traced = all.filter((u) => u.frames > 0);
+      console.log(`${all.length} untraced programs; ${traced.length} record user frames (${traced.reduce((n, u) => n + u.frames, 0)} frames) that Verne doesn't print yet (#1699)`);
       return 0;
     }
     if (command === "structure-check") {

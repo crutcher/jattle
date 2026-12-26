@@ -447,24 +447,27 @@ fn calls_a_closure_by_its_type() -> u8
         let (srun, _) = s_run_program(1000, &ci, bodies.clone());
         expect_that_pure!(log, srun, eq(Run::returned(Value::Int(4))));
         expect_that_pure!(log, p.trace, is_empty());
-        // `f(3, 4)`: no method applies; Julia's `no method matching (::var"#1#2")(…)` isn't shown yet.
+        // `f(3, 4)`: no method applies; Julia's `no method matching (::var"#1#2")(::Int64, ::Int64)` (#1661),
+        // the anonymous function `#1`, and its one method the closest candidate.
         let mut s2 = Vec::new();
         defines_closure(&mut s2, 0);
         s2.push(call(Operand::Ssa(4), vec![int(3), int(4)]));
         s2.push(Stmt::Ret(Operand::Ssa(8)));
         let ci2 = code(s2, &[]);
         let (run2, _) = run_program(1000, &ci2, bodies.clone());
-        expect_that_pure!(log, run2, eq(Run::threw(Exception::Unsupported)));
+        let no_method = Exception::MethodInstance(b"var\"#1#2\"".to_vec(), vec![Value::Int(3), Value::Int(4)],
+            Box::new((vec![(b"(::var\"#1#2\")(::Any)".to_vec(), 0)], b"#1".to_vec(), 0)));
+        expect_that_pure!(log, run2, eq(Run::threw(no_method.clone())));
         let (srun2, _) = s_run_program(1000, &ci2, bodies.clone());
-        expect_that_pure!(log, srun2, eq(Run::threw(Exception::Unsupported)));
+        expect_that_pure!(log, srun2, eq(Run::threw(no_method)));
         // A method with no name whose first type isn't a type: not supported.
         let mut s3 = Vec::new();
         s3.push(Stmt::DefineMethod(Vec::new(), vec![int(1), core(b"Any")], 0));
         s3.push(Stmt::Ret(int(0)));
         let (run3, _) = run_program(1000, &code(s3, &[]), bodies.clone());
         expect_that_pure!(log, run3, eq(Run::threw(Exception::Unsupported)));
-        // An instance of a struct with no method, called: Julia's `objects of type … are not callable`
-        // isn't shown yet.
+        // An instance of a struct with no method, called: Julia's `objects of type P are not callable`
+        // (#1661): no candidates, and no name, as it isn't a function.
         let mut s4 = Vec::new();
         s4.push(Stmt::DeclareStruct(b"P".to_vec(), core(b"Any"), false, Vec::new(), Vec::new(), Vec::new()));
         s4.push(Stmt::LatestWorld);
@@ -473,7 +476,8 @@ fn calls_a_closure_by_its_type() -> u8
         s4.push(call(Operand::Ssa(4), vec![int(3)]));
         s4.push(Stmt::Ret(Operand::Ssa(5)));
         let (run4, _) = run_program(1000, &code(s4, &[]), bodies.clone());
-        expect_that_pure!(log, run4, eq(Run::threw(Exception::Unsupported)));
+        expect_that_pure!(log, run4, eq(Run::threw(Exception::MethodInstance(b"P".to_vec(), vec![Value::Int(3)],
+            Box::new((Vec::new(), Vec::new(), 0))))));
         Ok(())
     }).finish()
 }
@@ -760,13 +764,15 @@ fn calls_main_with_base_behind() -> u8
         s.push(Stmt::Ret(Operand::Ssa(1)));
         let (run, _) = run_ir(1000, &code(s, &[]));
         expect_that_pure!(log, run, eq(Run::returned(Value::Int(3))));
-        // `f = 1; f(2)`: a value that isn't a function isn't callable (not supported yet).
+        // `f = 1; f(2)`: a value that isn't a function isn't callable (#1801): with no method bodies,
+        // `not_callable`.
         let mut s2 = Vec::new();
         s2.push(Stmt::Assign(Target::ToGlobal(Module::Main, b"f".to_vec()), Rhs::Atom(int(1))));
         s2.push(call(main_fn(b"f"), vec![int(2)]));
         s2.push(Stmt::Ret(Operand::Ssa(2)));
         let (run2, _) = run_ir(1000, &code(s2, &[]));
-        expect_that_pure!(log, run2, eq(Run::threw(Exception::Unsupported)));
+        expect_that_pure!(log, run2, eq(Run::threw(Exception::MethodInstance(b"Int64".to_vec(), vec![Value::Int(2)],
+            Box::new((Vec::new(), Vec::new(), 2))))));
         // `+(x::Int) = x + 1` in Main shadows Base's `+`: `+(3)` runs it, and `1 + 2` has no method.
         let mut bodies = Vec::new();
         bodies.push(plus_one());
@@ -1204,13 +1210,14 @@ fn calls_a_builtins_value() -> u8
         let ci = code(s, &[]);
         let (run, _) = run_ir(1000, &ci);
         expect_that_pure!(log, run, eq(Run::returned(Value::Int(3))));
-        // A value that is no function isn't called.
+        // A value that is no function isn't called (#1801).
         let mut t = Vec::new();
         t.push(Stmt::Assign(Target::ToGlobal(Module::Main, b"g".to_vec()), Rhs::Atom(int(1))));
         t.push(call(Operand::Global(Module::Main, b"g".to_vec()), vec![]));
         t.push(Stmt::Ret(Operand::Ssa(2)));
         let (run2, _) = run_ir(1000, &code(t, &[]));
-        expect_that_pure!(log, run2, eq(Run::threw(Exception::Unsupported)));
+        expect_that_pure!(log, run2, eq(Run::threw(Exception::MethodInstance(b"Int64".to_vec(), Vec::new(),
+            Box::new((Vec::new(), Vec::new(), 2))))));
         Ok(())
     }).finish()
 }

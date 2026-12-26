@@ -9,11 +9,11 @@ use base::print;
 use base::values::{self, same as identical, string, Exception, Outcome, TyRef, Value};
 use syntax::messages::{repr_char, repr_invalid};
 use lexer::scan::same;
-use lexer::widths::char_count;
+use lexer::widths::{char_count, text_width};
 use crate::text;
 use crate::chars;
-use crate::base_methods;
-use types::builtins::{BOOL, BUILTIN, CHAR, COUNT, FLOAT64, FUNCTION, INT64, SIGNED, UNSIGNED, INT8, INT16, INT32, INT128, UINT8, UINT16, UINT32, UINT64, UINT128};
+use crate::candidates;
+use types::builtins::{BOOL, BUILTIN, CHAR, SYMBOL, COUNT, FLOAT64, FUNCTION, INT64, SIGNED, UNSIGNED, INT8, INT16, INT32, INT128, UINT8, UINT16, UINT32, UINT64, UINT128};
 use types::type_of::declare_function;
 use types::build_ids::{MODULE_BASE, MODULE_CORE};
 use types::{Decl, NO_WRAPPER};
@@ -25,6 +25,7 @@ ghost { use Rattle.eval.specs.Builtins as b };
 ghost { from Rattle.base.specs use method_error, unsupported, int, chr, of_list };
 
 ghost { from Rattle.facts.specs.Lemmas.State use done, stop, map_step };
+ghost { from Rattle.facts.specs.Lemmas.Lists use every };
 ghost { use Rattle.base.specs.Float64 as f64s };
 ghost { use Rattle.base.specs.Intrinsics as it };
 ghost { from Rattle.base.specs use kind_bits, kind_signed, kind_name, kind_of };
@@ -219,6 +220,8 @@ pub fn value_op(v: &Value) -> u64
                 ops::OP_BOOL
             } else if *h == CHAR {
                 ops::OP_CHAR
+            } else if *h == SYMBOL {
+                ops::OP_SYMBOL
             } else {
                 kind_op(*h)
             }
@@ -516,6 +519,10 @@ pub fn equal(a: &Value, c: &Value) -> bool
     if let (Value::Range(x0, x1), Value::Range(y0, y1)) = (a, c) {
         return (int64::less(*x1, *x0) & int64::less(*y1, *y0)) | ((*x0 == *y0) & (*x1 == *y1));
     }
+    // A `SubString` by its text (#2199).
+    if is_sub(a) | is_sub(c) {
+        return number_equal(&flat(a), &flat(c));
+    }
     number_equal(a, c)
 }
 
@@ -727,17 +734,15 @@ fn divs_code(o: u64) -> u32
     }
 }
 
-/// `/` of two integers at their promoted type, by its width and signedness and their words there
-/// (`b.quotient`): `Int64`'s `/` where an `Int64` holds both, else not supported yet.
-fn quotient(w: u32, s: bool, a: u128, c: u128) -> Outcome
-    requires { it.width w ≡ true }
-    requires { 1 < w }
-    requires { a < 2 ^ w }
-    requires { c < 2 ^ w }
-    ensures { result ≡ b.quotient w s a c }
+/// `/` of two integers, each converted at its own type and value (`b.quotient`, #2166): `Int64`'s `/` where
+/// an `Int64` holds both, else not supported yet.
+fn quotient(wa: u32, sa: bool, x: u128, wc: u32, sc: bool, y: u128) -> Outcome
+    requires { it.operand wa sa x ≡ true }
+    requires { it.operand wc sc y ≡ true }
+    ensures { result ≡ b.quotient (wa, sa, x) (wc, sc, y) }
 {
-    match fits64(w, s, a) {
-        Some(p) => match fits64(w, s, c) {
+    match fits64(wa, sa, x) {
+        Some(p) => match fits64(wc, sc, y) {
             Some(q) => Outcome::Ok(Value::Float(float64::fdiv(float64::to_float(p), float64::to_float(q)))),
             None => Outcome::Thrown(Exception::Unsupported),
         },
@@ -785,10 +790,7 @@ fn typed_op(o: u64, name: &[u8], wa: u32, sa: bool, x: u128, wc: u32, sc: bool, 
         return Outcome::Ok(Value::Bool(!ints::lt(wa, sa, x, wc, sc, y)));
     }
     if o == 27 {
-        let promoted = if wc < wa { sa } else if wa < wc { sc } else { sa & sc };
-        let (na, ma) = ints::value_of(wa, sa, x);
-        let (nc, mc) = ints::value_of(wc, sc, y);
-        return quotient(w, promoted, ints::wrap_at(w, na, ma), ints::wrap_at(w, nc, mc));
+        return quotient(wa, sa, x, wc, sc, y);
     }
     method_error(name)
 }
@@ -865,6 +867,7 @@ fn is_text(a: &Value) -> bool
     match a {
         Value::Str(_) => true,
         Value::Char(_) => true,
+        Value::Sub(_, _, _) => true,
         _ => false,
     }
 }
@@ -904,17 +907,41 @@ fn concat_call(o: u64, vs: &[Value]) -> bool
     (o == 3) & (vs.len() != 0) & all_texts(vs)
 }
 
+/// The rest of `text_no_method`, past its mask and its text (`b.listed_rest`).
+fn listed_rest(o: u64, vs: &[Value]) -> bool
+    ensures { result ≡ b.listed_rest o vs.now }
+{
+    if (17 <= o) & (o <= 20) {
+        if vs.len() != 2 {
+            return false;
+        }
+        let k0 = candidates::kind_at(vs, 0);
+        let k1 = candidates::kind_at(vs, 1);
+        return if o <= 18 { candidates::listed_kinds(56, 2, k0, k1) } else { candidates::listed_kinds(56, 2, k1, k0) };
+    }
+    candidates::listed(o, vs)
+}
+
+/// A call of a string or a character that has no method in Julia, whose candidates `candidates` lists
+/// (`b.text_no_method`, #1682): the function Julia reports (`<` reports `isless`) and its arguments listed;
+/// not a type's constructor, whose `MethodError` is `conversion`'s.
+fn text_no_method(o: u64, vs: &[Value]) -> bool
+    ensures { result ≡ b.text_no_method o vs.now }
+{
+    candidates::in_mask(72620544152731646, o) & (texts_in(vs) & listed_rest(o, vs))
+}
+
 /// A call of an operation that would answer a string or a character wrongly (`b.text_refusing`, #744):
 /// any but `==`, `!=`, `===`, `!==`, `print`, `println`, `tuple`, `string`, `repr`, and `*` of strings
-/// and characters alone, and a call whose arguments are all foreign to the operation, which has no method
-/// (`base_methods::foreign_call`, #1675).
+/// and characters alone, and a call that has no method, whose candidates `candidates` lists
+/// (`text_no_method`, #1675, #1682).
 fn text_refusing(name: &[u8], vs: &[Value]) -> bool
     ensures { result ≡ b.text_refusing name.now vs.now }
 {
     let o = op_of(name);
     let reads = (o == 15) | (o == 16) | (o == 21) | (o == 22) | (o == 25) | (o == 26) | (o == 31) | (o == 50) | (o == 51) | (o == 57)
-        | ((28 <= o) & (o <= 30)) | ((58 <= o) & (o <= 68));
-    !(reads | concat_call(o, vs) | text_shape(o, vs) | base_methods::foreign_call(o, vs)) & texts_in(vs)
+        | ((28 <= o) & (o <= 30)) | ((58 <= o) & (o <= 68)) | (o == 83) | (o == 84) | ((85 <= o) & (o <= 89));
+    !(reads | concat_call(o, vs) | text_shape(o, vs) | text_no_method(o, vs)) & texts_in(vs)
 }
 
 /// Two strings or two characters are ordered (`b.ordering`, #744): `<`, `<=`, `>`, `>=` and `isless`.
@@ -930,13 +957,16 @@ fn text_pair(o: u64, x: &Value, y: &Value) -> bool
 {
     match x {
         Value::Str(_) => match y {
-            Value::Int(_) => (o == 33) | (o == 39) | (o == 53) | (o == 54) | (o == 55) | (o == 69) | (o == 70),
-            Value::Str(_) => ordering(o) | (o == 55),
+            Value::Int(_) => (o == 33) | (o == 39) | (o == 53) | (o == 54) | (o == 55) | (o == 69) | (o == 70) | (o == 49) | (o == 79) | (o == 80),
+            Value::Range(_, _) => (o == 33) | (o == 55),
+            Value::Str(_) => ordering(o) | (o == 55) | ((71 <= o) & (o <= 75)),
+            Value::Char(_) => (o == 55) | (o == 72) | (o == 73),
             _ => (o == 55) & (is_text(x) | is_text(y)),
         },
         Value::Char(_) => match y {
-            Value::Char(_) => ordering(o) | (o == 2) | (o == 55),
-            Value::Int(_) => (o == 1) | (o == 2) | (o == 55),
+            Value::Str(_) => (o == 55) | (o == 74) | (o == 75),
+            Value::Char(_) => ordering(o) | (o == 2) | (o == 55) | (o == 71),
+            Value::Int(_) => (o == 1) | (o == 2) | (o == 55) | (o == 49) | (o == 79) | (o == 80),
             Value::Bool(_) => (o == 1) | (o == 2) | (o == 55),
             _ => (o == 55) & (is_text(x) | is_text(y)),
         },
@@ -960,19 +990,22 @@ fn text_shape(o: u64, vs: &[Value]) -> bool
     ensures { result ≡ b.text_shape o vs.now }
 {
     if !((o == 1) | (o == 2) | (o == 28) | (o == 29) | (o == 32) | (o == 33) | (o == 39) | (o == 40) | (o == 41) | ordering(o)
-        | ((52 <= o) & (o <= 56)) | (o == 69) | (o == 70))
+        | ((52 <= o) & (o <= 56)) | (o == 49) | ((69 <= o) & (o <= 82)))
     {
         return false;
     }
     if vs.len() == 1 {
         return match &vs[0] {
-            Value::Str(_) => (o == 32) | (o == 39) | (o == 40) | (o == 41) | (o == 52),
+            Value::Str(_) => (o == 32) | (o == 39) | (o == 40) | (o == 41) | (o == 52) | (o == 77) | (o == 78) | (o == 81) | (o == 82),
             Value::Char(_) => (o == 32) | (o == 52) | (o == 28) | (o == 29),
             _ => false,
         };
     }
     if vs.len() == 2 {
         return text_pair(o, &vs[0], &vs[1]);
+    }
+    if vs.len() == 3 {
+        return text_triple(o, &vs[0], &vs[1], &vs[2]);
     }
     false
 }
@@ -1021,6 +1054,12 @@ fn text_call2(o: u64, x: &Value, y: &Value) -> Outcome
                 if o == 55 {
                     return Outcome::Ok(Value::Bool(identical(x, y)));
                 }
+                if o == 49 {
+                    return str_repeat(bs, *k);
+                }
+                if (o == 79) | (o == 80) {
+                    return pad(o == 79, bs, *k, b" ", true);
+                }
                 if o == 33 {
                     return str_index(bs, *k);
                 }
@@ -1038,15 +1077,54 @@ fn text_call2(o: u64, x: &Value, y: &Value) -> Outcome
                 }
                 str_nextind(bs, *k)
             }
+            Value::Range(a, z) => {
+                if o == 33 {
+                    return str_slice(bs, *a, *z);
+                }
+                Outcome::Ok(Value::Bool(identical(x, y)))
+            }
             Value::Str(cs) => {
                 if o == 55 {
                     return Outcome::Ok(Value::Bool(identical(x, y)));
                 }
+                if o == 71 {
+                    return Outcome::Ok(cmp_of(bytes_less(bs, cs), bytes_less(cs, bs)));
+                }
+                if o == 72 {
+                    return Outcome::Ok(Value::Bool(text::starts(bs, cs)));
+                }
+                if o == 73 {
+                    return Outcome::Ok(Value::Bool(text::ends(bs, cs)));
+                }
+                if o == 74 {
+                    return Outcome::Ok(Value::Bool(str_occurs(bs, cs)));
+                }
+                if o == 75 {
+                    return str_find(bs, cs, 1);
+                }
                 Outcome::Ok(Value::Bool(ordered_by(o, bytes_less(bs, cs), bytes_less(cs, bs))))
+            }
+            Value::Char(c) => {
+                if o == 72 {
+                    return Outcome::Ok(Value::Bool(starts_char(bs, *c)));
+                }
+                if o == 73 {
+                    return Outcome::Ok(Value::Bool(ends_char(bs, *c)));
+                }
+                Outcome::Ok(Value::Bool(identical(x, y)))
             }
             _ => Outcome::Ok(Value::Bool(identical(x, y))),
         },
         Value::Char(c) => match y {
+            Value::Str(bs) => {
+                if o == 74 {
+                    return Outcome::Ok(Value::Bool(text::has_char(bs, *c)));
+                }
+                if o == 75 {
+                    return str_find_char(bs, *c, 1);
+                }
+                Outcome::Ok(Value::Bool(identical(x, y)))
+            }
             Value::Char(d) => {
                 if o == 55 {
                     return Outcome::Ok(Value::Bool(identical(x, y)));
@@ -1054,11 +1132,24 @@ fn text_call2(o: u64, x: &Value, y: &Value) -> Outcome
                 if o == 2 {
                     return char_diff(*c, *d);
                 }
+                if o == 71 {
+                    return Outcome::Ok(cmp_of(*c < *d, *d < *c));
+                }
                 Outcome::Ok(Value::Bool(ordered_by(o, *c < *d, *d < *c)))
             }
             Value::Int(k) => {
                 if o == 55 {
                     return Outcome::Ok(Value::Bool(identical(x, y)));
+                }
+                if o == 49 {
+                    let mut cb: Vec<u8> = Vec::new();
+                    print::print_char(&mut cb, *c);
+                    return str_repeat(&cb, *k);
+                }
+                if (o == 79) | (o == 80) {
+                    let mut cb: Vec<u8> = Vec::new();
+                    print::print_char(&mut cb, *c);
+                    return pad(o == 79, &cb, *k, b" ", true);
                 }
                 char_shift_out(o == 2, false, *c, *k)
             }
@@ -1429,6 +1520,289 @@ fn str_nextind(bs: &[u8], k: u64) -> Outcome
     Outcome::Ok(Value::Int(text::nextind_in(bs, k)))
 }
 
+/// `cmp`'s answer from `a < b` and `b < a` (`b.cmp_of`, #2120): -1, 1 or 0.
+fn cmp_of(l: bool, g: bool) -> Value
+    ensures { result ≡ b.cmp_of l g }
+{
+    if l {
+        return Value::Int(18446744073709551615);
+    }
+    if g {
+        return Value::Int(1);
+    }
+    Value::Int(0)
+}
+
+/// `s ^ r` (`b.str_repeat`, #2120): `repeat(s, r)`, refused for a negative `r` (Julia's `ArgumentError`)
+/// and past `b.REPEAT_MAX` bytes.
+fn str_repeat(bs: &[u8], k: u64) -> Outcome
+    ensures { result ≡ b.str_repeat bs.now k }
+{
+    if 9223372036854775808 <= k {
+        return Outcome::Thrown(Exception::Unsupported);
+    }
+    if bs.is_empty() {
+        return Outcome::Ok(string(Vec::new()));
+    }
+    if 16777216 < (bs.len() as u128) * (k as u128) {
+        return Outcome::Thrown(Exception::Unsupported);
+    }
+    Outcome::Ok(string(text::rep(bs, k)))
+}
+
+/// `occursin(t, h)` of two strings (`b.str_occurs`, #2120): by character when `t` is one.
+fn str_occurs(t: &[u8], h: &[u8]) -> bool
+    ensures { result ≡ b.str_occurs t.now h.now }
+{
+    if text::last_index(t) == 1 {
+        return text::has_char(h, text::iterate_in(t, 1).0);
+    }
+    text::occurs(t, h)
+}
+
+/// `startswith(s, c)` (`b.starts_char`, #2120): `first(s) == c`.
+fn starts_char(bs: &[u8], c: u32) -> bool
+    ensures { result ≡ b.starts_char bs.now c }
+{
+    if bs.is_empty() {
+        return false;
+    }
+    text::iterate_in(bs, 1).0 == c
+}
+
+/// `endswith(s, c)` (`b.ends_char`, #2120): `last(s) == c`.
+fn ends_char(bs: &[u8], c: u32) -> bool
+    ensures { result ≡ b.ends_char bs.now c }
+{
+    if bs.is_empty() {
+        return false;
+    }
+    text::iterate_in(bs, text::last_index(bs)).0 == c
+}
+
+/// `lpad`'s and `rpad`'s fill (`b.pad_fill`, #2120).
+fn pad_fill(pb: &[u8], q: u64, r: u64, pchar: bool) -> Vec<u8>
+    ensures { result ≡ b.pad_fill pb.now q r pchar }
+{
+    let mut fill = text::rep(pb, q);
+    if r != 0 {
+        if pchar {
+            fill.extend_from_slice(pb);
+        } else {
+            fill.extend_from_slice(&text::pad_rem(pb, r));
+        }
+    }
+    fill
+}
+
+/// `lpad(s, n, p)` (`left`) and `rpad(s, n, p)` (`b.pad`, #2120).
+fn pad(left: bool, s: &[u8], n: u64, pb: &[u8], pchar: bool) -> Outcome
+    ensures { result ≡ b.pad left s.now n pb.now pchar }
+{
+    let m = int64::sub(n, text_width(s) as u64);
+    if !int64::less(0, m) {
+        return Outcome::Ok(string(s.to_vec()));
+    }
+    let l = text_width(pb) as u64;
+    if l == 0 {
+        return Outcome::Thrown(Exception::Unsupported);
+    }
+    if 16777216 < (pb.len() as u128) * ((m / l) as u128) {
+        return Outcome::Thrown(Exception::Unsupported);
+    }
+    let fill = pad_fill(pb, m / l, m % l, pchar);
+    let mut out: Vec<u8> = Vec::new();
+    if left {
+        out.extend_from_slice(&fill);
+        out.extend_from_slice(s);
+    } else {
+        out.extend_from_slice(s);
+        out.extend_from_slice(&fill);
+    }
+    Outcome::Ok(string(out))
+}
+
+/// Whether `k` is an index of the bytes as an `Int64`'s word (`b.int_index`, #2120).
+fn int_index(bs: &[u8], k: u64) -> bool
+    ensures { result ≡ b.int_index bs.now k }
+{
+    (1 <= k) & (k < 9223372036854775808) & (k <= bs.len() as u64)
+}
+
+/// `s[a:z]` (`b.str_slice`, #2120).
+fn str_slice(bs: &[u8], a: u64, z: u64) -> Outcome
+    ensures { result ≡ b.str_slice bs.now a z }
+{
+    if int64::less(z, a) {
+        return Outcome::Ok(string(Vec::new()));
+    }
+    if !(int_index(bs, a) & int_index(bs, z)) {
+        let mut r: Vec<Value> = Vec::new();
+        r.push(Value::Range(a, z));
+        return Outcome::Thrown(Exception::BoundsError(string(bs.to_vec()), r));
+    }
+    if !text::isvalid(bs, a) {
+        return Outcome::Thrown(Exception::StringIndexError(string(bs.to_vec()), a));
+    }
+    if !text::isvalid(bs, z) {
+        return Outcome::Thrown(Exception::StringIndexError(string(bs.to_vec()), z));
+    }
+    let e = text::nextind_in(bs, z);
+    Outcome::Ok(string(bs[(a - 1) as usize..(e - 1) as usize].to_vec()))
+}
+
+/// `Symbol(s)` (`b.symbol_of`, #2120): refused for a zero byte (Julia's `ArgumentError`).
+fn symbol_of(bs: &[u8]) -> Outcome
+    ensures { result ≡ b.symbol_of bs.now }
+{
+    if text::no_zero(bs) {
+        return Outcome::Ok(Value::Symbol(Box::new(bs.to_vec())));
+    }
+    Outcome::Thrown(Exception::Unsupported)
+}
+
+/// `findnext`'s three arguments (`b.text_triple`, #2120): a string or a character, a string, an index.
+fn text_triple(o: u64, x: &Value, y: &Value, z: &Value) -> bool
+    ensures { result ≡ b.text_triple o x.now y.now z.now }
+{
+    match x {
+        Value::Str(_) => match y {
+            Value::Str(_) => match z {
+                Value::Int(_) => o == 76,
+                _ => false,
+            },
+            Value::Int(_) => match z {
+                Value::Str(_) => (o == 79) | (o == 80),
+                Value::Char(_) => (o == 79) | (o == 80),
+                _ => false,
+            },
+            _ => false,
+        },
+        Value::Char(_) => match y {
+            Value::Str(_) => match z {
+                Value::Int(_) => o == 76,
+                _ => false,
+            },
+            Value::Int(_) => match z {
+                Value::Str(_) => (o == 79) | (o == 80),
+                Value::Char(_) => (o == 79) | (o == 80),
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// `findnext` (`b.text_call3`, #2120).
+fn text_call3(o: u64, x: &Value, y: &Value, z: &Value) -> Outcome
+    ensures { result ≡ b.text_call3 o x.now y.now z.now }
+{
+    match x {
+        Value::Str(t) => match y {
+            Value::Str(h) => match z {
+                Value::Int(k) => str_find(t, h, *k),
+                _ => Outcome::Thrown(Exception::Unsupported),
+            },
+            Value::Int(n) => match z {
+                Value::Str(q) => pad(o == 79, t, *n, q, false),
+                Value::Char(q) => {
+                    let mut qb: Vec<u8> = Vec::new();
+                    print::print_char(&mut qb, *q);
+                    pad(o == 79, t, *n, &qb, true)
+                }
+                _ => Outcome::Thrown(Exception::Unsupported),
+            },
+            _ => Outcome::Thrown(Exception::Unsupported),
+        },
+        Value::Char(c) => match y {
+            Value::Str(h) => match z {
+                Value::Int(k) => str_find_char(h, *c, *k),
+                _ => Outcome::Thrown(Exception::Unsupported),
+            },
+            Value::Int(n) => {
+                let mut sb: Vec<u8> = Vec::new();
+                print::print_char(&mut sb, *c);
+                match z {
+                    Value::Str(q) => pad(o == 79, &sb, *n, q, false),
+                    Value::Char(q) => {
+                        let mut qb: Vec<u8> = Vec::new();
+                        print::print_char(&mut qb, *q);
+                        pad(o == 79, &sb, *n, &qb, true)
+                    }
+                    _ => Outcome::Thrown(Exception::Unsupported),
+                }
+            }
+            _ => Outcome::Thrown(Exception::Unsupported),
+        },
+        _ => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+/// What `findnext(==(c), s, k)` checks before it looks (`b.find_check`, #2120).
+fn find_check(bs: &[u8], k: u64) -> Option<Outcome>
+    ensures { result ≡ b.find_check bs.now k }
+{
+    if k == bs.len() as u64 + 1 {
+        return Some(Outcome::Ok(Value::Nothing));
+    }
+    if !((1 <= k) & (k <= bs.len() as u64)) {
+        return Some(str_bounds(bs, k));
+    }
+    if !text::isvalid(bs, k) {
+        return Some(Outcome::Thrown(Exception::StringIndexError(string(bs.to_vec()), k)));
+    }
+    None
+}
+
+/// `findnext(c, s, k)` of a character (`b.str_find_char`, #2120): the index, or `nothing`.
+fn str_find_char(bs: &[u8], c: u32, k: u64) -> Outcome
+    ensures { result ≡ b.str_find_char bs.now c k }
+{
+    match find_check(bs, k) {
+        Some(r) => r,
+        None => {
+            let j = text::find_char(bs, c, k);
+            if j == 0 {
+                return Outcome::Ok(Value::Nothing);
+            }
+            Outcome::Ok(Value::Int(j))
+        }
+    }
+}
+
+/// `findnext(t, s, k)` of a string (`b.str_find`, #2120): the range of the first match, or `nothing`.
+fn str_find(t: &[u8], h: &[u8], k: u64) -> Outcome
+    ensures { result ≡ b.str_find t.now h.now k }
+{
+    if text::last_index(t) == 1 {
+        return match find_check(h, k) {
+            Some(r) => r,
+            None => {
+                let j = text::find_char(h, text::iterate_in(t, 1).0, k);
+                if j == 0 {
+                    return Outcome::Ok(Value::Nothing);
+                }
+                Outcome::Ok(Value::Range(j, j))
+            }
+        };
+    }
+    if !((1 <= k) & (k <= h.len() as u64 + 1)) {
+        return Outcome::Thrown(Exception::Unsupported);
+    }
+    if !t.is_empty() & (k <= h.len() as u64) & !text::isvalid(h, k) {
+        return Outcome::Thrown(Exception::StringIndexError(string(h.to_vec()), k));
+    }
+    if t.is_empty() {
+        return Outcome::Ok(Value::Range(k, k - 1));
+    }
+    let j = text::find_bytes(t, h, k);
+    if j == 0 {
+        return Outcome::Ok(Value::Nothing);
+    }
+    Outcome::Ok(Value::Range(j, int64::add(int64::add(j, text::last_index(t)), 18446744073709551615)))
+}
+
 /// `prevind(s, k)` (`b.str_prevind`, #2120): as `strings/basic.jl`'s `prevind(s, i, 1)`, a `BoundsError`
 /// unless `0 < k ≤ ncodeunits(s) + 1`; 0 for 1; else the start of the character before `k`, which is
 /// `thisind(s, k - 1)`.
@@ -1451,6 +1825,21 @@ fn text_call(o: u64, vs: &[Value]) -> Outcome
     if vs.len() == 1 {
         return match &vs[0] {
             Value::Str(bs) => {
+                if o == 77 {
+                    return Outcome::Ok(string(text::reverse(bs)));
+                }
+                if o == 78 {
+                    return symbol_of(bs);
+                }
+                if o == 81 {
+                    return Outcome::Ok(string(text::escape_str(bs)));
+                }
+                if o == 82 {
+                    return match text::unescape(bs) {
+                        Some(r) => Outcome::Ok(string(r)),
+                        None => Outcome::Thrown(Exception::Unsupported),
+                    };
+                }
                 if o == 32 {
                     return Outcome::Ok(Value::Int(char_count(bs) as u64));
                 }
@@ -1481,6 +1870,9 @@ fn text_call(o: u64, vs: &[Value]) -> Outcome
     }
     if vs.len() == 2 {
         return text_call2(o, &vs[0], &vs[1]);
+    }
+    if vs.len() == 3 {
+        return text_call3(o, &vs[0], &vs[1], &vs[2]);
     }
     Outcome::Thrown(Exception::Unsupported)
 }
@@ -1529,6 +1921,16 @@ fn is_number(a: &Value) -> bool
 }
 
 /// Whether a value is a tuple or a range (`b.is_seq`).
+/// A `UnitRange` (`b.is_range`, #2120).
+fn is_range(a: &Value) -> bool
+    ensures { result ≡ b.is_range a.now }
+{
+    match a {
+        Value::Range(_, _) => true,
+        _ => false,
+    }
+}
+
 fn is_seq(a: &Value) -> bool
     ensures { result ≡ b.is_seq a.now }
 {
@@ -1664,6 +2066,8 @@ pub fn binary(o: u64, name: &[u8], a: &Value, c: &Value) -> Outcome
         Outcome::Ok(Value::Bool(identical(a, c)))
     } else if o == 22 {
         Outcome::Ok(Value::Bool(!identical(a, c)))
+    } else if ((o == 1) | (o == 2) | (o == 3)) & (is_range(a) | is_range(c)) {
+        Outcome::Thrown(Exception::Unsupported)
     } else if ((17 <= o) & (o <= 20)) & (is_seq(a) | is_seq(c)) {
         ordered(o, a, c)
     } else if is_fixed(a) | is_fixed(c) {
@@ -1675,42 +2079,12 @@ pub fn binary(o: u64, name: &[u8], a: &Value, c: &Value) -> Outcome
     }
 }
 
-/// Whether a value's type meets no parameter of Base's methods of `Float64`, `Int64` and `Bool`
-/// (`b.foreign`, #1649): not a number, a character or an instance.
-fn foreign(v: &Value) -> bool
-    ensures { result ≡ b.foreign v.now }
-{
-    match v {
-        Value::Int(_) => false,
-        Value::Float(_) => false,
-        Value::Bool(_) => false,
-        Value::Char(_) => false,
-        Value::Instance(_, _, _) => false,
-        Value::Ref(_, _, _) => false,
-        _ => !is_fixed(v),
-    }
-}
-
-/// Whether every one of the values is `foreign` (`b.all_foreign`, #1649).
-fn all_foreign(vs: &[Value]) -> bool
-    ensures { result ≡ b.all_foreign vs.now }
-{
-    let mut i = 0;
-    while i < vs.len() {
-        if !foreign(&vs[i]) {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
-/// A call of `Float64`, `Int64` or `Bool` (`b.conversion`, #1649): with no argument whose type meets the
-/// type's methods, Julia's `MethodError` with Base's candidates; of one number, `convert`; else refused.
+/// A call of `Float64`, `Int64` or `Bool` (`b.conversion`, #1649): with no method, whose candidates
+/// `candidates` lists (#1682), Julia's `MethodError`; of one number, `convert`; else refused.
 fn conversion(o: u64, name: &[u8], vs: &[Value]) -> Outcome
     ensures { result ≡ b.conversion o name.now vs.now }
 {
-    if all_foreign(vs) {
+    if candidates::listed(o, vs) {
         return Outcome::Thrown(Exception::ConstructError(name.to_vec(), vs.to_vec()));
     }
     if vs.len() != 1 {
@@ -1858,8 +2232,10 @@ fn unary(o: u64, name: &[u8], a: &Value) -> Outcome
             None => method_error(name),
         }
     } else if o == 23 {
-        match *a {
-            Value::Bool(x) => Outcome::Ok(Value::Bool(!x)),
+        match a {
+            Value::Bool(x) => Outcome::Ok(Value::Bool(!*x)),
+            // `!f` is a function in Julia (#2057): not supported yet.
+            Value::Function(_, _) => Outcome::Thrown(Exception::Unsupported),
             _ => method_error(name),
         }
     } else if o == 24 {
@@ -1906,10 +2282,9 @@ pub fn apply(o: u64, name: &[u8], vs: &[Value]) -> Outcome
     let mut acc = vs[0].clone();
     let mut k: usize = 1;
     while k < n {
-        let r = binary(o, name, &acc, &vs[k]);
-        match fill(o, pair_of(&acc, &vs[k]), r) {
+        match binary(o, name, &acc, &vs[k]) {
             Outcome::Ok(w) => acc = w,
-            Outcome::Thrown(e) => return Outcome::Thrown(e),
+            Outcome::Thrown(e) => return fill(o, pair_of(&acc, &vs[k]), Outcome::Thrown(e)),
         }
         k += 1;
     }
@@ -1949,7 +2324,7 @@ pub fn print_value(out: &mut Vec<u8>, v: &Value)
         Value::Instance(d, n, t) => match t.as_ref() {
             Value::Tuple(xs) => {
                 if xs.len() == 1 {
-                    if *d as u64 == INTRINSIC_DECL {
+                    if is_intrinsic_decl(*d) {
                         print_value(out, &xs[0]);
                     } else {
                         out.extend_from_slice(n);
@@ -2000,6 +2375,8 @@ pub fn print_value(out: &mut Vec<u8>, v: &Value)
         Value::UInt64(w) => print::print_word(out, false, *w),
         Value::Int128(hi, lo) => print::print_word(out, true, values::wide(*hi, *lo)),
         Value::UInt128(hi, lo) => print::print_word(out, false, values::wide(*hi, *lo)),
+        // A `SubString` (#2199): its text, as a string's.
+        Value::Sub(x, o, n) => out.extend_from_slice(values::sub_bytes(x, *o, *n)),
     }
 }
 
@@ -2014,6 +2391,7 @@ pub fn show_value(out: &mut Vec<u8>, v: &Value)
             print_value(out, v);
         }
         Value::Str(x) => out.extend_from_slice(&repr_invalid(x)),
+        Value::Sub(x, o, n) => out.extend_from_slice(&repr_invalid(values::sub_bytes(x, *o, *n))),
         Value::Char(c) => {
             let mut text: Vec<u8> = Vec::new();
             print::print_char(&mut text, *c);
@@ -2021,7 +2399,7 @@ pub fn show_value(out: &mut Vec<u8>, v: &Value)
         }
         // An intrinsic's value: its path (#1607).
         Value::Instance(d, _, _) => {
-            if *d as u64 == INTRINSIC_DECL {
+            if is_intrinsic_decl(*d) {
                 out.extend_from_slice(b"Core.Intrinsics.");
             }
             print_value(out, v);
@@ -2160,6 +2538,14 @@ fn index_many(name: &[u8], v: &Value, is: &[Value]) -> Outcome
     match v {
         Value::Range(a, z) => {
             if is.len() == 0 {
+                // `r[]` is a range's only element (#2057).
+                if *a == *z {
+                    return Outcome::Ok(Value::Int(*a));
+                }
+                // `r[]`: a one-element range's element (#2120 found it), as an array's.
+                if *a == *z {
+                    return Outcome::Ok(Value::Int(*a));
+                }
                 return Outcome::Thrown(Exception::BoundsError(Value::Range(*a, *z), Vec::new()));
             }
             let (first, rest) = is.split_at(1);
@@ -2278,10 +2664,11 @@ pub fn range_length(a: u64, z: u64) -> u64
 fn range_at(a: u64, z: u64, k: u64) -> Outcome
     ensures { result ≡ b.range_at a z k }
 {
-    if int64::less(k, 1) | int64::less(range_length(a, z), k) {
+    let val = int64::add(a, int64::sub(k, 1));
+    if int64::less(k, 1) | int64::less(z, val) | int64::less(val, a) {
         Outcome::Thrown(Exception::BoundsError(Value::Range(a, z), one_word(k)))
     } else {
-        Outcome::Ok(Value::Int(int64::add(a, int64::sub(k, 1))))
+        Outcome::Ok(Value::Int(val))
     }
 }
 
@@ -2607,16 +2994,589 @@ fn iterate_of(name: &[u8], vs: &[Value]) -> Outcome
     method_error(name)
 }
 
-/// A call of a builtin by name (`b.call`), appending what it prints (`b.printed`) to `out`.
+/// A value as a string where only its text counts (`b.flat`, #2199): a `SubString`'s text as a `String`,
+/// any other value as it is.
+fn flat(v: &Value) -> Value
+    ensures { result ≡ b.flat v.now }
+{
+    match v {
+        Value::Sub(x, o, n) => string(values::sub_bytes(x, *o, *n).to_vec()),
+        _ => v.clone(),
+    }
+}
+
+/// Each value as `flat` reads it (`b.flats`).
+fn flats(vs: &[Value]) -> Vec<Value>
+    ensures { result ≡ b.flats vs.now }
+{
+    let mut out: Vec<Value> = Vec::new();
+    for v in vs {
+        out.push(flat(v));
+    }
+    out
+}
+
+/// Whether a value is a `SubString` (`b.is_sub`).
+fn is_sub(v: &Value) -> bool
+    ensures { result ≡ b.is_sub v.now }
+{
+    match v {
+        Value::Sub(_, _, _) => true,
+        _ => false,
+    }
+}
+
+/// Whether any of the values is a `SubString` (`b.subs_in`).
+fn subs_in(vs: &[Value]) -> bool
+    ensures { result ≡ b.subs_in vs.now }
+{
+    let mut i = 0;
+    while i < vs.len() {
+        if is_sub(&vs[i]) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether operation `o`'s answer, on strings, is their text's alone (`b.view_op`): no error names the string.
+fn view_op(o: u64) -> bool
+    ensures { result ≡ b.view_op o }
+{
+    ordering(o) | (o == 32) | (o == 40) | (o == 41) | (o == 49) | (o == 52) | (o == 55) | ((70 <= o) & (o <= 75)) | ((77 <= o) & (o <= 82))
+}
+
+/// `SubString{String}(s, i, j)` (`b.sub_new`): empty at offset 0 when `i > j`; else `i:j` in bounds, each end
+/// a character's start, and the view from `i` through `j`'s character.
+fn sub_new(bs: &[u8], i: u64, j: u64) -> Outcome
+    ensures { result ≡ b.sub_new bs.now i j }
+{
+    if int64::less(j, i) {
+        return Outcome::Ok(Value::Sub(Box::new(bs.to_vec()), 0, 0));
+    }
+    if !(int_index(bs, i) & int_index(bs, j)) {
+        let mut r: Vec<Value> = Vec::new();
+        r.push(Value::Range(i, j));
+        return Outcome::Thrown(Exception::BoundsError(string(bs.to_vec()), r));
+    }
+    if !text::isvalid(bs, i) {
+        return Outcome::Thrown(Exception::StringIndexError(string(bs.to_vec()), i));
+    }
+    if !text::isvalid(bs, j) {
+        return Outcome::Thrown(Exception::StringIndexError(string(bs.to_vec()), j));
+    }
+    let e = text::nextind_in(bs, j);
+    Outcome::Ok(Value::Sub(Box::new(bs.to_vec()), i - 1, e - i))
+}
+
+/// An index of `n` code units, as an `Int64`'s word (`b.unit_index`): `1` to `n`.
+fn unit_index(n: u64, k: u64) -> bool
+    ensures { result ≡ b.unit_index n k }
+{
+    (1 <= k) & (k < 9223372036854775808) & (k <= n)
+}
+
+/// `SubString(s::SubString, i, j)` (`b.sub_of`): `i:j` in its bounds when `i ≤ j`, then a view of the
+/// parent from `o + i` to `o + j`.
+fn sub_of(bs: &[u8], o: u64, n: u64, i: u64, j: u64) -> Outcome
+    ensures { result ≡ b.sub_of bs.now o n i j }
+{
+    if !int64::less(j, i) & !(unit_index(n, i) & unit_index(n, j)) {
+        let mut r: Vec<Value> = Vec::new();
+        r.push(Value::Range(i, j));
+        return Outcome::Thrown(Exception::BoundsError(Value::Sub(Box::new(bs.to_vec()), o, n), r));
+    }
+    sub_new(bs, int64::add(o, i), int64::add(o, j))
+}
+
+/// `SubString(s)`, `SubString(s, i)`, `SubString(s, r)` and `SubString(s, i, j)` (`b.substring_call`): of a
+/// `String` or a `SubString{String}`, `Int64` indices or a `UnitRange{Int64}`. Any other call is refused.
+fn substring_call(vs: &[Value]) -> Outcome
+    ensures { result ≡ b.substring_call vs.now }
+{
+    if vs.len() == 1 {
+        return match &vs[0] {
+            Value::Str(bs) => Outcome::Ok(Value::Sub(Box::new(bs.as_ref().clone()), 0, bs.len() as u64)),
+            Value::Sub(bs, o, n) => Outcome::Ok(Value::Sub(Box::new(bs.as_ref().clone()), *o, *n)),
+            _ => Outcome::Thrown(Exception::Unsupported),
+        };
+    }
+    if vs.len() == 2 {
+        return match &vs[0] {
+            Value::Str(bs) => match &vs[1] {
+                Value::Int(i) => sub_new(bs, *i, text::last_index(bs)),
+                Value::Range(i, j) => sub_new(bs, *i, *j),
+                _ => Outcome::Thrown(Exception::Unsupported),
+            },
+            Value::Sub(bs, o, n) => match &vs[1] {
+                Value::Int(i) => sub_of(bs, *o, *n, *i, text::last_index(values::sub_bytes(bs, *o, *n))),
+                Value::Range(i, j) => sub_of(bs, *o, *n, *i, *j),
+                _ => Outcome::Thrown(Exception::Unsupported),
+            },
+            _ => Outcome::Thrown(Exception::Unsupported),
+        };
+    }
+    if vs.len() == 3 {
+        if let (Value::Int(i), Value::Int(j)) = (&vs[1], &vs[2]) {
+            return match &vs[0] {
+                Value::Str(bs) => sub_new(bs, *i, *j),
+                Value::Sub(bs, o, n) => sub_of(bs, *o, *n, *i, *j),
+                _ => Outcome::Thrown(Exception::Unsupported),
+            };
+        }
+    }
+    Outcome::Thrown(Exception::Unsupported)
+}
+
+/// `String(s)` (`b.string_ctor`): a string, a `SubString`'s text, or a symbol's name. Any other call is refused.
+fn string_ctor(vs: &[Value]) -> Outcome
+    ensures { result ≡ b.string_ctor vs.now }
+{
+    if vs.len() == 1 {
+        return match &vs[0] {
+            Value::Str(bs) => Outcome::Ok(string(bs.as_ref().clone())),
+            Value::Sub(bs, o, n) => Outcome::Ok(string(values::sub_bytes(bs, *o, *n).to_vec())),
+            Value::Symbol(x) => Outcome::Ok(string(x.as_ref().clone())),
+            _ => Outcome::Thrown(Exception::Unsupported),
+        };
+    }
+    Outcome::Thrown(Exception::Unsupported)
+}
+
+/// `SubString(s, i, j)` of a `String` or a `SubString` (`b.sub_cut`, #2199).
+fn sub_cut(v: &Value, i: u64, j: u64) -> Outcome
+    ensures { result ≡ b.sub_cut v.now i j }
+{
+    match v {
+        Value::Str(bs) => sub_new(bs, i, j),
+        Value::Sub(bs, o, n) => sub_of(bs, *o, *n, i, j),
+        _ => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+/// `SubString(s)` (`b.whole`): a `String` whole, a `SubString` itself.
+fn whole(v: &Value) -> Outcome
+    ensures { result ≡ b.whole v.now }
+{
+    match v {
+        Value::Str(bs) => Outcome::Ok(Value::Sub(Box::new(bs.as_ref().clone()), 0, bs.len() as u64)),
+        Value::Sub(bs, o, n) => Outcome::Ok(Value::Sub(Box::new(bs.as_ref().clone()), *o, *n)),
+        _ => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+/// `raw_substring(s, 1, k)` (`b.raw_prefix`): the first `k` code units, at the view's own offset.
+fn raw_prefix(v: &Value, k: u64) -> Outcome
+    ensures { result ≡ b.raw_prefix v.now k }
+{
+    match v {
+        Value::Str(bs) => Outcome::Ok(Value::Sub(Box::new(bs.as_ref().clone()), 0, k)),
+        Value::Sub(bs, o, _) => Outcome::Ok(Value::Sub(Box::new(bs.as_ref().clone()), *o, k)),
+        _ => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+/// `prevind(t, k)` of `k ≥ 1` (`b.prev_start`).
+fn prev_start(t: &[u8], k: u64) -> u64
+    ensures { result ≡ b.prev_start t.now k }
+{
+    if k <= 1 {
+        return 0;
+    }
+    text::thisind_in(t, k - 1)
+}
+
+/// `strip`, `lstrip`, `rstrip`, `chop` or `chomp` (85 to 89) of `v`, whose text is `t`, dropping white space
+/// when `sp`, else the characters `cs` (`b.trim`).
+fn trim(o: u64, sp: bool, cs: &Value, v: &Value, t: &[u8]) -> Outcome
+    ensures { result ≡ b.trim o sp cs.now v.now t.now }
+{
+    if o == 85 {
+        return sub_cut(v, text::first_kept(t, sp, cs), text::last_kept(t, sp, cs));
+    }
+    if o == 86 {
+        return sub_cut(v, text::first_kept(t, sp, cs), text::last_index(t));
+    }
+    if o == 87 {
+        return sub_cut(v, 1, text::last_kept(t, sp, cs));
+    }
+    if o == 88 {
+        if t.len() == 0 {
+            return whole(v);
+        }
+        return sub_cut(v, 1, prev_start(t, text::last_index(t)));
+    }
+    raw_prefix(v, text::chomp_len(t))
+}
+
+/// `strip`, `lstrip`, `rstrip`, `chop` and `chomp` (`b.strip_op`).
+fn strip_op(o: u64) -> bool
+    ensures { result ≡ b.strip_op o }
+{
+    (85 <= o) & (o <= 89)
+}
+
+/// Operation `o` of a `String` or a `SubString` `v` (`b.strip_one`).
+fn strip_one(o: u64, sp: bool, cs: &Value, v: &Value) -> Outcome
+    ensures { result ≡ b.strip_one o sp cs.now v.now }
+{
+    match v {
+        Value::Str(bs) => trim(o, sp, cs, v, bs),
+        Value::Sub(bs, p, n) => trim(o, sp, cs, v, values::sub_bytes(bs, *p, *n)),
+        _ => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+/// Whether every value is a `Char` (`every b.is_chr`).
+fn all_chr(xs: &[Value]) -> bool
+    ensures { result ≡ every b.is_chr xs.now }
+{
+    for x in xs {
+        if let Value::Char(_) = x {
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// `strip`, `lstrip` or `rstrip` of `v` and its characters `c`, a `Char` or a tuple of them
+/// (`b.strip_with`, #2199); any other `c` is refused.
+fn strip_with(o: u64, v: &Value, c: &Value) -> Outcome
+    ensures { result ≡ b.strip_with o v.now c.now }
+{
+    match c {
+        Value::Char(_) => strip_one(o, false, c, v),
+        Value::Tuple(xs) => {
+            if all_chr(xs) {
+                strip_one(o, false, c, v)
+            } else {
+                Outcome::Thrown(Exception::Unsupported)
+            }
+        }
+        _ => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+/// Operations 85 to 89 of one `String` or `SubString`, or 85 to 87 of one and its characters
+/// (`b.strip_call`); any other call is refused.
+fn strip_call(o: u64, vs: &[Value]) -> Outcome
+    ensures { result ≡ b.strip_call o vs.now }
+{
+    if vs.len() == 1 {
+        return strip_one(o, true, &vs[0], &vs[0]);
+    }
+    if vs.len() == 2 {
+        if o <= 87 {
+            return strip_with(o, &vs[0], &vs[1]);
+        }
+        return Outcome::Thrown(Exception::Unsupported);
+    }
+    Outcome::Thrown(Exception::Unsupported)
+}
+
+/// A call of a builtin by name (`b.call_full`), appending what it prints (`b.printed`) to `out`: its
+/// `SubString` arguments read as their text where only that counts (`b.viewed`, #2199).
 pub fn call(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
     ensures { result ≡ b.call_full name.now vs.now }
     ensures printed { out.new ≡ out.old ++ b.printed name.now vs.now }
 {
-    if print_refusing(name, vs) | text_refusing(name, vs) {
+    let o = op_of(name);
+    if index_op(o) && subs_in(vs) {
+        let ws = flats(vs);
+        if text_shape(o, &ws) || unit_shape(o, &ws) {
+            return sub_index(name, vs);
+        }
+    }
+    if view_op(o) && subs_in(vs) {
+        let ws = flats(vs);
+        if text_shape(o, &ws) {
+            return call_plain(name, &ws, out);
+        }
+    }
+    call_plain(name, vs, out)
+}
+
+/// The operations whose answers are in a string's indices (`b.index_op`, #2199).
+fn index_op(o: u64) -> bool
+    ensures { result ≡ b.index_op o }
+{
+    (o == 33) | (o == 39) | (o == 53) | (o == 54) | (o == 58) | (o == 69) | (o == 76)
+}
+
+/// `codeunit(s, i)`'s shape (`b.unit_shape`).
+fn unit_shape(o: u64, vs: &[Value]) -> bool
+    ensures { result ≡ b.unit_shape o vs.now }
+{
+    if vs.len() == 2 {
+        if let Value::Str(_) = &vs[0] {
+            if let Value::Int(_) = &vs[1] {
+                return o == 58;
+            }
+        }
+    }
+    false
+}
+
+/// `checkbounds(s, k)` of a `SubString` failed (`b.sub_bounds`).
+fn sub_bounds(bs: &[u8], p: u64, n: u64, k: u64) -> Outcome
+    ensures { result ≡ b.sub_bounds bs.now p n k }
+{
+    Outcome::Thrown(Exception::BoundsError(Value::Sub(Box::new(bs.to_vec()), p, n), one_word(k)))
+}
+
+/// `s[k]` of a `SubString` (`b.sub_getindex`): the parent's character at `offset + k`.
+fn sub_getindex(bs: &[u8], p: u64, n: u64, k: u64) -> Outcome
+    ensures { result ≡ b.sub_getindex bs.now p n k }
+{
+    if unit_index(n, k) {
+        return str_index(bs, int64::add(p, k));
+    }
+    sub_bounds(bs, p, n, k)
+}
+
+/// `iterate(s, k)` of a `SubString` (`b.sub_iterate`): the parent's, its next index less the offset.
+fn sub_iterate(bs: &[u8], p: u64, n: u64, k: u64) -> Outcome
+    ensures { result ≡ b.sub_iterate bs.now p n k }
+{
+    if k == int64::add(n, 1) {
+        return Outcome::Ok(Value::Nothing);
+    }
+    if !unit_index(n, k) {
+        return sub_bounds(bs, p, n, k);
+    }
+    let q = int64::add(p, k);
+    if !text::inbounds(bs, q) {
+        return Outcome::Ok(Value::Nothing);
+    }
+    let (u, next) = text::iterate_in(bs, q);
+    let mut pair: Vec<Value> = Vec::new();
+    pair.push(Value::Char(u));
+    pair.push(Value::Int(int64::sub(next, p)));
+    Outcome::Ok(Value::Tuple(pair))
+}
+
+/// An error that names a `SubString`'s text names the `SubString` (`b.relabel`).
+fn relabel(bs: &[u8], p: u64, n: u64, r: Outcome) -> Outcome
+    ensures { result ≡ b.relabel bs.now p n r }
+{
+    match r {
+        Outcome::Thrown(Exception::BoundsError(_, ks)) => Outcome::Thrown(Exception::BoundsError(Value::Sub(Box::new(bs.to_vec()), p, n), ks)),
+        Outcome::Thrown(Exception::StringIndexError(_, k)) => Outcome::Thrown(Exception::StringIndexError(Value::Sub(Box::new(bs.to_vec()), p, n), k)),
+        other => other,
+    }
+}
+
+/// `findnext(t, s, k)` of a `SubString` (`b.sub_three`), by `s`, then `k`, then `t`.
+fn sub_three(name: &[u8], s: &Value, z: &Value, t: &Value) -> Outcome
+    ensures { result ≡ b.sub_three name.now s.now z.now t.now }
+{
+    let mut scratch: Vec<u8> = Vec::new();
+    match s {
+        Value::Sub(bs, p, n) => match z {
+            Value::Int(k) => {
+                let mut ws: Vec<Value> = Vec::new();
+                ws.push(flat(t));
+                ws.push(string(values::sub_bytes(bs, *p, *n).to_vec()));
+                ws.push(Value::Int(*k));
+                relabel(bs, *p, *n, call_plain(name, &ws, &mut scratch))
+            }
+            _ => Outcome::Thrown(Exception::Unsupported),
+        },
+        Value::Str(h) => match z {
+            Value::Int(k) => match t {
+                Value::Sub(bs, p, n) => {
+                    let mut ws: Vec<Value> = Vec::new();
+                    ws.push(string(values::sub_bytes(bs, *p, *n).to_vec()));
+                    ws.push(string(h.as_ref().clone()));
+                    ws.push(Value::Int(*k));
+                    call_plain(name, &ws, &mut scratch)
+                }
+                _ => Outcome::Thrown(Exception::Unsupported),
+            },
+            _ => Outcome::Thrown(Exception::Unsupported),
+        },
+        _ => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+/// An index operation of a `SubString` (`b.sub_index`): `s[k]` and `iterate(s, k)` as the view's own
+/// methods, `s[r]` a view, and the rest the operation of its text, its errors naming the view.
+fn sub_index(name: &[u8], vs: &[Value]) -> Outcome
+    ensures { result ≡ b.sub_index name.now vs.now }
+{
+    let mut scratch: Vec<u8> = Vec::new();
+    if vs.len() == 1 {
+        return match &vs[0] {
+            Value::Sub(bs, p, n) => {
+                let mut ws: Vec<Value> = Vec::new();
+                ws.push(string(values::sub_bytes(bs, *p, *n).to_vec()));
+                call_plain(name, &ws, &mut scratch)
+            }
+            _ => Outcome::Thrown(Exception::Unsupported),
+        };
+    }
+    if vs.len() == 2 {
+        return match &vs[0] {
+            Value::Sub(bs, p, n) => match &vs[1] {
+                Value::Int(k) => {
+                    let o = op_of(name);
+                    if o == 33 {
+                        sub_getindex(bs, *p, *n, *k)
+                    } else if o == 39 {
+                        sub_iterate(bs, *p, *n, *k)
+                    } else {
+                        let mut ws: Vec<Value> = Vec::new();
+                        ws.push(string(values::sub_bytes(bs, *p, *n).to_vec()));
+                        ws.push(Value::Int(*k));
+                        relabel(bs, *p, *n, call_plain(name, &ws, &mut scratch))
+                    }
+                }
+                Value::Range(q, r) => sub_of(bs, *p, *n, *q, *r),
+                _ => Outcome::Thrown(Exception::Unsupported),
+            },
+            _ => Outcome::Thrown(Exception::Unsupported),
+        };
+    }
+    if vs.len() == 3 {
+        return sub_three(name, &vs[1], &vs[2], &vs[0]);
+    }
+    Outcome::Thrown(Exception::Unsupported)
+}
+
+/// A call of a builtin by name (`b.call_plain`), appending what it prints (`b.printed_plain`) to `out`.
+fn call_plain(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
+    ensures { result ≡ b.call_plain name.now vs.now }
+    ensures printed { out.new ≡ out.old ++ b.printed_plain name.now vs.now }
+{
+    let o = op_of(name);
+    if kind_refusing(o, vs) | print_refusing(name, vs) | text_refusing(name, vs) {
         return Outcome::Thrown(Exception::Unsupported);
     }
-    let r = call_inner(name, vs, out);
-    fill(op_of(name), vs.to_vec(), r)
+    let r = if no_scalar(o, vs) { method_error(name) } else { call_inner(name, vs, out) };
+    match r {
+        Outcome::Ok(v) => Outcome::Ok(v),
+        // Only an error's report needs the arguments, so only it copies them.
+        Outcome::Thrown(e) => fill(o, vs.to_vec(), Outcome::Thrown(e)),
+    }
+}
+
+/// Whether a value is of a kind Base's methods for a number don't take (`b.unscalar`, #2057).
+fn unscalar(v: &Value) -> bool
+    ensures { result ≡ b.unscalar v.now }
+{
+    match v {
+        Value::Function(_, _) => true,
+        Value::Type(_, _) => true,
+        Value::Instance(_, _, _) => true,
+        Value::Symbol(_) => true,
+        Value::Ref(_, _, _) => true,
+        _ => false,
+    }
+}
+
+/// A call of an operation that treats a value it doesn't know as a number, on a value Julia has no such
+/// method for (`b.no_scalar`, #2057).
+fn no_scalar(o: u64, vs: &[Value]) -> bool
+    ensures { result ≡ b.no_scalar o vs.now }
+{
+    if vs.len() == 0 {
+        return false;
+    }
+    ((o == 32) | (o == 33) | (o == 35) | ((37 <= o) & (o <= 41))) & unscalar(&vs[0])
+}
+
+/// A value's kind, for `kind_refusing` (`b.arg_kind`, #2057).
+fn kind_of(v: &Value) -> u64
+    ensures { result ≡ b.arg_kind v.now }
+{
+    match v {
+        Value::Range(_, _) => 1,
+        Value::Function(_, _) => 2,
+        Value::Type(_, _) => 3,
+        Value::Symbol(_) => 4,
+        other => {
+            if is_fixed(other) {
+                5
+            } else {
+                0
+            }
+        }
+    }
+}
+
+/// The kind of a call's first argument, 9 where there is none (`b.kind0`).
+fn kind0(vs: &[Value]) -> u64
+    ensures { result ≡ b.kind0 vs.now }
+{
+    if vs.len() > 0 {
+        return kind_of(&vs[0]);
+    }
+    9
+}
+
+/// Its second's (`b.kind1`).
+fn kind1(vs: &[Value]) -> u64
+    ensures { result ≡ b.kind1 vs.now }
+{
+    if vs.len() > 1 {
+        return kind_of(&vs[1]);
+    }
+    9
+}
+
+/// Its third's (`b.kind2`).
+fn kind2(vs: &[Value]) -> u64
+    ensures { result ≡ b.kind2 vs.now }
+{
+    if vs.len() > 2 {
+        return kind_of(&vs[2]);
+    }
+    9
+}
+
+/// Whether no argument is a range (`b.no_range`).
+fn no_range(xs: &[Value]) -> bool
+    ensures { result ≡ b.no_range xs.now }
+{
+    for x in xs {
+        if let Value::Range(_, _) = x {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a call's second argument is a negative `Int64` (`b.negative_count`).
+fn negative_count(vs: &[Value]) -> bool
+    ensures { result ≡ b.negative_count vs.now }
+{
+    if vs.len() > 1 {
+        if let Value::Int(w) = &vs[1] {
+            return int64::less(*w, 0);
+        }
+    }
+    false
+}
+
+/// A call Julia has a method for that the operations here lack (`b.kind_refusing`, #2057): not supported yet.
+fn kind_refusing(o: u64, vs: &[Value]) -> bool
+    ensures { result ≡ b.kind_refusing o vs.now }
+{
+    let a = kind0(vs);
+    let c = kind1(vs);
+    let d = kind2(vs);
+    let plain = no_range(vs);
+    let neg = negative_count(vs);
+    let scalar = (o == 32) | (o == 33) | (o == 35) | ((37 <= o) & (o <= 41));
+    (scalar & ((c == 5) | (d == 5)))
+        | ((o == 33) & (a == 3))
+        | (((o == 37) | (o == 38)) & neg)
+        | (((o == 5) | (o == 6)) & (c == 3))
+        | (((o == 2) | (o == 6) | (o == 27)) & ((a == 1) | (c == 1)))
+        | (((o == 1) | (o == 3)) & !plain)
+        | ((17 <= o) & (o <= 20) & (a == 4) & (c == 4))
 }
 
 /// Whether a value holds a mutable instance (`b.has_ref`, #740).
@@ -2669,6 +3629,9 @@ fn call_inner(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
         }
         return Outcome::Ok(Value::Nothing);
     }
+    if text_no_method(o, vs) {
+        return method_error(name);
+    }
     if o == 50 {
         return string_of(vs);
     }
@@ -2689,7 +3652,16 @@ fn call_inner(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
     if (58 <= o) & (o <= 68) {
         return widths_call(o, vs);
     }
-    if ((52 <= o) & (o <= 56)) | (o == 69) | (o == 70) {
+    if o == 83 {
+        return substring_call(vs);
+    }
+    if o == 84 {
+        return string_ctor(vs);
+    }
+    if strip_op(o) {
+        return strip_call(o, vs);
+    }
+    if ((52 <= o) & (o <= 56)) | ((69 <= o) & (o <= 82)) {
         return Outcome::Thrown(Exception::Unsupported);
     }
     if (28 <= o) & (o <= 30) {
@@ -2728,10 +3700,76 @@ fn call_inner(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
     if o == 41 {
         return index_end(true, name, vs);
     }
+    if ops::is_literal_pow(o) {
+        return literal_pow_of(name, vs);
+    }
     if o >= 100 {
         return intrinsic_named(name, o, vs);
     }
     apply(o, name, vs)
+}
+
+/// `inv(x)`, `1/x` (`b.inv_of`, #940).
+fn inv_of(name: &[u8], x: &Value) -> Outcome
+    ensures { result ≡ b.inv_of name.now x.now }
+{
+    apply(ops::OP_DIVIDE, name, &[Value::Int(1), x.clone()])
+}
+
+/// `inv(x)` squared, `i*i` (`b.inv_sq`, #940).
+fn inv_sq(name: &[u8], x: &Value) -> Outcome
+    ensures { result ≡ b.inv_sq name.now x.now }
+{
+    match inv_of(name, x) {
+        Outcome::Ok(i) => apply(ops::OP_TIMES, name, &[i.clone(), i]),
+        Outcome::Thrown(e) => Outcome::Thrown(e),
+    }
+}
+
+/// Base's `^` by the literal word `p` (`b.lit_pow`, #940): -1 and -2 on an `Int64` or a `Float64`, any negative
+/// power of a `Bool`; the rest isn't supported yet.
+fn lit_pow(name: &[u8], x: &Value, p: u64) -> Outcome
+    ensures { result ≡ b.lit_pow name.now x.now p }
+{
+    match x {
+        Value::Int(_) | Value::Float(_) => {
+            if p == u64::MAX {
+                inv_of(name, x)
+            } else if p == u64::MAX - 1 {
+                inv_sq(name, x)
+            } else {
+                Outcome::Thrown(Exception::Unsupported)
+            }
+        }
+        Value::Bool(_) => {
+            if p >= (1u64 << 63) {
+                inv_of(name, x)
+            } else {
+                Outcome::Thrown(Exception::Unsupported)
+            }
+        }
+        _ => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+/// `Base.literal_pow(^, x, Val(p))` (`b.literal_pow_of`, #940): what Julia lowers `x^p` to for a literal
+/// integer `p`. Base's `^` only, so far: another is `f(x, p)` in Julia.
+fn literal_pow_of(name: &[u8], vs: &[Value]) -> Outcome
+    ensures { result ≡ b.literal_pow_of name.now vs.now }
+{
+    if vs.len() != 3 {
+        return Outcome::Thrown(Exception::Unsupported);
+    }
+    match &vs[2] {
+        Value::Int(p) => {
+            if ops::is_pow(value_op(&vs[0])) {
+                lit_pow(name, &vs[1], *p)
+            } else {
+                Outcome::Thrown(Exception::Unsupported)
+            }
+        }
+        _ => Outcome::Thrown(Exception::Unsupported),
+    }
 }
 
 // ---- The float intrinsics (#1539): `Core.Intrinsics`' float functions, `base::float64`'s on bits.

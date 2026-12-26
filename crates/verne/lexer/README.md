@@ -85,7 +85,12 @@ the module of the same name. [`proofs/`](proofs) holds the crate's own answers a
   a prefix lexes as the text does up to 8 bytes before the cut) on arbitrary bytes and Julia-like text,
   500 cases each in its tests, and for as long as it is given by [`lexer_fuzz`](fuzz), guided by the
   token kinds reached (129 of the 131 codes, every kind `lex` makes, in a 60-second run with `--seed 7`).
-- **Not checked:** no mutation run is recorded for this crate (`tests/mutants/` has none).
+- **Mutants** (#1710, #1484): recorded a file at a time in `tests/mutants/lexer/FILE.txt`, every file of
+  `src/` (`tools/python/mutants.py lexer --coverage`): 1,386 of 1,390 killed, by the proofs and the tests
+  under this directory (the laws included). The 4 survivors are equivalent, each with its why: a
+  `previous` byte that `block_rest` never reads when paired (`scan.rt`), a one-byte bound whose
+  empty rest already answers (`ops.rt`), and a bound that lets in only byte 128, no digit
+  (`numbers.rt`, twice).
 
 ## Pitfalls
 

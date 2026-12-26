@@ -1,16 +1,16 @@
 -- `embed` and `erase` (#1691): `erase` undoes `embed`, `embed` undoes `erase` on the Julia subset, both
--- keep each statement's place, and `embed` keeps well-formedness. Exported for eval's delegation
--- (#1692); see ../README.md.
+-- keep each statement's place, and `embed` keeps well-formedness. The embedded code's fields, statements
+-- by place and bodies (#2191) carry a run of lowering's code over to a run of `XCode`. See ../README.md.
 from Prim.Native.Nat use ℕ, suc, zero
 from native.List use length, get_elem?
 from std.Bool use Bool, true, false, ◌&&◌
-from std.List use List, [], ◌∷◌
+from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
 from Rattle.ir.specs use Stmt, CodeInfo
 use Rattle.ir.specs as ir
 from Rattle.xir.specs use XStmt, julia, XCode, embed_code, embed, erase_stmt, erase_code, erase, is_julia, julia_code,
-    julia_only, well_formed
+    julia_only, well_formed, embed_all, erase_all, stmt_at, julia_stmt_at
 
 -- A statement's place, mapped: `none` stays `none`, `some s` becomes `some (f s)`.
 abbrev pub at_map : {A B : Type 0} → (A → B) → Option A → Option B
@@ -31,6 +31,11 @@ erase-embed c = ap (λ cs. record c { code = cs }) (erase-embed-code (CodeInfo.c
 -- So `embed` loses nothing: two codes it embeds alike are equal.
 pub embed-injective : (a b : CodeInfo) → embed a ≡ embed b → a ≡ b
 embed-injective a b h = sym (erase-embed a) ∙ (ap erase h ∙ erase-embed b)
+
+-- And on a program's method bodies.
+pub erase_all-embed_all : (bs : List CodeInfo) → erase_all (embed_all bs) ≡ bs
+erase_all-embed_all [] = refl
+erase_all-embed_all (c ∷ rest) = ap (λ e. e ∷ erase_all (embed_all rest)) (erase-embed c) ∙ ap (λ r. c ∷ r) (erase_all-embed_all rest)
 
 -- ---- embed ∘ erase, on the Julia subset
 
@@ -63,6 +68,16 @@ embed-at [] i = refl
 embed-at (s ∷ rest) zero = refl
 embed-at (s ∷ rest) (suc i) = embed-at rest i
 
+-- Statement `i` (from 1) of the embedded code is `julia` of lowering's statement `i`, and `none` where
+-- lowering's is.
+pub stmt_at-embed : (c : CodeInfo) (i : ℕ) → stmt_at (embed c) i ≡ at_map julia (julia_stmt_at c i)
+stmt_at-embed c zero = refl
+stmt_at-embed c (suc i) = grind (embed-at (CodeInfo.code c) i)
+
+-- The same, from a statement found: what a proof about lowering's code has in hand.
+pub stmt_at-embed-some : (c : CodeInfo) (i : ℕ) (s : Stmt) → julia_stmt_at c i ≡ some s → stmt_at (embed c) i ≡ some (julia s)
+stmt_at-embed-some c i s h = stmt_at-embed c i ∙ ap (at_map julia) h
+
 pub erase-length : (xs : List XStmt) → length (erase_code xs) ≡ length xs
 erase-length [] = refl
 erase-length (x ∷ rest) = ap suc (erase-length rest)
@@ -71,6 +86,48 @@ pub erase-at : (xs : List XStmt) (i : ℕ) → get_elem? (erase_code xs) i ≡ a
 erase-at [] i = refl
 erase-at (x ∷ rest) zero = refl
 erase-at (x ∷ rest) (suc i) = erase-at rest i
+
+-- ---- The other fields: as lowering's, by computation
+
+-- The embedded code has as many statements as lowering's: an evaluator's frame is the same size.
+pub length-embed : (c : CodeInfo) → length (XCode.code (embed c)) ≡ length (CodeInfo.code c)
+length-embed c = embed-length (CodeInfo.code c)
+
+pub slotnames-embed : (c : CodeInfo) → XCode.slotnames (embed c) ≡ CodeInfo.slotnames c
+slotnames-embed c = refl
+
+pub nargs-embed : (c : CodeInfo) → XCode.nargs (embed c) ≡ CodeInfo.nargs c
+nargs-embed c = refl
+
+pub isva-embed : (c : CodeInfo) → XCode.isva (embed c) ≡ CodeInfo.isva c
+isva-embed c = refl
+
+pub site-embed : (c : CodeInfo) → XCode.site (embed c) ≡ CodeInfo.site c
+site-embed c = refl
+
+-- ---- A program's bodies
+
+-- `embed_all` keeps the count of bodies.
+pub length-embed_all : (cs : List CodeInfo) → length (embed_all cs) ≡ length cs
+length-embed_all [] = refl
+length-embed_all (c ∷ rest) = ap suc (length-embed_all rest)
+
+-- Body `b` (from 0) of the embedded bodies is body `b`, embedded.
+pub embed_all-at : (cs : List CodeInfo) (b : ℕ) → get_elem? (embed_all cs) b ≡ at_map embed (get_elem? cs b)
+embed_all-at [] b = refl
+embed_all-at (c ∷ rest) zero = refl
+embed_all-at (c ∷ rest) (suc b) = embed_all-at rest b
+
+-- A statement's new bodies after the program's: embedded the same, together or apart.
+pub embed_all-append : (xs ys : List CodeInfo) → embed_all (xs ++ ys) ≡ embed_all xs ++ embed_all ys
+embed_all-append [] ys = refl
+embed_all-append (x ∷ rest) ys = ap (λ r. embed x ∷ r) (embed_all-append rest ys)
+
+-- Every embedded body is in the Julia subset.
+pub embed_all-julia_only : (cs : List CodeInfo) (b : ℕ) (x : XCode) → get_elem? (embed_all cs) b ≡ some x → julia_only x ≡ true
+embed_all-julia_only [] b x h = absurd (cc (h))
+embed_all-julia_only (c ∷ rest) zero x h = grind (h, embed-julia_only c)
+embed_all-julia_only (c ∷ rest) (suc b) x h = embed_all-julia_only rest b x h
 
 -- ---- Well-formedness
 

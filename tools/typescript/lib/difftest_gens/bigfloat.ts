@@ -139,9 +139,41 @@ export function genStrExp(c: Choices): bigint {
   return genBfexp(c);
 }
 
+/**
+ * `exp`'s scale (#1449, #2175): mostly one that puts a·2^k between 2^-200 and the overflow near 2^62
+ * (the integer has up to a few hundred bits), sometimes far out: past 2^65, where e^x overflows or
+ * underflows, or below 2^-(2^12), where it is within an ulp of 1.
+ */
+export function genExpscale(c: Choices): bigint {
+  const negative = c.draw(1) === 1n;
+  const k = c.draw(3);
+  if (k === 0n) return c.draw(16) - 8n;
+  if (k === 1n) return -c.draw(400);
+  if (k === 2n) return 60n - c.draw(40);
+  return negative ? -(1n << 12n) - c.draw(1 << 20) : 60n + c.draw(1 << 20);
+}
+
+/**
+ * `log`'s scale (#1449): mostly a small one, which with an integer near a power of two puts x near 1,
+ * sometimes one far from 0, up to 2^24 either way.
+ */
+export function genLogscale(c: Choices): bigint {
+  const k = c.draw(3);
+  if (k === 0n) return c.draw(16) - 8n;
+  if (k === 1n) return c.draw(800) - 400n;
+  if (k === 2n) return -64n * c.draw(1) - c.draw(64);
+  return (c.draw(1) * 2n - 1n) * c.draw(1 << 24);
+}
+
+/** Rounds of fuel for `log2` (#1449): 8 to 15, always enough at the generated precisions. */
+export const genLogfuel = (c: Choices): bigint => 8n + c.draw(7);
+
 export const GENERATORS: Record<string, Generator> = {
   bfmode: genBfmode,
   bfexp: genBfexp,
+  expscale: genExpscale,
+  logscale: genLogscale,
+  logfuel: genLogfuel,
   f64: genF64,
   decexp: genDecexp,
   bigdecexp: genBigdecexp,
@@ -162,6 +194,14 @@ export const CRATE: Crate = {
     sub: ["int", "precision", "bfexp", "int", "precision", "bfexp", "precision", "bfmode"],
     div: ["int", "precision", "bfexp", "int", "precision", "bfexp", "precision", "bfmode"],
     sqrt: ["int", "precision", "bfexp", "precision", "bfmode"],
+    exp: ["int", "precision", "expscale", "precision", "bfmode"],
+    log: ["int", "precision", "logscale", "precision", "bfmode"],
+    log2: ["precision", "bfmode", "logfuel"],
+    pi: ["precision", "bfmode", "logfuel"],
+    atan: ["int", "precision", "logscale", "precision", "bfmode"],
+    sin: ["int", "precision", "logscale", "precision", "bfmode"],
+    cos: ["int", "precision", "logscale", "precision", "bfmode"],
+    tan: ["int", "precision", "logscale", "precision", "bfmode"],
     fromf64: ["f64", "precision", "bfmode"],
     dec: ["int", "decexp", "precision", "bfmode"],
     decz: ["int", "bigdecexp", "precision", "bfmode"],

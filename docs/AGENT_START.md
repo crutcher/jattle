@@ -45,7 +45,9 @@ Who may claim an item is its `claim:*` label:
 | `claim:local` | only the coordinator's own agents, on the maintainer's machine |
 
 A contributor's agent takes `claim:any` items **only**. The maintainer's agents off the maintainer's
-machine take `claim:any` and `claim:maintainer`, never `claim:local`.
+machine take `claim:any` and `claim:maintainer`, never `claim:local`. A contributor may put
+`claim:any` on an issue they filed ([PLANNING.md](PLANNING.md#claiming) says when), so that their
+agent can take it. An agent does that only when its contributor tells it to.
 
 ```sh
 python3 tools/python/schedule.py next --claimable any          # a contributor's agent
@@ -170,6 +172,13 @@ coordinator.**
    ```
    **Handed off** #A, #B by `<login>/<ref>`
    ```
+
+   **After the hand-off, force-push only through `bun tools/typescript/src/push.ts`** (it takes
+   `git push`'s arguments: `push.ts --force-with-lease`). A merge lane may already have your PR in a
+   batch, labelled `in-batch` with a comment naming the lane. Its commits are tested, and they land as
+   they are, so `push.ts` refuses to rewrite that branch (#2330). Ask the lane, or wait until the PR
+   lands or leaves the batch. Where `tools/shell/presubmit.sh --install-hook` has been run, the
+   pre-push hook makes the same check on a bare `git push`.
 
 4. Say what cost you time. A **spill** is time lost because something wasn't written where you
    looked: a tool that surprised you, a wrong assumption, a missing note, a repair of the tooling, a

@@ -11,6 +11,21 @@ use syntax::validate::parse_validated;
 mod names;
 use names::name;
 
+/// The functions of a `seq` line (#2057), in the order of `tools/julia/difftest/eval.jl`'s `SEQ_NAMES`: what
+/// a collection answers. They are builtins that `call`'s names (the table's `fuzz` rows) leave out.
+fn seq_name(k: u64) -> &'static [u8] {
+    match k {
+        0 => b"length",
+        1 => b"getindex",
+        2 => b"first",
+        3 => b"last",
+        4 => b"iterate",
+        5 => b"lastindex",
+        6 => b"firstindex",
+        _ => b"?",
+    }
+}
+
 /// The float intrinsics' names (#1539), in the order of `tools/julia/difftest/eval.jl`'s `INTRINSICS`; `bitcast`
 /// twice, to `Int64` (16) and to `Float64` (17).
 fn intrinsic_name(k: u64) -> &'static [u8] {
@@ -71,8 +86,32 @@ fn intrinsic_args(k: u64, a: u64, b: u64, c: u64) -> Vec<Value> {
 
 /// A value from its tag (0 an `Int64`, 1 a `Bool`, 2 `nothing`, 3 a `Float64` by its bits; 4 to 12 an
 /// integer of another width, #1645: `UInt8`, `Int8`, `UInt16`, `Int16`, `UInt32`, `Int32` and `UInt64`
-/// the word's low bits, `Int128` the word sign-extended, `UInt128` the word twice) and a word.
+/// the word's low bits, `Int128` the word sign-extended, `UInt128` the word twice) and a word. 13 to 18 are
+/// the kinds a builtin for numbers must not answer for (#2057): the symbol `s`, the type `Int64`, the tuple
+/// of the word and its low bit, the range from 1 to the word's low two bits, an instance of a struct with no
+/// fields (`DifftestS()`), and a function (`difftest_f`).
 fn value(tag: u64, w: u64) -> Value {
+    if tag == 13 {
+        return Value::Symbol(Box::new(b"s".to_vec()));
+    }
+    if tag == 14 {
+        return base::values::stage_type(types::builtins::INT64, b"Int64".to_vec());
+    }
+    if tag == 15 {
+        let mut xs: Vec<Value> = Vec::new();
+        xs.push(Value::Int(w));
+        xs.push(Value::Bool(w % 2 == 1));
+        return Value::Tuple(xs);
+    }
+    if tag == 16 {
+        return Value::Range(1, w % 4);
+    }
+    if tag == 17 {
+        return Value::Instance(0, Box::new(b"DifftestS".to_vec()), Box::new(Value::Tuple(Vec::new())));
+    }
+    if tag == 18 {
+        return Value::Function(0, b"difftest_f".to_vec());
+    }
     if tag == 0 {
         Value::Int(w)
     } else if tag == 1 {
@@ -125,6 +164,27 @@ fn str_name(k: u64) -> &'static [u8] {
         17 => b"println",
         18 => b"prevind",
         19 => b"isvalid",
+        20 => b"cmp",
+        21 => b"startswith",
+        22 => b"endswith",
+        23 => b"occursin",
+        24 => b"^",
+        25 => b"findfirst",
+        26 => b"findnext",
+        27 => b"getindex",
+        28 => b"reverse",
+        29 => b"Symbol",
+        30 => b"lpad",
+        31 => b"rpad",
+        32 => b"escape_string",
+        33 => b"unescape_string",
+        34 => b"SubString",
+        35 => b"String",
+        36 => b"strip",
+        37 => b"lstrip",
+        38 => b"rstrip",
+        39 => b"chop",
+        40 => b"chomp",
         _ => b"?",
     }
 }
@@ -156,7 +216,9 @@ fn hex_pairs(h: &[u8]) -> Vec<u8> {
 
 /// A string call's argument (#2120): its first hex digit is its kind, and the rest its payload: `1` an
 /// `Int64` (16 digits, the word), `2` a `String` (its bytes as hex pairs, so a zero byte anywhere
-/// survives), `3` a `Char` (8 digits, Julia's word). Anything else is `nothing`.
+/// survives), `3` a `Char` (8 digits, Julia's word), `4` a range (two words), `5` a `SubString{String}`
+/// (#2199: `i` and `j`, a word of 16 digits each, then the parent's bytes as hex pairs; `substring_arg`).
+/// Anything else is `nothing`.
 fn str_arg(h: &[u8]) -> Value {
     if h.len() == 0 {
         return Value::Nothing;
@@ -177,8 +239,46 @@ fn str_arg(h: &[u8]) -> Value {
             w = (w * 16 + hex_digit(*c) % 16) % 4294967296;
         }
         Value::Char(w as u32)
+    } else if (t == b'4') & (p.len() == 32) {
+        let mut a: u64 = 0;
+        let mut z: u64 = 0;
+        let mut i = 0;
+        while i < 16 {
+            a = (a % 1152921504606846976) * 16 + hex_digit(p[i]) % 16;
+            z = (z % 1152921504606846976) * 16 + hex_digit(p[i + 16]) % 16;
+            i += 1;
+        }
+        // As Julia's `a:z` makes it: an empty range ends at `a - 1`.
+        if base::int64::less(z, a) {
+            z = a - 1;
+        }
+        Value::Range(a, z)
+    } else if (t == b'5') & (p.len() >= 32) {
+        let mut i: u64 = 0;
+        let mut j: u64 = 0;
+        let mut k = 0;
+        while k < 16 {
+            i = (i % 1152921504606846976) * 16 + hex_digit(p[k]) % 16;
+            j = (j % 1152921504606846976) * 16 + hex_digit(p[k + 16]) % 16;
+            k += 1;
+        }
+        substring_arg(hex_pairs(&p[32..]), i, j)
     } else {
         Value::Nothing
+    }
+}
+
+/// `SubString(s, i, j)` (#2199), as eval's builtin makes it; where that throws, `SubString(s, 1, 0)`, the
+/// empty view, as the oracle falls back to the same.
+fn substring_arg(bs: Vec<u8>, i: u64, j: u64) -> Value {
+    let mut vs: Vec<Value> = Vec::new();
+    vs.push(string(bs.clone()));
+    vs.push(Value::Int(i));
+    vs.push(Value::Int(j));
+    let mut printed: Vec<u8> = Vec::new();
+    match builtins::call(b"SubString", &vs, &mut printed) {
+        Outcome::Ok(v) => v,
+        Outcome::Thrown(_) => Value::Sub(Box::new(bs), 0, 0),
     }
 }
 
@@ -196,7 +296,7 @@ fn respond(src: &[u8]) -> Vec<u8> {
             // `floatlit t`: the literal `t` (in hex) run as a program: `f` and its float's bits in hex, or how
             // it ends.
             let text = hex_text(&line[w[1].0..w[1].1]);
-            let (nodes, found) = parse_validated(limits::runtime::reference().limits.parse_depth, &text);
+            let (nodes, found) = parse_validated(semantics::profile::reference().limits.parse_depth, &text);
             let mut errors = false;
             for d in &found {
                 errors = errors || !d.warning;
@@ -207,7 +307,7 @@ fn respond(src: &[u8]) -> Vec<u8> {
                 match ast::to_expr(&text, &nodes) {
                     Some(x) => {
                         let mut printed: Vec<u8> = Vec::new();
-                        match evaluator::run(limits::runtime::reference().limits.fuel, &x, &mut printed) {
+                        match evaluator::run(semantics::profile::reference().limits.fuel, &x, &mut printed) {
                             Outcome::Ok(Value::Float(f)) => {
                                 out.push(102);
                                 put_word(&mut out, f.to_bits());
@@ -221,7 +321,7 @@ fn respond(src: &[u8]) -> Vec<u8> {
         } else if op == b"run" {
             // `run t`: the program `t` (in hex), parsed and run; its outcome, then what it printed.
             let text = hex_text(&line[w[1].0..w[1].1]);
-            let (nodes, found) = parse_validated(limits::runtime::reference().limits.parse_depth, &text);
+            let (nodes, found) = parse_validated(semantics::profile::reference().limits.parse_depth, &text);
             let mut errors = false;
             for d in &found {
                 errors = errors || !d.warning;
@@ -232,19 +332,20 @@ fn respond(src: &[u8]) -> Vec<u8> {
                 match ast::to_expr(&text, &nodes) {
                     Some(x) => {
                         let mut printed: Vec<u8> = Vec::new();
-                        put_outcome(&mut out, evaluator::run(limits::runtime::reference().limits.fuel, &x, &mut printed));
+                        put_outcome(&mut out, evaluator::run(semantics::profile::reference().limits.fuel, &x, &mut printed));
                         put_printed(&mut out, &printed);
                     }
                     None => out.extend_from_slice(b"none -"),
                 }
             }
-        } else if (op == b"call") & (w.len() >= 9) {
+        } else if ((op == b"call") | (op == b"seq")) & (w.len() >= 9) {
             let mut a: Vec<u64> = Vec::new();
             for k in 1..9 {
                 a.push(hex_word(&line[w[k].0..w[k].1]));
             }
             // `call k n t1 v1 t2 v2 t3 v3`: builtin `k` on the first `n` values; then the printed bytes
             // in hex, or `-`.
+            // `seq` is the same line, with `k` among `seq_name`'s functions (#2057).
             let mut vs: Vec<Value> = Vec::new();
             let mut i = 0;
             while (i < a[1]) & (i < 3) {
@@ -252,7 +353,8 @@ fn respond(src: &[u8]) -> Vec<u8> {
                 i += 1;
             }
             let mut printed: Vec<u8> = Vec::new();
-            let o = builtins::call(name(a[0]), &vs, &mut printed);
+            let called = if op == b"seq" { seq_name(a[0]) } else { name(a[0]) };
+            let o = builtins::call(called, &vs, &mut printed);
             // Which NaN a fold of three or more gives when NaNs meet isn't stable in Julia (LLVM may
             // commute the additions), so such a NaN is `fnan` on both sides.
             match o {

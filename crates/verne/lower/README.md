@@ -38,7 +38,7 @@ that scopes don't care about. It adds forms for what they do care about:
 | `ref x` | a name read (`Expr`'s `sym`) |
 | `quoted k` | a keyword argument's name, which isn't a variable |
 | `core_ref x` | a global of Core that desugaring names (#1235): `where`'s `Core.TypeVar`, `Core.UnionAll` and `Core.Any`, which no program can rebind (scope resolution's `r_core`) |
-| `ssa_let x v body`, `ssa_ref x` | `v` bound to the name `x` for `body` alone, with no scope and no local, and the name read (#1235): what JuliaLowering binds to an SSA variable. A curly's bound `<:X` binds its `Core.TypeVar` so, to a name no program can write (`#T1`). Scope resolution keeps them (`r_ssa_let`, `r_ssa_ref`); lowering binds the name to `v`'s operand in `Ctx.ssa`, `reval` to its value in `RCtx.ssa`, and `Refine`'s `CtxAgree` has each operand read its value, stably (`SsaAgree`; `let-ssa-sim`, `ssa-ref-node`) |
+| `ssa_let x v body`, `ssa_ref x` | `v` bound to the name `x` for `body` alone, with no scope and no local, and the name read (#1235): what JuliaLowering binds to an SSA variable. A curly's bound `<:X` binds its `Core.TypeVar` so, to a name no program can write (`#T1`). A call whose callee isn't a name (`(x -> x)(1)`, `k(1)(5)`, `pair[2](1)`, #1659) binds the callee's value so, to `#callee`, and calls it (`call_of`): the callee first, then the arguments, as JuliaLowering calls a statement's value Scope resolution keeps them (`r_ssa_let`, `r_ssa_ref`); lowering binds the name to `v`'s operand in `Ctx.ssa`, `reval` to its value in `RCtx.ssa`, and `Refine`'s `CtxAgree` has each operand read its value, stably (`SsaAgree`; `let-ssa-sim`, `ssa-ref-node`) |
 | `assign x v` | `x = v`, and `x op= v` as `x = op(x, v)` |
 | `decl_local x`, `decl_global x` | `local x` and `global x`; `local x = v` is a declaration then an assignment (`seq`) |
 | `scope kind body` | a scope block: `while`'s body (neutral), an empty `let` (hard) |
@@ -50,7 +50,7 @@ that scopes don't care about. It adds forms for what they do care about:
 | `fn_decl f` | `function f end` (#656) |
 | `type_decl t s` | `abstract type t end` and `abstract type t <: s end` (#740): the type's name and its supertype's (none: `Any`), read by `type_sig`. Not yet: parametric types and other supertype expressions (`bad`) |
 | `struct_decl t s m ns ts` | `struct t <: s … end` and `mutable struct` (#740): the name and supertype (`type_sig`), whether mutable, the fields' names and types (`fields_of`: `a`, or `a::T` with `T` a parameter's type, `ptype_of`). Not yet: inner constructors, docstrings, parametric types, and a field named twice (Julia's syntax error) (`bad`) |
-| `method f at params body` | `function f(x::T, y) … end` and `f(x) = …` (#656): the name, where the definition starts (`at`, its first byte, which the body's `CodeInfo` keeps as its `site`, #642), a `tuple` head over `param x T`s (`T` a `PType`: a name, `tname`; a curly, `Type{T}`, `Union{…}` or `Tuple{…}`, nested as deep as the parser admits (`CURLY_DEPTH`, its depth; RFC 12, #1248), as its nodes in postorder, each a name or a head of `k`, `tcurly`, #655, #739, #764, which lowering makes `Core.apply_type` calls innermost first, as Julia does (`curly_ops`); or a vararg, `tva_any` and `tva`, #739; or a type only Core's path names, `Core.IntrinsicFunction` or `Core.Builtin`, `tcore` (`core_type_expr`, #1650), which lowering reads as Core's global; none for `Any`), the body. An unnamed parameter, `::T` or `::T...` (#2078), is a `param` with `unused_name`, `#unused#` and where its `::` starts: no program can write it, so nothing reads it, and each is a local of its own (Julia's slot has no name). Not yet: defaults, keywords, other computed types (`bad` parameters), a return type, `where` (`bad`) |
+| `method f at params body` | `function f(x::T, y) … end` and `f(x) = …` (#656): the name, where the definition starts (`at`, its first byte, which the body's `CodeInfo` keeps as its `site`, #642), a `tuple` head over `param x T`s (`T` a `PType`: a name, `tname`; a curly, `Type{T}`, `Union{…}` or `Tuple{…}`, nested as deep as the parser admits (`CURLY_DEPTH`, its depth; RFC 12, #1248), as its nodes head first, each a name or a head's close of `k`, `tcurly`, #655, #739, #764, which lowering reads each head before its parameters and makes `Core.apply_type` calls innermost first, as Julia does (`curly_ops`, #1925); or a vararg, `tva_any` and `tva`, #739; or a type only Core's path names, `Core.IntrinsicFunction` or `Core.Builtin`, `tcore` (`core_type_expr`, #1650), which lowering reads as Core's global; none for `Any`), the body. An unnamed parameter, `::T` or `::T...` (#2078), is a `param` with `unused_name`, `#unused#` and where its `::` starts: no program can write it, so nothing reads it, and each is a local of its own (Julia's slot has no name). Not yet: defaults, keywords, other computed types (`bad` parameters), a return type, `where` (`bad`) |
 | `bad` | what isn't supported, or no parse gives |
 
 A docstring (#2076, `macrocall_of`) adds no form. The parser makes `"…" x` the macro call `Core.@doc "…" x`,
@@ -70,6 +70,10 @@ desugaring drops them:
   `function f end`), as 1.14's JuliaLowering `annotate_meta` does.
 - `@inbounds x` is `x`: Verne always checks bounds, so it differs only where Julia's answer is
   undefined.
+- `@boundscheck blk` is `blk`, and `Base.@_boundscheck` is `true` (the maintainer's answer B): the
+  check always runs. Julia runs it too, except in code it inlines under a caller's `@inbounds`, where
+  it may skip it. Verne inlines nothing, so a program that depends on that skip differs from Julia,
+  and only where Julia's answer would have been undefined.
 - `Base.@propagate_inbounds`, `Base.@nospecializeinfer`, `Base.@constprop s` and
   `Base.@assume_effects e…` keep the definition. `@assume_effects` also keeps a call site's expression.
 - A hint alone gives `nothing`, as a `meta` statement's value: `@inline`, `@nospecialize x` in a body,
@@ -79,7 +83,6 @@ desugaring drops them:
   `@nospecialize(x = v)` has a default.
 
 Some cases stay the macro call and are refused:
-- `@boundscheck`, because whether its block runs depends on inlining;
 - what Julia refuses to expand (`Base.@constprop :wrong`, `@inbounds` with no argument);
 - a macro that `Base` doesn't export, written without `Base.` (`@propagate_inbounds`), which `Main`
   doesn't see.
@@ -234,7 +237,8 @@ checks against Julia's. `for` is in it (`for_r`, `iter_r`: the iterable, `iterat
 result isn't `nothing`, the element and state by `getfield`, the body with the element in `RCtx.elem`,
 and `iterate` of the iterable and the state; a later spec's `break` ends the outer loops too, in
 `for_node`'s order; `iter_r` tests `!`'s result by `truth`, which `decide-truth` relates to `decide_r`, not by a
-match on `Value`, #1645); `reval_runs_for_loops` does the same for `lowers_for`'s programs without patterns.
+match on `Value`, #1645; it calls `!` through `not_r`, shut so that its proof doesn't follow `!`'s tests of a
+string's candidates, which `for-run` and `iter-len` name on their `unfolding` lines, #1735); `reval_runs_for_loops` does the same for `lowers_for`'s programs without patterns.
 Destructuring is in it (`destructure_r`, in `destructure_node`'s order: from a tuple literal of as many
 elements, their values, each pattern assigned, then `Core.tuple`; otherwise the value once, and
 `unpack_args_r`'s `indexed_iterate` and `getfield` per pattern, a target assigned by `assign_target_r`
@@ -355,6 +359,82 @@ value `R` accepts. `same-run` shows two "every fuel past `k`" claims name one va
 turns a claim like `greater` into stability (`greater-stable`). `and-unstable` shows `n > 0 && n`
 stable for neither `Int64` nor `Bool`, from its runs at `n = 5` and `n = 0`.
 
+### A type checker over M4 (`proofs/Check.antt`, #2127)
+
+A checker whose every accepted statement is `Stable` (design on #2127). Its first part is the table of
+builtin calls: a row names a builtin, its arguments' types over `Int64`, `Bool`, `Float64` and
+`Nothing`, and the call's type, as Julia 1.14.0-rc1's `Base.return_types` gives it. `RowOk` says
+`eval`'s builtin agrees: on values of those types the call throws (never `StackOverflowError`) or gives
+a value of the row's type, and leaves Main's globals as they were. `table-ok` proves all 2022 rows, each
+by computing the call on symbolic payloads (`row-0` to `row-4`, by arity); the divisions split on a zero
+divisor and on `typemin ÷ -1` first, `^` on a negative power, and `Bool(x)` on `x` being 0 or 1. `optype-ok`
+gives the row `optype_in` finds. The rows are `Base.return_types` itself, wherever it is one checked type
+(1306 of them `tnone`: no method), as `tools/julia/check_coverage.jl rows` lists them: the arithmetic,
+bitwise, shift and comparison operators, `^`, `mod`, `fld` and `cld` of none, one or two arguments over
+`Int64`, `Bool`, `Float64` and `Nothing`; `+`, `*`, the bitwise operators and the divisions of three
+of those, and `+` and `*` of four numbers; unary `- ! ~`; the conversions `Float64`, `Int64` and `Bool` of
+none to three (but `Int64(::Float64)`,
+whose builtin the kernel can't yet split on a symbolic float); and `println`/`print` of up to three. A script
+quoted in the PRs that added them (#2149, #2178) wrote them. On 10082 sample calls Verne's binary printed what
+Julia printed, but for 15 powers with a float or a negative literal exponent, which Verne refuses (a throw,
+which a row allows; #793, #940).
+
+`proofs/CheckSound.antt` is the checker. `chk n g x ≡ some t` reads "with Main's globals declared by
+`g`, statement `x` has type `t`"; `n` bounds the nesting. `chk` follows `eval`'s own recursion, one rule
+per `eval` clause (`chk_seq`, `chk_call`, `chk_args`, `chk_assign`, `chk_short`, `chk_node`), and each
+rule has its soundness lemma over any evaluator a checker is `Sound` for. `chk-sound` ties them together
+by induction on the nesting: from a state whose globals `g` types (`Typed`), `eval` with fuel `≥ n` gives
+a value of type `t` and a state `g` still types, or throws, but never `StackOverflowError`. That last part
+is what `chk-stable` needs: `stmt-runs` claims nothing of a run that overflows. `chk-stable` makes every
+accepted statement `Stable` for its type; `greater-stable-chk` re-derives `Stable.greater-stable` from it,
+and `and-refused` shows the checker refuses `n > 0 && n`.
+
+Where Julia's inference would conclude otherwise: a global's type is its declaration in `g`, as
+`global n::Int64` declares it (Julia infers `Any` for an undeclared global); inside a statement, `x = e` is
+accepted only for `e` of `x`'s type (Julia converts), while a top-level `x = e` re-declares `x` (below); `a && b` with a right side of type `T ≠ Bool` is refused (Julia gives
+`Union{Bool, T}`); a name is typed if declared, or if Base gives it a constant of a checked type (`nothing`, `Inf`, `NaN`,
+through `base_name`, as Julia infers a `const` global; `nothing-checks`); a chain is checked only when every
+comparison that runs is a `Bool` or throws.
+
+Comparison chains (`a < b <= c`) follow `eval`'s `chain`, `first`, `link` and `finish`. The checker's view of
+a chain's state (`CTy`) is a comparison done with its right operand's type, or an operator waiting for
+its right side, or stopped; `CRes` says what a step of `eval`'s `Chain` claims for it. A chain calls each
+comparison by name (`named_call`), not through the name's value as a call does, so `Check`'s comparisons are
+proved a second time that way (`NamedOk`, `ctable-ok`: each a `Bool`, or no method). A step that always
+throws, an operand of type `tnone` or a comparison with no method, stops the chain: in the first comparison,
+which always runs, the whole chain throws (`cthrow`, type `tnone`: `n < nothing < 1`, `chain-throws`); later,
+since it runs only if every comparison before it held, the chain is a `Bool` or throws (`cstop`: `n < 0 <
+nothing`, `chain-stops`). Nothing after a stop runs, so nothing after it is checked. `chain-sound` makes every
+accepted chain's outcome its type (`fin-stop`, `link-stop`).
+
+`tnone` is Julia's `Union{}`: no value has it, so a statement of type `tnone` always throws (`chk-throws`: no run
+of it goes on). It is the type of a name Base has no value for (`z`, never set: `z-throws`), of a call
+`Base.return_types` finds no method for (the table's `tnone` rows, each proved to throw:
+`nomethod-throws`), of a builtin called with a keyword argument (`kwcall-sound`: the passes run, then
+`MethodError`; `kw-throws`), of any block, call, assignment or `&&`/`||` that runs a `tnone` step
+first (`res-none`), and of `a && b` or `a || b` whose left side is any type but `Bool`: a `TypeError`, as
+Julia's "non-boolean used in boolean context", and the right side never runs (`n && true`, `and-throws`). A
+`tnone` right side of `&&`/`||` leaves the whole a `Bool`. Julia infers `Any`, not
+`Union{}`, for an undeclared global, since it may be set later; the checker's claim holds under `Typed`,
+which binds exactly the declared globals.
+
+A top-level `x = e` re-declares `x` with `e`'s type from then on (layer 10, #2127's option 1a), as an untyped
+Julia global takes any value. `chk_top` is `chk` but for such a statement, whose type is `e`'s whatever `x`
+was declared, and `env_top` is the declarations after it: `(x, t) ∷ g`, which shadows `x`'s old declaration,
+or `g` when `e` throws first. `top-sound` is `chk-sound` for a statement and its declarations: run from a
+state `g` types, it gives a value of its type and a state `env_top` types, or throws. So a program's
+statements check under `g₀, g₁, …`, each the `env_top` of the one before. A re-declared global's old binding
+is replaced, not shadowed, so `Typed` now also asks that the globals' names be distinct (`uniq`, kept by
+`bind`: `bind-uniq`), and `redecl-typed` is the lemma. `n = true` with `n::Int64` is a `Bool` at the top
+level and re-declares `n` (`redecl-checks`, `redecl-env`); inside a statement it is refused (`redecl-inner`).
+An assignment inside an expression still keeps `x`'s type: what a branch leaves would need a join (option 1b).
+
+How far the checker reaches is measured by `tools/python/check_coverage.py`, on programs from eval's M4
+generator; `#2127` records each measurement. `proofs/CheckAgree.antt`, which that tool writes, holds 15
+programs' 78 statements, each the tool's answer, under the declarations before it, as a `refl` proof of the
+kernel's `chk_top`, so the measurement's mirror stays checked against the real one. Lexing those programs in the kernel normalizes `⊻` and
+`≤`, so `lower` names `util/normalize` directly.
+
 ## Running programs
 
 `specs/Run.antt` (#335, layer 3). A program's statements are its top-level expression's arguments,
@@ -438,6 +518,42 @@ whose parameters' kinds aren't allowed, is unsupported where it stands. Calling 
 `user_call` on an instance (#1578 layer 1). A closure prints as rc1 prints it (layer 3): `print` writes its type name's `singletonname` (`#1`, `#outer##0`, `sq`; `eval`'s `print_args`), `show` its type and fields (`var"#1#2"()`), and its type is `var"#1#2"` (`types`' `push_decl_name`). The tests in `src/closures_tests.rt` run closures and
 compare their types' names with rc1's; `tools/python/difftest.py`'s `gen_closure_run_program` makes
 programs of them for `difftest lower run`.
+
+## Parity with Julia's lowered code (#368)
+
+Behaviour is the requirement. Statement-level parity with Julia 1.14's lowering (JuliaLowering,
+`Meta.lower`) is the direction (the maintainer, 2026-12-20). `bun tools/typescript/src/ir_parity.ts`
+measures it: a construct corpus and generated programs go through both lowerings, and two statements
+count as the same up to renumbering of slots, temporaries and labels. The measure is informative. A
+milestone's forms become a required difftest once their parity is total. On 2026-12-25 it was
+10927 of 32557 statements (34%) over 299 generated programs (#368's comment has the tables).
+
+The IR's meaning is `eval_ir`, not its shape. A later pass, optimization or retargeting, is a
+rewrite proved to preserve `eval_ir`'s trace (#367). So parity constrains what lowering emits, and
+nothing after it.
+
+**Differences kept on purpose**, each with its reason. A program can see these only where the text
+says:
+
+| Julia emits | Verne emits | Why | Decided |
+|---|---|---|---|
+| the annotation macros' hints: `meta` statements for `@inline`, `@noinline`, `@nospecialize`, `@propagate_inbounds`, `@constprop`, `@assume_effects`; `inbounds` statements for `@inbounds` | nothing; the annotated expression; a hint alone is `nothing` ([above](#the-core-tree)) | they only hint to the compiler. Verne always checks bounds, so `@inbounds` differs only where Julia's answer is undefined | #2077 |
+| `@boundscheck blk` as a block the compiler may skip when it inlines under a caller's `@inbounds` | `blk`, always run; `Base.@_boundscheck` is `true` | no fixed reading matches Julia's inlining choices. Running the check is always safe: it can only turn undefined behaviour into a `BoundsError` | the maintainer's answer B, #2077 |
+| a docstring's `Docs.docm` call, when `Docs` is loaded | the documented expression, its text dropped, as Core's `ignoredoc` does before `Docs` loads | Verne stores no docs. Only a program that uses the docstring's value, a `Docs.Binding`, sees it | #2076 |
+
+**Gaps, not decisions:** each is a difference to close, tracked where it says:
+- per form: global assignment (#1416), method definitions (#1417), type declarations (#1418),
+  local variables (#1419), conditional values in tail position (#1420), loops (#1421);
+- by milestone (#368's plan): M5 `latestworld` as a no-op; M6 `declare_global`, typed globals,
+  `get_binding_type` and `convert`; M7 `GlobalRef` forms and world age;
+- where Verne's code says less than Julia's, so that a translation to Julia's IR can't repair it (#2241's
+  research): a keyword call's names (#2046); a comparison chain's operator, `Base`'s and not the
+  program's (#2265); broadcasting (#2093); a type's own name inside its definition (#1008);
+- line-number statements (Julia's `quote (line info)`, 506 statements in the measure): Verne emits
+  none. No decision yet; it bears on stack traces and error lines, not on values.
+
+A new difference is added here when it is found: to the first table, with its reason and the
+decision, if it is kept, or else to the gaps, with its issue.
 
 ## How it is checked
 
@@ -551,6 +667,20 @@ programs of them for `difftest lower run`.
   property `lowers_as_evaluated`: on 2,000 generated M4 programs, `eval_ir ∘ lower` gives the tree
   evaluator's outcome and every byte it prints, on well-formed code (#336). A bug planted in both the
   spec and the code, which the proofs then accept, was caught and shrunk to `(true || 0)`.
+- **Definitions' operands are arguments** (#1925): a `Main` global that a definition passes to
+  `define_method`, `declare_type`, `declare_struct` or `new` (a parameter's or field's type, a curly's
+  head and parameters, a supertype, a constructor's struct) is read by a statement of its own first, as
+  1.14 reads it, and `ir`'s `well_formed` accepts the code. `proofs/Args.antt` proves the operands are
+  arguments (`type_ops-args`, `sup_operand-arg`, `new_fields-args`, and `all_args-is_arg`: renumbering
+  keeps it). `proofs/Operands.antt` proves it of every statement, over every tree (#2035: `lower-args`,
+  `body-args`, by induction on the fuel in `cmp-args`). `proofs/Slots.antt` proves every slot is in range
+  (`lower-slots`, `body-slots`; by induction in `cmp-slots`), given the resolved tree's slots below its
+  bindings' (`slots_in`), which `resolve` gives but no proof states yet. `proofs/Ends.antt` proves the code ends with a
+  terminator (`lower-ends`, `body-ends`): the `return` `lower_build` ends it with. `proofs/Labels.antt` proves every
+  jump is to one of its statements (`lower-labels`, `body-labels`; by induction in `cmp-labels`): every
+  form places each label it takes, and jumps only to labels already taken, with fewer than `top` labels. `proofs/Dominate.antt` holds part 5's invariant, that every use of a temporary is dominated by its definition (`Dm`). Each node's new items are a closed segment: the labels they place are the node's own, and they jump only to those or to the enclosing loops' labels. Each use names one of the node's temporaries, which `ys` splits around (`Dom`, which ir's `slice-dominates` turns into `dominates`), or one the context holds. A value's tail lets the parent extend the slice. `for_node-dom` proves `Dm` for `for`, given it for its parts (`DGo`), as the pilot. `proofs/DomSeg.antt` builds a form's `Dm` one lowering step at a time (`Seg`): emit a statement, take a label (pending), place one, or lower a part. A placed label that later jumps go back to, such as `while`'s top, is a back target, and no dominated slice places one. `proofs/DomForms.antt` proves `Dm` that way for `&&`, `||`, comparison chains, `if` and `while`. The other forms and the induction are still to come (#2035). `lowering_m5_gives_well_formed_code` checks whole codes, bodies included, on 1,000
+  generated definitions (`lower_testing`'s `definition`), and `tools/typescript/src/ir_parity.ts` counts the
+  codes `well_formed` refuses (0; 519 before).
 - **Destructuring** (#378): desugaring (`pat`, `tup`, `pnames`, `decl_all`, and `eq_of`'s and
   `decl1`'s new cases, with `eq_of-other` in `proofs/Desugar.antt`) and scope resolution are proved
   equal to the spec. Six planted bugs were refused (a pattern taken on either part, the names in

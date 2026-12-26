@@ -1,12 +1,12 @@
 // Tests of tools/typescript/src/jtree_check.ts and lib/jtree.ts (ported from tools/python/jtree_check.py
 // and jtree.py, #829, #1818). The round trip against Julia is compared with the Python tool's in the
-// port's commit; these need no Julia.
+// port's commit; these need no Julia. The printer's cases are jtree_test.py's.
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Leaf, Node, oneLine, PrintError, source, write } from "../lib/jtree.ts";
 import { PyRandom } from "../lib/pyrandom.ts";
-import { Gen, parseArgs, pyRepr } from "./jtree_check.ts";
+import { fill, Gen, parseArgs, pyRepr } from "./jtree_check.ts";
 
 test("seed 1 draws the programs and layouts the Python tool drew", () => {
   // jtree_check_testdata/seed1.txt: the first 20 of Python's `Gen(random.Random(1))`, each as its tree
@@ -58,6 +58,104 @@ test("the layout is drawn: iterations three ways, and blocks on lines or after `
   const loop = new Node("for", [new Node("iteration", [new Node("in", [L("i"), L("x")])]), new Node("block", [])]);
   expect(new Set([0, 1, 2].map((k) => source(loop, (top) => (top === 2 ? k : 0)).split("\n")[0]))).toEqual(new Set(["for i in x", "for i = x", "for i ∈ x"]));
   expect(source(new Node("block", [L("a"), L("b")]), (top) => (top === 1 ? 1 : 0))).toBe("begin\n    a; b\nend");
+});
+
+const tree = (form: string) =>
+  fill(form, () => {
+    throw new Error("a hole in a test's tree");
+  });
+const prints = (...cases: [string, string][]) => {
+  for (const [form, want] of cases) expect([form, source(tree(form))]).toEqual([form, want]);
+};
+const refuses = (...forms: string[]) => {
+  for (const form of forms) expect(() => source(tree(form)), form).toThrow(PrintError);
+};
+
+test("pairs bind below every other operator", () => {
+  prints(
+    ["(call-i (call-i a => b) < c)", "(a => b) < c"],
+    ["(call-i a => (|| b c))", "a => b || c"],
+    ["(call-i (call-i a => b) => c)", "(a => b) => c"],
+    ["(|| z (call-i a => b))", "z || (a => b)"],
+    ["(? (call-i a => b) y z)", "(a => b) ? y : z"],
+    // A `?` before `=>` would take the pair into its last branch.
+    ["(call-i (? a b c) => d)", "(a ? b : c) => d"],
+    ["(if (call-i a => b) (block))", "if (a => b)\nend"],
+    ["(while (call-i a => b) (block))", "while (a => b)\nend"],
+    ["(call f (call-i a => b))", "f(a => b)"],
+  );
+});
+
+test("strings", () => {
+  prints(
+    ['(string x " a")', '"$x a"'],
+    ['(string x "a")', '"$(x)a"'],
+    ['(string x "!")', '"$(x)!"'],
+    ['(string x "é")', '"$(x)é"'],
+    ["(string x y)", '"$x$y"'],
+    ["(string (call-i a + b))", '"$(a + b)"'],
+    ['(string (string "a"))', '"$("a")"'],
+    ["(string (= a 1))", '"$(a = 1)"'],
+    ["(string 1)", '"$(1)"'],
+    // A string on the line before a statement would document it.
+    ['(toplevel (string "s") q)', '"s"\n\nq\n'],
+    ["(toplevel (toplevel-; a (string x)) q)", 'a; "$x"\n\nq\n'],
+    ['(block (string "s") q)', 'begin\n    "s"\n\n    q\nend'],
+  );
+  // Two texts would be one, an unescaped `$` would interpolate, and a text alone isn't a tree.
+  refuses('(string "a" "b")', '(string x "")', '(string "$x")', '(call f "a")', "(string (tuple a b))");
+});
+
+test("the subtype forms", () => {
+  prints(
+    ["(<: a b)", "a <: b"],
+    ["(>: a (<: b c))", "a >: (b <: c)"],
+    ["(comparison a <: b <: c)", "a <: b <: c"],
+    ["(<:-pre a)", "<:a"],
+    ["(call-i (>:-pre a) + b)", ">:a + b"],
+    ["(<:-pre (call-i a ^ b))", "<:a ^ b"],
+    ["(curly A (<:-pre B))", "A{<:B}"],
+  );
+  // `a <: b` reads as `(<: a b)`, `<:a` as `<:-pre` and `&a` as `&`.
+  refuses("(call-i a <: b)", "(call-pre <: a)", "(call-pre & a)", "(call <: a b)");
+});
+
+test("what would join its neighbour is bracketed", () => {
+  prints(
+    ["(curly (call-i a + b) B)", "(a + b){B}"],
+    ["(ref (if a (block)) 1)", "(if a\nend)[1]"],
+    ["(call-i (return a) + z)", "(return a) + z"],
+    ["(&& c (return x))", "c && (return x)"],
+    ["(= x (return y))", "x = return y"],
+    ["(vect (= a (return b)) c)", "[(a = return b), c]"],
+    ["(call-i (break) + z)", "(break) + z"],
+    ["(call-i (... a) => b)", "(a...) => b"],
+    ["(call-i a => (... b))", "a => b..."],
+    ["(juxtapose (call-i a + b) x)", "(a + b)x"],
+    ["(call-i + * b)", "(+) * b"],
+    ["(call f +)", "f(+)"],
+    ["(call-i a => (= b c))", "a => (b = c)"],
+  );
+});
+
+test("trees with no source", () => {
+  refuses(
+    // A bare tuple among a list's commas would be more of its items.
+    "(vect (tuple a b))", "(curly A (tuple a b))", "(ref a (tuple b c))", "(let (block (tuple a b)) (block))",
+    "(call-i (= (tuple a b) c) + d)",
+    // A child too many would be dropped, or read as something else.
+    "(= a b c)", "(|| a b c)", "(return a b)", "(if a (block) (block) (block))", "(tuple-p a)", "(tuple a)",
+    // `f() = a` reads as `function-=`, and `x = a` as `=`.
+    "(= (call f) a)", "(function-= x a)", "(function x (block))",
+    // `1(z)` and `(&a)b` aren't what they look like, and `for outer in in x` has no end of its name.
+    "(call 1 z)", "(juxtapose x y)", "(juxtapose (& a) b)", "(for (iteration (in (outer in) x)) (block))",
+    "(call-i a : b c d)", "(call-i a --> b)", "(op= a < b)", "(call-pre - (... a))",
+  );
+  const leaves: [string, string | null][] = [
+    ["end", "Identifier"], ["a b", "Identifier"], ["µ", "Identifier"], ["1.50", "Float"], ["-0", "Integer"],
+    ["1.0e400", "Float"], ["0x1", "HexInt"], ["x", null],
+  ];
+  for (const [text, kind] of leaves) expect(() => source(new Leaf(text, kind)), text).toThrow(PrintError);
 });
 
 test("Python's repr of a source", () => {

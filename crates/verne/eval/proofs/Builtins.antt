@@ -5,9 +5,15 @@ mod Builtins ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
 from Rattle.eval.crate.needs use builtins-apply-returns-in-Thrown-goal, builtins-apply-loop-k-preserved-goal,
     builtins-apply-returns-goal, builtins-print_all-loop-v-preserved-goal, builtins-add_fn_decls-loop-k-preserved-goal,
-    builtins-intrinsic_of-returns-goal
-from Rattle.eval.specs.Builtins use fn_decls_from, fn_decl_of, OPS, intrinsic_of
-from std.List use ◌++◌, append_assoc
+    builtins-intrinsic_of-returns-goal, builtins-call_plain-returns-goal, builtins-call_plain-returns-clause-printed-goal
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_clones
+from Rattle.eval.specs.Builtins use fn_decls_from, fn_decl_of, OPS, intrinsic_of, no_scalar, scalar_op, printed_raw, printed_plain, refusing, op_of, call_plain, call, fill
+from Rattle.base.specs use method_error
+from native.Bool use eqb
+from std.Bool use false
+from std.List use List, [], ◌∷◌
+from std.Bool use true
+from std.List use ◌++◌, append_assoc, append-nil
 from RattleGenerated.Prelude use inl, inr
 from Rattle.base.specs use Value, Outcome, ok, thrown
 from Rattle.eval.specs.Builtins use fold, binary
@@ -27,14 +33,14 @@ builtins-apply-returns-in-Thrown known =
   let inv = known.loop-k.invariant in
   let step = fold-next known.args.o known.args.name.now known.loop-k.acc known.element-vs-2.value known.args.vs.now known.loop-k.k
     known.element-vs-2.is in
-  grind (inv, step, known.binary-r.ensures.value, known.fill.ensures.value, known.pair_of.ensures.value, known.in-Thrown.is)
+  grind (inv, step, known.binary.ensures.value, known.fill.ensures.value, known.pair_of.ensures.value, known.in-Thrown.is)
 
 pub builtins-apply-loop-k-preserved {𝓁} : builtins-apply-loop-k-preserved-goal {𝓁}
 builtins-apply-loop-k-preserved known =
   let inv = known.loop-k.invariant in
   let step = fold-next known.args.o known.args.name.now known.loop-k.acc known.element-vs-2.value known.args.vs.now known.loop-k.k
     known.element-vs-2.is in
-  grind (inv, step, known.binary-r.ensures.value, known.fill.ensures.value, known.pair_of.ensures.value, known.in-Ok.is, known.k.is,
+  grind (inv, step, known.binary.ensures.value, known.in-Ok.is, known.k.is,
     known.loop-k-test.is)
 
 pub builtins-apply-returns {𝓁} : builtins-apply-returns-goal {𝓁}
@@ -72,3 +78,61 @@ builtins-add_fn_decls-loop-k-preserved known =
 pub builtins-intrinsic_of-returns {𝓁} : builtins-intrinsic_of-returns-goal {𝓁}
 unfolding intrinsic_of
 builtins-intrinsic_of-returns known = grind
+
+-- A call that `no_scalar` answers prints nothing (#2057): none of its operations is `print` or `println`.
+pub quiet-op : (o : ℕ) → scalar_op o ≡ true → (eqb o 25 ≡ false) × (eqb o 26 ≡ false)
+quiet-op o h = grind (h)
+
+pub quiet-scalar : (name : List ℕ) (vs : List Value) → no_scalar (op_of name) vs ≡ true → printed_raw name vs ≡ []
+unfolding printed_raw
+quiet-scalar name vs h =
+  let s : scalar_op (op_of name) ≡ true = grind (h) in
+  grind (quiet-op (op_of name) s)
+
+-- A call's outcome is `call_plain`'s (#2057): nothing refused it, so it is the `MethodError` of a value that
+-- is no number, or `call`'s answer, filled.
+pub call_plain-unscalar : (name : List ℕ) (vs : List Value) → refusing name vs ≡ false → no_scalar (op_of name) vs ≡ true
+  → call_plain name vs ≡ fill (op_of name) vs (thrown (method_error name []))
+call_plain-unscalar name vs r n = grind (r, n)
+
+pub call_plain-scalar : (name : List ℕ) (vs : List Value) → refusing name vs ≡ false → no_scalar (op_of name) vs ≡ false
+  → call_plain name vs ≡ fill (op_of name) vs (call name vs)
+call_plain-scalar name vs r n = grind (r, n)
+
+pub builtins-call_plain-returns {𝓁} : builtins-call_plain-returns-goal {𝓁}
+builtins-call_plain-returns known =
+  let name = known.args.name.now in
+  let vs = known.args.vs.now in
+  let r : refusing name vs ≡ false = grind (known.if-kind_refusing-text_refusing.is,
+    known.print_refusing.ensures.value, known.text_refusing.ensures.value, known.kind_refusing.ensures.value, known.op_of-o.ensures.value) in
+  -- Before the copy: `call_plain` is `fill` of the uncopied result.
+  let full : call_plain name vs ≡ fill (op_of name) vs known.if-no_scalar.r = elim known.if-no_scalar.branch [
+    | inl way ↦
+        let n : no_scalar (op_of name) vs ≡ true = grind (way.if-no_scalar.is, known.no_scalar.ensures.value, known.op_of-o.ensures.value) in
+        grind (call_plain-unscalar name vs r n, way.method_error-r.ensures.value, way.r-is)
+    | inr way ↦
+        let n : no_scalar (op_of name) vs ≡ false = grind (way.if-no_scalar.is, known.no_scalar.ensures.value, known.op_of-o.ensures.value) in
+        grind (call_plain-scalar name vs r n, way.call_inner-r.ensures.value, way.r-is)
+  ] in
+  -- A value is left as it is by `fill`; only an error's report copies the arguments.
+  elim known.match-r.branch [
+    | inl way ↦ grind (full, way.in-Ok.is, way.value-is)
+    | inr way ↦
+        let copy = equal_clones vs way.to_vec.result way.to_vec.ensures.value in
+        grind (full, copy, way.in-Thrown.is, way.fill.ensures.value, way.value-is, known.op_of-o.ensures.value)
+  ]
+
+-- And it prints what `printed_plain` says: nothing where no value is a number's.
+pub builtins-call_plain-returns-clause-printed {𝓁} : builtins-call_plain-returns-clause-printed-goal {𝓁}
+builtins-call_plain-returns-clause-printed known =
+  let name = known.args.name.now in
+  let vs = known.args.vs.now in
+  let r : refusing name vs ≡ false = grind (known.if-kind_refusing-text_refusing.is,
+    known.print_refusing.ensures.value, known.text_refusing.ensures.value, known.kind_refusing.ensures.value, known.op_of-o.ensures.value) in
+  elim known.if-no_scalar.branch [
+    | inl way ↦
+        let q = quiet-scalar name vs (grind (way.if-no_scalar.is, known.no_scalar.ensures.value, known.op_of-o.ensures.value)) in
+        let p : printed_plain name vs ≡ [] = grind (q, r) in
+        grind (p, way.end-out, append-nil)
+    | inr way ↦ grind (r, way.call_inner-r.ensures.printed)
+  ]

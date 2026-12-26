@@ -39,7 +39,8 @@ impl Model for Kind {
 }
 
 /// A parameter's type (`ds.PType`): a name, or a curly, `Type{T}` (#655), `Union{…}` or `Tuple{…}`
-/// (#739), nested (#764): its nodes in postorder, each a name and how many nodes' types it applies to.
+/// (#739), nested (#764): its nodes head first (#1925), each a name, or a head's close and how many
+/// nodes' types it applies the head's to.
 #[derive(Drop)]
 pub enum PType {
     Name(Vec<u8>),
@@ -1058,8 +1059,8 @@ fn curly_ok(c: &[u8], n: usize) -> bool
 }
 
 
-/// A type's nodes in postorder (`ds.curly_nodes`), `depth` levels deep at most: a name is one node, a
-/// curly its parameters' then its own.
+/// A type's nodes head first (`ds.curly_nodes`, #1925), `depth` levels deep at most: a name is one node,
+/// a curly its head's, its parameters', then its close.
 fn curly_nodes(depth: usize, e: Expr) -> Option<Vec<(Vec<u8>, Option<usize>)>>
     ensures { result ≡ ds.curly_nodes depth e }
 {
@@ -1080,7 +1081,7 @@ fn curly_nodes(depth: usize, e: Expr) -> Option<Vec<(Vec<u8>, Option<usize>)>>
 }
 
 /// A curly `c{T…}`'s nodes (`ds.curly_shape`), its head `h` and arguments given the latest first: its
-/// parameters' nodes, each `depth` levels deep at most, then its own, when `curly_ok`.
+/// head's name, its parameters' nodes, each `depth` levels deep at most, then its close, when `curly_ok`.
 fn curly_shape(depth: usize, h: Expr, rev: Vec<Expr>) -> Option<Vec<(Vec<u8>, Option<usize>)>>
     ensures { result ≡ ds.curly_shape (ds.curly_nodes depth) h (reverse rev) }
 {
@@ -1097,16 +1098,19 @@ fn curly_shape(depth: usize, h: Expr, rev: Vec<Expr>) -> Option<Vec<(Vec<u8>, Op
         let Some(mut ns) = curly_nodes(depth, t) else { return None };
         acc.append(&mut ns);
     }
-    acc.push((c, Some(n)));
-    Some(acc)
+    let mut out: Vec<(Vec<u8>, Option<usize>)> = Vec::new();
+    out.push((c.clone(), None));
+    out.append(&mut acc);
+    out.push((c, Some(n)));
+    Some(out)
 }
 
-/// How deep a signature's curly may nest (`ds.curly_depth`): the `cli` runtime profile's type depth (RFC 12),
-/// which `limits` proves is at least its parse depth, so that what parses also lowers.
+/// How deep a signature's curly may nest (`ds.curly_depth`): the `cli` `Semantics` profile's type depth (RFC 12),
+/// which `semantics` proves is at least its parse depth, so that what parses also lowers.
 fn type_depth() -> usize
     ensures { result ≡ ds.curly_depth }
 {
-    limits::runtime::cli().limits.type_depth
+    semantics::profile::cli().limits.type_depth
 }
 
 /// A parameter's type (`ds.ptype_of`): a name, or a curly, nested up to `type_depth()`.
@@ -1244,6 +1248,35 @@ fn lambda_params(rev: Vec<Expr>) -> Core
     if has_default(&rev) { Core::Bad } else { params_from(Core::Head(Head::Tuple), rev) }
 }
 
+/// A call, its callee and arguments given the latest first (`ds.call_of`, #1659): a name called, as its
+/// spine; any other callee evaluated first and bound to `#callee`, which the call reads.
+fn call_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.call_of (ds.dsg n) hd (reverse rev) }
+{
+    let mut rest = rev;
+    let Some(g) = rest.pop() else {
+        return Core::Head(hd)
+    };
+    let callee = dsg(n, g);
+    if stands_as_callee(&callee) {
+        generic_from(n, app(Core::Head(hd), callee), rest)
+    } else {
+        Core::SsaLet(b"#callee".to_vec(), Box::new((callee, generic_from(n, app(Core::Head(hd), Core::SsaRef(b"#callee".to_vec())), rest))))
+    }
+}
+
+/// Whether a desugared callee stands in its call as it is (`ds.stands_as_callee`, #1659): a name, or a
+/// name of Core's.
+fn stands_as_callee(c: &Core) -> bool
+    ensures { result ≡ ds.stands_as_callee c.now }
+{
+    match c {
+        Core::Ref(_) => true,
+        Core::CoreRef(_) => true,
+        _ => false,
+    }
+}
+
 /// `x -> body` starting at byte `at`, its parameters (one alone, or a tuple) and body given the latest
 /// first (`ds.arrow_of`, #1578).
 fn arrow_of(n: u64, at: usize, rev: Vec<Expr>) -> Core
@@ -1284,13 +1317,64 @@ fn def_args(n: u64, at: usize, rev: Vec<Expr>, body: Core) -> Core
     match rest.pop() {
         Some(Expr::Sym(f, _)) => {
             if has_default(&rest) {
-                defaults_def(n, f, at, rest, body)
+                defaults_with(n, f, at, Vec::new(), rest, body)
             } else {
                 Core::Method(f, at, Box::new((params_from(Core::Head(Head::Tuple), rest), body)))
             }
         }
+        // A call method (#1850): `(q::Q)(params…)`.
+        Some(c) => call_def(n, at, c, rest, body),
+        None => Core::Bad,
+    }
+}
+
+/// A call method's callee's parts, given the latest first (`ds.self_typed`, #1850): `(::Q)`'s type alone
+/// gives `#self#`; `(q::Q)`'s, a typed parameter.
+fn self_typed(sp: Span, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.self_typed sp (reverse rev) }
+{
+    if rev.len() != 1 {
+        return param_typed(sp, rev);
+    }
+    let mut rest = rev;
+    match rest.pop() {
+        Some(t) => match ptype_of(t) {
+            Some(p) => Core::Param(b"#self#".to_vec(), Some(p)),
+            None => Core::Bad,
+        },
+        None => Core::Bad,
+    }
+}
+
+/// A call method's callee as a parameter (`ds.self_param`, #1850).
+fn self_param(e: Expr) -> Core
+    ensures { result ≡ ds.self_param e }
+{
+    let (h, rev) = spine(e);
+    match h {
+        Expr::Head(hd, sp) => {
+            if same_head(hd, Head::Token(TokenKind::ColonColon)) { self_typed(sp, rev) } else { Core::Bad }
+        }
         _ => Core::Bad,
     }
+}
+
+/// A method on a type's objects (`ds.call_def`, #1850): no name, its callee the first parameter; with
+/// defaults, its methods, the callee required first.
+fn call_def(n: u64, at: usize, c: Expr, rev: Vec<Expr>, body: Core) -> Core
+    ensures { result ≡ ds.call_def (ds.dsg n) at c (reverse rev) body }
+{
+    if has_default(&rev) {
+        return match self_param(c) {
+            Core::Param(x, t) => {
+                let mut req: Vec<(Vec<u8>, Option<PType>)> = Vec::new();
+                req.push((x, t));
+                defaults_with(n, Vec::new(), at, req, rev, body)
+            }
+            _ => Core::Bad,
+        };
+    }
+    Core::Method(Vec::new(), at, Box::new((params_from(app(Core::Head(Head::Tuple), self_param(c)), rev), body)))
 }
 
 // ---- Defaults (#739)
@@ -1385,6 +1469,28 @@ fn self_call(req: &[(Vec<u8>, Option<PType>)], opt: &[(Vec<u8>, Option<PType>, E
     g
 }
 
+/// A call method's call of its own object, the callee first (`ds.callee_call`, #1850).
+fn callee_call(req: &[(Vec<u8>, Option<PType>)], opt: &[(Vec<u8>, Option<PType>, Expr)]) -> Core
+    ensures { result ≡ ds.callee_call req.now opt.now }
+{
+    let mut g = Core::Head(Head::Call);
+    for r in req {
+        g = app(g, Core::Ref(r.0.clone()));
+    }
+    for o in opt {
+        g = app(g, Core::Ref(o.0.clone()));
+    }
+    g
+}
+
+/// The call a method with fewer arguments makes (`ds.split_call`): through `#self#`, or for a call
+/// method (#1850) through its object.
+fn split_call(f: &[u8], req: &[(Vec<u8>, Option<PType>)], opt: &[(Vec<u8>, Option<PType>, Expr)]) -> Core
+    ensures { result ≡ ds.split_call f.now req.now opt.now }
+{
+    if f.len() == 0 { callee_call(req, opt) } else { self_call(req, opt) }
+}
+
 /// A name, copied.
 fn name_of(f: &[u8]) -> Vec<u8>
     ensures { result ≡ f.now }
@@ -1425,18 +1531,18 @@ fn methods_split(n: u64, f: &[u8], at: usize, req: &[(Vec<u8>, Option<PType>)], 
     let first = &opt[k];
     let _ = first.0.len();
     let (pre, post) = opt.split_at(k);
-    let call = self_call(req, pre);
+    let call = split_call(f, req, pre);
     let short = Core::Method(name_of(f), at, Box::new((signature(req, pre), fill(n, call, post))));
     let rest = methods_split(n, f, at, req, opt, k + 1, body);
     Core::Seq(Box::new((short, rest)))
 }
 
-/// A definition with defaults, its parameters given the latest first (`ds.defaults_def`): its methods,
-/// or unsupported.
-fn defaults_def(n: u64, f: Vec<u8>, at: usize, rev: Vec<Expr>, body: Core) -> Core
-    ensures { result ≡ ds.defaults_def (ds.dsg n) f at (reverse rev) body }
+/// A definition with defaults, given the parameters required before those written, and those given the
+/// latest first (`ds.defaults_with`): its methods, or unsupported.
+fn defaults_with(n: u64, f: Vec<u8>, at: usize, req0: Vec<(Vec<u8>, Option<PType>)>, rev: Vec<Expr>, body: Core) -> Core
+    ensures { result ≡ ds.defaults_with (ds.dsg n) f at req0 (reverse rev) body }
 {
-    let mut req: Vec<(Vec<u8>, Option<PType>)> = Vec::new();
+    let mut req = req0;
     let mut opt: Vec<(Vec<u8>, Option<PType>, Expr)> = Vec::new();
     let mut ok = true;
     let mut rest = rev;
@@ -2270,7 +2376,40 @@ fn doc_eq(e: &Expr) -> bool
 fn doc_defines(e: &Expr) -> bool
     ensures { result ≡ ds.doc_defines e.now }
 {
-    doc_kw(e) | doc_eq(e) | (doc_root(Head::Macrocall, e) & fn_def(e))
+    doc_kw(e) | doc_eq(e) | (doc_root(Head::Macrocall, e) & doc_fn_def(e))
+}
+
+/// Whether a macro call's macro keeps a documentable definition (`ds.keeps_def`, #2077): not `@inbounds`
+/// or `@boundscheck`.
+fn keeps_def(e: &Expr) -> bool
+    ensures { result ≡ ds.keeps_def e.now }
+{
+    match e {
+        Expr::App(p) => match &p.0 {
+            Expr::Head(_, _) => match macro_name_of(&p.1) {
+                Some(t) => !(same(&t, b"@inbounds") | same(&t, b"@boundscheck")),
+                None => true,
+            },
+            _ => keeps_def(&p.0),
+        },
+        _ => true,
+    }
+}
+
+/// A definition under macro calls that `Docs` documents (`ds.doc_fn_def`, #2077).
+fn doc_fn_def(e: &Expr) -> bool
+    ensures { result ≡ ds.doc_fn_def e.now }
+{
+    match e {
+        Expr::App(p) => {
+            if doc_root(Head::Macrocall, &p.0) {
+                keeps_def(&p.0) & doc_fn_def(&p.1)
+            } else {
+                fn_def(e)
+            }
+        }
+        _ => false,
+    }
 }
 
 /// `function f(x) … end` (`ds.fn_long`, #2077).
@@ -2506,8 +2645,11 @@ fn annot_kind(t: &[u8], rev: &[Expr]) -> u64
     if same(t, b"@inline") | same(t, b"@noinline") {
         return inline_kind(rev);
     }
-    if same(t, b"@inbounds") {
+    if same(t, b"@inbounds") | same(t, b"@boundscheck") {
         return if rev.len() == 1 { 2 } else { 0 };
+    }
+    if same(t, b"@_boundscheck") {
+        return if rev.len() == 0 { 4 } else { 0 };
     }
     if same(t, b"@propagate_inbounds") | same(t, b"@nospecializeinfer") {
         return one_def(rev);
@@ -2526,6 +2668,7 @@ fn exported_name(t: &[u8]) -> bool
     ensures { result ≡ ds.exported_name t.now }
 {
     same(t, b"@inline") | same(t, b"@noinline") | same(t, b"@nospecialize") | same(t, b"@specialize") | same(t, b"@inbounds")
+        | same(t, b"@boundscheck")
 }
 
 /// Whether `Main` sees the macro `t` as written (`ds.macro_seen`, #2077).
@@ -2562,6 +2705,9 @@ fn annot_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
             }
             if kind == 3 {
                 return Core::Lit(Lit::Bool(false));
+            }
+            if kind == 4 {
+                return Core::Lit(Lit::Bool(true));
             }
             rest.push(m);
             generic_from(n, Core::Head(hd), rest)
@@ -2617,13 +2763,15 @@ fn by_head(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
     if same_head(hd, Head::Token(TokenKind::KwLet)) {
         return let_of(n, rev);
     }
-    // A call whose keyword names repeat is Julia's syntax error (#397).
+    // A call whose keyword names repeat is Julia's syntax error (#397); else `call_of`.
     if same_head(hd, Head::Call) {
         let mut names: Vec<Vec<u8>> = Vec::new();
         names_from(&rev, rev.len(), &mut names);
         if has_dup(&names) {
             return Core::App(Box::new((Core::KwRepeat, generic_from(n, Core::Head(hd), rev))));
         }
+        // A call, whose callee may be any expression (#1659).
+        return call_of(n, hd, rev);
     }
     // `&x` and `&(…)` are Julia's invalid syntax (#405).
     if same_head(hd, Head::Token(TokenKind::Amp)) {
@@ -2779,7 +2927,7 @@ fn has_dup(xs: &[Vec<u8>]) -> bool
 pub fn desugar_first(src: &[u8]) -> Core
     requires { length src.now < 2 ^ 60 }
 {
-    let (nodes, _) = syntax::validate::parse_validated(limits::difftest().parse_depth, src);
+    let (nodes, _) = syntax::validate::parse_validated(semantics::difftest().parse_depth, src);
     match ast::to_expr(src, &nodes) {
         Some(top) => {
             let (_, mut rev) = spine(top);
@@ -2811,6 +2959,26 @@ pub fn lower_first(src: &[u8]) -> Option<ir::CodeInfo>
     }
     let lin = linearize::lower(&st.names, r);
     Some(ir::linear::renumber(&lin))
+}
+
+/// A program's first statement lowered as `lower_first` lowers it, then the bodies of the methods it
+/// defines, each numbered (#1925): every code lowering gives it, for tests that check them all. None if
+/// resolution reports an error.
+pub fn lower_first_all(src: &[u8]) -> Option<Vec<ir::CodeInfo>>
+    requires { length src.now < 2 ^ 60 }
+{
+    let core = desugar_first(src);
+    let (r, st) = scopes::resolve(&Vec::new(), core);
+    if st.err.is_some() {
+        return None;
+    }
+    let (lin, defs) = linearize::lower_at(&st.names, 0, r);
+    let mut out: Vec<ir::CodeInfo> = Vec::new();
+    out.push(ir::linear::renumber(&lin));
+    for d in defs {
+        out.push(ir::linear::renumber(&linearize::body_of(d)));
+    }
+    Some(out)
 }
 
 /// A program's first statement desugared and resolved with no globals known: the bindings' names and
@@ -2848,7 +3016,7 @@ pub fn tree_run(src: &[u8]) -> Option<(base::values::Outcome, Vec<u8>)> {
     match ast::from_source(src) {
         Some(x) => {
             let mut out: Vec<u8> = Vec::new();
-            let o = eval::eval::run(limits::testing().fuel, &x, &mut out);
+            let o = eval::eval::run(semantics::testing().fuel, &x, &mut out);
             Some((o, out))
         }
         None => None,

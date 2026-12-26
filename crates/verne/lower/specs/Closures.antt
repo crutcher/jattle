@@ -10,11 +10,12 @@
 -- where it starts, which no two closures of a statement share.
 from Prim.Native.Nat use ℕ
 from native.Bool use eqb
+from native.List use length
 from std.Bool use cond
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from Rattle.lower.specs.Scopes use
-    Res, r_app, set_slot, set_global, block, init, loop, r_seq, r_ssa_let, r_destructure, r_method, r_closure
+    Res, r_app, set_slot, set_global, block, init, loop, r_seq, r_ssa_let, r_destructure, r_method, r_closure, r_more
 from Rattle.lower.specs.Mangle use Naming, closure, name_all
 from Rattle.eval.specs.Process use Gen
 
@@ -26,6 +27,8 @@ outer_of none self = self
 -- Where each closure of a tree starts, in naming order, `o` the enclosing function's name if any.
 abbrev pub site_ats : Option (List ℕ) → Res → List ℕ
 site_ats o (r_closure self at ns ts cs body) = at ∷ site_ats (some (outer_of o self)) body
+-- A local function's later method (#1732) takes no name of its own; its body's closures do.
+site_ats o (r_more self a at ns ts cs body) = site_ats (some (outer_of o self)) body
 site_ats o (r_method f at ns ts body) = site_ats (some f) body
 site_ats o (r_app f a) = site_ats o f ++ site_ats o a
 site_ats o (set_slot k v) = site_ats o v
@@ -41,7 +44,9 @@ site_ats o other = []
 -- What each closure's name derives from, in the same order.
 abbrev pub site_names : Option (List ℕ) → Res → List Naming
 site_names o (r_closure self at ns ts cs body) = closure (outer_of o self) self ∷ site_names (some (outer_of o self)) body
-site_names o (r_method f at ns ts body) = site_names (some f) body
+site_names o (r_more self a at ns ts cs body) = site_names (some (outer_of o self)) body
+-- A call method (#1850) has no name: its closures are named as outside any function, from the counter.
+site_names o (r_method f at ns ts body) = site_names (cond (eqb (length f) 0) o (some f)) body
 site_names o (r_app f a) = site_names o f ++ site_names o a
 site_names o (set_slot k v) = site_names o v
 site_names o (set_global x v) = site_names o v
@@ -63,6 +68,8 @@ name_at (a ∷ ps) (x ∷ xs) at self = cond (eqb a at) x (name_at ps xs at self
 -- A tree with each closure's type name.
 abbrev pub renamed : List ℕ → List (List ℕ) → Res → Res
 renamed ps xs (r_closure self at ns ts cs body) = r_closure (name_at ps xs at self) at ns ts cs (renamed ps xs body)
+-- A local function's later method: the name of its first definition's closure, which starts at `a`.
+renamed ps xs (r_more self a at ns ts cs body) = r_more (name_at ps xs a self) a at ns ts cs (renamed ps xs body)
 renamed ps xs (r_method f at ns ts body) = r_method f at ns ts (renamed ps xs body)
 renamed ps xs (r_app f a) = r_app (renamed ps xs f) (renamed ps xs a)
 renamed ps xs (set_slot k v) = set_slot k (renamed ps xs v)
@@ -75,9 +82,45 @@ renamed ps xs (r_ssa_let x v body) = r_ssa_let x (renamed ps xs v) (renamed ps x
 renamed ps xs (r_destructure pt v) = r_destructure (renamed ps xs pt) (renamed ps xs v)
 renamed ps xs other = other
 
--- A statement's closures named from the module's state `g`, `others` its bindings: the tree with their
--- names, and the state after.
+-- ---- A local function's methods on one type (#1732)
+--
+-- Each definition of a local function `f` resolves to a closure assigned to `f`'s slot. JuliaLowering
+-- keys a local function's closure by its binding: the first definition (in conversion order, the tree's)
+-- declares and names the type and assigns the instance; each later one adds a method to that type
+-- (`convert_local_function_decl` returns nothing when the binding's closure is known). So a closure
+-- assigned to a slot that a closure was assigned to before, in the same body, is a later method
+-- (`r_more`), of the type of the closure that starts where the first did. Slots are numbered per body,
+-- so a method's or closure's body starts with none seen.
+
+-- Where the first closure assigned to slot `k` starts, if one was.
+abbrev pub first_at : ℕ → List (ℕ × ℕ) → Option ℕ
+first_at k [] = none
+first_at k (p ∷ ps) = cond (eqb p.0 k) (some p.1) (first_at k ps)
+
+-- A tree with each local function's later methods marked, given the slots assigned a closure so far
+-- (each with where its closure starts); and those after it.
+abbrev pub merged : List (ℕ × ℕ) → Res → Res × List (ℕ × ℕ)
+merged s (set_slot k (r_closure self at ns ts cs body)) = elim (first_at k s) [
+  | some a ↦ (set_slot k (r_more self a at ns ts cs (merged [] body).0), s)
+  | none ↦ (set_slot k (r_closure self at ns ts cs (merged [] body).0), (k, at) ∷ s)
+]
+merged s (r_closure self at ns ts cs body) = (r_closure self at ns ts cs (merged [] body).0, s)
+merged s (r_method f at ns ts body) = (r_method f at ns ts (merged [] body).0, s)
+merged s (r_app f a) = let x = merged s f in let y = merged x.1 a in (r_app x.0 y.0, y.1)
+merged s (set_slot k v) = let x = merged s v in (set_slot k x.0, x.1)
+merged s (set_global g v) = let x = merged s v in (set_global g x.0, x.1)
+merged s (block ids body) = let x = merged s body in (block ids x.0, x.1)
+merged s (init k v body) = let x = merged s v in let y = merged x.1 body in (init k x.0 y.0, y.1)
+merged s (loop l it body) = let x = merged s it in let y = merged x.1 body in (loop l x.0 y.0, y.1)
+merged s (r_seq a b) = let x = merged s a in let y = merged x.1 b in (r_seq x.0 y.0, y.1)
+merged s (r_ssa_let n v body) = let x = merged s v in let y = merged x.1 body in (r_ssa_let n x.0 y.0, y.1)
+merged s (r_destructure pt v) = let x = merged s pt in let y = merged x.1 v in (r_destructure x.0 y.0, y.1)
+merged s other = (other, s)
+
+-- A statement's closures named from the module's state `g`, `others` its bindings: the tree with each
+-- local function's later methods marked (`merged`) and their names, and the state after.
 abbrev pub named : List (List ℕ) → Gen → Res → Res × Gen
-named others g r =
+named others g r0 =
+  let r = (merged [] r0).0 in
   let nm = name_all others (site_names none r) g in
   (renamed (site_ats none r) nm.0 r, nm.1)

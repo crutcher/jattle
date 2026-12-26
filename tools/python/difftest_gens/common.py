@@ -869,7 +869,9 @@ def swap(tree, old, new):
 
 # Annotation macros on a definition, and hints alone in a body (#2077): lowering drops them.
 DEF_ANNOTATION_MACROS = ["(macrocall (macro_name inline) ?d)", "(macrocall (macro_name noinline) ?d)",
-                         "(macrocall (. Base (macro_name propagate_inbounds)) ?d)"]
+                         "(macrocall (. Base (macro_name propagate_inbounds)) ?d)",
+                         # `@boundscheck blk`, whose block always runs (#2077, the maintainer's answer B).
+                         "(macrocall (macro_name boundscheck) ?d)"]
 BODY_HINTS = ["(macrocall (macro_name inline))", "(macrocall (macro_name noinline))",
               "(macrocall (. Base (macro_name _propagate_inbounds_meta)))"]
 
@@ -1061,9 +1063,13 @@ def gen_def_run_program(c):
         (#2076): lowering drops both. One draw decides both, a quarter each, so that the empty stream's
         program stays short."""
         k = c.draw(15)
+        documentable = True
         if k >> 2 == 3:
-            tree = T(pick(c, DEF_ANNOTATION_MACROS)).fill(d=tree)
-        if k & 3 == 3:
+            macro = pick(c, DEF_ANNOTATION_MACROS)
+            tree = T(macro).fill(d=tree)
+            # `@boundscheck` expands to an `if` around the definition, which Julia's `Docs` can't document.
+            documentable = "boundscheck" not in macro
+        if k & 3 == 3 and documentable:
             tree = T("(doc (string ?s) ?d)").fill(s=atom(pick(c, DOC_TEXTS)), d=tree)
         return tree
 
@@ -1100,8 +1106,8 @@ def gen_m5_run_program(c):
     `nothing` not at all), with one or two specs, `break` and `continue`, some `outer`, and some a
     pattern of names (#390). `print` and `println` take keyword arguments now and then (#379), inline
     or after a `;`. Implicit multiplication (`2x`, `3(…)`, #395). `^` (#940), but by no negative literal
-    (`2^-1`, which Julia gives a method of its own; not supported yet). Not yet: strings, and literals no
-    `Int64` holds."""
+    (`2^-1`, which Julia gives a method of its own; not supported yet). Now and then a call of a name or
+    of `tt`, whose value isn't callable (#1801). Not yet: strings, and literals no `Int64` holds."""
     T = template
     names = ["x", "y", "i", "zz"]
     name = lambda: atom(pick(c, names))
@@ -1294,7 +1300,13 @@ def gen_m5_run_program(c):
     # Most programs set the names first, so that fewer stop at an UndefVarError.
     first = [] if c.draw(3) == 0 else [T(t).fill() for t in (
         "(= x 1)", "(= y 2)", "(= i 0)", "(= zz true)", "(= tt (tuple-p 1 2.5 nothing))")]
-    return program(c, first + [s for _ in range(1 + c.draw(3)) for s in stmt(3, False)])
+    stmts = first + [s for _ in range(1 + c.draw(3)) for s in stmt(3, False)]
+    if c.draw(7) == 0:
+        # A value called (#1801): a number, a `Bool`, `nothing` or a tuple isn't callable; now and then
+        # with a keyword argument, through `Core.kwcall` (#1847).
+        stmts.append(T(pick(c, ["(call ?f:name ?a:arg)", "(call tt ?a:arg)", "(call ?f:name)", "(call ?f:name (= k ?a:arg))",
+                                "(call tt ?a:arg (parameters (= k ?b:arg)))"])).fill(make(1)))
+    return program(c, stmts)
 
 
 F64_EDGES = [0, 1 << 63, 0x7ff0000000000000, 0xfff0000000000000, 0x7ff8000000000000, 0xfff8000000000000,

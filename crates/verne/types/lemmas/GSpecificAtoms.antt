@@ -1,0 +1,170 @@
+-- A type's atoms on two copies of the closed store (#646, option (a), layer 3c; `specs/Atoms.antt`).
+--
+-- Stage A's `<:` (`is_sub`) reads a type's atoms and covers each. Before covering, this layer has the
+-- atoms themselves respecting a correspondence: two atoms match (`atom_rel`) when they have the same
+-- form, the same declarations and kinds, and related handles where `Type{t}`'s atoms hold one. Related
+-- handles' atoms are matching lists at the same fuel and bound (`atoms-rel`), and at each copy's own
+-- length (`atoms-len`), from matching unions, products, `Vararg` splits and kinds (`atoms_node-rel`).
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌+◌, ◌-◌
+from native.List use length, get_elem?
+from std.List use List, [], ◌∷◌, ◌++◌, map
+from std.Option use Option, some, none
+from std.Path use ◌≡◌, refl, sym, subst, ap, ◌∙◌
+from RattleGenerated.Prelude use ⊤
+from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, TypeEgal
+from Rattle.types.specs.Sets use WellFormed
+from Rattle.types.specs.Atoms use Atom, Atoms, anom, aany, atup, avar, atyp, anil, acons, atoms, atoms_node, concat_atoms, product,
+    flat_choose, to_atoms, long_with, var_atoms
+from Rattle.types.specs.Kinds use member_kinds
+from Rattle.types.specs.Lemmas.Fuel use atoms-stab
+from Rattle.types.specs.Lemmas.GSpecificRel use HRel, ListRel, node_rel
+from Rattle.types.specs.Lemmas.GSpecificClosed use CorrA, get-rel, onode-map2
+from Rattle.types.specs.Lemmas.GSpecificFuel use rel-lt, member_kinds-rel
+
+-- ---- Matching atoms
+
+abbrev mutual
+  pub atom_rel : HRel → Atom → Atom → Type 0
+  atom_rel R (anom d) (anom e) = d ≡ e
+  atom_rel R aany aany = ⊤
+  atom_rel R (atup ps) (atup qs) = atoms_rel R ps qs
+  atom_rel R (avar ps qs) (avar ps' qs') = atoms_rel R ps ps' × atoms_rel R qs qs'
+  atom_rel R (atyp k t) (atyp j u) = (k ≡ j) × R t u
+  atom_rel R p q = ⊥
+  pub atoms_rel : HRel → Atoms → Atoms → Type 0
+  atoms_rel R anil anil = ⊤
+  atoms_rel R (acons p ps) (acons q qs) = atom_rel R p q × atoms_rel R ps qs
+  atoms_rel R ps qs = ⊥
+
+-- Two lists, pointwise related.
+abbrev pub LRel : {X : Type 0} → (X → X → Type 0) → List X → List X → Type 0
+LRel {X} S [] [] = ⊤
+LRel {X} S (x ∷ xs) (y ∷ ys) = S x y × LRel S xs ys
+LRel {X} S xs ys = ⊥
+
+pub lrel-app : {X : Type 0} (S : X → X → Type 0) (a b c d : List X) → LRel S a b → LRel S c d → LRel S (a ++ c) (b ++ d)
+lrel-app S [] [] c d l m = m
+lrel-app S (x ∷ a) (y ∷ b) c d l m = (l.0, lrel-app S a b c d l.1 m)
+lrel-app S a b c d l m = absurd l
+
+pub lrel-map : {X Y : Type 0} (S : X → X → Type 0) (T : Y → Y → Type 0) (f g : X → Y) → ((x y : X) → S x y → T (f x) (g y))
+    → (xs ys : List X) → LRel S xs ys → LRel T (map f xs) (map g ys)
+lrel-map S T f g fg [] [] l = tt
+lrel-map S T f g fg (x ∷ xs) (y ∷ ys) l = (fg x y l.0, lrel-map S T f g fg xs ys l.1)
+lrel-map S T f g fg xs ys l = absurd l
+
+-- A map over related handles.
+pub lrel-mapn : (R : HRel) {Y : Type 0} (T : Y → Y → Type 0) (f g : ℕ → Y) → ((x y : ℕ) → R x y → T (f x) (g y))
+    → (xs ys : List ℕ) → ListRel R xs ys → LRel T (map f xs) (map g ys)
+lrel-mapn R T f g fg [] [] l = tt
+lrel-mapn R T f g fg (x ∷ xs) (y ∷ ys) l = (fg x y l.0, lrel-mapn R T f g fg xs ys l.1)
+lrel-mapn R T f g fg xs ys l = absurd l
+
+pub listrel-len : (R : HRel) (xs ys : List ℕ) → ListRel R xs ys → length xs ≡ length ys
+listrel-len R [] [] l = refl
+listrel-len R (x ∷ xs) (y ∷ ys) l = ap suc (listrel-len R xs ys l.1)
+listrel-len R xs ys l = absurd l
+
+pub listrel-snoc : (R : HRel) (xs ys : List ℕ) (x y : ℕ) → ListRel R xs ys → R x y → ListRel R (xs ++ (x ∷ [])) (ys ++ (y ∷ []))
+listrel-snoc R [] [] x y l r = (r, tt)
+listrel-snoc R (a ∷ xs) (b ∷ ys) x y l r = (l.0, listrel-snoc R xs ys x y l.1 r)
+listrel-snoc R xs ys x y l r = absurd l
+
+-- ---- The pieces of `atoms_node`
+
+pub concat-rel : (R : HRel) (a b : ℕ → List Atom) → ((x y : ℕ) → R x y → LRel (atom_rel R) (a x) (b y))
+    → (xs ys : List ℕ) → ListRel R xs ys → LRel (atom_rel R) (concat_atoms a xs) (concat_atoms b ys)
+concat-rel R a b ab [] [] l = tt
+concat-rel R a b ab (x ∷ xs) (y ∷ ys) l =
+  lrel-app (atom_rel R) (a x) (b y) (concat_atoms a xs) (concat_atoms b ys) (ab x y l.0) (concat-rel R a b ab xs ys l.1)
+concat-rel R a b ab xs ys l = absurd l
+
+pub flat_choose-rel : (R : HRel) (xs ys : List Atom) → LRel (atom_rel R) xs ys → (r1 r2 : List Atoms) → LRel (atoms_rel R) r1 r2
+    → LRel (atoms_rel R) (flat_choose xs r1) (flat_choose ys r2)
+flat_choose-rel R [] [] l r1 r2 rr = tt
+flat_choose-rel R (x ∷ xs) (y ∷ ys) l r1 r2 rr =
+  lrel-app (atoms_rel R) (map (acons x) r1) (map (acons y) r2) (flat_choose xs r1) (flat_choose ys r2)
+    (lrel-map (atoms_rel R) (atoms_rel R) (acons x) (acons y) (λ p q pq. (l.0, pq)) r1 r2 rr)
+    (flat_choose-rel R xs ys l.1 r1 r2 rr)
+flat_choose-rel R xs ys l r1 r2 rr = absurd l
+
+pub product-rel : (R : HRel) (l1 l2 : List (List Atom)) → LRel (LRel (atom_rel R)) l1 l2
+    → LRel (atoms_rel R) (product l1) (product l2)
+product-rel R [] [] l = (tt, tt)
+product-rel R (xs ∷ xss) (ys ∷ yss) l = flat_choose-rel R xs ys l.0 (product xss) (product yss) (product-rel R xss yss l.1)
+product-rel R l1 l2 l = absurd l
+
+pub to_atoms-rel : (R : HRel) (l1 l2 : List Atom) → LRel (atom_rel R) l1 l2 → atoms_rel R (to_atoms l1) (to_atoms l2)
+to_atoms-rel R [] [] l = tt
+to_atoms-rel R (p ∷ l1) (q ∷ l2) l = (l.0, to_atoms-rel R l1 l2 l.1)
+to_atoms-rel R l1 l2 l = absurd l
+
+pub tup-rel : (R : HRel) (p1 p2 : List Atoms) → LRel (atoms_rel R) p1 p2 → LRel (atom_rel R) (map atup p1) (map atup p2)
+tup-rel R p1 p2 l = lrel-map (atoms_rel R) (atom_rel R) atup atup (λ x y s. s) p1 p2 l
+
+pub long_with-rel : (R : HRel) (q1 q2 : List Atom) → LRel (atom_rel R) q1 q2 → (p1 p2 : List Atoms) → LRel (atoms_rel R) p1 p2
+    → LRel (atom_rel R) (long_with q1 p1) (long_with q2 p2)
+long_with-rel R [] [] l p1 p2 pp = tup-rel R p1 p2 pp
+long_with-rel R (q ∷ qs) (q' ∷ qs') l p1 p2 pp =
+  lrel-map (atoms_rel R) (atom_rel R) (λ ps. avar ps (to_atoms (q ∷ qs))) (λ ps. avar ps (to_atoms (q' ∷ qs')))
+    (λ x y s. (s, to_atoms-rel R (q ∷ qs) (q' ∷ qs') l)) p1 p2 pp
+long_with-rel R q1 q2 l p1 p2 pp = absurd l
+
+pub var_atoms-rel : (R : HRel) (a b : ℕ → List Atom) → ((x y : ℕ) → R x y → LRel (atom_rel R) (a x) (b y))
+    → (hs hs' : List ℕ) → ListRel R hs hs' → (r r' : ℕ) → R r r' → (k : ℕ)
+    → LRel (atom_rel R) (var_atoms a hs r k) (var_atoms b hs' r' k)
+var_atoms-rel R a b ab hs hs' l r r' rr zero =
+  long_with-rel R (a r) (b r') (ab r r' rr) (product (map a hs)) (product (map b hs'))
+    (product-rel R (map a hs) (map b hs') (lrel-mapn R (LRel (atom_rel R)) a b ab hs hs' l))
+var_atoms-rel R a b ab hs hs' l r r' rr (suc k) =
+  lrel-app (atom_rel R) (map atup (product (map a hs))) (map atup (product (map b hs')))
+    (var_atoms a (hs ++ (r ∷ [])) r k) (var_atoms b (hs' ++ (r' ∷ [])) r' k)
+    (tup-rel R (product (map a hs)) (product (map b hs'))
+      (product-rel R (map a hs) (map b hs') (lrel-mapn R (LRel (atom_rel R)) a b ab hs hs' l)))
+    (var_atoms-rel R a b ab (hs ++ (r ∷ [])) (hs' ++ (r' ∷ [])) (listrel-snoc R hs hs' r r' l rr) r r' rr k)
+
+pub typ-rel : (R : HRel) (t u : ℕ) → R t u → (l : List ℕ) → LRel (atom_rel R) (map (λ k. atyp k t) l) (map (λ k. atyp k u) l)
+typ-rel R t u r [] = tt
+typ-rel R t u r (k ∷ l) = ((refl, r), typ-rel R t u r l)
+
+-- Matching nodes split into matching atoms, given matching atoms for related parts and the same kinds.
+pub atoms_node-rel : (R : HRel) (a b : ℕ → List Atom) → ((x y : ℕ) → R x y → LRel (atom_rel R) (a x) (b y))
+    → (ks1 ks2 : ℕ → List ℕ) → ((t u : ℕ) → R t u → ks1 t ≡ ks2 u) → (L : ℕ)
+    → (m n : Node) → node_rel R m n → LRel (atom_rel R) (atoms_node a ks1 L m) (atoms_node b ks2 L n)
+atoms_node-rel R a b ab ks1 ks2 kk L (Any) (Any) r = (tt, tt)
+atoms_node-rel R a b ab ks1 ks2 kk L (Bottom) (Bottom) r = tt
+atoms_node-rel R a b ab ks1 ks2 kk L (Nominal d) (Nominal e) r = (r, tt)
+atoms_node-rel R a b ab ks1 ks2 kk L (Union xs) (Union ys) r = concat-rel R a b ab xs ys r
+atoms_node-rel R a b ab ks1 ks2 kk L (Tuple xs) (Tuple ys) r =
+  tup-rel R (product (map a xs)) (product (map b ys)) (product-rel R (map a xs) (map b ys) (lrel-mapn R (LRel (atom_rel R)) a b ab xs ys r))
+atoms_node-rel R a b ab ks1 ks2 kk L (Vararg xs x) (Vararg ys y) r =
+  subst (λ n. LRel (atom_rel R) (var_atoms a xs x (L - length xs)) (var_atoms b ys y (L - n))) (listrel-len R xs ys r.0)
+    (var_atoms-rel R a b ab xs ys r.0 x y r.1 (L - length xs))
+atoms_node-rel R a b ab ks1 ks2 kk L (TypeOf t) (TypeOf u) r =
+  subst (λ l. LRel (atom_rel R) (map (λ k. atyp k t) (ks1 t)) (map (λ k. atyp k u) l)) (kk t u r) (typ-rel R t u r (ks1 t))
+atoms_node-rel R a b ab ks1 ks2 kk L (TypeEgal k t) (TypeEgal j u) r = ((r.0, r.1), tt)
+atoms_node-rel R a b ab ks1 ks2 kk L m n r = absurd r
+
+-- ---- A handle's atoms
+
+-- Related handles' atoms match, at the same fuel and bound.
+pub atoms-rel : (st1 st2 : List Node) (RA : HRel) → CorrA st1 st2 RA → WellFormed st1 → WellFormed st2 → (f L h k : ℕ) → RA h k
+    → LRel (atom_rel RA) (atoms f L st1 h) (atoms f L st2 k)
+atoms-rel st1 st2 RA co wf1 wf2 zero L h k r = tt
+atoms-rel st1 st2 RA co wf1 wf2 (suc f) L h k r =
+  onode-map2 RA (LRel (atom_rel RA)) (atoms_node (λ x. atoms f L st1 x) (λ t. member_kinds st1 t) L)
+    (atoms_node (λ x. atoms f L st2 x) (λ t. member_kinds st2 t) L) [] [] tt
+    (atoms_node-rel RA (λ x. atoms f L st1 x) (λ x. atoms f L st2 x) (λ x y xy. atoms-rel st1 st2 RA co wf1 wf2 f L x y xy)
+      (λ t. member_kinds st1 t) (λ t. member_kinds st2 t) (λ t u tu. member_kinds-rel st1 st2 RA co wf1 wf2 t u tu) L)
+    (get_elem? st1 h) (get_elem? st2 k) (get-rel st1 st2 RA co h k r)
+
+-- And at each copy's own length, as `is_sub` reads them.
+pub atoms-len : (st1 st2 : List Node) (RA : HRel) → CorrA st1 st2 RA → WellFormed st1 → WellFormed st2 → (L h k : ℕ) → RA h k
+    → LRel (atom_rel RA) (atoms (length st1) L st1 h) (atoms (length st2) L st2 k)
+atoms-len st1 st2 RA co wf1 wf2 L h k r =
+  let l = rel-lt st1 st2 RA co h k r in
+  let F = length st1 + length st2 in
+  let e1 : atoms (length st1) L st1 h ≡ atoms F L st1 h = atoms-stab (length st1) F L st1 wf1 h (grind (l.0)) (grind (l.0)) in
+  let e2 : atoms F L st2 k ≡ atoms (length st2) L st2 k = atoms-stab F (length st2) L st2 wf2 k (grind (l.1)) (grind (l.1)) in
+  subst (λ x. LRel (atom_rel RA) x (atoms (length st2) L st2 k)) (sym e1)
+    (subst (λ y. LRel (atom_rel RA) (atoms F L st1 h) y) e2 (atoms-rel st1 st2 RA co wf1 wf2 F L h k r))

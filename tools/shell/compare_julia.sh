@@ -7,8 +7,10 @@
 # Both sides are normalised as the conformance tests normalise them (#1535): by the file's `# compare:`
 # header, or its folder's default if it is a conformance program (tests/conformance/compare_defaults.txt),
 # applied by tools/typescript/src/compare.ts, which says what each mode does. A file with neither is
-# compared as the conformance reports are, `paths frames`: the file's path written FILE (Julia also
-# writes `~` for the home directory), and Julia's stack trace cut, since verne writes none. A `merged`
+# compared as the conformance reports are, `paths frames untraced` (#1544): the file's path written FILE
+# (Julia also writes `~` for the home directory), Julia's stack trace reduced to the user's frames, and
+# those set aside before the two are compared, since verne writes no trace yet (#1699). A file whose
+# header is `# compare: paths frames` is held to Julia's user frames. A `merged`
 # file also has its two streams compared through one pipe, in order (#957). Each stream that differs
 # byte for byte is then held to Julia's by the library's `agree` (#1634): the float relation for a
 # `float` program, and the program's entries in tests/conformance/profile_differences.txt; a `diff` is
@@ -21,7 +23,7 @@ verne="$root/bazel-bin/$(bun "$root/tools/typescript/src/crate_dirs.ts" cli)/ver
 [ -x "$verne" ] || { echo "error: no $verne: bazel build //$(bun "$root/tools/typescript/src/crate_dirs.ts" cli)/verne" >&2; exit 2; }
 [ $# -gt 0 ] || { echo "usage: tools/shell/compare_julia.sh FILE..." >&2; exit 2; }
 compare=(bun "$root/tools/typescript/src/compare.ts")
-fallback="paths frames"
+fallback="paths frames untraced"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 differ=0

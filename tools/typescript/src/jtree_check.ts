@@ -12,13 +12,19 @@
  * splats and `&x`; tuples; indexing; blocks in brackets; juxtaposition; and as statements, assignments,
  * destructuring, `op=`, `if`/`elseif`/`else`, `while`, `for` over several iterations, `outer` ones and
  * patterns, `let`, `local`, `global`, `begin`, and function definitions, their parameters typed, with
- * defaults and `...`; at the top level, on lines and after `;`. A mismatch prints the tree, the source
- * and what Julia read, and the run fails.
+ * defaults and `...`; at the top level, on lines and after `;`; pairs (`=>`), the subtype forms, and
+ * strings with interpolations, as operands and as statements. All of these must print.
+ *
+ * As many again are wild trees: any of the forms in any place of any other, with odd names and literals.
+ * The printer may refuse one (`PrintError`), and must write every other so that it reads back.
+ *
+ * A mismatch prints the tree, the source and what Julia read, and the run fails.
  *
  * `--rattle` checks syntax_treeform's printer (`source`, #755 layer 4), proved equal to its spec, the
  * same way: each tree, with no layout drawn, goes through its driver, which prints it and parses what it
  * printed with Verne's parser (`passes`). The source must be jtree's (`source(tree)`), JuliaSyntax must
- * read it back as the tree, and Verne's parser must agree.
+ * read it back as the tree, and Verne's parser must agree. Its programs have no pairs, subtype forms or
+ * strings, and there are no wild trees: syntax_treeform's printer doesn't follow jtree's on those.
  *
  *     bun tools/typescript/src/jtree_check.ts --rattle --count 2000 --seed 1
  *
@@ -26,20 +32,73 @@
  * them, `jtree_testdata/random_trees.txt`).
  *
  * The trees and layouts are drawn from Python's `random.Random(seed)` (`lib/pyrandom.ts`), in the order
- * the Python tool drew them, so a seed gives the programs it gave.
+ * the Python tool drew them.
  */
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { cratePath } from "../lib/crate_dirs.ts";
-import { Leaf, Node, oneLine, source, type Tree, write } from "../lib/jtree.ts";
+import { Leaf, Node, oneLine, PrintError, source, type Tree, write } from "../lib/jtree.ts";
 import { PyRandom } from "../lib/pyrandom.ts";
 import { JULIA, juliaCommand, juliaVersion, pyStrip, referenceJulia, ROOT, splitLines } from "../lib/toolkit.ts";
 
 const NAMES = ["a", "b", "x", "y", "z"];
-const BINARY = ["+", "-", "*", "/", "%", "^", "&", "|", "÷", "⊻", "<<", ">>", ">>>", "//", ":"];
-const COMPARE = ["==", "!=", "<", "<=", ">", ">=", "===", "!==", "≤", "≠"];
+const BINARY = ["+", "-", "*", "/", "%", "^", "&", "|", "÷", "⊻", "<<", ">>", ">>>", "//", ":", "=>"];
+// `a <: b` alone is `(<: a b)`, and in a chain a comparison's operator like the others.
+const COMPARE = ["==", "!=", "<", "<=", ">", ">=", "===", "!==", "≤", "≠", "<:", ">:"];
+// A string's text, as Julia shows it: what would join a name before it, and what needs an escape.
+const TEXTS = ['"a"', '" b"', '"_"', '"!"', '"′"', '"é"', '"(y)"', '"[1]"', '") : "', '"\\n"', '"\\$x"', '"\\""'];
+// The forms of a wild tree: every head the printer writes, and places it refuses.
+const WILD = [
+  "(call-i ?a => ?b)", "(call-i ?a < ?b)", "(call-i ?a + ?b)", "(call-i ?a ^ ?b)", "(call-i ?a : ?b)", "(call-i ?a <: ?b)",
+  "(call-pre - ?a)", "(call-pre <: ?a)", "(<: ?a ?b)", "(>: ?a ?b)", "(<:-pre ?a)", "(>:-pre ?a)", "(comparison ?a == ?b <: ?c)",
+  "(&& ?a ?b)", "(|| ?a ?b)", "(? ?a ?b ?c)", "(= ?a ?b)", "(op= ?a + ?b)", "(call ?a ?b)", "(call f ?a (parameters (= k ?b)))",
+  "(tuple-p ?a ?b)", "(tuple ?a ?b)", "(curly ?a ?b)", "(vect ?a ?b)", "(ref ?a ?b)", "(juxtapose ?a ?b)", "(::-i ?a ?b)",
+  "(... ?a)", "(& ?a)", "(block-p ?a ?b)", "(block ?a ?b)", '(string ?a "x"::String ?b)', "(string ?a)", "(return ?a)", "(break)",
+  "(local ?a ?b)", "(global ?a)", "(function-= ?a ?b)", "(function ?a (block ?b))", "(if ?a (block ?b) ?c)",
+  "(while ?a (block ?b))", "(let (block ?a ?b) (block))", "(for (iteration (in ?a ?b)) (block))",
+  "(for (iteration (in (outer ?a) ?b)) (block))",
+];
 
 const ident = (name: string) => new Leaf(name, "Identifier");
+// The wild trees' leaves: some are names or operators only in some places, and some have no source.
+const ODD: Leaf[] = [
+  ...["a", "b", "x"].map(ident),
+  new Leaf("1", "Integer"),
+  new Leaf("-1", "Integer"),
+  new Leaf("1.5", "Float"),
+  new Leaf("true", "Bool"),
+  ...["+", "-", "<", "=>", "in", "where", "outer", "e", "<:", "&", "end"].map(ident),
+  new Leaf("1.50", "Float"),
+  new Leaf('"s"', "String"),
+];
+
+/** The leaf `text` stands for, its kind after `::` or from its spelling, as jtree.py's `atom` reads it. */
+function atom(text: string): Leaf {
+  const written = /^(.+)::([A-Z][A-Za-z0-9]*)$/.exec(text);
+  if (written) return new Leaf(written[1] ?? "", written[2] ?? "");
+  if (/^-?\d+$/.test(text)) return new Leaf(text, "Integer");
+  if (/^-?\d+\.\d+(e-?\d+)?$/.test(text)) return new Leaf(text, "Float");
+  return new Leaf(text, text === "true" || text === "false" ? "Bool" : text.startsWith('"') ? "String" : "Identifier");
+}
+
+/** The tree an S-expression (a `WILD` form) stands for, each `?hole` filled by `hole()`, in the order they appear. */
+export function fill(form: string, hole: () => Tree): Tree {
+  const tokens = form.match(/[()]|"(?:[^"\\]|\\.)*"(?:::\w+)?|[^\s()]+/g) ?? [];
+  let at = 0;
+  const read = (): Tree => {
+    const t = tokens[at++] ?? "";
+    if (t === "(") {
+      const head = tokens[at++] ?? "";
+      const children: Tree[] = [];
+      while (tokens[at] !== ")") children.push(read());
+      at++;
+      return new Node(head, children);
+    }
+    if (t.length > 1 && t.startsWith("?")) return hole();
+    return atom(t);
+  };
+  return read();
+}
 const pick = <T>(xs: T[], i: number): T => xs[i] as T;
 const times = <T>(n: number, f: () => T): T[] => Array.from({ length: n }, f);
 
@@ -48,7 +107,11 @@ const times = <T>(n: number, f: () => T): T[] => Array.from({ length: n }, f);
  * (`[a(), b()][draw(1)]`), so such choices here build them all too, in order, and then draw.
  */
 export class Gen {
-  constructor(readonly rng: PyRandom) {}
+  /** `extended` programs have pairs, subtype forms and strings; `--rattle`'s don't. */
+  constructor(
+    readonly rng: PyRandom,
+    readonly extended = true,
+  ) {}
 
   draw = (top: number): number => this.rng.randint(0, top);
 
@@ -63,7 +126,7 @@ export class Gen {
 
   expr(depth: number): Tree {
     if (depth <= 0) return this.leaf();
-    const k = this.draw(14);
+    const k = this.draw(this.extended ? 15 : 14);
     const d = depth - 1;
     if (k <= 2) return this.leaf();
     if (k === 11) {
@@ -81,8 +144,10 @@ export class Gen {
       return new Node("ref", [base, ...times(1 + this.draw(1), index)]);
     }
     if (k === 14) return new Node("block", times(this.draw(2), () => this.item(d)));
+    if (k === 15) return this.string(d);
     if (k === 3) {
-      const op = pick(BINARY, this.draw(BINARY.length - 1));
+      const binary = this.extended ? BINARY : BINARY.filter((op) => op !== "=>");
+      const op = pick(binary, this.draw(binary.length - 1));
       return new Node("call-i", [this.expr(d), ident(op), this.expr(d)]);
     }
     if (k === 4) {
@@ -93,16 +158,21 @@ export class Gen {
       let x = this.expr(d);
       // A prefix call on a tuple has no source (`-(a, b)` is a call): bracket it as a call's argument.
       if (x instanceof Node && x.head.startsWith("tuple-p")) x = new Node("call", [ident("f"), x]);
-      return new Node("call-pre", [ident(pick(["-", "!"], this.draw(1))), x]);
+      const prefixes = this.extended ? ["-", "!", "<:", ">:"] : ["-", "!"];
+      const op = pick(prefixes, this.draw(prefixes.length - 1));
+      return op === "<:" || op === ">:" ? new Node(op + "-pre", [x]) : new Node("call-pre", [ident(op), x]);
     }
     if (k === 6) {
       const n = 1 + this.draw(1);
       const parts: Tree[] = [this.expr(d)];
       for (let i = 0; i < n; i++) {
-        const op = ident(pick(COMPARE, this.draw(COMPARE.length - 1)));
+        const compare = this.extended ? COMPARE : COMPARE.filter((o) => o !== "<:" && o !== ">:");
+        const op = ident(pick(compare, this.draw(compare.length - 1)));
         parts.push(op, this.expr(d));
       }
-      return n > 1 ? new Node("comparison", parts) : new Node("call-i", parts);
+      if (n > 1) return new Node("comparison", parts);
+      const [a, op, b] = parts as [Tree, Leaf, Tree];
+      return op.text === "<:" || op.text === ">:" ? new Node(op.text, [a, b]) : new Node("call-i", parts);
     }
     if (k === 7) {
       const head = pick(["&&", "||"], this.draw(1));
@@ -153,6 +223,18 @@ export class Gen {
     return ident(pick(NAMES, this.draw(NAMES.length - 1)));
   }
 
+  /** Texts and interpolations, no two texts together, which would be one. */
+  string(depth: number): Node {
+    const parts: Tree[] = [];
+    const n = 1 + this.draw(3);
+    for (let i = 0; i < n; i++) {
+      const tail = parts.at(-1);
+      if (this.draw(1) && !(tail instanceof Leaf && tail.kind === "String")) parts.push(new Leaf(pick(TEXTS, this.draw(TEXTS.length - 1)), "String"));
+      else parts.push(this.draw(1) ? this.name() : this.expr(depth));
+    }
+    return new Node("string", parts);
+  }
+
   /** What a destructuring assigns to: names, or names and a nested pattern. */
   pattern(): Node {
     const inner = [this.name(), new Node("tuple-p", [this.name(), this.name()]), new Node("tuple-p-,", [this.name()])];
@@ -188,12 +270,13 @@ export class Gen {
   }
 
   stmt(depth: number): Tree {
-    const k = this.draw(11);
+    const k = this.draw(this.extended ? 12 : 11);
     const d = depth - 1;
     if (k === 0 || depth <= 0) {
       const name = ident(pick(NAMES, this.draw(NAMES.length - 1)));
       return new Node("=", [name, this.expr(2)]);
     }
+    if (k === 12) return this.string(2);
     if (k === 8) {
       const pat = this.pattern();
       return new Node("=", [pat, this.expr(2)]);
@@ -251,6 +334,12 @@ export class Gen {
       "toplevel",
       lines.map((x) => (x.length === 1 ? (x[0] as Tree) : new Node("toplevel-;", x))),
     );
+  }
+
+  wild(depth: number): Tree {
+    if (depth <= 0 || this.draw(3) === 0) return pick(ODD, this.draw(ODD.length - 1));
+    const form = pick(WILD, this.draw(WILD.length - 1));
+    return fill(form, () => this.wild(depth - 1));
   }
 }
 
@@ -392,7 +481,7 @@ export function main(argv: string[]): number {
     console.error(`${USAGE}\njtree_check.ts: error: ${args}`);
     return 2;
   }
-  const gen = new Gen(new PyRandom(args.seed));
+  const gen = new Gen(new PyRandom(args.seed), !args.rattle);
   if (args.emit) {
     console.log(times(args.count, () => oneLine(gen.program())).join("\n"));
     return 0;
@@ -409,6 +498,19 @@ export function main(argv: string[]): number {
     const tree = gen.program();
     cases.push([tree, source(tree, gen.draw)]);
   }
+  let refused = 0;
+  for (let i = 0; i < args.count; i++) {
+    const tree = new Node(
+      "toplevel",
+      times(1 + gen.draw(1), () => gen.wild(3)),
+    );
+    try {
+      cases.push([tree, source(tree, gen.draw)]);
+    } catch (e) {
+      if (!(e instanceof PrintError)) throw e;
+      refused++;
+    }
+  }
   const out = juliaReads(cases.map(([, s]) => s));
   const bad: [Tree, string, string][] = [];
   for (let i = 0; i < Math.min(cases.length, out.length); i++) {
@@ -416,7 +518,9 @@ export function main(argv: string[]): number {
     const got = out[i] as string;
     if (oneLine(t) !== got) bad.push([t, s, got]);
   }
-  const lines = [`jtree: ${cases.length} programs (seed ${args.seed}): ${cases.length - bad.length} read back as printed, ${bad.length} differ`];
+  const lines = [
+    `jtree: ${args.count} programs and as many wild trees (seed ${args.seed}): ${cases.length - bad.length} read back as printed, ${bad.length} differ, ${refused} wild ones refused`,
+  ];
   for (const [t, s, got] of [...bad].sort((a, b) => cpLength(a[1]) - cpLength(b[1])).slice(0, 5)) {
     // the shortest say most
     lines.push(`  tree:   ${oneLine(t)}\n  source: ${pyRepr(s)}\n  julia:  ${got}\n`);

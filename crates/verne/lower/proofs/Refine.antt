@@ -10,9 +10,9 @@ from std.Option use Option, some, none
 from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
 from std.List use append_assoc, append-nil
 from Rattle.ir.specs.Linear use LOperand, LStmt
-from Rattle.base.specs use Value, Outcome, ok, thrown, nothing, Exception, unsupported
+from Rattle.base.specs use Value, Outcome, ok, thrown, nothing, Exception, unsupported, not_callable
 from Rattle.ir.specs use CodeInfo, atom, global, main, ssa, unreachable, call, base, slot, core, Module
-from Rattle.eval.specs.EvalIr use callee_m, is_kwcall, is_apply_type, is_type_var, read_global, fn_of
+from Rattle.eval.specs.EvalIr use callee_m, is_kwcall, is_apply_type, is_type_var, read_global
 from Rattle.eval.specs.Monad use pure
 from Rattle.lexer.specs.Lex use same
 from text.TextBytes use bytes
@@ -960,18 +960,16 @@ call-walks-value lin xs ys t op0 j0 ops vs i m v oj rv0 z is st =
     | thrown y ↦ λ e. grind (found, args, e, rv0, z)
   ] refl
 
--- Else, with no method bodies, the value isn't called: `unsupported`.
-pub call-walks-other : (lin : Linear) (xs ys : List Item) (t : ℕ) (op0 : LOperand) (j0 : ℕ) (ops : List LOperand) (m : Machine) (v : Value)
+-- Else, with no method bodies, the value isn't called: the arguments read, `not_callable` (#1801).
+pub call-walks-other : (lin : Linear) (xs ys : List Item) (t : ℕ) (op0 : LOperand) (j0 : ℕ) (ops : List LOperand) (vs : List Value) (i : ℕ) (m : Machine) (v : Value)
     → operand (tables lin).0 op0 ≡ ssa j0 → read (renumber lin) (ssa j0) m ≡ ok v → eqb (bt.value_op v) 0 ≡ true
-    → Linear.items lin ≡ xs ++ (item t (l_call (op0 ∷ ops)) ∷ ys)
-    → walk (renumber lin) 1 (count xs + 1) m ≡ ended (finished (thrown unsupported)) m
-call-walks-other lin xs ys t op0 j0 ops m v oj rv0 z is =
+    → Linear.items lin ≡ xs ++ (item t (l_call (op0 ∷ ops)) ∷ ys) → AllStable lin ops vs i m
+    → walk (renumber lin) 1 (count xs + 1) m ≡ ended (finished (thrown (not_callable v vs))) m
+call-walks-other lin xs ys t op0 j0 ops vs i m v oj rv0 z is st =
   let found : stmt_at (renumber lin) (count xs + 1) ≡ some (call (ssa j0 ∷ operands (tables lin).0 ops)) =
     grind (oj, is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_call (op0 ∷ ops))) in
-  elim (fn_of v) as (λ q. fn_of v ≡ q → walk (renumber lin) 1 (count xs + 1) m ≡ ended (finished (thrown unsupported)) m) [
-    | some d ↦ λ fv. grind (found, rv0, fv, z)
-    | none ↦ λ fv. grind (found, rv0, fv, z)
-  ] refl
+  let args = reads-all lin ops vs i m st in
+  grind (found, args, rv0, z)
 
 -- The call statement of a value the callee's statement read, on operands that read their values:
 -- `value_call_r`'s flow and state.
@@ -986,9 +984,9 @@ main-step lin lp xs ys t op0 ops v vs m s j0 is h oj st agree room =
   elim (eqb (bt.value_op v) 0) as (λ q. eqb (bt.value_op v) 0 ≡ q
       → Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.value_call_r v vs s).0 (rv.value_call_r v vs s).1) [
     | true ↦ λ z.
-        let cw = call-walks-other lin xs ys t op0 j0 ops m v oj rv0 z is in
-        let same-u : rv.value_call_r v vs s ≡ (rv.threw unsupported, s) = grind (z) in
-        let out : Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.threw unsupported) s = (1, m, cw, agree.0) in
+        let cw = call-walks-other lin xs ys t op0 j0 ops vs (count xs + 1 - 1) m v oj rv0 z is st.1 in
+        let same-u : rv.value_call_r v vs s ≡ (rv.threw (not_callable v vs), s) = grind (z) in
+        let out : Sim lin lp (count xs + 1) (count xs + 2) (l_temp t) m (rv.threw (not_callable v vs)) s = (1, m, cw, agree.0) in
         subst goal (sym same-u) out
     | false ↦ λ z.
         let cw = call-walks-value lin xs ys t op0 j0 ops vs (count xs + 1 - 1) m v oj rv0 z is st.1 in
@@ -1472,6 +1470,7 @@ pub cmp-init-other : (n : ℕ) (c : lw.Ctx) (k : ℕ) (v body : Res) (b : lw.Bui
 cmp-init-other n c k v (sc.block ids inner) b nb = absurd (nb ids inner refl)
 cmp-init-other n c k v (sc.r_lit l) b nb = refl
 cmp-init-other n c k v (sc.r_closure x a ns ts cs q) b nb = refl
+cmp-init-other n c k v (sc.r_more x w a ns ts cs q) b nb = refl
 cmp-init-other n c k v (sc.r_quoted x) b nb = refl
 cmp-init-other n c k v (sc.r_core x) b nb = refl
 cmp-init-other n c k v (sc.r_ssa_let x a q) b nb = refl
@@ -2308,7 +2307,9 @@ chain-sim n f c rc a op y rest iha ihy ihl = λ b.
                     let held : get_or (Frame.slots (Machine.frame m5)) k none ≡ some (bool false) = grind (elements, lengths, kin, sm.5, ls3) in
                     let mr = merge-read lin pre-R post (lw.Build.temps b3) k m5 (bool false) jr cj shape-R h (grind (room, ec, lv3, sm.4, c-R, c-res, lengths)) held in
                     let m6 = put_value jr (bool false) m5 in
-                    let w1 = walk-then (renumber lin) sm.0 1 (cT + 1) (cR + 3) m3 m4 (at jr m5) (grind (q.1, c-lf)) (grind (af, c-af, c-res)) in
+                    -- `q.1`'s end, `count pre-lf + 1`, by `c-lf`: a rewrite, so that `walk` isn't unfolded.
+                    let jl : count pre-lf + 1 ≡ cR + 3 = grind only (c-lf) in
+                    let w1 = walk-then (renumber lin) sm.0 1 (cT + 1) (cR + 3) m3 m4 (at jr m5) (subst (λ x. walk (renumber lin) sm.0 (cT + 1) m3 ≡ at x m4) jl q.1) (grind (af, c-af, c-res)) in
                     let w2 = walk-then (renumber lin) (sm.0 + 1) 1 (cT + 1) jr m3 m5 (at Je m6) w1 (grind (mr.0, c-res)) in
                     let a = a4 k (some (bool false)) sm.2 kloc in
                     let stv : Stable lin res.0 jr m6 v = subst (λ (x : Value). Stable lin res.0 jr m6 x) (sym q.0) mr.1 in
@@ -2764,6 +2765,7 @@ pub for-run : (n f : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (later : Bool) (it body : 
     → get_or (Frame.slots (Machine.frame m)) (lw.Ctx.slots c + lw.Build.extra (lw.cmp n c it b).1) none ≡ some nv
     → Sim lin (lw.Ctx.loops c) (count (lw.Build.items (for_pre n c it b)) + 1) (count (lw.Build.items (lw.for_node (lw.cmp n) c later it body b).1) + 1)
         lw.nothing_op m (rv.iter_r wf (rv.reval f) rc later iv body nv s).0 (rv.iter_r wf (rv.reval f) rc later iv body nv s).1
+unfolding rv.not_r
 for-run n f c rc later it body b ihb post lin is h lab zero iv nv m s agree room rm tg sti held = tt
 for-run n f c rc later it body b ihb post lin is h lab (suc wf) iv nv m s agree room rm tg sti held =
   let ri = lw.cmp n c it b in
@@ -4687,6 +4689,7 @@ abbrev pub SuppCall : (lw.Ctx → Res → Type 0) → lw.Ctx → List Res → Ty
 SuppCall P c (sc.global fname ∷ args) = SuppArgs P c args
 SuppCall P c (sc.slot k ∷ args) = (k < lw.Ctx.slots c) × (k < lw.top) × SuppArgs P c args
 SuppCall P c (sc.r_core g ∷ args) = Each (P c) args
+SuppCall P c (sc.r_ssa_ref x ∷ args) = SuppArgs P c args
 SuppCall P c other = Unit {0}
 
 abbrev pub SuppTwo : (lw.Ctx → Res → Type 0) → lw.Ctx → List Res → Type 0
@@ -4765,6 +4768,7 @@ Supp (suc n) c (sc.r_struct_decl w t s m ns ts) = ⊥
 Supp (suc n) c (sc.r_new t ns cs) = ⊥
 Supp (suc n) c (sc.r_method f w ns ts body) = ⊥
 Supp (suc n) c (sc.r_closure t w ns ts cs body) = ⊥
+Supp (suc n) c (sc.r_more t a w ns ts cs body) = ⊥
 Supp (suc n) c other = Unit {0}
 
 -- A `cond` of types, at a known test.
@@ -4777,6 +4781,82 @@ cond-false {A} {B} q e x = subst (λ (p : Bool). cond p A B) e x
 -- The induction's hypothesis: each part, in any context that agrees on the loop, is covered.
 abbrev pub IH : ℕ → Type 0
 IH n = (c : lw.Ctx) (rc : rv.RCtx) (r : Res) → InLoop c rc → Supp n c r → NodeSim n n c rc r
+
+-- ---- A callee bound to a name (#1659)
+
+-- A run equal to a lemma's wherever the contexts agree (the values bound to names, read through
+-- `CtxAgree`) carries it.
+pub sim-by-ctx : (c : lw.Ctx) (rc : rv.RCtx) (code : lw.Build → LOperand × lw.Build) (run run' : rv.RState → rv.Flow × rv.RState)
+    → ((lin : Linear) (i : ℕ) (m : Machine) → CtxAgree lin c rc i m → (s : rv.RState) → run s ≡ run' s)
+    → Simulates c rc code run' → Simulates c rc code run
+sim-by-ctx c rc code run run' er sm = λ b. let d = sm b in
+  (d.0, λ post lin m s is h agree room rm lab tg.
+    let inner = d.1 post lin m s is h agree room rm lab tg in
+    grind (inner, er lin (count (lw.Build.items b) + 1 - 1) m tg s))
+
+-- A name bound in the lowering's context is bound in `reval`'s, where the contexts agree; and one
+-- unbound in one is unbound in the other.
+pub ssa-some : (lin : Linear) (c : lw.Ctx) (rc : rv.RCtx) (x : List ℕ) (o : LOperand) (i : ℕ) (m : Machine)
+    → lw.ssa_op x (lw.Ctx.ssa c) ≡ some o → CtxAgree lin c rc i m
+    → (w : Value) × (rv.ssa_val x (rv.RCtx.ssa rc) ≡ some w) × Stable lin o i m w
+ssa-some lin c rc x o i m e tg =
+  let F : SsaFound lin (some o) (rv.ssa_val x (rv.RCtx.ssa rc)) i m =
+    subst (λ oo. SsaFound lin oo (rv.ssa_val x (rv.RCtx.ssa rc)) i m) e (ssa-find lin x (lw.Ctx.ssa c) (rv.RCtx.ssa rc) i m tg.5) in
+  elim (rv.ssa_val x (rv.RCtx.ssa rc)) as (λ ov. rv.ssa_val x (rv.RCtx.ssa rc) ≡ ov → SsaFound lin (some o) ov i m
+      → (w : Value) × (rv.ssa_val x (rv.RCtx.ssa rc) ≡ some w) × Stable lin o i m w) [
+    | some w ↦ λ ev st. (w, ev, st)
+    | none ↦ λ ev st. absurd st
+  ] refl F
+
+pub ssa-none : (lin : Linear) (c : lw.Ctx) (rc : rv.RCtx) (x : List ℕ) (i : ℕ) (m : Machine)
+    → lw.ssa_op x (lw.Ctx.ssa c) ≡ none → CtxAgree lin c rc i m → rv.ssa_val x (rv.RCtx.ssa rc) ≡ none
+ssa-none lin c rc x i m e tg =
+  let F : SsaFound lin none (rv.ssa_val x (rv.RCtx.ssa rc)) i m =
+    subst (λ oo. SsaFound lin oo (rv.ssa_val x (rv.RCtx.ssa rc)) i m) e (ssa-find lin x (lw.Ctx.ssa c) (rv.RCtx.ssa rc) i m tg.5) in
+  elim (rv.ssa_val x (rv.RCtx.ssa rc)) as (λ ov. rv.ssa_val x (rv.RCtx.ssa rc) ≡ ov → SsaFound lin none ov i m
+      → rv.ssa_val x (rv.RCtx.ssa rc) ≡ none) [
+    | some w ↦ λ ev st. absurd st
+    | none ↦ λ ev st. ev
+  ] refl F
+
+-- An operand's read into a statement of its own, walked, when the operand reads `w`: `w` stored.
+pub atom-walks : (lin : Linear) (xs ys : List Item) (t : ℕ) (o : LOperand) (w : Value) (m : Machine)
+    → Linear.items lin ≡ xs ++ (item t (l_atom o) ∷ ys)
+    → read (renumber lin) (operand (tables lin).0 o) m ≡ ok w
+    → walk (renumber lin) 1 (count xs + 1) m ≡ at (count xs + 2) (put_value (count xs + 1) w m)
+atom-walks lin xs ys t o w m is rd =
+  let found : stmt_at (renumber lin) (count xs + 1) ≡ some (atom (operand (tables lin).0 o)) =
+    grind (is, stmts-at (tables lin).0 (tables lin).1 xs ys t (l_atom o)) in
+  grind (found, rd)
+
+-- A callee bound to a name, read into a statement of its own: its operand reads the value bound to the
+-- name in `reval`'s context (`ssa-some`), which is what `callee_r` reads.
+pub ssa-callee : (c : lw.Ctx) (rc : rv.RCtx) (x : List ℕ) (o : LOperand) → lw.ssa_op x (lw.Ctx.ssa c) ≡ some o
+    → CalleeSim c rc o (sc.r_ssa_ref x)
+ssa-callee c rc x o e = λ b.
+  let atom = l_atom o in
+  (ext-emit atom b, λ post lin m s is h agree room rm lab tg.
+    let xs = lw.Build.items b in
+    let t = lw.Build.temps b in
+    let found = ssa-some lin c rc x o (count xs + 1 - 1) m e tg in
+    let w = found.0 in
+    let shape : Linear.items lin ≡ xs ++ (item t atom ∷ post) = grind (is, append_assoc) in
+    let j2 : count (lw.Build.items (lw.emit atom b).1) + 1 ≡ count xs + 2 = grind (count-append xs (item t atom ∷ [])) in
+    let room0 : count xs < length (Frame.values (Machine.frame m)) = grind (room, count-append xs (item t atom ∷ [])) in
+    let rd : read (renumber lin) (operand (tables lin).0 o) m ≡ ok w = found.2 m (λ q lt. refl) in
+    let walks = atom-walks lin xs post t o w m shape rd in
+    let keeps : Keeps (count xs) m (put_value (count xs + 1) w m) = λ i lt. grind (lt, elements, lengths) in
+    let opis = temp-operand lin xs post t atom shape h in
+    let reads = temp-reads lin xs post t atom m w shape h room0 in
+    let stable : Stable lin (l_temp t) (count xs + 2 - 1) (put_value (count xs + 1) w m) w = λ m2 kept.
+      let same-entry : get_or (Frame.values (Machine.frame m2)) (count xs + 1 - 1) none
+          ≡ get_or (Frame.values (Machine.frame (put_value (count xs + 1) w m))) (count xs + 1 - 1) none =
+        grind (kept (count xs) (grind)) in
+      grind (opis, reads, ssa-kept (renumber lin) (count xs + 1) (put_value (count xs + 1) w m) m2 same-entry) in
+    let here : Sim lin (lw.Ctx.loops c) (count xs + 1) (count xs + 2) (l_temp t) m (rv.value w) s =
+      (1, put_value (count xs + 1) w m, walks, stable, (agree.0, agree.1, agree.2), grind (keeps), grind (lengths), refl) in
+    let fl : rv.flow_of (rv.callee_r rc (sc.r_ssa_ref x) s) ≡ rv.value w = grind (found.1) in
+    grind (here, j2, fl))
 
 -- A call of a callee that `reval` reads as its operand's code does: with keyword values, `kw-sim`; else
 -- `mcall-sim`.
@@ -4836,6 +4916,22 @@ call-any n c rc (sc.global fname ∷ args) il ih sup =
 call-any n c rc (sc.slot k ∷ args) il ih sup =
   read-any n c rc (l_slot (lw.sat_add k 1)) (sc.slot k) args (slot-any-node zero zero c rc k sup.0 sup.1) il ih sup.2
 call-any n c rc (sc.r_core g ∷ args) il ih sup = core-call-any n c rc g args il ih sup
+call-any n c rc (sc.r_ssa_ref x ∷ args) il ih sup =
+  let CODE = lw.call_node (lw.cmp n) c (sc.r_ssa_ref x ∷ args) in
+  let RUN = rv.call_r (rv.reval n) rc (sc.r_ssa_ref x ∷ args) in
+  elim (lw.ssa_op x (lw.Ctx.ssa c)) as (λ oo. lw.ssa_op x (lw.Ctx.ssa c) ≡ oo → Simulates c rc CODE RUN) [
+    | some o ↦ λ e.
+        let READ = rv.read_call_r (rv.reval n) rc (sc.r_ssa_ref x) args in
+        sim-by-ctx c rc CODE RUN READ
+          (λ lin i m tg s. let found = ssa-some lin c rc x o i m e tg in grind (found.1))
+          (sim-eq c rc CODE (lw.call_read (lw.cmp n) c o args) READ READ (λ b. grind (e)) (λ s. refl)
+            (read-any n c rc o (sc.r_ssa_ref x) args (ssa-callee c rc x o e) il ih sup))
+    | none ↦ λ e.
+        sim-by-ctx c rc CODE RUN (λ s. (rv.threw unsupported, s))
+          (λ lin i m tg s. grind (ssa-none lin c rc x i m e tg))
+          (sim-eq c rc CODE lw.unsupported (λ s. (rv.threw unsupported, s)) (λ s. (rv.threw unsupported, s)) (λ b. grind (e)) (λ s. refl)
+            (unsup-sim c rc))
+  ] refl
 call-any n c rc (other ∷ args) il ih sup = unsup-eq c rc (lw.call_node (lw.cmp n) c (other ∷ args)) (rv.call_r (rv.reval n) rc (other ∷ args)) (λ b. refl) (λ s. refl)
 
 pub and-any : (n : ℕ) (c : lw.Ctx) (rc : rv.RCtx) (args : List Res) → InLoop c rc → IH n → SuppTwo (Supp n) c args
@@ -5133,6 +5229,7 @@ pass-refines (suc n) c rc (sc.r_struct_decl w t s m ns ts) il sup = absurd sup
 pass-refines (suc n) c rc (sc.r_new t ns cs) il sup = absurd sup
 pass-refines (suc n) c rc (sc.r_method f w ns ts body) il sup = absurd sup
 pass-refines (suc n) c rc (sc.r_closure t w ns ts cs body) il sup = absurd sup
+pass-refines (suc n) c rc (sc.r_more t a w ns ts cs body) il sup = absurd sup
 pass-refines (suc n) c rc other il sup = unsup-node n n c rc other (λ b. refl) (λ s. refl)
 
 -- ---- Lowered code is ordered (#467)

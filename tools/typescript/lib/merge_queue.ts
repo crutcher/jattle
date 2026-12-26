@@ -22,9 +22,20 @@ export const spawnRunner: Runner = (cmd, cwd, input) => {
   return { status: r.status ?? 1, stdout: r.stdout ?? "", stderr: (r.stderr ?? "") + (r.error ? String(r.error) : "") };
 };
 
-/** A git command's output, or a thrown error naming it. */
+/**
+ * A fetch that lost a race for a ref with another fetch in a shared repository (every worktree and
+ * agent shares one `.git`): B58's land stopped halfway on "fetching ref refs/remotes/origin/main
+ * failed: incorrect old value provided" while another lane fetched.
+ */
+export const FETCH_RACE = /incorrect old value provided|cannot lock ref|unable to update local ref/;
+
+/** A git command's output, or a thrown error naming it. A fetch that lost a ref race is tried again, up to 5 times. */
 export function git(run: Runner, cwd: string, ...args: string[]): string {
-  const r = run(["git", ...args], cwd);
+  let r = run(["git", ...args], cwd);
+  for (let i = 1; r.status !== 0 && args[0] === "fetch" && FETCH_RACE.test(r.stderr) && i < 5; i++) {
+    Bun.sleepSync(500 * i);
+    r = run(["git", ...args], cwd);
+  }
   if (r.status !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr.trim()}`);
   return r.stdout.trim();
 }
@@ -45,7 +56,8 @@ export interface Hub {
   stacks(): Stack[];
   retarget(n: number, base: string): { ok: boolean; message: string };
   ready(n: number): void;
-  squash(n: number, title: string): { ok: boolean; message: string };
+  /** Squash-merge; with `sha`, only if the PR's head is still that commit. */
+  squash(n: number, title: string, sha?: string): { ok: boolean; message: string };
   stackMerge(top: number): string;
   unstack(stack: number): void;
   link(prs: number[]): void;
@@ -77,8 +89,9 @@ export function ghHub(run: Runner, cwd: string, repo: string): Hub {
     },
     // GraphQL only (REST has no draft-to-ready): a failure, such as the shared rate limit, stops the run
     ready(n) { const r = run(["gh", "pr", "ready", String(n)], cwd); if (r.status !== 0) throw new Error(`gh pr ready ${n}: ${r.stderr.trim()}`); },
-    squash(n, title) {
-      const r = api("-X", "PUT", `repos/${repo}/pulls/${n}/merge`, "-f", "merge_method=squash", "-f", `commit_title=${title}`, "--jq", ".message");
+    squash(n, title, sha) {
+      const r = api("-X", "PUT", `repos/${repo}/pulls/${n}/merge`, "-f", "merge_method=squash", "-f", `commit_title=${title}`,
+        ...(sha ? ["-f", `sha=${sha}`] : []), "--jq", ".message");
       return { ok: r.status === 0, message: (r.stdout + r.stderr).trim() };
     },
     stackMerge(top) {
@@ -366,7 +379,9 @@ export function removedButUsed(run: Runner, cwd: string, base: string): Finding[
     const globs = [...kinds].map(k => `*${k}`);
     const hits = run(["git", "grep", "-n", "-P", word.source, "--", ...globs], cwd).stdout.split("\n").filter(Boolean);
     const parsed = hits.map(h => { const [f, n, ...rest] = h.split(":"); return { f: f!, n, text: rest.join(":"), h }; });
-    if (parsed.some(p => definedName(p.text, p.f) === name)) continue;
+    // Defined elsewhere, at any indentation: a constructor (`    foreign : Value` in types' `Sets`, B57's
+    // false alarm when #1928 removed eval's function `foreign`) or a definition inside a `mutual` block.
+    if (parsed.some(p => definedName(p.text.trimStart(), p.f) === name)) continue;
     // A file that binds the name itself (a local, a parameter, a closure's or a λ's argument) means its
     // own; its lines aren't uses of the removed definition.
     const binds = (f: string) => {
@@ -383,6 +398,75 @@ export function removedButUsed(run: Runner, cwd: string, base: string): Finding[
       return !bound.get(p.f);
     });
     for (const u of uses.slice(0, 5)) out.push({ check: "removed but used", detail: `\`${name}\`: ${u.h.slice(0, 160)}` });
+  }
+  return out;
+}
+
+/**
+ * AnTT imports the batch adds of a name its module doesn't define (B59: the #646 stack imported types'
+ * `all_by` and `any_by`, which B58 had already removed from main for facts' `every` and `some_by`; a
+ * removal already on main is not one `removedButUsed` sees). Reads each added `from Rattle.C.M use a, b`
+ * line, with its indented continuation lines, finds the module's file (`…/C/M.antt`, dots as slashes),
+ * and looks for a definition of each name in it, at any indentation. A module with no such file (a
+ * crate's generated `crate.needs`, Rattle's own `core` and `std`, a Rattle source module) is skipped.
+ */
+export function importedButUndefined(run: Runner, cwd: string, base: string): Finding[] {
+  const diff = run(["git", "diff", "-U0", base, "HEAD", "--", "*.antt"], cwd).stdout;
+  const wanted: { mod: string; name: string; where: string }[] = [];
+  let file = "", mod: string | null = null;
+  for (const line of diff.split("\n")) {
+    if (line.startsWith("+++ ")) { file = line.slice(6); mod = null; continue; }
+    if (!line.startsWith("+")) { mod = null; continue; }
+    const text = line.slice(1).replace(/--.*$/, "");
+    const m = text.match(/^\s*from\s+(\S+)\s+use\s+(.*)$/);
+    let names: string;
+    if (m) { mod = m[1]!.startsWith("Rattle.") ? m[1]! : null; names = m[2]!; }
+    else if (mod !== null && /^\s+\S/.test(text) && !/[=:→]/.test(text)) names = text;
+    else { mod = null; continue; }
+    if (mod === null) continue;
+    for (const raw of names.split(",")) {
+      const name = raw.trim().split(/\s+as\s+/)[0]!.trim();
+      if (/^[A-Za-z_][\w'\-]*$/.test(name)) wanted.push({ mod, name, where: `${file}: ${text.trim().slice(0, 120)}` });
+    }
+  }
+  if (wanted.length === 0) return [];
+  const files = run(["git", "ls-files", "*.antt"], cwd).stdout.split("\n").filter(Boolean);
+  const defs = new Map<string, Set<string> | null>();
+  const defined = (mod: string): Set<string> | null => {
+    if (defs.has(mod)) return defs.get(mod)!;
+    const tail = "/" + mod.split(".").slice(1).join("/") + ".antt";
+    const hits = files.filter(f => ("/" + f).endsWith(tail));
+    let names: Set<string> | null = null;
+    if (hits.length > 0) {
+      names = new Set();
+      for (const f of hits) {
+        const text = existsSync(join(cwd, f)) ? readFileSync(join(cwd, f), "utf8") : "";
+        let reexport = false;
+        for (const l of text.split("\n")) {
+          const d = definedName(l.trimStart(), f);
+          if (d !== null) names.add(d);
+          // A `pub from M use a, b` re-exports its names, with its indented continuation lines.
+          const pm = l.match(/^pub\s+from\s+\S+\s+use\s+(.*)$/);
+          if (pm) reexport = true;
+          else if (!(reexport && /^\s+\S/.test(l) && !/[=:→]/.test(l))) { reexport = false; continue; }
+          for (const raw of (pm ? pm[1]! : l).replace(/--.*$/, "").split(",")) {
+            const parts = raw.trim().split(/\s+as\s+/);
+            names.add((parts[1] ?? parts[0]!).trim());
+          }
+        }
+      }
+    }
+    defs.set(mod, names);
+    return names;
+  };
+  const out: Finding[] = [];
+  const seen = new Set<string>();
+  for (const w of wanted) {
+    const names = defined(w.mod);
+    const key = `${w.mod} ${w.name}`;
+    if (names === null || names.has(w.name) || seen.has(key)) continue;
+    seen.add(key);
+    out.push({ check: "imported but not defined", detail: `\`${w.name}\` from ${w.mod}: ${w.where}` });
   }
   return out;
 }
@@ -497,7 +581,13 @@ export interface LandEnv {
   recorded: (pr: number) => string[] | null;
   /** The PR's own commits now (`ownCommits`' picks), to compare with what was recorded. */
   currentPicks: (pr: number) => string[];
+  /** Whether a branch is the queue's own, to rebuild and force-push (default `OWN_BRANCH`). Any other
+   * branch (another author's PR in Handoff) is never rewritten: see `land`. */
+  own?: (branch: string) => boolean;
 }
+
+/** The branches the maintainer allowed the queue to force-push (2026-12-25): this session's own. */
+export const OWN_BRANCH = /^crutcher\/a469d9\//;
 
 function subjectOf(run: Runner, w: string, c: string): string {
   return run(["git", "log", "-1", "--format=%s", c], w).stdout.trim();
@@ -535,14 +625,24 @@ function rebuild(env: LandEnv, branch: string, shas: string[], onto: string): st
  * REST, readied if a draft, retargeted to main, unstacked first if GitHub refuses a stacked PR. Stacks
  * unstacked on the way are re-linked from their open rest. At the end main's tree must equal `tested`.
  * Returns whether it did.
+ *
+ * Another author's branch (not `env.own`) is never force-pushed (the coordinator, 2026-12-25). Its PR
+ * lands alone by REST, as it stands: the batch's fixups for it (the tested commits past its recorded
+ * picks) are cherry-picked onto its head and pushed as a fast-forward, the squash is pinned to that head,
+ * and main's tree must then equal its last tested commit, or landing stops there. Put such PRs last in
+ * the batch, after the queue's own, so each one's tested commit is main's tree after it. A linked stack
+ * of such PRs, with no fixups, lands by `gh stack merge` as it stands (REST refuses a stacked PR); one
+ * mixing in our layers or fixups is refused before anything is pushed.
  */
 export function land(env: LandEnv, tested: string, plan: [number, string[]][]): boolean {
   const { run, worktree: w, hub, log } = env;
   const pid = (c: string) => patchId(run, w, c);
   const below = new Set<string>();
+  const heads = new Map<number, string>();
   for (const [n, tested] of plan) {
     const info = hub.pr(n);
     if (info.state !== "open") { log(`#${n} is ${info.merged ? "merged" : info.state}: stop`); return false; }
+    heads.set(n, info.head);
     const rec = env.recorded(n);
     if (rec === null) { log(`#${n}: no picks recorded at assembly: stop`); return false; }
     // A layer below in this plan whose branch an earlier, stopped landing rebuilt leaves its old commit
@@ -573,10 +673,25 @@ export function land(env: LandEnv, tested: string, plan: [number, string[]][]): 
       env.sleep(3000);
     }
   };
+  const own = env.own ?? ((b: string) => OWN_BRANCH.test(b));
   const rest = (n: number, shas: string[]): boolean => {
     git(run, w, "fetch", "-q", "origin");
     const info = hub.pr(n);
-    rebuild(env, info.head, shas, "origin/main");
+    let pin: string | undefined;
+    if (own(info.head)) rebuild(env, info.head, shas, "origin/main");
+    else {
+      git(run, w, "fetch", "-q", "origin", info.head);
+      git(run, w, "checkout", "-q", "--detach", "FETCH_HEAD");
+      for (const c of shas.slice(env.recorded(n)?.length ?? shas.length)) {
+        if (run(["git", "cherry-pick", c], w).status !== 0) {
+          run(["git", "cherry-pick", "--abort"], w);
+          log(`  #${n}: the batch's fixup ${c.slice(0, 10)} doesn't apply on its head: stop`); return false;
+        }
+        log(`  #${n}: fixup ${c.slice(0, 10)} pushed onto its head, a fast-forward`);
+      }
+      pin = git(run, w, "rev-parse", "HEAD");
+      git(run, w, "push", "-q", "origin", `HEAD:refs/heads/${info.head}`);
+    }
     if (info.draft) hub.ready(n);
     if (hub.pr(n).base !== "main") {
       const r = hub.retarget(n, "main");
@@ -584,8 +699,15 @@ export function land(env: LandEnv, tested: string, plan: [number, string[]][]): 
     }
     for (let attempt = 0; attempt < 6; attempt++) {
       env.sleep(6000);
-      const r = hub.squash(n, `${info.title} (#${n})`);
-      if (r.ok) { log(`  #${n}: ${r.message}`); git(run, w, "fetch", "-q", "origin"); return true; }
+      const r = hub.squash(n, `${info.title} (#${n})`, pin);
+      if (r.ok) {
+        log(`  #${n}: ${r.message}`);
+        git(run, w, "fetch", "-q", "origin");
+        if (pin === undefined) return true;
+        const diff = git(run, w, "diff", "--stat", shas[shas.length - 1]!, "origin/main");
+        if (diff === "") return true;
+        log(`  #${n}: main's tree after it isn't its tested commit's: stop\n${diff}`); return false;
+      }
       if (/stacked/i.test(r.message)) {
         if (!hub.stacks().some(st => st.prs.some(p => p.number === n))) { log(`  #${n}: refused as stacked, and no open stack holds it: ${r.message.slice(0, 160)}`); return false; }
         unstackHolding(n); continue;
@@ -600,7 +722,20 @@ export function land(env: LandEnv, tested: string, plan: [number, string[]][]): 
   let ok = true;
   for (const g of groups(plan, hub.stacks())) {
     if (!ok) break;
-    if (g.kind === "stack") {
+    if (g.kind === "stack" && g.items.some(([n]) => !own(heads.get(n)!))) {
+      // Not rebuilt, so only as it stands: every layer another author's, none with a fixup of the batch's
+      // (REST refuses a stacked PR, and B53's napes stack #1179 → #1181 merged this way).
+      const asIs = g.items.every(([n, shas]) => !own(heads.get(n)!) && shas.length === (env.recorded(n)?.length ?? -1));
+      if (!asIs) { log(`stack #${g.stack} holds another author's branch, which landing never rewrites, and our layers or fixups: stop`); ok = false; continue; }
+      log(`stack #${g.stack}: ${g.items.map(i => i[0]).join(", ")}, another author's, by gh stack merge as they stand`);
+      for (const [n] of g.items) if (hub.pr(n).draft) hub.ready(n);
+      log("  " + hub.stackMerge(g.items[g.items.length - 1]![0]).split("\n").slice(-2).join("\n  "));
+      env.sleep(5000);
+      git(run, w, "fetch", "-q", "origin");
+      const last = g.items[g.items.length - 1]![1];
+      const diff = git(run, w, "diff", "--stat", last[last.length - 1]!, "origin/main");
+      if (g.items.some(([n]) => !hub.pr(n).merged) || diff !== "") { log(`  stack #${g.stack}: not all merged, or main's tree isn't the tested one after it: stop\n${diff}`); ok = false; }
+    } else if (g.kind === "stack") {
       log(`stack #${g.stack}: ${g.items.map(i => i[0]).join(", ")} by gh stack merge`);
       git(run, w, "fetch", "-q", "origin");
       let onto = "origin/main";
@@ -634,4 +769,98 @@ export function land(env: LandEnv, tested: string, plan: [number, string[]][]): 
   if (ok && diff === "") { log(`MERGE OK: origin/main's tree equals ${tested.slice(0, 10)}`); return true; }
   log(`MERGE FAIL: ${ok ? "" : "a merge failed; "}diff against the tested head:\n${diff}`);
   return false;
+}
+
+// ---- Batch holds (#2330)
+
+/**
+ * The label on a PR that a merge lane holds in a batch, from `range --record` until `land` merges it or
+ * `unhold` bounces it. Its commits are the tested ones, landed as they are: a force-push to its branch
+ * puts the tested tree at risk (twice on 2026-12-26: #2314, then #2306 and #2317, in B59), and
+ * `push.ts` refuses one.
+ */
+export const IN_BATCH = "in-batch";
+
+/** The comment `hold` posts on a PR, naming the lane to ask. */
+export const holdComment = (lane: string) =>
+  `**In batch** of merge lane \`${lane}\`: its commits are tested as they are, and land as they are. ` +
+  `Don't push to its branch until it lands or the lane takes it out (the \`${IN_BATCH}\` label goes); ask the lane.`;
+
+/** Make sure the repository has the `in-batch` label, with its description. */
+export function ensureBatchLabel(run: Runner, cwd: string, repo: string): void {
+  if (run(["gh", "api", `repos/${repo}/labels/${IN_BATCH}`], cwd).status === 0) return;
+  run(["gh", "api", "-X", "POST", `repos/${repo}/labels`, "-f", `name=${IN_BATCH}`, "-f", "color=b60205",
+    "-f", "description=A merge lane holds it in a batch: don't push to its branch (tools/typescript/src/push.ts refuses a force-push)"], cwd);
+}
+
+/**
+ * Put the `in-batch` label on a PR and say which lane holds it (`on`), or take the label off. Taking off
+ * a label the PR doesn't carry is no error. Returns what failed, or null.
+ */
+export function hold(run: Runner, cwd: string, repo: string, pr: number, on: boolean, lane = "the coordinator's"): string | null {
+  if (!on) {
+    const r = run(["gh", "api", "-X", "DELETE", `repos/${repo}/issues/${pr}/labels/${IN_BATCH}`], cwd);
+    return r.status === 0 || /Label does not exist|404/.test(r.stderr + r.stdout) ? null : `#${pr}: ${(r.stderr + r.stdout).trim()}`;
+  }
+  const r = run(["gh", "api", "-X", "POST", `repos/${repo}/issues/${pr}/labels`, "-f", `labels[]=${IN_BATCH}`], cwd);
+  if (r.status !== 0) return `#${pr}: ${(r.stderr + r.stdout).trim()}`;
+  const c = run(["gh", "api", "-X", "POST", `repos/${repo}/issues/${pr}/comments`, "-f", `body=${holdComment(lane)}`], cwd);
+  return c.status === 0 ? null : `#${pr}: labelled, but the comment failed: ${(c.stderr + c.stdout).trim()}`;
+}
+
+/** Whether `git push ARGS` may rewrite a branch: a force flag (`-f`, in a cluster too, `--force`,
+ * `--force-with-lease`, `--mirror`, `--delete`/`-d`), or a refspec with a leading `+` or an empty source. */
+export function isForcePush(args: string[]): boolean {
+  return args.some(a => a === "--force" || a.startsWith("--force-with-lease") || a === "--mirror" || a === "--delete"
+    || /^-[a-zA-Z]*[fd][a-zA-Z]*$/.test(a))
+    || pushPositionals(args).slice(1).some(s => s.startsWith("+") || s.startsWith(":"));
+}
+
+/** The options of `git push` that take their value as the next word. */
+const VALUE_OPTIONS = new Set(["-o", "--push-option", "--repo", "--receive-pack", "--exec"]);
+
+function pushPositionals(args: string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    if (VALUE_OPTIONS.has(args[i]!)) { i++; continue; }
+    if (!args[i]!.startsWith("-")) out.push(args[i]!);
+  }
+  return out;
+}
+
+/** The branches `git push ARGS` updates: each refspec's destination (`refs/heads/` dropped; `HEAD` is the
+ * current branch), or with no refspec, the current branch. */
+export function pushedBranches(args: string[], current: string | null): string[] {
+  const specs = pushPositionals(args).slice(1);
+  if (specs.length === 0) return current ? [current] : [];
+  const out = specs.map(s => {
+    const spec = s.replace(/^\+/, "");
+    const dst = (spec.includes(":") ? spec.slice(spec.indexOf(":") + 1) : spec).replace(/^refs\/heads\//, "");
+    return dst === "HEAD" ? current : dst;
+  });
+  return [...new Set(out.filter((b): b is string => !!b))];
+}
+
+/** The branches a pre-push hook's input rewrites: a deletion, or an update whose old remote commit isn't
+ * an ancestor of the new one. Each line is `<local ref> <local sha> <remote ref> <remote sha>`. */
+export function hookRewrites(input: string, isAncestor: (older: string, newer: string) => boolean): string[] {
+  const zero = /^0+$/;
+  const out: string[] = [];
+  for (const line of input.split("\n")) {
+    const [, local, ref, remote] = line.trim().split(/\s+/);
+    if (!ref || !local || !remote || !ref.startsWith("refs/heads/") || zero.test(remote)) continue;
+    if (zero.test(local) || !isAncestor(remote, local)) out.push(ref.slice("refs/heads/".length));
+  }
+  return out;
+}
+
+/** An open PR, as the push guard reads it. */
+export interface OpenPr { number: number; url: string; labels: string[] }
+
+/** Why a rewrite of `branches` is refused (`prsOf` gives each branch's open PRs), one line a held PR; empty
+ * if none is held. */
+export function heldBranches(branches: string[], prsOf: (branch: string) => OpenPr[]): string[] {
+  return branches.flatMap(b => prsOf(b).filter(p => p.labels.includes(IN_BATCH)).map(p =>
+    `${b}: #${p.number} (${p.url}) is in a merge batch (label \`${IN_BATCH}\`): a lane has tested its commits and lands them as they are. ` +
+    `Ask the lane its last **In batch** comment names, or wait until it lands or leaves the batch.`));
 }

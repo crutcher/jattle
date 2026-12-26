@@ -58,6 +58,10 @@ pub enum Value {
     UInt64(u64),
     Int128(u64, u64),
     UInt128(u64, u64),
+    /// A `SubString{String}` (#2199): its parent string's bytes, boxed as `Str`'s are, its offset and its
+    /// `ncodeunits`, Julia's three fields (`specs.substr`). `===` by all three; its text is the parent's
+    /// bytes from `offset + 1`, `ncodeunits` of them.
+    Sub(Box<Vec<u8>>, u64, u64),
 }
 
 impl Model for Value {
@@ -84,6 +88,7 @@ impl Model for Value {
     ghost UInt64 = { specs.fixed specs.u64k };
     ghost Int128 = { λ hi lo. specs.fixed specs.i128k (hi * 2 ^ 64 + lo) };
     ghost UInt128 = { λ hi lo. specs.fixed specs.u128k (hi * 2 ^ 64 + lo) };
+    ghost Sub = { specs.substr };
 }
 
 /// A 128-bit word from its high and low halves, as `Int128` and `UInt128` hold it.
@@ -208,6 +213,7 @@ impl Clone for Value {
             Value::Int32(w) => Value::Int32(*w),
             Value::UInt64(w) => Value::UInt64(*w),
             Value::Int128(hi, lo) => Value::Int128(*hi, *lo),
+            Value::Sub(x, o, n) => Value::Sub(Box::new(x.as_ref().clone()), *o, *n),
             Value::UInt128(hi, lo) => Value::UInt128(*hi, *lo),
         }
     }
@@ -292,6 +298,11 @@ pub enum Exception {
     /// Julia's `MethodError`, which names the type as one constructed and lists Base's constructors of it.
     /// Its name and the arguments.
     ConstructError(Vec<u8>, Vec<Value>),
+    /// A call of an instance (a closure, #1661) that dispatch finds no method for: Julia's `MethodError`.
+    /// The type as `show` writes it, the arguments, and, boxed as the ambiguity's are, the closest
+    /// candidates, the instance as `print` writes it when it is a closure (else empty), and rc1's hint
+    /// (#1801: 1 an array's, 2 a number's, else 0).
+    MethodInstance(Vec<u8>, Vec<Value>, Box<(Vec<(Vec<u8>, usize)>, Vec<u8>, u8)>),
 }
 
 impl Model for Exception {
@@ -316,11 +327,13 @@ impl Model for Exception {
     ghost InvalidCharError = { specs.invalid_char_error };
     ghost CodePointError = { specs.code_point_error };
     ghost ConstructError = { specs.construct_error };
+    ghost MethodInstance = { λ t vs p. specs.method_instance t vs p.0 p.1 p.2 };
 }
 
 /// An exception's Julia type, without its fields (#977): what a test checks a failure is (with
-/// `expect`'s `_fails_` checks and the Verne testing extension's matchers). Julia's `MethodError` prints three ways
-/// (`MethodError`, `MethodAmbiguity`, `MethodCandidates`), and its `TypeError` two; each is one kind.
+/// `expect`'s `_fails_` checks and the Verne testing extension's matchers). Julia's `MethodError` prints five ways
+/// (`MethodError`, `MethodAmbiguity`, `MethodCandidates`, `ConstructError` and `MethodInstance`), and its
+/// `TypeError` two; each is one kind.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ExceptionKind {
     DivideError,
@@ -366,6 +379,7 @@ impl Exception {
             Exception::InvalidCharError(_) => ExceptionKind::InvalidCharError,
             Exception::CodePointError(_) => ExceptionKind::CodePointError,
             Exception::ConstructError(_, _) => ExceptionKind::MethodError,
+            Exception::MethodInstance(_, _, _) => ExceptionKind::MethodError,
         }
     }
 }
@@ -420,6 +434,7 @@ impl Clone for Exception {
             Exception::InvalidCharError(c) => Exception::InvalidCharError(*c),
             Exception::CodePointError(u) => Exception::CodePointError(*u),
             Exception::ConstructError(n, vs) => Exception::ConstructError(n.clone(), vs.clone()),
+            Exception::MethodInstance(t, vs, p) => Exception::MethodInstance(t.clone(), vs.clone(), Box::new((copy_candidates(&p.0), p.1.clone(), p.2))),
         }
     }
 }
@@ -450,6 +465,7 @@ impl Exception {
             Exception::InvalidCharError(_) => b"InvalidCharError",
             Exception::CodePointError(_) => b"CodePointError",
             Exception::ConstructError(_, _) => b"MethodError",
+            Exception::MethodInstance(_, _, _) => b"MethodError",
         }
     }
 }
@@ -526,6 +542,39 @@ pub fn lookup_of(v: &Value, out: &mut Vec<u8>)
     }
 }
 
+/// The hint rc1 adds to the `MethodError` of a value of a builtin type, called (`specs.call_hint`,
+/// #1801): 2 a number's, 1 a range's.
+pub fn call_hint(v: &Value) -> u8
+    ensures { result ≡ specs.call_hint v.now }
+{
+    match v {
+        Value::Int(_) => 2,
+        Value::Float(_) => 2,
+        Value::Bool(_) => 2,
+        Value::Range(_, _) => 1,
+        _ => 0,
+    }
+}
+
+/// A call of a value of a builtin type that isn't a function or a type, with no methods to look up
+/// (`specs.not_callable`, #1801): rc1's "objects of type T are not callable"; `Unsupported` for a
+/// function, a type and an instance.
+pub fn not_callable(v: &Value, vs: Vec<Value>) -> Exception
+    ensures { result ≡ specs.not_callable v.now vs }
+{
+    match v {
+        Value::Function(_, _) => Exception::Unsupported,
+        Value::Type(_, _) => Exception::Unsupported,
+        Value::Instance(_, _, _) => Exception::Unsupported,
+        Value::Ref(_, _, _) => Exception::Unsupported,
+        _ => {
+            let mut t: Vec<u8> = Vec::new();
+            type_of(v, &mut t);
+            Exception::MethodInstance(t, vs, Box::new((Vec::new(), Vec::new(), call_hint(v))))
+        }
+    }
+}
+
 /// A value's Julia type, as Julia writes it, appended (`specs.type_of`, #367).
 pub fn type_of(v: &Value, out: &mut Vec<u8>)
     ensures { out.new ≡ out.old ++ specs.type_of v.now }
@@ -556,6 +605,7 @@ pub fn type_of(v: &Value, out: &mut Vec<u8>)
         Value::UInt64(_) => out.extend_from_slice(b"UInt64"),
         Value::Int128(_, _) => out.extend_from_slice(b"Int128"),
         Value::UInt128(_, _) => out.extend_from_slice(b"UInt128"),
+        Value::Sub(_, _, _) => out.extend_from_slice(b"SubString{String}"),
         Value::Tuple(xs) => {
             out.extend_from_slice(b"Tuple{");
             let mut i = 0;
@@ -606,6 +656,28 @@ pub fn str_bytes(v: &Value) -> Option<&[u8]>
     }
 }
 
+/// A `SubString`'s text (`specs.sub_text`, #2199): its parent's bytes from `o + 1`, `n` of them, cut at the
+/// parent's end.
+pub fn sub_bytes(b: &[u8], o: u64, n: u64) -> &[u8]
+    ensures { result.now ≡ specs.sub_text b.now o n }
+{
+    let l = b.len() as u64;
+    let s = if o < l { o } else { l };
+    let k = if n < l - s { n } else { l - s };
+    &b[s as usize..(s + k) as usize]
+}
+
+/// A string's text, a `String`'s or a `SubString`'s (`specs.text_of`, #2199), or nothing for any other value.
+pub fn text_bytes(v: &Value) -> Option<&[u8]>
+    ensures { specs.text_of v.now ≡ elim result [ | None ↦ None | Some r ↦ Some r.now ] }
+{
+    match v {
+        Value::Str(x) => Some(x),
+        Value::Sub(b, o, n) => Some(sub_bytes(b, *o, *n)),
+        _ => None,
+    }
+}
+
 /// Whether two values are the same as Julia's `===` sees them: the same type, and the same word, the
 /// same bits for floats (so a NaN is itself, and `0.0` isn't `-0.0`), or the same `Bool`.
 pub fn same(a: &Value, b: &Value) -> bool
@@ -634,6 +706,7 @@ pub fn same(a: &Value, b: &Value) -> bool
         (Value::UInt64(x), Value::UInt64(y)) => *x == *y,
         (Value::Int128(a, b), Value::Int128(c, d)) => (*a == *c) & (*b == *d),
         (Value::UInt128(a, b), Value::UInt128(c, d)) => (*a == *c) & (*b == *d),
+        (Value::Sub(x, o, n), Value::Sub(y, p, m)) => same_bytes(x, y) & ((*o == *p) & (*n == *m)),
         (Value::Tuple(xs), Value::Tuple(ys)) => {
             if xs.len() != ys.len() {
                 return false;
@@ -760,6 +833,15 @@ fn show_value(v: &Value, out: &mut Text) {
             out.push_hex(*hi);
             out.push(b"_");
             out.push_hex(*lo);
+            out.push_byte(b')');
+        }
+        Value::Sub(x, o, n) => {
+            out.push(b"SubString(");
+            out.push(x);
+            out.push(b", 0x");
+            out.push_hex(*o);
+            out.push(b", 0x");
+            out.push_hex(*n);
             out.push_byte(b')');
         }
         Value::Tuple(xs) => {
@@ -896,6 +978,11 @@ impl Show for Exception {
                 out.push(b"MethodError(");
                 out.push(name);
                 out.push_byte(b')');
+            }
+            Exception::MethodInstance(t, _, _) => {
+                out.push(b"MethodError((::");
+                out.push(t);
+                out.push(b"))");
             }
         }
     }

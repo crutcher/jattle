@@ -134,6 +134,14 @@ fn emit_(s: LStmt, b: &mut Build)
     let _ = emit(s, b);
 }
 
+/// A global of `Main` read into a statement of its own, as an argument must be (`lw.main_read`, #1925).
+fn main_read(x: Vec<u8>, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.main_read x b.old).0 }
+    ensures { b.new ≡ (lw.main_read x b.old).1 }
+{
+    emit(LStmt::Atom(LOperand::Global(Module::Main, x)), b)
+}
+
 /// A new label (`lw.new_label`).
 fn new_label(b: &mut Build) -> usize
     ensures { result ≡ (lw.new_label b.old).0 }
@@ -514,7 +522,7 @@ fn call_read(n: u64, c: &Ctx, f: LOperand, rest: Vec<Res>, b: &mut Build) -> LOp
     }
 }
 
-/// A call of a global of Main, or of a local (`lw.call_node`, #745).
+/// A call of a global of Main, or of a local (`lw.call_node`, #745), or of a value bound to a name (#1659).
 fn call_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
     ensures { result ≡ (lw.call_node (lw.cmp n) c.now (reverse rev) b.old).0 }
     ensures { b.new ≡ (lw.call_node (lw.cmp n) c.now (reverse rev) b.old).1 }
@@ -524,6 +532,11 @@ fn call_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
         Some(Res::Global(f)) => call_read(n, c, LOperand::Global(Module::Main, f), rest, b),
         Some(Res::Slot(k)) => call_read(n, c, LOperand::Slot(k.saturating_add(1)), rest, b),
         Some(Res::CoreRef(f)) => core_call(n, c, f, rest, b),
+        // A callee that `desugar` bound to a name (#1659): its operand, read as any callee's.
+        Some(Res::SsaRef(x)) => match ssa_op(&x, &c.ssa) {
+            Some(o) => call_read(n, c, o, rest, b),
+            None => unsupported(b),
+        },
         _ => unsupported(b),
     }
 }
@@ -1300,14 +1313,19 @@ fn cmp(n: u64, c: &Ctx, x: Res, b: &mut Build) -> LOperand
         }
         Res::Method(f, at, ns, ts, body) => method_node(f, at, ns, ts, *body, b),
         Res::Closure(t, at, ns, ts, cs, body) => closure_node(t, at, ns, ts, cs, *body, b),
+        Res::More(t, at, ns, ts, cs, p) => {
+            let (a, body) = *p;
+            more_node(t, a, at, ns, ts, cs, body, b)
+        }
         Res::TypeDecl(t, s) => {
-            emit_(LStmt::DeclareType(t, sup_operand(s)), b);
+            let so = sup_operand(s, b);
+            emit_(LStmt::DeclareType(t, so), b);
             LOperand::Literal(Value::Nothing)
         }
         Res::StructDecl(at, t, s, m, ns, ts) => struct_decl_node(at, t, s, m, ns, ts, b),
         Res::New(t, ns, cs) => {
             let mut xs: Vec<LOperand> = Vec::new();
-            xs.push(LOperand::Global(Module::Main, copy(&t)));
+            xs.push(main_read(copy(&t), b));
             new_fields(&t, 1, 2, &ns, &cs, b, &mut xs);
             emit(LStmt::NewStruct(xs), b)
         }
@@ -1325,8 +1343,9 @@ fn declared(f: &[u8], b: &mut Build)
     emit_(LStmt::LatestWorld, b);
 }
 
-/// A curly's operand (`lw.curly_ops`, `lw.top_op`, #764): its nodes in postorder through a stack, a
-/// name pushing Main's binding and a head of `k` the value of `Core.apply_type` of it and the last `k`.
+/// A curly's operand (`lw.curly_ops`, `lw.top_op`, #764): its nodes, head first, through a stack, a
+/// name pushing Main's binding and a close of `k` the value of `Core.apply_type` of the last `k + 1`, the
+/// head's and its parameters' (#1925).
 fn curly_op(ns: &[(Vec<u8>, Option<usize>)], b: &mut Build) -> LOperand
     ensures { result ≡ lw.top_op (lw.curly_ops ns.now [] b.old).0 }
     ensures { b.new ≡ (lw.curly_ops ns.now [] b.old).1 }
@@ -1334,16 +1353,15 @@ fn curly_op(ns: &[(Vec<u8>, Option<usize>)], b: &mut Build) -> LOperand
     let mut st: Vec<LOperand> = Vec::new();
     for (x, k) in ns {
         if let Some(n) = k {
-            let keep = st.len().saturating_sub(*n);
+            let keep = st.len().saturating_sub(n.saturating_add(1));
             let mut call: Vec<LOperand> = Vec::new();
             call.push(LOperand::Global(Module::Core, b"apply_type".to_vec()));
-            call.push(LOperand::Global(Module::Main, copy(x)));
             let mut args = st.split_off(keep);
             call.append(&mut args);
             let r = emit(LStmt::Call(call), b);
             st.push(r);
         } else {
-            st.push(LOperand::Global(Module::Main, copy(x)));
+            st.push(main_read(copy(x), b));
         }
     }
     match st.pop() {
@@ -1352,18 +1370,18 @@ fn curly_op(ns: &[(Vec<u8>, Option<usize>)], b: &mut Build) -> LOperand
     }
 }
 
-/// A method's type, as `define_method` takes it (`lw.type_op`): a name, Main's; a type only Core's path
-/// names, Core's (#1650); `H{T…}`, the value of
-/// `Core.apply_type(Main.H, Main.T…)` (#655, #739); untyped, `Core.Any`.
+/// A method's type, as `define_method` takes it (`lw.type_op`): a name, Main's, read first (#1925); a type
+/// only Core's path names, Core's (#1650); `H{T…}`, the value of `Core.apply_type(Main.H, Main.T…)`, each
+/// global read first (#655, #739); untyped, `Core.Any`.
 fn type_op(t: &Option<PType>, b: &mut Build) -> LOperand
     ensures { result ≡ (lw.type_op t.now b.old).0 }
     ensures { b.new ≡ (lw.type_op t.now b.old).1 }
 {
     match t {
-        Some(PType::Name(x)) => LOperand::Global(Module::Main, copy(x)),
+        Some(PType::Name(x)) => main_read(copy(x), b),
         Some(PType::Curly(ns)) => curly_op(ns, b),
         Some(PType::VaAny) => LOperand::Global(Module::Core, b"Any".to_vec()),
-        Some(PType::Va(x)) => LOperand::Global(Module::Main, copy(x)),
+        Some(PType::Va(x)) => main_read(copy(x), b),
         Some(PType::CoreType(x)) => LOperand::Global(Module::Core, copy(x)),
         None => LOperand::Global(Module::Core, b"Any".to_vec()),
     }
@@ -1404,16 +1422,18 @@ fn va_ok(ts: &[Option<PType>]) -> bool
     }
 }
 
-/// A method's types, in order (`lw.type_ops`).
-fn sup_operand(s: Option<Vec<u8>>) -> LOperand
-    ensures { result ≡ lw.sup_operand s }
+/// A type definition's supertype (`lw.sup_operand`): `Main.s` read first (#1925), or `Core.Any`.
+fn sup_operand(s: Option<Vec<u8>>, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.sup_operand s b.old).0 }
+    ensures { b.new ≡ (lw.sup_operand s b.old).1 }
 {
     match s {
-        Some(x) => LOperand::Global(Module::Main, x),
+        Some(x) => main_read(x, b),
         None => LOperand::Global(Module::Core, b"Any".to_vec()),
     }
 }
 
+/// A method's types, in order (`lw.type_ops`).
 fn type_ops(ts: &[Option<PType>], b: &mut Build) -> Vec<LOperand>
     ensures { result ≡ (lw.type_ops ts.now b.old).0 }
     ensures { b.new ≡ (lw.type_ops ts.now b.old).1 }
@@ -1442,6 +1462,12 @@ fn method_node(f: Vec<u8>, at: usize, ns: Vec<Vec<u8>>, ts: Vec<Option<PType>>, 
     if !va_ok(&ts) {
         return unsupported(b);
     }
+    if f.len() == 0 {
+        // A call method (#1850): no function to declare; the value `nothing`.
+        hoist(&body, b);
+        method_def(f, at, ns, ts, strip(&body), b);
+        return LOperand::Literal(Value::Nothing);
+    }
     declared(&f, b);
     hoist(&body, b);
     method_def(copy(&f), at, ns, ts, strip(&body), b);
@@ -1468,6 +1494,9 @@ fn strip(r: &Res) -> Res
         Res::Closure(t, _, _, ts, cs, _) => {
             if closure_ok(ts, cs) { Res::New(copy(t), Vec::new(), Vec::new()) } else { Res::Bad }
         }
+        Res::More(t, _, _, ts, cs, _) => {
+            if closure_ok(ts, cs) { Res::New(copy(t), Vec::new(), Vec::new()) } else { Res::Bad }
+        }
         Res::App(p) => Res::App(Box::new((strip(&p.0), strip(&p.1)))),
         Res::SetSlot(k, v) => Res::SetSlot(*k, Box::new(strip(v))),
         Res::SetGlobal(x, v) => Res::SetGlobal(copy(x), Box::new(strip(v))),
@@ -1487,10 +1516,11 @@ fn closure_method(t: &[u8], at: usize, ns: &[Vec<u8>], ts: &[Option<PType>], bod
     ensures { b.new ≡ lw.closure_method t.now at ns.now ts.now body.now b.old }
 {
     let isva = last_va(ts);
+    let tr = main_read(copy(t), b);
     let mut ops = type_ops(ts, b);
     let k = b.base.saturating_add(b.defs.len());
     let mut all: Vec<LOperand> = Vec::new();
-    all.push(LOperand::Global(Module::Main, copy(t)));
+    all.push(tr);
     all.append(&mut ops);
     emit_(LStmt::DefineMethod(Vec::new(), all, k), b);
     b.defs.push(Def { names: crate::reval::copy_names(ns), nargs: ts.len().saturating_add(1), isva, body: strip(body), site: at });
@@ -1515,6 +1545,13 @@ fn hoist(r: &Res, b: &mut Build)
                 closure_type(t, b);
                 hoist(body, b);
                 closure_method(t, *at, ns, ts, body, b);
+            }
+        }
+        // A local function's later method (#1732): on the type its first definition declared.
+        Res::More(t, at, ns, ts, cs, p) => {
+            if closure_ok(ts, cs) {
+                hoist(&p.1, b);
+                closure_method(t, *at, ns, ts, &p.1, b);
             }
         }
         Res::App(p) => {
@@ -1560,7 +1597,23 @@ fn closure_node(t: Vec<u8>, at: usize, ns: Vec<Vec<u8>>, ts: Vec<Option<PType>>,
     hoist(&body, b);
     closure_method(&t, at, &ns, &ts, &body, b);
     let mut xs: Vec<LOperand> = Vec::new();
-    xs.push(LOperand::Global(Module::Main, t));
+    xs.push(main_read(t, b));
+    emit(LStmt::NewStruct(xs), b)
+}
+
+/// A local function's later method where it stands at top level (`lw.more_node`, #1732): its method,
+/// then an instance of its type.
+fn more_node(t: Vec<u8>, a: usize, at: usize, ns: Vec<Vec<u8>>, ts: Vec<Option<PType>>, cs: Vec<(Vec<u8>, usize, usize)>, body: Res, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.more_node t a at ns ts cs body b.old).0 }
+    ensures { b.new ≡ (lw.more_node t a at ns ts cs body b.old).1 }
+{
+    if !closure_ok(&ts, &cs) {
+        return unsupported(b);
+    }
+    hoist(&body, b);
+    closure_method(&t, at, &ns, &ts, &body, b);
+    let mut xs: Vec<LOperand> = Vec::new();
+    xs.push(main_read(t, b));
     emit(LStmt::NewStruct(xs), b)
 }
 
@@ -1571,8 +1624,10 @@ fn method_def(f: Vec<u8>, at: usize, ns: Vec<Vec<u8>>, ts: Vec<Option<PType>>, b
     let isva = last_va(&ts);
     let ops = type_ops(&ts, b);
     let k = b.base.saturating_add(b.defs.len());
+    // A call method (#1850): its types start with the callee's.
+    let nargs = if f.len() == 0 { ts.len().saturating_add(0) } else { ts.len().saturating_add(1) };
     emit_(LStmt::DefineMethod(f, ops, k), b);
-    b.defs.push(Def { names: ns, nargs: ts.len().saturating_add(1), isva, body, site: at });
+    b.defs.push(Def { names: ns, nargs, isva, body, site: at });
     emit_(LStmt::LatestWorld, b);
 }
 
@@ -1594,8 +1649,9 @@ fn struct_decl_node(at: usize, t: Vec<u8>, s: Option<Vec<u8>>, m: bool, ns: Vec<
     ensures { result ≡ (lw.struct_decl_node at t s m ns ts b.old).0 }
     ensures { b.new ≡ (lw.struct_decl_node at t s m ns ts b.old).1 }
 {
+    let so = sup_operand(s, b);
     let ops = type_ops(&ts, b);
-    emit_(LStmt::DeclareStruct(copy(&t), sup_operand(s), m, ir::copy_names(&ns), ops, Vec::new()), b);
+    emit_(LStmt::DeclareStruct(copy(&t), so, m, ir::copy_names(&ns), ops, Vec::new()), b);
     emit_(LStmt::LatestWorld, b);
     let cs = conv_flags(&ts);
     let anys = any_types(ts.len());
@@ -1678,7 +1734,7 @@ fn new_fields(t: &[u8], i: u64, k: usize, ns: &[Vec<u8>], cs: &[bool], b: &mut B
                 if *c {
                     let mut fx: Vec<LOperand> = Vec::new();
                     fx.push(LOperand::Global(Module::Core, b"fieldtype".to_vec()));
-                    fx.push(LOperand::Global(Module::Main, copy(t)));
+                    fx.push(main_read(copy(t), b));
                     fx.push(LOperand::Literal(Value::Int(i)));
                     let f = emit(LStmt::Call(fx), b);
                     let mut vx: Vec<LOperand> = Vec::new();

@@ -48,6 +48,7 @@ fn site_ats(o: &Option<Vec<u8>>, r: &Res) -> Vec<usize>
             out.append(&mut more);
             out
         }
+        Res::More(f, _, _, _, _, p) => site_ats(&Some(outer_of(o, f)), &p.1),
         Res::Method(f, _, _, _, body) => site_ats(&Some(copy(f)), body),
         Res::App(p) => both(site_ats(o, &p.0), site_ats(o, &p.1)),
         Res::SetSlot(_, v) => site_ats(o, v),
@@ -75,7 +76,11 @@ fn site_names(o: &Option<Vec<u8>>, r: &Res) -> Vec<Naming>
             out.append(&mut more);
             out
         }
-        Res::Method(f, _, _, _, body) => site_names(&Some(copy(f)), body),
+        Res::More(f, _, _, _, _, p) => site_names(&Some(outer_of(o, f)), &p.1),
+        // A call method (#1850) has no name: its closures are named as outside any function.
+        Res::Method(f, _, _, _, body) => {
+            if f.len() == 0 { site_names(o, body) } else { site_names(&Some(copy(f)), body) }
+        }
         Res::App(p) => both(site_names(o, &p.0), site_names(o, &p.1)),
         Res::SetSlot(_, v) => site_names(o, v),
         Res::SetGlobal(_, v) => site_names(o, v),
@@ -113,6 +118,11 @@ fn renamed(ats: &[usize], xs: &[Vec<u8>], r: Res) -> Res
             let t = name_at(ats, xs, at, f);
             Res::Closure(t, at, ns, ts, cs, Box::new(renamed(ats, xs, *body)))
         }
+        Res::More(f, at, ns, ts, cs, p) => {
+            let (a, body) = *p;
+            let t = name_at(ats, xs, a, f);
+            Res::More(t, at, ns, ts, cs, Box::new((a, renamed(ats, xs, body))))
+        }
         Res::Method(f, at, ns, ts, body) => Res::Method(f, at, ns, ts, Box::new(renamed(ats, xs, *body))),
         Res::App(p) => {
             let (a, b) = *p;
@@ -145,11 +155,97 @@ fn renamed(ats: &[usize], xs: &[Vec<u8>], r: Res) -> Res
     }
 }
 
-/// A statement's closures named from Main's state `g`, `others` its bindings (`cl.named`).
-pub fn named(others: &[Vec<u8>], g: &mut Gen, r: Res) -> Res
-    ensures { result ≡ (cl.named others.now g.old r).0 }
-    ensures { g.new ≡ (cl.named others.now g.old r).1 }
+/// Where the first closure assigned to slot `k` starts, if one was (`cl.first_at`, #1732).
+fn first_at(k: usize, s: &[(usize, usize)]) -> Option<usize>
+    ensures { result ≡ cl.first_at k s.now }
 {
+    match s.split_first() {
+        None => None,
+        Some((p, rest)) => {
+            if p.0 == k { Some(p.1) } else { first_at(k, rest) }
+        }
+    }
+}
+
+/// A tree with each local function's later methods marked (`cl.merged`, #1732): `s` holds the slots
+/// assigned a closure so far, each with where its closure starts, and is left holding those after it.
+fn merged(s: &mut Vec<(usize, usize)>, r: Res) -> Res
+    ensures { result ≡ (cl.merged s.old r).0 }
+    ensures { s.new ≡ (cl.merged s.old r).1 }
+{
+    match r {
+        Res::SetSlot(k, v) => match *v {
+            Res::Closure(f, at, ns, ts, cs, body) => {
+                let mut fresh: Vec<(usize, usize)> = Vec::new();
+                let inner = merged(&mut fresh, *body);
+                match first_at(k, s) {
+                    Some(a) => Res::SetSlot(k, Box::new(Res::More(f, at, ns, ts, cs, Box::new((a, inner))))),
+                    None => {
+                        s.insert(0, (k, at));
+                        Res::SetSlot(k, Box::new(Res::Closure(f, at, ns, ts, cs, Box::new(inner))))
+                    }
+                }
+            }
+            other => Res::SetSlot(k, Box::new(merged(s, other))),
+        },
+        Res::Closure(f, at, ns, ts, cs, body) => {
+            let mut fresh: Vec<(usize, usize)> = Vec::new();
+            Res::Closure(f, at, ns, ts, cs, Box::new(merged(&mut fresh, *body)))
+        }
+        Res::Method(f, at, ns, ts, body) => {
+            let mut fresh: Vec<(usize, usize)> = Vec::new();
+            Res::Method(f, at, ns, ts, Box::new(merged(&mut fresh, *body)))
+        }
+        Res::App(p) => {
+            let (a, b) = *p;
+            let x = merged(s, a);
+            let y = merged(s, b);
+            Res::App(Box::new((x, y)))
+        }
+        Res::SetGlobal(x, v) => Res::SetGlobal(x, Box::new(merged(s, *v))),
+        Res::Block(ids, body) => Res::Block(ids, Box::new(merged(s, *body))),
+        Res::Init(k, p) => {
+            let (a, b) = *p;
+            let x = merged(s, a);
+            let y = merged(s, b);
+            Res::Init(k, Box::new((x, y)))
+        }
+        Res::Loop(l, p) => {
+            let (a, b) = *p;
+            let x = merged(s, a);
+            let y = merged(s, b);
+            Res::Loop(l, Box::new((x, y)))
+        }
+        Res::Seq(p) => {
+            let (a, b) = *p;
+            let x = merged(s, a);
+            let y = merged(s, b);
+            Res::Seq(Box::new((x, y)))
+        }
+        Res::SsaLet(n, p) => {
+            let (a, b) = *p;
+            let x = merged(s, a);
+            let y = merged(s, b);
+            Res::SsaLet(n, Box::new((x, y)))
+        }
+        Res::Destructure(p) => {
+            let (a, b) = *p;
+            let x = merged(s, a);
+            let y = merged(s, b);
+            Res::Destructure(Box::new((x, y)))
+        }
+        other => other,
+    }
+}
+
+/// A statement's closures named from Main's state `g`, `others` its bindings (`cl.named`): each local
+/// function's later methods marked first (#1732).
+pub fn named(others: &[Vec<u8>], g: &mut Gen, r0: Res) -> Res
+    ensures { result ≡ (cl.named others.now g.old r0).0 }
+    ensures { g.new ≡ (cl.named others.now g.old r0).1 }
+{
+    let mut seen: Vec<(usize, usize)> = Vec::new();
+    let r = merged(&mut seen, r0);
     let ns = site_names(&None, &r);
     let ats = site_ats(&None, &r);
     let xs = name_all(others, &ns, g);

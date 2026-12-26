@@ -45,10 +45,10 @@ bazel-bin/crates/verne/cli/verne/verne /tmp/a.jl
   the program's next step: the machine pauses after each event, and the recursion (the default) tells each
   step's output as the step ends. A write that fails (a closed pipe) ends the process with status 1 at
   once (`exit_group`), even inside a statement that never ends. Whether effects are performed as they
-  are told is the `cli` runtime profile's effect mode (`limits::runtime::cli().effects`, #1688): `Eager`;
+  are told is the `cli` `Semantics` profile's effect mode (`semantics::profile::cli().effects`, #1688): `Eager`;
   under `Collect`, `perform` would keep them all and write them at the end. It writes nothing to stderr: Julia
   1.14.0-rc1 raises `IOError` (EPIPE) at the `println`, which a program can catch, and if it isn't,
-  reports it and exits with status 1. Whether verne should do the same is a decision on #921. That `main` does so is by reading it and by `tools/python/binary_check.py`, which runs
+  reports it and exits with status 1. Whether verne should do the same is a decision on #921. That `main` does so is by reading it and by `tools/typescript/src/binary_check.ts`, which runs
   this binary on the conformance programs byte for byte; it isn't a proof, since `main` is
   `#[unconfined]` (`std::fs::read` is, and Rattle has no confined stderr yet, #556).
 - **The native stack:** the interpreter recurses along a node's arguments, and a file's top level is

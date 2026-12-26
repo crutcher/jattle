@@ -4,6 +4,7 @@ pub mod Int64
 pub mod Intrinsics
 pub mod Allows
 pub mod Float64
+pub mod Pow
 pub mod Print
 pub mod Shortest
 pub mod IntPower
@@ -27,7 +28,7 @@ from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, some, none
 from text.TextBytes use bytes
 from Rattle.facts.specs.Lemmas.State use Step
-from native.List use take, length
+from native.List use take, drop, length
 from Rattle.base.types use values-ANYTYPE
 from Rattle.base.types use values-ExceptionKind as ExceptionKind, DivideError, InexactError, MethodError, UndefVarError, TypeError, StackOverflowError, Unsupported, BoundsError, Exhausted, ErrorException, FieldError, DomainError, StringIndexError, InvalidCharError, CodePointError
 -- An outcome's constructors are facts' `Step`'s, under the evaluators' names (#864): `ok` is `done`, `thrown` is `stop`.
@@ -134,6 +135,10 @@ mutual
     -- An integer of a fixed width other than `Int64` (#1645): its kind, and its word, below
     -- `2 ^ kind_bits k` (`0xff` is `fixed u8k 255`, `Int8(-1)` is `fixed i8k 255`).
     fixed : IntKind → ℕ → Value
+    -- A `SubString{String}` (#2199): its parent string's bytes, its offset and its `ncodeunits`, Julia's
+    -- three fields (`strip(" a ")` is `substr (32 ∷ 97 ∷ 32 ∷ []) 1 1`). Its text is the parent's bytes
+    -- from `offset + 1`, `ncodeunits` of them.
+    substr : List ℕ → ℕ → ℕ → Value
   pub data Values : Type 0 where
     vnil : Values
     vcons : Value → Values → Values
@@ -165,6 +170,18 @@ str_of other = none
 abbrev pub signed : ℕ → ℤ
 signed w = int_signed 64 w
 
+-- A `SubString`'s text (#2199): its parent's bytes from `offset + 1`, `ncodeunits` of them, cut at the
+-- parent's end.
+abbrev pub sub_text : List ℕ → ℕ → ℕ → List ℕ
+sub_text b o n = take n (drop o b)
+
+-- A string's text, a `String`'s or a `SubString`'s (#2199), or none for any other value: how an error
+-- that names either reads its characters.
+abbrev pub text_of : Value → Option (List ℕ)
+text_of (str b) = some b
+text_of (substr b o n) = some (sub_text b o n)
+text_of other = none
+
 -- Whether two values are the same as Julia's `===` sees them: the same type, and the same word, the
 -- same bits for floats (so a NaN is itself, and `0.0` isn't `-0.0`), the same `Bool`, or tuples of
 -- as many elements, each the same.
@@ -184,6 +201,8 @@ abbrev mutual
   identical (str a) (str b) = same_bytes a b
   identical (chr a) (chr b) = eqb a b
   identical (fixed k a) (fixed l b) = eqb (kind_code k) (kind_code l) && eqb a b
+  -- A `SubString` is an immutable struct: by its fields, the parent by its bytes (#2199).
+  identical (substr a o n) (substr b p m) = same_bytes a b && (eqb o p && eqb n m)
   identical a b = false
   pub identical_all : Values → Values → Bool
   identical_all vnil vnil = true
@@ -250,6 +269,13 @@ pub data Exception : Type 0 where
   -- Julia's `MethodError`, which names the type as one constructed and lists Base's constructors of it
   -- as the closest candidates. Its name and the arguments.
   construct_error : List ℕ → List Value → Exception
+  -- A call of an instance (a closure, #1661) that dispatch finds no method for: Julia's `MethodError`,
+  -- `no method matching (::T)(…)` with the closest candidates, or `objects of type T are not callable`
+  -- when the type has no methods and isn't a `Function`. The type as `show` writes it, the arguments,
+  -- the candidates (as `method_candidates`'), and the instance as `print` writes it when it is a
+  -- closure (`#1`, `sq`), else nothing; and the hint rc1 adds (#1801): 1 for an array's (a range), 2
+  -- for a number's, else 0. Any value that isn't a function or a type, called, throws it (#1801).
+  method_instance : List ℕ → List Value → List (List ℕ × ℕ) → List ℕ → ℕ → Exception
 
 -- An exception's Julia type, without its fields (#977): `Exception::kind`.
 abbrev pub exception_kind : Exception → ExceptionKind
@@ -273,6 +299,7 @@ exception_kind (inexact_to _ _ _) = InexactError
 exception_kind (invalid_char_error _) = InvalidCharError
 exception_kind (code_point_error _) = CodePointError
 exception_kind (construct_error _ _) = MethodError
+exception_kind (method_instance _ _ _ _ _) = MethodError
 
 -- Whether `n` starts with `p`.
 abbrev pub opens : List ℕ → List ℕ → Bool
@@ -311,10 +338,31 @@ abbrev mutual
   type_of (str b) = bytes "String"
   type_of (chr c) = bytes "Char"
   type_of (fixed k w) = kind_name k
+  type_of (substr b o n) = bytes "SubString{String}"
   pub types_of : Values → List ℕ
   types_of vnil = []
   types_of (vcons x vnil) = type_of x
   types_of (vcons x xs) = type_of x ++ bytes ", " ++ types_of xs
+
+-- The hint rc1 adds to the `MethodError` of a value of a builtin type, called (#1801): 2 for a number's
+-- (`noncallable_number_hint_handler`), 1 for a range's (an `AbstractArray`), else 0.
+abbrev pub call_hint : Value → ℕ
+call_hint (int w) = 2
+call_hint (float x) = 2
+call_hint (bool b) = 2
+call_hint (range a z) = 1
+call_hint other = 0
+
+-- A call of a value of a builtin type that isn't a function or a type, where there are no methods to
+-- look up (#1801): rc1's "objects of type T are not callable", with no candidates, and its hint. Every
+-- evaluator throws it so, as with no definitions no method applies. `unsupported` for a function, a
+-- type, and an instance (whose type a program declares, and dispatch reads).
+abbrev pub not_callable : Value → List Value → Exception
+not_callable (function d n) vs = unsupported
+not_callable (typ h n) vs = unsupported
+not_callable (instance d n t) vs = unsupported
+not_callable (ref d c n) vs = unsupported
+not_callable v vs = method_instance (type_of v) vs [] [] (call_hint v)
 
 -- The type by which a call looks a value up, as a `MethodError` lists its arguments' (#1004): a value's type,
 -- but `Core.TypeEgal{T}` for a type `T` (`Core.TypeofBottom` for `Union{}`).
@@ -346,6 +394,7 @@ type_name (inexact_to f t v) = bytes "InexactError"
 type_name (invalid_char_error c) = bytes "InvalidCharError"
 type_name (code_point_error u) = bytes "CodePointError"
 type_name (construct_error n vs) = bytes "MethodError"
+type_name (method_instance t vs cs f h) = bytes "MethodError"
 
 -- What evaluating gives: a value, or an exception thrown.
 -- An evaluation's outcome, giving an `A`, or an exception: facts' `Step` (#864), so both evaluators'
@@ -379,7 +428,7 @@ typed other = none
 -- ---- The fields of each, for derived `PartialEq` (tests compare values with `expect`'s `eq`)
 
 abbrev pub values-Value-fields : Value →
-    (ℕ × Unit {0}) ⊎ ((Float × Unit {0}) ⊎ ((Bool × Unit {0}) ⊎ (Unit {0} ⊎ ((List Value × Unit {0}) ⊎ ((ℕ × ℕ × Unit {0}) ⊎ ((ℕ × List ℕ × Unit {0}) ⊎ ((TyRef × List ℕ × Unit {0}) ⊎ ((ℕ × List ℕ × Value × Unit {0}) ⊎ ((List ℕ × Unit {0}) ⊎ ((ℕ × ℕ × List ℕ × Unit {0}) ⊎ ((List ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × ℕ × Unit {0}) ⊎ ((ℕ × ℕ × Unit {0}) ⊎ ⊥)))))))))))))))))))))
+    (ℕ × Unit {0}) ⊎ ((Float × Unit {0}) ⊎ ((Bool × Unit {0}) ⊎ (Unit {0} ⊎ ((List Value × Unit {0}) ⊎ ((ℕ × ℕ × Unit {0}) ⊎ ((ℕ × List ℕ × Unit {0}) ⊎ ((TyRef × List ℕ × Unit {0}) ⊎ ((ℕ × List ℕ × Value × Unit {0}) ⊎ ((List ℕ × Unit {0}) ⊎ ((ℕ × ℕ × List ℕ × Unit {0}) ⊎ ((List ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × ℕ × Unit {0}) ⊎ ((ℕ × ℕ × Unit {0}) ⊎ ((List ℕ × ℕ × ℕ × Unit {0}) ⊎ ⊥))))))))))))))))))))))
 values-Value-fields (int n) = inl (n, tt)
 values-Value-fields (float x) = inr (inl (x, tt))
 values-Value-fields (bool b) = inr (inr (inl (b, tt)))
@@ -402,6 +451,7 @@ values-Value-fields (fixed i32k w) = inr (inr (inr (inr (inr (inr (inr (inr (inr
 values-Value-fields (fixed u64k w) = inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (w, tt))))))))))))))))))))
 values-Value-fields (fixed i128k w) = inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (w / 2 ^ 64, w % 2 ^ 64, tt)))))))))))))))))))))
 values-Value-fields (fixed u128k w) = inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (w / 2 ^ 64, w % 2 ^ 64, tt))))))))))))))))))))))
+values-Value-fields (substr b o n) = inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (b, o, n, tt)))))))))))))))))))))))
 
 abbrev pub values-TyRef-fields : TyRef → (ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ⊥)
 values-TyRef-fields (ty_a h) = inl (h, tt)
@@ -412,7 +462,7 @@ values-VarScope-fields main_scope = inl tt
 values-VarScope-fields local_scope = inr (inl tt)
 
 abbrev pub values-Exception-fields : Exception →
-    Unit {0} ⊎ ((List ℕ × (Value × Unit {0})) ⊎ ((List ℕ × (List Value × Unit {0})) ⊎ ((List ℕ × (VarScope × Unit {0})) ⊎ ((Value × Unit {0}) ⊎ (Unit {0} ⊎ (Unit {0} ⊎ ((Value × (List Value × Unit {0})) ⊎ (Unit {0} ⊎ ((List ℕ × Unit {0}) ⊎ ((List ℕ × (List Value × ((List (List ℕ × ℕ) × List ℕ) × Unit {0}))) ⊎ ((List ℕ × (List Value × ((List (List ℕ × ℕ) × Bool) × Unit {0}))) ⊎ ((List ℕ × (List ℕ × (List ℕ × (Value × Unit {0})))) ⊎ ((List ℕ × (List ℕ × (List (List ℕ) × Unit {0}))) ⊎ ((Value × (List ℕ × Unit {0})) ⊎ ((Value × (ℕ × Unit {0})) ⊎ ((List ℕ × (List ℕ × (Value × Unit {0}))) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((List ℕ × (List Value × Unit {0})) ⊎ ⊥)))))))))))))))))))
+    Unit {0} ⊎ ((List ℕ × (Value × Unit {0})) ⊎ ((List ℕ × (List Value × Unit {0})) ⊎ ((List ℕ × (VarScope × Unit {0})) ⊎ ((Value × Unit {0}) ⊎ (Unit {0} ⊎ (Unit {0} ⊎ ((Value × (List Value × Unit {0})) ⊎ (Unit {0} ⊎ ((List ℕ × Unit {0}) ⊎ ((List ℕ × (List Value × ((List (List ℕ × ℕ) × List ℕ) × Unit {0}))) ⊎ ((List ℕ × (List Value × ((List (List ℕ × ℕ) × Bool) × Unit {0}))) ⊎ ((List ℕ × (List ℕ × (List ℕ × (Value × Unit {0})))) ⊎ ((List ℕ × (List ℕ × (List (List ℕ) × Unit {0}))) ⊎ ((Value × (List ℕ × Unit {0})) ⊎ ((Value × (ℕ × Unit {0})) ⊎ ((List ℕ × (List ℕ × (Value × Unit {0}))) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((List ℕ × (List Value × Unit {0})) ⊎ ((List ℕ × (List Value × ((List (List ℕ × ℕ) × List ℕ × ℕ) × Unit {0}))) ⊎ ⊥))))))))))))))))))))
 values-Exception-fields divide_error = inl tt
 values-Exception-fields (inexact_error n v) = inr (inl (n, (v, tt)))
 values-Exception-fields (method_error n vs) = inr (inr (inl (n, (vs, tt))))
@@ -433,6 +483,7 @@ values-Exception-fields (inexact_to f t v) = inr (inr (inr (inr (inr (inr (inr (
 values-Exception-fields (invalid_char_error c) = inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (c, tt))))))))))))))))))
 values-Exception-fields (code_point_error u) = inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (u, tt)))))))))))))))))))
 values-Exception-fields (construct_error n vs) = inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (n, (vs, tt)))))))))))))))))))))
+values-Exception-fields (method_instance t vs cs f h) = inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (t, (vs, ((cs, f, h), tt)))))))))))))))))))))))
 
 abbrev pub values-Outcome-fields : Outcome → (Value × Unit {0}) ⊎ ((Exception × Unit {0}) ⊎ ⊥)
 values-Outcome-fields (ok v) = inl (v, tt)

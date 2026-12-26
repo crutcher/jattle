@@ -119,11 +119,16 @@ def gen_closure_run_program(c):
     """Programs with closures to run (#1578): anonymous functions (`x -> …`, `(x, y) -> …`, typed
     parameters, `function (x) … end`) assigned to globals, a closure passed to a function, a local
     function in a `let`, a closure in a method's body and in another closure's body, a tuple of closures;
-    then calls of them, printed. Each closure's type is named from Main's counter, so the order of
+    then calls of them, printed; and calls whose callee is an expression (#1659): a closure where it
+    stands, a tuple's element, a call's result, a branch's value. Each closure's type is named from Main's counter, so the order of
     statements matters to the names, which print now and then (`println(f)`, its type, in a tuple). No
-    closure reads a variable of an enclosing scope (captures aren't lowered yet), and none is called with
-    arguments it has no method for (verne doesn't show that `MethodError` yet): `run` doesn't take
-    refusals."""
+    closure reads a variable of an enclosing scope (captures aren't lowered yet). Now and then the program
+    ends in a call that has no method (#1661): an anonymous function called with too many arguments or
+    one its typed parameter doesn't take, a local function of one or two methods (#1732) with too many,
+    a struct's instance called, a call method (#1850) with an argument it doesn't take, or a value that
+    isn't callable (#1801); `run` compares the exception by its name, `MethodError`. A local
+    function in a `let` has a second method now and then, on the same closure type (#1732). A struct has
+    a call method now and then (#1850), with or without a default."""
     small = lambda: b"%d" % c.draw(9)
 
     def body(params):
@@ -160,7 +165,9 @@ def gen_closure_run_program(c):
                 stmts.append(pick(c, [b"println(" + name + b")", b"println(typeof(" + name + b"))", b"println((" + name + b", 1))"]))
         elif form == 3:
             shown = pick(c, [b"", b"\n    println(g)", b"\n    println(typeof(g))"])
-            stmts.append(b"let a = " + small() + b"\n    g(z) = " + body([b"z"]) + b"\n    println(g(" + small() + b"))" + shown + b"\nend")
+            # A second method now and then (#1732): both on the one type.
+            more = b"\n    g(z, w) = " + body([b"z", b"w"]) + b"\n    println(g(" + small() + b", " + small() + b"))" if c.draw(1) else b""
+            stmts.append(b"let a = " + small() + b"\n    g(z) = " + body([b"z"]) + more + b"\n    println(g(" + small() + b"))" + shown + b"\nend")
         elif form == 4:
             stmts.append(b"function h" + name + b"(a)\n    k = x -> " + body([b"x"]) + b"\n    k(a) + 1\nend")
             stmts.append(b"println(h" + name + b"(" + small() + b"))")
@@ -169,6 +176,63 @@ def gen_closure_run_program(c):
             stmts.append(b"println(ap(x -> " + body([b"x"]) + b", " + small() + b"))")
     if c.draw(3) == 0:
         stmts.append(b"pair = (x -> x + 1, x -> x * 2)\nsecond = pair[2]\nprintln(second(" + small() + b"))")
+    # A callee that is an expression (#1659): a closure called where it stands, an element of a tuple, a
+    # call's result, a branch's value.
+    for _ in range(c.draw(2)):
+        k = c.draw(4)
+        if k == 0:
+            stmts.append(b"println((x -> " + body([b"x"]) + b")(" + small() + b"))")
+        elif k == 1:
+            stmts.append(b"fs = (x -> " + body([b"x"]) + b", (x, y) -> " + body([b"x", b"y"]) + b")\nprintln(fs[2](" + small() + b", " + small()
+                         + b") + fs[1](" + small() + b"))")
+        elif k == 2:
+            stmts.append(b"mk(a) = x -> " + body([b"x"]) + b"\nprintln(mk(" + small() + b")(" + small() + b"))")
+        elif k == 3:
+            stmts.append(b"println((" + pick(c, [b"true", b"false"]) + b" ? (x -> " + body([b"x"]) + b") : (y -> " + body([b"y"]) + b"))("
+                         + small() + b"))")
+        else:
+            stmts.append(b"nest() = () -> z -> " + body([b"z"]) + b"\nprintln(nest()()(" + small() + b"))")
+    # A method on a struct's objects now and then (#1850), with no name, its callee read as `q`: a typed
+    # or untyped parameter, a default that reads the object, the `function` form beside `(::C)(x)`, a
+    # recursion through the object; then calls, printed.
+    if c.draw(2) == 0:
+        k = c.draw(3)
+        stmts.append(b"struct C\n    k::Int\nend")
+        if k == 0:
+            stmts.append(b"(q::C)(x) = q.k + " + body([b"x"]))
+            calls = [b"C(" + small() + b")(" + small() + b")"]
+        elif k == 1:
+            stmts.append(b"(q::C)(x::Int, y = " + pick(c, [small(), b"q.k", b"x + 1"]) + b") = q.k * x + y")
+            calls = [b"C(" + small() + b")(" + small() + b")", b"C(" + small() + b")(" + small() + b", " + small() + b")"]
+        elif k == 2:
+            stmts.append(b"function (q::C)(x, y)\n    q.k + " + body([b"x", b"y"]) + b"\nend\n(::C)(x::Bool) = !x")
+            calls = [b"C(" + small() + b")(" + small() + b", " + small() + b")", b"C(1)(" + pick(c, [b"true", b"false"]) + b")"]
+        else:
+            stmts.append(b"(q::C)(n::Int) = n <= 0 ? q.k : q(n - 1) + 1")
+            calls = [b"C(" + small() + b")(" + small() + b")"]
+        stmts.append(b"println(" + b", \" \", ".join(calls) + b")")
+    # A call with no method (#1661), which ends the run.
+    if c.draw(3) == 0:
+        k = c.draw(5)
+        if k == 5:
+            # A call method (#1850) its argument's type doesn't match.
+            stmts.append(b"struct BadC end\n(q::BadC)(x::Int) = x\nBadC()(" + small() + b".5)")
+        elif k == 4:
+            # A value that isn't callable, called in a method (#1801): a number's and a range's hints.
+            v = pick(c, [small(), small() + b".5", b"true", b"nothing", b"(" + small() + b", 2.5)", b"1:" + small(), b":x",
+                         b"\"a\"", b"'c'"])
+            stmts.append(b"nc(f) = f(" + small() + b")\nnc(" + v + b")")
+        elif k == 0:
+            stmts.append(b"bad = x -> " + body([b"x"]) + b"\nbad(" + small() + b", " + small() + b")")
+        elif k == 3:
+            # A local function of one or two methods (#1732), called with three arguments: the methods
+            # match different counts, so their order doesn't rest on Julia's method table (#690).
+            more = b"\n    bad(z, w) = " + body([b"z", b"w"]) if c.draw(1) else b""
+            stmts.append(b"let\n    bad(z) = " + body([b"z"]) + more + b"\n    bad(" + small() + b", " + small() + b", " + small() + b")\nend")
+        elif k == 1:
+            stmts.append(b"bad = (x::Int) -> " + body([b"x"]) + b"\nbad(" + small() + b".5)")
+        else:
+            stmts.append(b"struct Bad end\nBad()(" + small() + b")")
     stmts.append(b"nothing")
     return int.from_bytes(b"\n".join(stmts) + b"\n", "big")
 

@@ -32,11 +32,11 @@ ghost { use Rattle.cli.specs.Lines as ln };
 ghost { from Rattle.base.specs use field_error };
 
 
-/// The evaluator's fuel (`specs.fuel`): the `cli` runtime profile's (RFC 12, #1252, #1688).
+/// The evaluator's fuel (`specs.fuel`): the `cli` `Semantics` profile's (RFC 12, #1252, #1688).
 fn fuel() -> u64
     ensures { result ≡ specs.fuel }
 {
-    limits::runtime::cli().limits.fuel
+    semantics::profile::cli().limits.fuel
 }
 
 /// How a run ends (`specs.Ending`).
@@ -130,7 +130,7 @@ fn prepare(src: &[u8]) -> Prepared
     requires { length src.now < 2 ^ 60 }
     ensures { result ≡ specs.prepared src.now }
 {
-    let (nodes, found) = parse_validated(limits::runtime::cli().limits.parse_depth, src);
+    let (nodes, found) = parse_validated(semantics::profile::cli().limits.parse_depth, src);
     if !has_error(&found) {
         let program = to_expr(src, &nodes);
         return Prepared { program, nodes, broken: false, error: None };
@@ -478,78 +478,54 @@ fn closest_block(path: &[u8], src: &[u8], cs: &[(Vec<u8>, usize)], out: &mut Vec
     out.push(10);
 }
 
-/// The first three of Base's constructors of `Int64`, `Float64` or `Bool` (`specs.base_candidates`, #1649).
-fn base_candidates(n: &[u8], out: &mut Vec<u8>)
-    ensures { out.new ≡ out.old ++ specs.base_candidates n.now }
-{
-    if lexer::scan::same(n, b"Int64") {
-        eval::base_methods::line(b"Int64(!Matched::Float64)", b"float.jl:922", out);
-        eval::base_methods::line(b"Int64(!Matched::Float32)", b"float.jl:922", out);
-        eval::base_methods::line(b"Int64(!Matched::Float16)", b"float.jl:922", out);
-    } else if lexer::scan::same(n, b"Float64") {
-        eval::base_methods::line(b"Float64(!Matched::UInt16)", b"float.jl:252", out);
-        eval::base_methods::line(b"Float64(!Matched::UInt8)", b"float.jl:252", out);
-        eval::base_methods::line(b"Float64(!Matched::Bool)", b"float.jl:252", out);
-    } else if lexer::scan::same(n, b"Bool") {
-        eval::base_methods::line(b"Bool(!Matched::BigFloat)", b"mpfr.jl:486", out);
-        eval::base_methods::line(b"Bool(!Matched::Float16)", b"float.jl:352", out);
-        eval::base_methods::line(b"Bool(!Matched::Rational)", b"rational.jl:199", out);
-    }
-}
-
-/// A builtin type's `MethodError` after its first line (`specs.construct_body`, #1649).
-fn construct_body(n: &[u8], out: &mut Vec<u8>)
-    ensures { out.new ≡ out.old ++ specs.construct_body n.now }
-{
-    base::print::append(out, b"The type `");
-    base::print::append(out, n);
-    base::print::append(out, b"` exists, but no method is defined for this combination of argument types when trying to construct it.");
-    out.push(10);
-    out.push(10);
-    base::print::append(out, b"Closest candidates are:");
-    out.push(10);
-    base_candidates(n, out);
-    base::print::append(out, b"  ...");
-    out.push(10);
-    out.push(10);
-}
-
 /// Julia's hint after a `MethodError` of `+` of strings alone (`specs.concat_hint`, #1675).
 fn concat_hint(o: u64, vs: &[Value], out: &mut Vec<u8>)
     ensures { out.new ≡ out.old ++ specs.concat_hint o vs.now }
 {
-    if (o == 1) & eval::builtins::all_texts(vs) {
+    if (o == 1) & eval::candidates::strings(vs) {
         base::print::append(out, b"String concatenation is performed with * (See also: https://docs.julialang.org/en/v1/manual/strings/#man-concatenation).");
         out.push(10);
     }
 }
 
-/// A builtin's `MethodError` after the line that the function exists, when every argument is foreign to it
-/// (`specs.base_closest`, #1675): the hint, and Base's closest candidates.
+/// A builtin's `MethodError` after the line that the function or type exists, when `eval::candidates` has
+/// its list (`specs.base_closest`, #1675, #1682): the hint, and Base's closest candidates.
 fn base_closest(o: u64, vs: &[Value], out: &mut Vec<u8>)
     ensures { out.new ≡ out.old ++ specs.base_closest o vs.now }
 {
-    if !eval::base_methods::foreign_call(o, vs) {
+    if !eval::candidates::listed(o, vs) {
         return;
     }
     concat_hint(o, vs, out);
     out.push(10);
     base::print::append(out, b"Closest candidates are:");
     out.push(10);
-    eval::base_methods::closest(o, vs.len() as u64, out);
+    eval::candidates::closest(o, vs, out);
     base::print::append(out, b"  ...");
     out.push(10);
     out.push(10);
 }
 
 /// A builtin's `MethodError` after its first line (`specs.method_error_body`): that the function exists, and
-/// Base's candidates when every argument is foreign to it.
+/// Base's candidates.
 fn method_error_body(n: &Vec<u8>, vs: &Vec<Value>, out: &mut Vec<u8>)
     ensures { out.new ≡ out.old ++ specs.method_error_body n.now vs.now }
 {
     base::print::append(out, b"The function `");
     base::print::append(out, n);
     base::print::append(out, b"` exists, but no method is defined for this combination of argument types.");
+    out.push(10);
+    base_closest(eval::builtins::op_of(n), vs, out);
+}
+
+/// A builtin type's `MethodError` after its first line (`specs.construct_body`, #1649): that the type exists,
+/// and Base's candidates.
+fn construct_body(n: &Vec<u8>, vs: &Vec<Value>, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.construct_body n.now vs.now }
+{
+    base::print::append(out, b"The type `");
+    base::print::append(out, n);
+    base::print::append(out, b"` exists, but no method is defined for this combination of argument types when trying to construct it.");
     out.push(10);
     base_closest(eval::builtins::op_of(n), vs, out);
 }
@@ -598,10 +574,93 @@ fn report_body(path: &[u8], src: &[u8], ending: &Ending, out: &mut Vec<u8>)
                 closest_block(path, src, &p.0, out);
             }
             // A builtin type's (#1649): Base's candidates.
-            Exception::ConstructError(n, _) => construct_body(n, out),
+            Exception::ConstructError(n, vs) => construct_body(n, vs, out),
+            // An object's (#1661, #1801).
+            Exception::MethodInstance(t, _, p) => instance_body(path, src, t, &p.0, &p.1, p.2, out),
             _ => {}
         }
     }
+}
+
+/// An object's `MethodError` after its first line (`specs.instance_body`, #1661, #1801).
+fn instance_body(path: &[u8], src: &[u8], t: &[u8], cs: &[(Vec<u8>, usize)], f: &[u8], h: u8, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.instance_body path.now src.now t.now cs.now f.now h }
+{
+    if (cs.len() == 0) & (f.len() == 0) {
+        not_callable_line(t, out);
+    }
+    index_hint(h, out);
+    if f.len() == 0 {
+        object_line(t, out);
+    } else {
+        function_line(f, out);
+    }
+    number_hint(h, out);
+    closest_block(path, src, cs, out);
+}
+
+/// Whether a closure's name starts with `#` (`specs.is_gensym`, Julia's `isgensym`).
+fn is_gensym(f: &[u8]) -> bool
+    ensures { result ≡ specs.is_gensym f.now }
+{
+    match f.split_first() {
+        Some((c, _)) => *c == 35,
+        None => false,
+    }
+}
+
+/// rc1's line for a closure named `f` (`specs.function_line`).
+fn function_line(f: &[u8], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.function_line f.now }
+{
+    base::print::append(out, b"The ");
+    if is_gensym(f) {
+        base::print::append(out, b"anonymous ");
+    }
+    base::print::append(out, b"function `");
+    base::print::append(out, f);
+    base::print::append(out, b"` exists, but no method is defined for this combination of argument types.");
+    out.push(10);
+}
+
+/// rc1's second line for an object that isn't callable (`specs.not_callable_line`).
+fn not_callable_line(t: &[u8], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.not_callable_line t.now }
+{
+    base::print::append(out, b"In case you did not try calling it explicitly, check if a ");
+    base::print::append(out, t);
+    base::print::append(out, b" has been passed as an argument to a method that expects a callable instead.");
+    out.push(10);
+}
+
+/// An array's hint (`specs.index_hint`, #1801).
+fn index_hint(h: u8, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.index_hint h }
+{
+    if h == 1 {
+        out.extend_from_slice(b"In case you're trying to index into the array, use square brackets [] instead of parentheses ().");
+        out.push(10);
+    }
+}
+
+/// A number's hint (`specs.number_hint`, #1801).
+fn number_hint(h: u8, out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.number_hint h }
+{
+    if h == 2 {
+        out.extend_from_slice(b"Maybe you forgot to use an operator such as *, ^, %, / etc. ?");
+        out.push(10);
+    }
+}
+
+/// What rc1 says of an object of type `t` that no method lets be called so (`specs.object_line`, #1661).
+fn object_line(t: &[u8], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ specs.object_line t.now }
+{
+    out.extend_from_slice(b"The object of type `");
+    out.extend_from_slice(t);
+    out.extend_from_slice(b"` exists, but no method is defined for this combination of argument types when trying to treat it as a callable object.");
+    out.push(10);
 }
 
 /// A syntax error's stack frame (`specs.frame`, #533).
@@ -633,7 +692,7 @@ pub fn syntax_report(full: &[u8], shown: &[u8], src: &[u8], out: &mut Vec<u8>)
         out.push(10);
         return;
     }
-    let (nodes, found) = parse_validated(limits::runtime::cli().limits.parse_depth, src);
+    let (nodes, found) = parse_validated(semantics::profile::cli().limits.parse_depth, src);
     parse_error_text(src, full, &found, out);
     out.push(10);
     let at = err_byte(&nodes);
@@ -665,6 +724,11 @@ fn described(c: &Value, out: &mut Vec<u8>)
         Value::Str(bs) => {
             base::print::print_int(out, bs.len() as u64);
             out.extend_from_slice(b"-codeunit String");
+        }
+        // A `SubString` (#2199) by its code units: `3-codeunit SubString{String}`.
+        Value::Sub(_, _, n) => {
+            base::print::print_int(out, *n);
+            out.extend_from_slice(b"-codeunit SubString{String}");
         }
         other => base::values::type_of(other, out),
     }
@@ -894,7 +958,7 @@ fn string_index_text(v: &Value, i: u64, out: &mut Vec<u8>)
     out.extend_from_slice(b"StringIndexError: invalid index [");
     base::print::print_int(out, i);
     out.push(b']');
-    match base::values::str_bytes(v) {
+    match base::values::text_bytes(v) {
         Some(bs) => nearby(bs, i, out),
         None => {}
     }
@@ -996,6 +1060,20 @@ pub fn render_uncaught(e: &Exception, out: &mut Vec<u8>)
         Exception::CodePointError(u) => code_point_text(*u as u64, out),
         // A builtin type's (#1649).
         Exception::ConstructError(n, vs) => no_method_line(n, vs, out),
+        // A call of an instance with no method (#1661).
+        Exception::MethodInstance(t, vs, p) => {
+            if (p.0.len() == 0) & (p.1.len() == 0) {
+                out.extend_from_slice(b"MethodError: objects of type ");
+                out.extend_from_slice(t);
+                out.extend_from_slice(b" are not callable.");
+            } else {
+                out.extend_from_slice(b"MethodError: no method matching (::");
+                out.extend_from_slice(t);
+                out.extend_from_slice(b")(");
+                arg_types(vs, out);
+                out.push(b')');
+            }
+        }
         other => out.extend_from_slice(other.type_name()),
     }
 }

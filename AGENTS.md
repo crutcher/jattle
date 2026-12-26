@@ -47,6 +47,7 @@ Each crate under `crates/` has:
 | `specs/` | The AnTT definitions that contracts name. This is what a reader trusts. |
 | `proofs/` | Proofs, loop invariants and measures |
 | `lemmas/` | Proofs that other crates import |
+| `fixtures/accept/`, `fixtures/reject/` | Uses of the lemmas that AnTT must accept, and false claims it must refuse (`tools/typescript/src/law_fixtures.ts`, a presubmit stage) |
 | `BUILD.bazel` | A `rattle_library` or `rattle_binary`, and a `rattle_test` |
 
 Every crate has a README that meets [docs/CRATES.md](docs/CRATES.md)'s baseline, which presubmit
@@ -96,6 +97,11 @@ These are [the spec's rules for every layer](docs/SPEC.md#rules-for-every-layer)
   issue in the ready-to-file form ([ADR 0006](adr/0006-rattle-policy/README.md)).
 - Specs prefer standard FP structures, unified locally with `facts`' stack; Haskell is the yardstick,
   not a task ([ADR 0007](adr/0007-fp-alignment-scope/README.md)).
+- Unification is the default, and a special case carries the burden of proof: it must pay for
+  itself in utility and velocity above the benefit of the unification, counting the context it
+  costs and the cost of manipulating it. Proofs, formality and unified implementations are future
+  cost reduction, cheap to reason about at reduced context (the maintainer, 2026-12-25; as a
+  velocity investment, [META_CYCLE.md](docs/META_CYCLE.md#pick-choose-the-next-item)).
 
 ## Terms
 

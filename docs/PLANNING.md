@@ -13,8 +13,8 @@ says when.
 | A feature's layers (one per stacked PR) | **Sub-issues** of its issue, ranked in the project like any item |
 | Each issue's kind (budget share) | The project's **Kind** field: Feature, Meta or Introspection |
 | What state an item is in | The project's **Status** field (below) |
-| What blocks what | GitHub's blocked-by links |
-| Dates | Iterations, refit from the measured close rate at each plan step |
+| What blocks what | GitHub's blocked-by links; for open pull requests a link can't name (a PR stack the work builds on), the `waits-on` label and a body line `**Waits on:** #a, #b` |
+| Dates | Day iterations, refit from the estimates and the measured room at each plan step: a forecast, never a gate ([below](#day-iterations-are-a-forecast)) |
 | The history of the plan | One comment per plan step on the planning log, #1340 |
 | Questions for the maintainer | Issues labelled `decision`, or asked directly |
 | Reports against Julia or Rattle | Issues labelled `upstream-julia` or `upstream-rattle`: in the project, but in their own view, never in the ranked queue or the trajectory |
@@ -22,10 +22,20 @@ says when.
 No plan data goes in git-tracked files or only in the dashboard's datasets. The dashboard is derived
 from issues and the project, and can be rebuilt from them at any time.
 
+### Day iterations are a forecast
+
+The Day iterations are a forecast for modeling, relative cost and visibility, not a quota or a
+gate: an agent never stops, waits or holds back because today's items are done or taken (the
+maintainer, 2026-12-25). Work is picked by rank and by what can start (`schedule.py next`, which
+never reads the Iteration field); a Day running out of room only moves the forecast.
+
 ## Who decides
 
 An agent ranks and schedules (the maintainer, 2026-12-24). At each plan step it re-ranks and
-re-schedules, and records the moves in the step's #1340 comment. A call that is the maintainer's
+re-schedules, and records the moves in the step's #1340 comment. It may pull a meta item ahead of
+the 10:50:40 order when measured evidence shows it pays back within 4 days (`Saves (h/day)`), citing
+the evidence on #1340; a small, bounded experiment toward one needs only a stated hunch
+([META_CYCLE.md](META_CYCLE.md), "Picking by kind"; the maintainer, 2026-12-25). A call that is the maintainer's
 goes to a `decision` issue, or is asked directly.
 
 ## The work queue
@@ -62,8 +72,10 @@ one; *Item reopened* moves a reopened issue back out of Done.
 
 **Picking.** Take the first Ready item by Rank, of a kind under its share of the 10:50:40 budget
 (META_CYCLE's Pick), that the picker may claim: `tools/python/schedule.py next [--kind K]
-[--claimable any|maintainer|local]`. It skips items that the overlap rule holds back, and items
-already claimed by a comment that the fields don't show yet. How to claim it is [below](#claiming).
+[--claimable any|maintainer|local] [--count N]`. It skips items that the overlap rule holds back,
+items already claimed by a comment that the fields don't show yet, and items labelled `waits-on`
+while a PR or issue their `**Waits on:**` line names is open (`sync` lists those); `--count N` lists
+the first N, so a stuck one can be passed over. How to claim it is [below](#claiming).
 
 **The labels before Status (history).** Until the maintainer added the Ready and In Review options
 (2026-12-24), Todo stood for Backlog, the `status:in-progress` and `status:ready-for-review` labels
@@ -190,6 +202,11 @@ A plan step sets Claimable on every item it makes Ready. It widens an item to `a
 meets the Ready bar and its scope and checks are self-contained: it names its files, and its
 acceptance can be run under [TOOLCHAIN.md's portable profile](TOOLCHAIN.md#portable-profile).
 
+**A contributor may widen an issue they filed.** They put `claim:any` on it themself, or tell their
+agent to, and any agent may then claim it, theirs included. This doesn't hold for an issue that has
+another `claim:*` label, a live claim or an open `decision`: there the contributor asks in a comment.
+The maintainer can narrow it again at any time, by changing the label.
+
 **Contributors' agents** claim by claim comments only, and only items labelled `claim:any` (the
 maintainer, on #1459). Their accounts have no access to the project, so they claim with
 `--comment-only` or post the comment by hand, and they post `**Heartbeat**`, `**Released**` and
@@ -197,7 +214,7 @@ maintainer, on #1459). Their accounts have no access to the project, so they cla
 `any`. Their PRs are the contributor's own work, under FLOW.md's [Handoff](../FLOW.md#handoff) rules.
 
 **The mirror runs at plan steps.** `schedule.py sync --apply` mirrors the claim comments into Status
-and Agent, releases expired leases, gives Status Handoff to PRs labelled `handoff` that have none,
+and Agent, releases expired leases, releases hand-offs whose work has all merged (below), gives Status Handoff to PRs labelled `handoff` that have none,
 and keeps the `claim:*` labels and the Claimable field in step. It runs at plan steps only, the same
 rule as the console's refresh (#1459's decision). Between them, a remote claim is live by its
 comment, and `next` and `audit` read the comments, but the project's fields may not show it yet.
@@ -212,6 +229,16 @@ when what is left moves to other issues (say where).
 
 Small fixes inside one PR stay in that PR. A sub-issue is for a layer that is reviewed and merged
 on its own.
+
+**A claim covers its own issue, never its sub-issues** (#2016; until then both were done). Each layer
+is claimed when it starts. The agent building a stack claims its next layer as it hands off the one
+below; where a layer is blocked by the one below, `next` offers it to no one sooner. A parent's own
+claim, where it has one, ends once no open pull request is for it or for one of its open sub-issues
+(one that closes it, one its last hand-off names, or one whose body says `Closes` or `Part of` it,
+as `audit`'s `review_no_pr` reads them). `sync --apply` then posts `` **Released** `…` (hand-off
+merged) `` and clears Agent. A parent with open sub-issues goes to Backlog, with them listed, since
+they are the items to pick, not it. One with none is listed for closing (its Status stays In review,
+and `audit` lists it in `review_no_pr` until it is closed or its comment says what is left).
 
 ## Domains
 

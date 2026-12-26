@@ -183,6 +183,12 @@ against semantics of their own; the rest of its claims are structural, or checke
   structs, and calls of a program's own functions), and desugaring and scope resolution as
   semantics. These are checked against Julia 1.14, not proved: the difftests (`difftest.py lower`)
   and the conformance programs. #975 tracks the theorems that would cover definitions.
+- **Parity with Julia's lowering** (#368; the maintainer, 2026-12-20): behaviour is the requirement,
+  and statement-level parity with Julia 1.14's lowered code is the direction. `ir_parity.ts` measures
+  it, informatively, until a milestone's forms reach parity and their difftest becomes required. A
+  later pass is a rewrite proved to preserve `eval_ir`'s trace (#367), so parity constrains only
+  what lowering emits. The differences kept on purpose, and the gaps still open, are listed in
+  [`lower`'s README](../crates/verne/lower/README.md#parity-with-julias-lowered-code-368).
 - **Well-formed IR** (`ir::well_formed`, #102): #1984 proves that a definition's types, a supertype,
   and `new`'s fields are arguments in `ir`'s sense (`lower/proofs/Args.antt`). The rest, every
   SSA value defined before it is used and every label in range, is checked by tests

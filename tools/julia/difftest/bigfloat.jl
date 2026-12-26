@@ -36,6 +36,17 @@ function toint(x, m)
     round(BigInt, x, MODES[Int(m) + 1])
 end
 
+# sin, cos or tan of x = a·2^k at pa bits, rounded to p bits by mode m: `none` where the crate gives none.
+function trig_case(f, a, pa, k, p, m)
+    (pa < 1 || p < 1) && return :error
+    x = scaled(a, pa, k)
+    if isfinite(x) && !iszero(x)
+        e = exponent(x) + 1
+        (e > (1 << 12) || e < -(1 << 14)) && return :none
+    end
+    show_float(under(() -> f(x), p, m))
+end
+
 OPS = Dict(
     "add" => two(+),
     "sub" => two(-),
@@ -89,6 +100,39 @@ OPS = Dict(
         x, y, z = scaled(a, pa, ka), scaled(b, pb, kb), scaled(c, pc, kc)
         show_float(under(() -> fma(x, y, z), p, m))
     end,
+    # The crate's exp gives `none` only for an x below 2^-(2^12) by its scale (exponent less precision)
+    # that isn't below 2^-(p+2), where its answer would need a long series (#2175).
+    "exp" => (a, pa, k, p, m) -> (pa < 1 || p < 1) ? :error : begin
+        x = scaled(a, pa, k)
+        if isfinite(x) && !iszero(x)
+            e = exponent(x) + 1
+            (e + p + 2 > 0 && e - precision(x) < -(1 << 12)) && return :none
+        end
+        show_float(under(() -> exp(x), p, m))
+    end,
+    # log (#1449): Julia's log throws a DomainError below zero, where MPFR (and the crate) give NaN.
+    "log" => (a, pa, k, p, m) -> (pa < 1 || p < 1) ? :error : begin
+        x = scaled(a, pa, k)
+        try
+            show_float(under(() -> log(x), p, m))
+        catch e
+            e isa DomainError ? :domain : rethrow()
+        end
+    end,
+    # log2 p mode fuel: the crate's fuel is always enough here.
+    "log2" => (p, m, fuel) -> p < 1 ? :error : show_float(under(() -> log(BigFloat(2)), p, m)),
+    # sin, cos and tan (#1449): the crate gives `none` for an x of MPFR exponent above 2^12 or below -2^14, for now.
+    "sin" => (a, pa, k, p, m) -> trig_case(sin, a, pa, k, p, m),
+    "cos" => (a, pa, k, p, m) -> trig_case(cos, a, pa, k, p, m),
+    "tan" => (a, pa, k, p, m) -> trig_case(tan, a, pa, k, p, m),
+    # atan (#1449): the crate gives `none` for an x of MPFR exponent past ±2^14, for now.
+    "atan" => (a, pa, k, p, m) -> (pa < 1 || p < 1) ? :error : begin
+        x = scaled(a, pa, k)
+        (isfinite(x) && !iszero(x) && abs(exponent(x) + 1) > (1 << 14)) && return :none
+        show_float(under(() -> atan(x), p, m))
+    end,
+    # pi p mode fuel (#1449): the crate's fuel is always enough here.
+    "pi" => (p, m, fuel) -> p < 1 ? :error : show_float(under(() -> BigFloat(π), p, m)),
     # Julia's sqrt throws a DomainError below zero, where MPFR (and the crate) give NaN.
     "sqrt" => (a, pa, k, p, m) -> (pa < 1 || p < 1) ? :error : begin
         x = scaled(a, pa, k)

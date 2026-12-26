@@ -18,7 +18,7 @@ use crate::process::{assign, assign_error, assignable, define_const, find, held,
 use dispatch::{dispatch_cached, new_cache, Dispatched};
 use types::show::{push_decl_name, valid_name};
 use types::type_of::{lookup_tuple, type_value};
-use types::builtins::{COUNT, FUNCTION, NUMBER};
+use types::builtins::{ABSTRACTARRAY_INT64_1, COUNT, FUNCTION, NUMBER};
 use types::flags::decl_abstract;
 use types::{intern, nominal_le, Decl, Node};
 
@@ -293,7 +293,8 @@ fn is_kwcall(f: &Operand) -> bool
 }
 
 /// What `Core.kwcall` throws on its callee's value (`e.kw_error`, #700): a builtin's `MethodError`,
-/// named as Julia names it; nothing else is supported yet, nor an intrinsic's value (#1607).
+/// named as Julia names it; a value that isn't callable, what its call without keywords throws (#1847);
+/// not a function's, a type's or an instance's yet, nor an intrinsic's value (#1607).
 pub fn kw_error(v: &Value) -> Exception
     ensures { result ≡ e.kw_error v.now }
 {
@@ -302,7 +303,7 @@ pub fn kw_error(v: &Value) -> Exception
     }
     match builtins::builtin_of(v) {
         Some(n) => Exception::MethodError(n, Vec::new()),
-        None => Exception::Unsupported,
+        None => base::values::not_callable(v, Vec::new()),
     }
 }
 
@@ -339,13 +340,13 @@ fn kwcall(ci: &CodeInfo, xs: &[Operand], m: &Machine) -> Valued
     }
 }
 
-/// How deep calls may nest before `StackOverflowError` (`spec.depth`, #663): the `cli` runtime profile's call
-/// depth (RFC 12, #1252, #1688), which `limits` proves fits its stack. A caller that recurses this deep runs on such a
+/// How deep calls may nest before `StackOverflowError` (`spec.depth`, #663): the `cli` `Semantics` profile's call
+/// depth (RFC 12, #1252, #1688), which `semantics` proves fits its stack. A caller that recurses this deep runs on such a
 /// stack: the binary's session thread, or `thread::join_with_stack` in a test.
 fn depth() -> u32
     ensures { result ≡ spec.depth }
 {
-    limits::runtime::cli().limits.call_depth
+    semantics::profile::cli().limits.call_depth
 }
 
 /// Whether a callee is Base's or Core's builtin, called by its name (`spec.by_name`); any other callee is
@@ -570,14 +571,77 @@ fn is_typ(fv: &Value) -> bool
     }
 }
 
-/// Whether a callee is an instance (`spec.is_inst`, #1578).
+/// Whether a callee is an object, not a function or a type (`spec.is_inst`, #1578, #1801).
 fn is_inst(fv: &Value) -> bool
     ensures { result ≡ spec.is_inst fv.now }
 {
     match fv {
-        Value::Instance(_, _, _) => true,
-        _ => false,
+        Value::Function(_, _) => false,
+        Value::Type(_, _) => false,
+        _ => true,
     }
+}
+
+/// The hint rc1 adds to an object's `MethodError` (`spec.hint_of`, #1801): 2 a number's, 1 an array's.
+fn hint_of(ds: &[Decl], d: u32) -> u8
+    ensures { result ≡ spec.hint_of ds.now d }
+{
+    if nominal_le(ds, d, NUMBER) {
+        2
+    } else if nominal_le(ds, d, ABSTRACTARRAY_INT64_1) {
+        1
+    } else {
+        0
+    }
+}
+
+/// The declaration of the type at handle `h`, if it is nominal (`spec.nominal_at`).
+fn nominal_at(store: &[Node], h: u32) -> Option<u32>
+    ensures { result ≡ spec.nominal_at store.now h }
+{
+    let i = h as usize;
+    if i >= store.len() {
+        return None;
+    }
+    match &store[i] {
+        Node::Nominal(d) => Some(*d),
+        _ => None,
+    }
+}
+
+/// The `MethodError` of a call of object `fv` that dispatch finds no method for (`spec.inst_error`,
+/// #1661, #1801): its type as `show` writes it, the closest candidates after `(::T)`, a closure's printed
+/// name, and rc1's hint; `Unsupported` for a type under `Function` but not a closure's.
+fn inst_error(store: &[Node], ds: &[Decl], table: &[dispatch::Entry], bodies: &[CodeInfo], w: u64, ct: u32, fv: &Value, vs: &[Value]) -> Exception
+    requires wf { WellFormed store.now }
+    ensures { result ≡ spec.inst_error store.now ds.now table.now bodies.now w ct fv.now vs.now }
+{
+    let Some((c0, _)) = crate::closest::split_tuple(store, ct) else {
+        return Exception::Unsupported
+    };
+    let mut ty: Vec<u8> = Vec::new();
+    types::show::show_type(store, ds, c0, &mut ty);
+    let mut head: Vec<u8> = Vec::new();
+    head.extend_from_slice(b"(::");
+    head.extend_from_slice(&ty);
+    head.extend_from_slice(b")");
+    let cs = closest(store, ds, table, bodies, &head, w, ct);
+    let Some(d) = nominal_at(store, c0) else {
+        return Exception::MethodInstance(ty, vs.to_vec(), Box::new((cs, Vec::new(), 0)))
+    };
+    if nominal_le(ds, d, FUNCTION) {
+        let di = d as usize;
+        if di >= ds.len() {
+            return Exception::Unsupported;
+        }
+        let name = crate::reflect::demangle(&ds[di].name);
+        if same(&name, &ds[di].name) {
+            return Exception::Unsupported;
+        }
+        return Exception::MethodInstance(ty, vs.to_vec(), Box::new((cs, name, 0)));
+    }
+    let h = hint_of(ds, d);
+    Exception::MethodInstance(ty, vs.to_vec(), Box::new((cs, Vec::new(), h)))
 }
 
 /// A function value's name (`spec.fn_name`).
@@ -1156,14 +1220,18 @@ fn s_apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<V
             }
         }
         Dispatched::NoMethod => {
-            let name = fn_name(fv);
             let none: Vec<CodeInfo> = Vec::new();
             let bs: &[CodeInfo] = match bodies {
                 Some(b) => b,
                 None => &none,
             };
+            // An instance's (#1661): `(::T)(…)`, or not callable.
+            if is_inst(fv) {
+                return SValued::Fail(inst_error(&m.process.defs.store, &m.process.defs.decls, &m.process.defs.table, bs, m.world, ct as u32, fv, vs));
+            }
+            let name = fn_name(fv);
             let cs = closest(&m.process.defs.store, &m.process.defs.decls, &m.process.defs.table, bs, &name, m.world, ct as u32);
-            if is_inst(fv) | (is_typ(fv) & lacks_ctors(&m.process.defs.store, &m.process.defs.decls, dl, cs.len() == 0)) {
+            if is_typ(fv) & lacks_ctors(&m.process.defs.store, &m.process.defs.decls, dl, cs.len() == 0) {
                 return SValued::Fail(Exception::Unsupported);
             }
             SValued::Fail(Exception::MethodCandidates(name, vs.to_vec(), Box::new((cs, is_typ(fv)))))
@@ -1200,19 +1268,21 @@ fn s_user_call(ci: &CodeInfo, g: &Operand, args: &[Operand], m: &mut Machine, bo
         };
         return ready(invoke(&n, &vs, m));
     }
+    let vs = match reads(ci, args, m) {
+        Values::Done(vs) => vs,
+        Values::Fail(e) => return SValued::Fail(e),
+    };
+    if bodies.is_none() {
+        // No method bodies, so no dispatch (#1801): as `reval` and the tree evaluator.
+        return SValued::Fail(base::values::not_callable(&fv, vs));
+    }
     let dl = match &fv {
         Value::Function(d, _) => *d,
         Value::Type(TyRef::TyA(h), _) => *h,
         // An instance, called (#1578): a closure's; `apply` dispatches on `Tuple{T, …}`.
         Value::Instance(d, _, _) => *d,
-        _ => return SValued::Fail(Exception::Unsupported),
-    };
-    if bodies.is_none() {
-        return SValued::Fail(Exception::Unsupported);
-    }
-    let vs = match reads(ci, args, m) {
-        Values::Done(vs) => vs,
-        Values::Fail(e) => return SValued::Fail(e),
+        // Any other value (#1801): dispatched as any callee; its declaration isn't asked for.
+        _ => 0,
     };
     s_apply(dl, &fv, &vs, m, bodies)
 }
@@ -1630,8 +1700,8 @@ pub fn run_program(fuel: u64, ci: &CodeInfo, bodies: Vec<CodeInfo>) -> (Run, Pro
 /// Which evaluator runs code (#921): the recursion (`eval_ir`, `eval_ir_in`, `run_program`) or the machine
 /// (`s_eval_ir`, `s_eval_ir_in`, `s_run_program`). Both are roots a host can choose, and they agree
 /// exactly (`lemmas/Agree.antt`), so the `_by` roots below have the recursion's contracts whichever runs.
-/// It is a field of the host's runtime structure (`limits::runtime::Runtime`, #1688), and is defined there.
-pub use limits::runtime::Root;
+/// It is a field of the host's `semantics::Semantics` (#1688), and is defined there.
+pub use semantics::profile::Root;
 
 /// `CodeInfo` run in a process by either root (`spec.eval_ir`; the machine's by `s_eval_ir-flat`).
 pub fn eval_ir_by(root: Root, fuel: u64, ci: &CodeInfo, p: Process) -> (Run, Process)

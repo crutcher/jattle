@@ -70,6 +70,8 @@ and timing (`bench`). [crates/README.md](crates/README.md) lists them all, by gr
 - **What "the same as Julia" means** is written down ([ADR 0008](adr/0008-fidelity-contract/README.md)):
   one reference build of Julia 1.14, and for each kind of output whether it must match exactly,
   match under that build, or satisfy a relation.
+- **What Verne takes from outside Rattle** is decided too ([ADR 0009](adr/0009-foreign-surface/README.md)):
+  a ledger of Julia's foreign surface, Julia's own `Char` layout, and one crate for every Unicode table.
 - **Lowering against Julia's lowerer:** a measurement pairs each statement Verne's lowering
   writes with what Julia's own lowerer (JuliaLowering) writes for the same program. On generated
   programs, 34% of statements match exactly so far. It informs the work, and fails nothing.
@@ -409,8 +411,10 @@ from [crates/README.md](crates/README.md).
 | [docs/design/collections.md](docs/design/collections.md) | `Pair`, `NamedTuple`, `Dict`, `Set`, `IdDict` and hashing: which output depends on hash values, and the layers for M9 |
 | [docs/design/dispatch.md](docs/design/dispatch.md) | How Julia orders methods by specificity, picks one, and reports a call it can't resolve |
 | [docs/design/world-age.md](docs/design/world-age.md) | Which methods and globals a call can see, as definitions change |
+| [docs/design/modules.md](docs/design/modules.md) | Modules, bindings, `using`/`import`, `const` and `include`: Julia 1.14 surveyed, and the layers for M11 |
 | [docs/design/machine.md](docs/design/machine.md) | How a call runs: the waiting callers as data, and the two interpreters proved to agree |
 | [docs/design/numbers.md](docs/design/numbers.md) | Numbers of any size: every user surveyed, and the libraries' design |
+| [docs/design/speed.md](docs/design/speed.md) | How fast `verne` is, where its time goes, and how to measure both again |
 | [docs/design/testing.md](docs/design/testing.md) | The testing libraries: their users and the parts they share |
 | [docs/design/generators.md](docs/design/generators.md) | The program generators as syntax trees and templates, not strings |
 | [docs/design/fidelity.md](docs/design/fidelity.md) | What "the same as Julia" means: the reference profile, the classes of output, numerics and version as data |
@@ -461,6 +465,7 @@ from [crates/README.md](crates/README.md).
 | Page | What it says |
 |---|---|
 | [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md) | Building the Rattle compiler from source, and the pinned version |
+| [docs/RESEARCH_WATCH.md](docs/RESEARCH_WATCH.md) | Outside work to search and re-check (Rattle ecosystem, Wasm, pre-built toolchains, Julia), with the issue each feeds |
 | [tools/README.md](tools/README.md) | The programs that build, check and track Verne, and when to reach for each |
 | [tools/typescript/README.md](tools/typescript/README.md) | The TypeScript tools, run by Bun, where the Python tools are moving |
 

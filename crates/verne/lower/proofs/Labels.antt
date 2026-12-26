@@ -1,0 +1,1113 @@
+-- Every jump of lowering's code is to one of its statements (#2035, part 3 of `well_formed`): the label a
+-- `goto` or `gotoifnot` names is placed, and a statement follows it, so renumbering makes it a statement's
+-- index (`label_ok`).
+-- - `jumps p` holds when every jump's label has `p`. A build is good (`Good P`) when its jumps' labels are
+--   below its label counter, and every label below the counter is placed, but for those still pending
+--   (`P`).
+-- - A step (`Step`) only grows the counter, within `top`, and keeps a build good, whatever is pending, when
+--   its counter ends below `top`: there `sat_add` doesn't saturate, so no label is given twice. A form that
+--   takes a label makes it pending (`new-good`), and placing it clears it (`place-good`).
+-- - In a loop's body, the loop's labels are below the counter (`LB`). `cmp-labels` is the induction on the
+--   fuel, over every tree.
+-- - `lower-labels` and `body-labels` are the theorem: with fewer than `top` labels, every jump of a
+--   top-level statement's and a method body's code is to one of its statements (`stmts_labels`).
+from RattleGenerated.Prelude use ThisTarget
+mod Labels ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.List use get_or, length, take, drop, replicate, lengths
+from native.Bool use eqb, ltb, leb
+from std.Bool use Bool, true, false, ◌&&◌, ◌||◌, cond, not
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, some, none
+from std.Path use ap, refl, ◌≡◌, ◌∙◌
+from text.TextBytes use bytes
+from Rattle.base.specs use ok, thrown, bool, int
+from Rattle.ast.specs use Lit
+from Rattle.ir.specs use main, base, core, CodeInfo
+from Rattle.ir.specs.Lemmas.WellFormed use stmt_labels, stmts_labels
+from Rattle.ir.specs.Lemmas.Region use ljump, jumps
+from Rattle.ir.specs.Lemmas.Renumber use count, count-append, scan-append, scan-placed, stmts-length
+from Rattle.ir.specs.Linear use
+    LOperand, l_slot, l_global, l_literal, LStmt, l_call, l_atom, l_assign, l_goto, l_gotoifnot, l_ret, l_unreachable,
+    l_newvar, l_define_method, l_declare_struct, l_new_struct, l_declare_type, l_declare_function, l_latestworld,
+    l_rhs_atom, l_to_slot, l_to_global, Item, item, label, stmt, stmts, scan, has_label, Linear, renumber, tables
+from Rattle.lower.crate.proofs.Operands use cond-of
+from Rattle.lower.crate.proofs.Refine use lmem
+from Rattle.syntax.types use tree-Head as Head, Call, Block, Toplevel, Comparison, Token as HeadToken, Tuple, Ref, Curly, StringLit
+from Rattle.lexer.types use AmpAmp, BarBar, KwIf, KwElseif, KwWhile, KwBreak, KwContinue, KwReturn, Dot
+from Rattle.syntax.specs.Classes use same_head
+from Rattle.lexer.specs.Lex use same
+from Rattle.lower.specs.Desugar use PType, tname, tcurly, tva_any, tva, tcore
+from Rattle.lower.specs.Scopes use Res
+from Rattle.eval.specs.EvalIr use core_value
+use Rattle.eval.specs.Eval as e
+use Rattle.lower.specs.Lower as lw
+use Rattle.lower.specs.Scopes as sc
+from Rattle.facts.specs.Lemmas.Cases use and-both, and-l, and-r
+
+-- ---- Jumps
+
+pub jumps-snoc : (p : ℕ → Bool) (xs : List Item) (t : ℕ) (s : LStmt) → jumps p xs ≡ true → ljump p s ≡ true
+    → jumps p (xs ++ (item t s ∷ [])) ≡ true
+jumps-snoc p [] t s h k = and-both (ljump p s) true k refl
+jumps-snoc p (item u x ∷ xs) t s h k =
+  and-both (ljump p x) (jumps p (xs ++ (item t s ∷ []))) (and-l (ljump p x) (jumps p xs) h)
+    (jumps-snoc p xs t s (and-r (ljump p x) (jumps p xs) h) k)
+jumps-snoc p (label l ∷ xs) t s h k = jumps-snoc p xs t s h k
+
+pub jumps-label : (p : ℕ → Bool) (xs : List Item) (l : ℕ) → jumps p xs ≡ true → jumps p (xs ++ (label l ∷ [])) ≡ true
+jumps-label p [] l h = refl
+jumps-label p (item u x ∷ xs) l h =
+  and-both (ljump p x) (jumps p (xs ++ (label l ∷ []))) (and-l (ljump p x) (jumps p xs) h)
+    (jumps-label p xs l (and-r (ljump p x) (jumps p xs) h))
+jumps-label p (label k ∷ xs) l h = jumps-label p xs l h
+
+pub ljump-mono : (p q : ℕ → Bool) → ((l : ℕ) → p l ≡ true → q l ≡ true) → (s : LStmt) → ljump p s ≡ true → ljump q s ≡ true
+ljump-mono p q f (l_goto l) h = f l h
+ljump-mono p q f (l_gotoifnot x l) h = f l h
+ljump-mono p q f other h = refl
+
+pub jumps-mono : (p q : ℕ → Bool) → ((l : ℕ) → p l ≡ true → q l ≡ true) → (xs : List Item) → jumps p xs ≡ true → jumps q xs ≡ true
+jumps-mono p q f [] h = refl
+jumps-mono p q f (item t s ∷ xs) h =
+  and-both (ljump q s) (jumps q xs) (ljump-mono p q f s (and-l (ljump p s) (jumps p xs) h))
+    (jumps-mono p q f xs (and-r (ljump p s) (jumps p xs) h))
+jumps-mono p q f (label l ∷ xs) h = jumps-mono p q f xs h
+
+pub has-append : (l : ℕ) (xs ys : List Item) → has_label l (xs ++ ys) ≡ (has_label l xs || has_label l ys)
+has-append l [] ys = refl
+has-append l (item t s ∷ xs) ys = has-append l xs ys
+has-append l (label k ∷ xs) ys = grind (has-append l xs ys)
+
+abbrev pub below : ℕ → ℕ → Bool
+below n l = ltb l n
+
+-- ---- Good builds, and steps
+
+-- Jumps to labels below the counter; every label below it placed, but for the pending ones.
+abbrev pub Good : List ℕ → lw.Build → Type 0
+Good P b = (jumps (below (lw.Build.labels b)) (lw.Build.items b) ≡ true)
+  × ((l : ℕ) → l < lw.Build.labels b → lmem l P ≡ false → has_label l (lw.Build.items b) ≡ true)
+
+-- The counter only grows, within `top`.
+abbrev pub Up : lw.Build → lw.Build → Type 0
+Up b b' = (lw.Build.labels b ≤ lw.Build.labels b') × (lw.Build.labels b' ≤ lw.top)
+
+abbrev pub Step : lw.Build → lw.Build → Type 0
+Step b b' = Up b b' × ((P : List ℕ) → lw.Build.labels b' < lw.top → Good P b → Good P b')
+
+abbrev pub St : {A : Type 0} → lw.Build → A × lw.Build → Type 0
+St b p = Step b p.1
+
+abbrev pub Stays : (lw.Build → lw.Build) → Type 0
+Stays k = (b : lw.Build) → lw.Build.labels b ≤ lw.top → Step b (k b)
+
+abbrev pub Code : {A : Type 0} → (lw.Build → A × lw.Build) → Type 0
+Code k = (b : lw.Build) → lw.Build.labels b ≤ lw.top → Step b (k b).1
+
+pub step-refl : (b : lw.Build) → lw.Build.labels b ≤ lw.top → Step b b
+step-refl b e = ((grind, e), λ P lt g. g)
+
+pub step-then : (b b1 b2 : lw.Build) → Step b b1 → Step b1 b2 → Step b b2
+step-then b b1 b2 h1 h2 = ((grind (h1.0.0, h2.0.0), h2.0.1), λ P lt g. h2.1 P lt (h1.1 P (grind (h2.0.0, lt)) g))
+
+pub emit-good : (P : List ℕ) (s : LStmt) (b : lw.Build) → ljump (below (lw.Build.labels b)) s ≡ true → Good P b → Good P (lw.emit_ s b)
+emit-good P s b h g =
+  (jumps-snoc (below (lw.Build.labels b)) (lw.Build.items b) (lw.Build.temps b) s g.0 h,
+   λ l lt nm. grind (has-append l (lw.Build.items b) (item (lw.Build.temps b) s ∷ []), g.1 l lt nm))
+
+pub emit-step : (s : LStmt) (b : lw.Build) → lw.Build.labels b ≤ lw.top → ljump (below (lw.Build.labels b)) s ≡ true
+    → Step b (lw.emit_ s b)
+emit-step s b e h = ((grind, e), λ P lt g. emit-good P s b h g)
+
+pub place-step : (l : ℕ) (b : lw.Build) → lw.Build.labels b ≤ lw.top → Step b (lw.place l b)
+place-step l b e =
+  ((grind, e), λ P lt g. (jumps-label (below (lw.Build.labels b)) (lw.Build.items b) l g.0,
+    λ k lk nm. grind (has-append k (lw.Build.items b) (label l ∷ []), g.1 k lk nm)))
+
+-- Placing a pending label clears it.
+pub place-good : (l : ℕ) (P : List ℕ) (b : lw.Build) → Good (l ∷ P) b → Good P (lw.place l b)
+place-good l P b g =
+  (jumps-label (below (lw.Build.labels b)) (lw.Build.items b) l g.0,
+   λ k lk nm. elim (eqb k l) as (λ q. eqb k l ≡ q → has_label k (lw.Build.items b ++ (label l ∷ [])) ≡ true) [
+     | true ↦ λ ek. grind (has-append k (lw.Build.items b) (label l ∷ []), ek)
+     | false ↦ λ ek. grind (has-append k (lw.Build.items b) (label l ∷ []), g.1 k lk (grind (ek, nm)))
+   ] refl)
+
+-- A new label is pending.
+pub new-good : (P : List ℕ) (b : lw.Build) → lw.Build.labels (lw.new_label b).1 < lw.top → Good P b
+    → Good (lw.Build.labels b ∷ P) (lw.new_label b).1
+new-good P b lt g =
+  (jumps-mono (below (lw.Build.labels b)) (below (lw.Build.labels (lw.new_label b).1)) (λ l h. grind (h, lt)) (lw.Build.items b) g.0,
+   λ k lk nm. g.1 k (grind (lk, nm, lt)) (grind (nm)))
+
+-- More pending labels ask less.
+pub weaken : (P Q : List ℕ) (b : lw.Build) → ((x : ℕ) → lmem x P ≡ true → lmem x Q ≡ true) → Good P b → Good Q b
+weaken P Q b f g =
+  (g.0, λ k lk nq. g.1 k lk (elim (lmem k P) as (λ q. lmem k P ≡ q → lmem k P ≡ false) [
+    | true ↦ λ ek. absurd (grind (f k ek, nq))
+    | false ↦ λ ek. ek
+  ] refl))
+
+pub unsupported-step : Code lw.unsupported
+unsupported-step b e = emit-step l_unreachable b e refl
+
+pub merge-step : (c : lw.Ctx) (b : lw.Build) → lw.Build.labels b ≤ lw.top → Step b (lw.merge_slot c b).1
+merge-step c b e = ((grind, e), λ P lt g. g)
+
+pub call_of-step : (f : LOperand) (xs : List LOperand) → Code (lw.call_of f xs)
+call_of-step f xs b e = emit-step (l_call (f ∷ xs)) b e refl
+
+pub newvars-step : (ks : List ℕ) → Stays (lw.newvars ks)
+newvars-step [] b e = step-refl b e
+newvars-step (k ∷ ks) b e =
+  let b1 = lw.emit_ (l_newvar (lw.sat_add k 1)) b in
+  step-then b b1 (lw.newvars ks b1) (emit-step (l_newvar (lw.sat_add k 1)) b e refl) (newvars-step ks b1 e)
+
+pub literal-step : (l : Lit) → Code (lw.literal l)
+literal-step l b ex =
+  elim (e.lit_value l) as (λ o. St {A = LOperand} b (elim o [ | ok v ↦ (l_literal v, b) | thrown x ↦ lw.unsupported b ])) [
+    | ok v ↦ step-refl b ex
+    | thrown x ↦ unsupported-step b ex
+  ]
+
+pub core_op-step : (x : List ℕ) → Code (lw.core_op x)
+core_op-step x b e =
+  elim (core_value x) as (λ o. St {A = LOperand} b (elim o [ | some v ↦ (l_global core x, b) | none ↦ lw.unsupported b ])) [
+    | some v ↦ step-refl b e
+    | none ↦ unsupported-step b e
+  ]
+
+pub ssa_ref-step : (o : Option LOperand) → Code (λ b. elim o [ | some p ↦ (p, b) | none ↦ lw.unsupported b ])
+ssa_ref-step (some p) b e = step-refl b e
+ssa_ref-step none b e = unsupported-step b e
+
+-- ---- Contexts
+
+-- A loop's labels below `n`.
+abbrev pub loops_below : ℕ → List (ℕ × ℕ) → Bool
+loops_below n [] = true
+loops_below n (p ∷ ps) = ltb p.0 n && (ltb p.1 n && loops_below n ps)
+
+pub lb-up : (n m : ℕ) (ls : List (ℕ × ℕ)) → n ≤ m → loops_below n ls ≡ true → loops_below m ls ≡ true
+lb-up n m [] le h = refl
+lb-up n m (p ∷ ps) le h =
+  let h1 = and-r (ltb p.0 n) (ltb p.1 n && loops_below n ps) h in
+  let r = lb-up n m ps le (and-r (ltb p.1 n) (loops_below n ps) h1) in
+  and-both (ltb p.0 m) (ltb p.1 m && loops_below m ps) (grind (and-l (ltb p.0 n) (ltb p.1 n && loops_below n ps) h, le))
+    (and-both (ltb p.1 m) (loops_below m ps) (grind (and-l (ltb p.1 n) (loops_below n ps) h1, le)) r)
+
+-- The enclosing loops' labels are below the counter, when it is below `top`.
+abbrev pub LB : lw.Ctx → lw.Build → Type 0
+LB c b = lw.Build.labels b < lw.top → loops_below (lw.Build.labels b) (lw.Ctx.loops c) ≡ true
+
+pub up : (c : lw.Ctx) (b b1 : lw.Build) → Up b b1 → LB c b → LB c b1
+up c b b1 u h = λ lt. lb-up (lw.Build.labels b) (lw.Build.labels b1) (lw.Ctx.loops c) u.0 (h (grind (lt, u.0)))
+
+-- What a form is given for its parts.
+abbrev pub Go : (lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Type 0
+Go go = (c : lw.Ctx) (r : Res) (b : lw.Build) → lw.Build.labels b ≤ lw.top → LB c b → Step b (go c r b).1
+
+abbrev pub CodeC : {A : Type 0} → lw.Ctx → (lw.Build → A × lw.Build) → Type 0
+CodeC c k = (b : lw.Build) → lw.Build.labels b ≤ lw.top → LB c b → Step b (k b).1
+
+-- ---- Reads
+
+pub index_end-step : (f : List ℕ) (t : LOperand) (c : lw.Ctx) → Code (lw.index_end f t c)
+index_end-step f t c b e =
+  cond-of (St b) (eqb (lw.Ctx.count c) 1) _ _
+    (call_of-step (l_global base f) (t ∷ []) b e) (call_of-step (l_global base f) (t ∷ l_literal (int (lw.Ctx.pos c)) ∷ []) b e)
+
+pub rg-on : (x : List ℕ) (c : lw.Ctx) (b : lw.Build) (o : Option LOperand) → lw.Build.labels b ≤ lw.top
+    → St {A = LOperand} b (elim o [
+        | some t ↦ cond (same x (bytes "end")) (lw.index_end (bytes "lastindex") t c b)
+            (cond (same x (bytes "begin")) (lw.index_end (bytes "firstindex") t c b) (lw.emit (l_atom (l_global main x)) b))
+        | none ↦ lw.emit (l_atom (l_global main x)) b
+      ])
+rg-on x c b (some t) e =
+  cond-of (St b) (same x (bytes "end")) _ _ (index_end-step (bytes "lastindex") t c b e)
+    (cond-of (St b) (same x (bytes "begin")) _ _ (index_end-step (bytes "firstindex") t c b e) (emit-step (l_atom (l_global main x)) b e refl))
+rg-on x c b none e = emit-step (l_atom (l_global main x)) b e refl
+
+-- ---- Lists of parts
+
+pub values-step : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) (xs : List Res) → CodeC c (lw.values go c xs)
+values-step go ih c [] b e h = step-refl b e
+values-step go ih c (x ∷ xs) b e h =
+  let r = ih c x b e h in
+  let b1 = (go c x b).1 in
+  step-then b b1 (lw.values go c xs b1).1 r (values-step go ih c xs b1 r.0.1 (up c b b1 r.0 h))
+
+pub seq-step : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) (xs : List Res) → CodeC c (lw.seq_node go c xs)
+seq-step go ih c [] b e h = step-refl b e
+seq-step go ih c (x ∷ []) b e h = ih c x b e h
+seq-step go ih c (x ∷ y ∷ zs) b e h =
+  let r = ih c x b e h in
+  let b1 = (go c x b).1 in
+  step-then b b1 (lw.seq_node go c (y ∷ zs) b1).1 r (seq-step go ih c (y ∷ zs) b1 r.0.1 (up c b b1 r.0 h))
+
+-- ---- Calls
+
+pub first-step : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) (a : Res) → CodeC c (lw.first_pass go c a)
+first-step go ih c a b e h =
+  cond-of (St b) (lw.is_simple a) (lw.arg_later a, b) (lw.arg_now (go c a b).0, (go c a b).1) (step-refl b e) (ih c a b e h)
+
+pub prep-step : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) (xs : List lw.CallArg) → CodeC c (lw.prep go c xs)
+prep-step go ih c [] b e h = step-refl b e
+prep-step go ih c (lw.i_kw v ∷ xs) b e h =
+  let r = first-step go ih c v b e h in
+  let b1 = (lw.first_pass go c v b).1 in
+  step-then b b1 (lw.prep go c xs b1).1 r (prep-step go ih c xs b1 r.0.1 (up c b b1 r.0 h))
+prep-step go ih c (lw.i_pos a ∷ xs) b e h =
+  let r = first-step go ih c a b e h in
+  let b1 = (lw.first_pass go c a b).1 in
+  step-then b b1 (lw.prep go c xs b1).1 r (prep-step go ih c xs b1 r.0.1 (up c b b1 r.0 h))
+prep-step go ih c (lw.i_blk es ∷ xs) b e h = prep-step go ih c xs b e h
+
+pub arg_op-step : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) (a : lw.Arg) → CodeC c (lw.arg_op go c a)
+arg_op-step go ih c (lw.arg_now o) b e h = step-refl b e
+arg_op-step go ih c (lw.arg_later v) b e h = ih c v b e h
+
+pub arg_ops-step : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) (xs : List lw.Arg) → CodeC c (lw.arg_ops go c xs)
+arg_ops-step go ih c [] b e h = step-refl b e
+arg_ops-step go ih c (a ∷ xs) b e h =
+  let r = arg_op-step go ih c a b e h in
+  let b1 = (lw.arg_op go c a b).1 in
+  step-then b b1 (lw.arg_ops go c xs b1).1 r (arg_ops-step go ih c xs b1 r.0.1 (up c b b1 r.0 h))
+
+pub kw-step : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) (f : LOperand) (items : List lw.CallArg)
+    → CodeC c (lw.kw_node go c f items)
+kw-step go ih c f items b e h =
+  let p = lw.prep go c items b in
+  let hp = prep-step go ih c items b e h in
+  let h1 = up c b p.1 hp.0 h in
+  let ki = lw.arg_ops go c p.0.0 p.1 in
+  let hki = arg_ops-step go ih c p.0.0 p.1 hp.0.1 h1 in
+  let h2 = up c p.1 ki.1 hki.0 h1 in
+  let kb = lw.values go c (lw.blocks_of items) ki.1 in
+  let hkb = values-step go ih c (lw.blocks_of items) ki.1 hki.0.1 h2 in
+  let h3 = up c ki.1 kb.1 hkb.0 h2 in
+  let nt = lw.call_of (l_global core (bytes "tuple")) (ki.0 ++ kb.0) kb.1 in
+  let hnt = call_of-step (l_global core (bytes "tuple")) (ki.0 ++ kb.0) kb.1 hkb.0.1 in
+  let h4 = up c kb.1 nt.1 hnt.0 h3 in
+  let rp = lw.arg_ops go c p.0.1 nt.1 in
+  let hrp = arg_ops-step go ih c p.0.1 nt.1 hnt.0.1 h4 in
+  let gg = lw.emit (l_atom f) rp.1 in
+  let hg = emit-step (l_atom f) rp.1 hrp.0.1 refl in
+  let hcall = emit-step (l_call (l_global core (bytes "kwcall") ∷ nt.0 ∷ gg.0 ∷ rp.0)) gg.1 hg.0.1 refl in
+  let R : lw.Build = (lw.kw_node go c f items b).1 in
+  step-then b p.1 R hp (step-then p.1 ki.1 R hki (step-then ki.1 kb.1 R hkb (step-then kb.1 nt.1 R hnt
+    (step-then nt.1 rp.1 R hrp (step-then rp.1 gg.1 R hg hcall)))))
+
+pub call_read-step : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) (f : LOperand) (args : List Res)
+    → CodeC c (lw.call_read go c f args)
+call_read-step go ih c f args b e h =
+  let gg = lw.emit (l_atom f) b in
+  let hg = emit-step (l_atom f) b e refl in
+  let r = lw.values go c (lw.pos_of (lw.classify args)) gg.1 in
+  let hr = values-step go ih c (lw.pos_of (lw.classify args)) gg.1 e h in
+  let R : LOperand × lw.Build = lw.emit (l_call (gg.0 ∷ r.0)) r.1 in
+  cond-of (St b) (lw.has_kw (lw.classify args)) (lw.kw_node go c f (lw.classify args) b) R (kw-step go ih c f (lw.classify args) b e h)
+    (step-then b gg.1 R.1 hg (step-then gg.1 r.1 R.1 hr (emit-step (l_call (gg.0 ∷ r.0)) r.1 hr.0.1 refl)))
+
+-- A call of a global of Base or Core on the values.
+pub values-call-step : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) (f : LOperand) (args : List Res)
+    → CodeC c (λ b. lw.emit (l_call (f ∷ (lw.values go c args b).0)) (lw.values go c args b).1)
+values-call-step go ih c f args b e h =
+  let r = lw.values go c args b in
+  let hr = values-step go ih c args b e h in
+  step-then b r.1 (lw.call_of f r.0 r.1).1 hr (call_of-step f r.0 r.1 hr.0.1)
+
+pub core_call-step : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) (f : List ℕ) (args : List Res)
+    → CodeC c (lw.core_call go c f args)
+core_call-step go ih c f args b e h =
+  cond-of (St b) (lw.core_callable f) _ _
+    (values-call-step go ih c (l_global core (lw.core_callee (lw.Ctx.toplevel c) f)) args b e h) (unsupported-step b e)
+
+-- A call of a callee bound to a name (#1659): its operand read, or `unsupported`.
+pub ssa_call-step : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) (o : Option LOperand) (args : List Res)
+    → CodeC c (λ b. elim o [ | some p ↦ lw.call_read go c p args b | none ↦ lw.unsupported b ])
+ssa_call-step go ih c (some p) args b e h = call_read-step go ih c p args b e h
+ssa_call-step go ih c none args b e h = unsupported-step b e
+
+pub call_node-step : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) (args : List Res)
+    → CodeC c (lw.call_node go c args)
+call_node-step go ih c (sc.global f ∷ args) b e h = call_read-step go ih c (l_global main f) args b e h
+call_node-step go ih c (sc.slot k ∷ args) b e h = call_read-step go ih c (l_slot (lw.sat_add k 1)) args b e h
+call_node-step go ih c (sc.r_core f ∷ args) b e h = core_call-step go ih c f args b e h
+call_node-step go ih c (sc.r_ssa_ref x ∷ args) b e h = ssa_call-step go ih c (lw.ssa_op x (lw.Ctx.ssa c)) args b e h
+call_node-step go ih c other b e h = unsupported-step b e
+
+pub tuple_node-step : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) (args : List Res)
+    → CodeC c (lw.tuple_node go c args)
+tuple_node-step go ih c args b e h =
+  cond-of (St b) (lw.has_assign args) _ _ (unsupported-step b e) (values-call-step go ih c (l_global core (bytes "tuple")) args b e h)
+
+pub curly_node-step : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) (args : List Res)
+    → CodeC c (lw.curly_node go c args)
+curly_node-step go ih c args b e h =
+  cond-of (St b) (lw.has_assign args) _ _ (unsupported-step b e) (values-call-step go ih c (l_global core (bytes "apply_type")) args b e h)
+
+pub string_node-step : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) (args : List Res)
+    → CodeC c (lw.string_node go c args)
+string_node-step go ih c args b e h = values-call-step go ih c (l_global base (bytes "string")) args b e h
+
+pub dot_node-step : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) (args : List Res)
+    → CodeC c (lw.dot_node go c args)
+dot_node-step go ih c args b e h =
+  let r = lw.values go c args b in
+  let set = values-call-step go ih c (l_global base (bytes "setproperty!")) args b e h in
+  let get = values-call-step go ih c (l_global base (bytes "getproperty")) args b e h in
+  cond-of (St b) (eqb (length args) 3)
+    (lw.third r.0, (lw.emit (l_call (l_global base (bytes "setproperty!") ∷ r.0)) r.1).1)
+    (lw.emit (l_call (l_global base (bytes "getproperty") ∷ r.0)) r.1) set get
+
+pub indices-step : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) (t : LOperand) (k m : ℕ) (is : List Res)
+    → CodeC c (lw.indices go c t k m is)
+indices-step go ih c t k m [] b e h = step-refl b e
+indices-step go ih c t k m (i ∷ is) b e h =
+  let c1 = lw.at_index c t k m in
+  let r = ih c1 i b e h in
+  let b1 = (go c1 i b).1 in
+  step-then b b1 (lw.indices go c t (lw.sat_add k 1) m is b1).1 r (indices-step go ih c t (lw.sat_add k 1) m is b1 r.0.1 (up c b b1 r.0 h))
+
+pub ref_node-step : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) (args : List Res)
+    → CodeC c (lw.ref_node go c args)
+ref_node-step go ih c [] b e h = call_of-step (l_global base (bytes "getindex")) [] b e
+ref_node-step go ih c (x ∷ is) b e h =
+  let r = go c x b in
+  let hr = ih c x b e h in
+  let rs = lw.indices go c r.0 1 (length is) is r.1 in
+  let hrs = indices-step go ih c r.0 1 (length is) is r.1 hr.0.1 (up c b r.1 hr.0 h) in
+  let R : lw.Build = (lw.call_of (l_global base (bytes "getindex")) (r.0 ∷ rs.0) rs.1).1 in
+  step-then b r.1 R hr (step-then r.1 rs.1 R hrs (call_of-step (l_global base (bytes "getindex")) (r.0 ∷ rs.0) rs.1 hrs.0.1))
+
+-- ---- Branches: each takes its labels, jumps only to taken ones, and places every one it takes
+
+pub call_op-step : (op : Res) (x y : LOperand) → Code (lw.call_op op x y)
+call_op-step (sc.global f) x y b e = call_of-step (l_global base f) (x ∷ y ∷ []) b e
+call_op-step other x y b e = unsupported-step b e
+
+pub and_node-step : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) (args : List Res)
+    → CodeC c (lw.and_node go c args)
+and_node-step go ih c (x ∷ y ∷ []) b e h =
+  let rx = go c x b in
+  let hx = ih c x b e h in
+  let lf = lw.new_label rx.1 in
+  let le = lw.new_label lf.1 in
+  let s = lw.merge_slot c le.1 in
+  let g0 = lw.emit_ (l_gotoifnot rx.0 lf.0) s.1 in
+  let e0 : lw.Build.labels g0 ≤ lw.top = grind in
+  let u0 : Up b g0 = (grind (hx.0.0, hx.0.1), e0) in
+  let ry = go c y g0 in
+  let hy = ih c y g0 e0 (up c b g0 u0 h) in
+  let b1 = lw.emit_ (l_goto le.0) (lw.set_to s.0 ry.0 ry.1) in
+  let b2 = lw.set_to s.0 (l_literal (bool false)) (lw.place lf.0 b1) in
+  ((grind (u0.0, hy.0.0), hy.0.1),
+   λ P lt g.
+     let Q : List ℕ = le.0 ∷ lf.0 ∷ P in
+     let ex : lw.Build.labels g0 < lw.top = grind (lt, hy.0.0) in
+     let g1 = hx.1 P (grind (ex)) g in
+     let g2 = new-good P rx.1 (grind (ex)) g1 in
+     let g3 = new-good (lf.0 ∷ P) lf.1 ex g2 in
+     let g4 = emit-good Q (l_gotoifnot rx.0 lf.0) s.1 (grind (ex)) g3 in
+     let g5 = hy.1 Q lt g4 in
+     let g6 = emit-good Q (l_assign (l_to_slot s.0) (l_rhs_atom ry.0)) ry.1 refl g5 in
+     let g7 = emit-good Q (l_goto le.0) (lw.set_to s.0 ry.0 ry.1) (grind (ex, lt, hy.0.0)) g6 in
+     let g8 = place-good lf.0 (le.0 ∷ P) b1 (weaken Q (lf.0 ∷ le.0 ∷ P) b1 (λ z m. grind (m)) g7) in
+     let g9 = emit-good (le.0 ∷ P) (l_assign (l_to_slot s.0) (l_rhs_atom (l_literal (bool false)))) (lw.place lf.0 b1) refl g8 in
+     let g10 = place-good le.0 P b2 g9 in
+     emit-good P (l_atom (l_slot s.0)) (lw.place le.0 b2) refl g10)
+and_node-step go ih c other b e h = unsupported-step b e
+
+pub or_node-step : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) (args : List Res)
+    → CodeC c (lw.or_node go c args)
+or_node-step go ih c (x ∷ y ∷ []) b e h =
+  let rx = go c x b in
+  let hx = ih c x b e h in
+  let lr = lw.new_label rx.1 in
+  let le = lw.new_label lr.1 in
+  let s = lw.merge_slot c le.1 in
+  let b3 = lw.emit_ (l_gotoifnot rx.0 lr.0) s.1 in
+  let b1 = lw.emit_ (l_goto le.0) (lw.set_to s.0 (l_literal (bool true)) b3) in
+  let g0 = lw.place lr.0 b1 in
+  let e0 : lw.Build.labels g0 ≤ lw.top = grind in
+  let u0 : Up b g0 = (grind (hx.0.0, hx.0.1), e0) in
+  let ry = go c y g0 in
+  let hy = ih c y g0 e0 (up c b g0 u0 h) in
+  ((grind (u0.0, hy.0.0), hy.0.1),
+   λ P lt g.
+     let Q : List ℕ = le.0 ∷ lr.0 ∷ P in
+     let ex : lw.Build.labels g0 < lw.top = grind (lt, hy.0.0) in
+     let g1 = hx.1 P (grind (ex)) g in
+     let g2 = new-good P rx.1 (grind (ex)) g1 in
+     let g3 = new-good (lr.0 ∷ P) lr.1 ex g2 in
+     let g4 = emit-good Q (l_gotoifnot rx.0 lr.0) s.1 (grind (ex)) g3 in
+     let g5 = emit-good Q (l_assign (l_to_slot s.0) (l_rhs_atom (l_literal (bool true)))) b3 refl g4 in
+     let g6 = emit-good Q (l_goto le.0) (lw.set_to s.0 (l_literal (bool true)) b3) (grind (ex)) g5 in
+     let g7 = place-good lr.0 (le.0 ∷ P) b1 (weaken Q (lr.0 ∷ le.0 ∷ P) b1 (λ z m. grind (m)) g6) in
+     let g8 = hy.1 (le.0 ∷ P) lt g7 in
+     let g9 = emit-good (le.0 ∷ P) (l_assign (l_to_slot s.0) (l_rhs_atom ry.0)) ry.1 refl g8 in
+     let g10 = place-good le.0 P (lw.set_to s.0 ry.0 ry.1) g9 in
+     emit-good P (l_atom (l_slot s.0)) (lw.place le.0 (lw.set_to s.0 ry.0 ry.1)) refl g10)
+or_node-step go ih c other b e h = unsupported-step b e
+
+-- A chain's later links: each jumps to the chain's false label `lf`, taken before them.
+pub links-step : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) (prev t : LOperand) (zs : List Res) (lf : ℕ)
+    (b : lw.Build) → lw.Build.labels b ≤ lw.top → LB c b → (lw.Build.labels b < lw.top → ltb lf (lw.Build.labels b) ≡ true)
+    → Step b (lw.links go c prev t zs lf b).1
+links-step go ih c prev t [] lf b e h hl = step-refl b e
+links-step go ih c prev t (op ∷ z ∷ rest) lf b e h hl =
+  let b0 = lw.emit_ (l_gotoifnot t lf) b in
+  let rz = go c z b0 in
+  let hz = ih c z b0 e h in
+  let t2 = lw.call_op op prev rz.0 rz.1 in
+  let ht2 = call_op-step op prev rz.0 rz.1 hz.0.1 in
+  let s0 : Step b rz.1 = (hz.0, λ P lt g. hz.1 P lt (emit-good P (l_gotoifnot t lf) b (hl (grind (lt, hz.0.0))) g)) in
+  let s1 : Step b t2.1 = step-then b rz.1 t2.1 s0 ht2 in
+  let hr = links-step go ih c rz.0 t2.0 rest lf t2.1 ht2.0.1 (up c b t2.1 s1.0 h)
+    (λ lt2. grind (hl (grind (lt2, s1.0.0)), s1.0.0)) in
+  step-then b t2.1 (lw.links go c rz.0 t2.0 rest lf t2.1).1 s1 hr
+links-step go ih c prev t other lf b e h hl = unsupported-step b e
+
+pub chain_node-step : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) (args : List Res)
+    → CodeC c (lw.chain_node go c args)
+chain_node-step go ih c (a ∷ op ∷ y ∷ rest) b e h =
+  let ra = go c a b in
+  let ha = ih c a b e h in
+  let ry = go c y ra.1 in
+  let hy = ih c y ra.1 ha.0.1 (up c b ra.1 ha.0 h) in
+  let t1 = lw.call_op op ra.0 ry.0 ry.1 in
+  let ht = call_op-step op ra.0 ry.0 ry.1 hy.0.1 in
+  let s1 : Step b t1.1 = step-then b ra.1 t1.1 ha (step-then ra.1 ry.1 t1.1 hy ht) in
+  let lf = lw.new_label t1.1 in
+  let le = lw.new_label lf.1 in
+  let s = lw.merge_slot c le.1 in
+  let e0 : lw.Build.labels s.1 ≤ lw.top = grind in
+  let u0 : Up b s.1 = (grind (s1.0.0, s1.0.1), e0) in
+  let r = lw.links go c ry.0 t1.0 rest lf.0 s.1 in
+  let hr = links-step go ih c ry.0 t1.0 rest lf.0 s.1 e0 (up c b s.1 u0 h) (λ lt0. grind (lt0)) in
+  let b1 = lw.emit_ (l_goto le.0) (lw.set_to s.0 r.0 r.1) in
+  let b2 = lw.set_to s.0 (l_literal (bool false)) (lw.place lf.0 b1) in
+  ((grind (u0.0, hr.0.0), hr.0.1),
+   λ P lt g.
+     let Q : List ℕ = le.0 ∷ lf.0 ∷ P in
+     let ex : lw.Build.labels s.1 < lw.top = grind (lt, hr.0.0) in
+     let g1 = s1.1 P (grind (ex)) g in
+     let g2 = new-good P t1.1 (grind (ex)) g1 in
+     let g3 = new-good (lf.0 ∷ P) lf.1 ex g2 in
+     let g5 = hr.1 Q lt g3 in
+     let g6 = emit-good Q (l_assign (l_to_slot s.0) (l_rhs_atom r.0)) r.1 refl g5 in
+     let g7 = emit-good Q (l_goto le.0) (lw.set_to s.0 r.0 r.1) (grind (ex, lt, hr.0.0)) g6 in
+     let g8 = place-good lf.0 (le.0 ∷ P) b1 (weaken Q (lf.0 ∷ le.0 ∷ P) b1 (λ z m. grind (m)) g7) in
+     let g9 = emit-good (le.0 ∷ P) (l_assign (l_to_slot s.0) (l_rhs_atom (l_literal (bool false)))) (lw.place lf.0 b1) refl g8 in
+     let g10 = place-good le.0 P b2 g9 in
+     emit-good P (l_atom (l_slot s.0)) (lw.place le.0 b2) refl g10)
+chain_node-step go ih c other b e h = unsupported-step b e
+
+pub else-step : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) (args : List Res)
+    → CodeC c (lw.else_part go c args)
+else-step go ih c [] b e h = step-refl b e
+else-step go ih c (x ∷ xs) b e h = ih c x b e h
+
+pub if_node-step : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) (args : List Res)
+    → CodeC c (lw.if_node go c args)
+if_node-step go ih c (k ∷ t ∷ rest) b e h =
+  let rk = go c k b in
+  let hk = ih c k b e h in
+  let lx = lw.new_label rk.1 in
+  let le = lw.new_label lx.1 in
+  let s = lw.merge_slot c le.1 in
+  let g0 = lw.emit_ (l_gotoifnot rk.0 lx.0) s.1 in
+  let e0 : lw.Build.labels g0 ≤ lw.top = grind in
+  let u0 : Up b g0 = (grind (hk.0.0, hk.0.1), e0) in
+  let rt = go c t g0 in
+  let ht = ih c t g0 e0 (up c b g0 u0 h) in
+  let b0 = lw.emit_ (l_goto le.0) (lw.set_to s.0 rt.0 rt.1) in
+  let b1 = lw.place lx.0 b0 in
+  let u1 : Up b b1 = (grind (u0.0, ht.0.0), ht.0.1) in
+  let rx = lw.else_part go c rest b1 in
+  let hx = else-step go ih c rest b1 ht.0.1 (up c b b1 u1 h) in
+  ((grind (u1.0, hx.0.0), hx.0.1),
+   λ P lt g.
+     let Q : List ℕ = le.0 ∷ lx.0 ∷ P in
+     let lt1 : lw.Build.labels rt.1 < lw.top = grind (lt, hx.0.0) in
+     let ex : lw.Build.labels g0 < lw.top = grind (lt1, ht.0.0) in
+     let g1 = hk.1 P (grind (ex)) g in
+     let g2 = new-good P rk.1 (grind (ex)) g1 in
+     let g3 = new-good (lx.0 ∷ P) lx.1 ex g2 in
+     let g4 = emit-good Q (l_gotoifnot rk.0 lx.0) s.1 (grind (ex)) g3 in
+     let g5 = ht.1 Q lt1 g4 in
+     let g6 = emit-good Q (l_assign (l_to_slot s.0) (l_rhs_atom rt.0)) rt.1 refl g5 in
+     let g7 = emit-good Q (l_goto le.0) (lw.set_to s.0 rt.0 rt.1) (grind (ex, lt1, ht.0.0)) g6 in
+     let g8 = place-good lx.0 (le.0 ∷ P) b0 (weaken Q (lx.0 ∷ le.0 ∷ P) b0 (λ z m. grind (m)) g7) in
+     let g9 = hx.1 (le.0 ∷ P) lt g8 in
+     let g10 = emit-good (le.0 ∷ P) (l_assign (l_to_slot s.0) (l_rhs_atom rx.0)) rx.1 refl g9 in
+     let g11 = place-good le.0 P (lw.set_to s.0 rx.0 rx.1) g10 in
+     emit-good P (l_atom (l_slot s.0)) (lw.place le.0 (lw.set_to s.0 rx.0 rx.1)) refl g11)
+if_node-step go ih c other b e h = unsupported-step b e
+
+pub while_node-step : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) (args : List Res)
+    → CodeC c (lw.while_node go c args)
+while_node-step go ih c (k ∷ body ∷ []) b e h =
+  let tp = lw.new_label b in
+  let ex = lw.new_label tp.1 in
+  let g0 = lw.place tp.0 ex.1 in
+  let e0 : lw.Build.labels g0 ≤ lw.top = grind in
+  let u0 : Up b g0 = (grind (e), e0) in
+  let rk = go c k g0 in
+  let hk = ih c k g0 e0 (up c b g0 u0 h) in
+  let inner : lw.Ctx = record { slots = lw.Ctx.slots c; loops = (tp.0, ex.0) ∷ lw.Ctx.loops c; elem = lw.Ctx.elem c;
+    target = lw.Ctx.target c; pos = lw.Ctx.pos c; count = lw.Ctx.count c; ssa = lw.Ctx.ssa c; toplevel = lw.Ctx.toplevel c } in
+  let b1 = lw.emit_ (l_gotoifnot rk.0 ex.0) rk.1 in
+  let u1 : Up b b1 = (grind (u0.0, hk.0.0), hk.0.1) in
+  let hin : LB inner b1 = λ lt1.
+      let lb : loops_below (lw.Build.labels b1) (lw.Ctx.loops c) ≡ true = up c b b1 u1 h lt1 in
+      and-both (ltb tp.0 (lw.Build.labels b1)) (ltb ex.0 (lw.Build.labels b1) && loops_below (lw.Build.labels b1) (lw.Ctx.loops c))
+        (grind (lt1, hk.0.0))
+        (and-both (ltb ex.0 (lw.Build.labels b1)) (loops_below (lw.Build.labels b1) (lw.Ctx.loops c)) (grind (lt1, hk.0.0)) lb) in
+  let rb = go inner body b1 in
+  let hb = ih inner body b1 hk.0.1 hin in
+  ((grind (u1.0, hb.0.0), hb.0.1),
+   λ P lt g.
+     let Q : List ℕ = ex.0 ∷ P in
+     let lk : lw.Build.labels rk.1 < lw.top = grind (lt, hb.0.0) in
+     let l0 : lw.Build.labels g0 < lw.top = grind (lk, hk.0.0) in
+     let g1 = new-good P b (grind (l0)) g in
+     let g2 = new-good (tp.0 ∷ P) tp.1 l0 g1 in
+     let g3 = place-good tp.0 Q ex.1 (weaken (ex.0 ∷ tp.0 ∷ P) (tp.0 ∷ Q) ex.1 (λ z m. grind (m)) g2) in
+     let g4 = hk.1 Q lk g3 in
+     let g5 = emit-good Q (l_gotoifnot rk.0 ex.0) rk.1 (grind (l0, hk.0.0, lk)) g4 in
+     let g6 = hb.1 Q lt g5 in
+     let g7 = emit-good Q (l_goto tp.0) rb.1 (grind (l0, hk.0.0, hb.0.0, lt)) g6 in
+     place-good ex.0 P (lw.emit_ (l_goto tp.0) rb.1) g7)
+while_node-step go ih c other b e h = unsupported-step b e
+
+-- `break` and `continue`: a jump to the innermost loop's label.
+pub jump-on : (ic : Bool) (b : lw.Build) (o : List (ℕ × ℕ)) → lw.Build.labels b ≤ lw.top
+    → (lw.Build.labels b < lw.top → loops_below (lw.Build.labels b) o ≡ true)
+    → St {A = LOperand} b (elim o [ | [] ↦ lw.unsupported b | l ∷ ls ↦ (lw.nothing_op, lw.emit_ (l_goto (cond ic l.0 l.1)) b) ])
+jump-on ic b [] e h = unsupported-step b e
+jump-on ic b (l ∷ ls) e h =
+  ((grind, e), λ P lt g.
+    let n = lw.Build.labels b in
+    let h1 = and-r (ltb l.0 n) (ltb l.1 n && loops_below n ls) (h lt) in
+    emit-good P (l_goto (cond ic l.0 l.1)) b
+      (cond-of (λ (z : ℕ). ltb z n ≡ true) ic l.0 l.1 (and-l (ltb l.0 n) (ltb l.1 n && loops_below n ls) (h lt))
+        (and-l (ltb l.1 n) (loops_below n ls) h1)) g)
+
+pub return_node-step : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) (args : List Res)
+    → CodeC c (lw.return_node go c args)
+return_node-step go ih c [] b e h = emit-step (l_ret lw.nothing_op) b e refl
+return_node-step go ih c (x ∷ xs) b e h =
+  let hr = ih c x b e h in
+  step-then b (go c x b).1 (lw.emit_ (l_ret (go c x b).0) (go c x b).1) hr (emit-step (l_ret (go c x b).0) (go c x b).1 hr.0.1 refl)
+
+pub node-step : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) (hd : Head) (args : List Res)
+    → CodeC c (lw.node go c hd args)
+node-step go ih c hd args b e h =
+  let O = St b in
+  cond-of O (same_head hd Call) _ _ (call_node-step go ih c args b e h) (
+  cond-of O (same_head hd Block || same_head hd Toplevel) _ _ (seq-step go ih c args b e h) (
+  cond-of O (same_head hd (HeadToken AmpAmp)) _ _ (and_node-step go ih c args b e h) (
+  cond-of O (same_head hd (HeadToken BarBar)) _ _ (or_node-step go ih c args b e h) (
+  cond-of O (same_head hd Comparison) _ _ (chain_node-step go ih c args b e h) (
+  cond-of O (same_head hd (HeadToken KwIf) || same_head hd (HeadToken KwElseif)) _ _ (if_node-step go ih c args b e h) (
+  cond-of O (same_head hd (HeadToken KwWhile)) _ _ (while_node-step go ih c args b e h) (
+  cond-of O (same_head hd (HeadToken KwBreak)) _ _ (jump-on false b (lw.Ctx.loops c) e h) (
+  cond-of O (same_head hd (HeadToken KwContinue)) _ _ (jump-on true b (lw.Ctx.loops c) e h) (
+  cond-of O (same_head hd (HeadToken KwReturn)) _ _ (return_node-step go ih c args b e h) (
+  cond-of O (same_head hd Tuple) _ _ (tuple_node-step go ih c args b e h) (
+  cond-of O (same_head hd Ref) _ _ (ref_node-step go ih c args b e h) (
+  cond-of O (same_head hd Curly) _ _ (curly_node-step go ih c args b e h) (
+  cond-of O (same_head hd (HeadToken Dot)) _ _ (dot_node-step go ih c args b e h) (
+  cond-of O (same_head hd StringLit) _ _ (string_node-step go ih c args b e h) (unsupported-step b e)))))))))))))))
+
+pub app_node-step : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) (sp : Res × List Res)
+    → CodeC c (lw.app_node go c sp)
+app_node-step go ih c (sc.r_head hd, args) b e h = node-step go ih c hd args b e h
+app_node-step go ih c other b e h = unsupported-step b e
+
+-- ---- Destructuring
+
+pub field_op-step : (p : LOperand) (k : ℕ) → Code (lw.field_op p k)
+field_op-step p k b e = call_of-step (l_global core (bytes "getfield")) (p ∷ l_literal (int k) ∷ []) b e
+
+abbrev pub Unp : (Res → LOperand → lw.Build → lw.Build) → Type 0
+Unp unp = (q : Res) (x : LOperand) → Stays (unp q x)
+
+pub unpack_args-step : (unp : Res → LOperand → lw.Build → lw.Build) → Unp unp → (qs : List Res) (x : LOperand) (i : ℕ)
+    (s : Option LOperand) → Stays (lw.unpack_args unp qs x i s)
+unpack_args-step unp hu [] x i s b e = step-refl b e
+unpack_args-step unp hu (q ∷ qs) x i s b e =
+  let p = lw.iterate_op x i s b in
+  let hp = call_of-step (l_global base (bytes "indexed_iterate")) (x ∷ l_literal (int i) ∷ lw.state_args s) b e in
+  let ee = lw.field_op p.0 1 p.1 in
+  let he = field_op-step p.0 1 p.1 hp.0.1 in
+  let b2 = unp q ee.0 ee.1 in
+  let g2 = hu q ee.0 ee.1 he.0.1 in
+  let st = lw.field_op p.0 2 b2 in
+  let hst = field_op-step p.0 2 b2 g2.0.1 in
+  let f2 : Step b b2 = step-then b p.1 b2 hp (step-then p.1 ee.1 b2 he g2) in
+  let R : lw.Build = lw.unpack_args unp qs x (lw.sat_add i 1) (some st.0) st.1 in
+  cond-of (Step b) (lw.is_empty qs) b2 R f2
+    (step-then b st.1 R (step-then b b2 st.1 f2 hst) (unpack_args-step unp hu qs x (lw.sat_add i 1) (some st.0) st.1 hst.0.1))
+
+pub unpack-step : (n : ℕ) → Unp (lw.unpack n)
+unpack-step zero p x b e = unsupported-step b e
+unpack-step (suc n) (sc.slot k) x b e = emit-step (l_assign (l_to_slot (lw.sat_add k 1)) (l_rhs_atom x)) b e refl
+unpack-step (suc n) (sc.global y) x b e = emit-step (l_assign (l_to_global main y) (l_rhs_atom x)) b e refl
+unpack-step (suc n) other x b e = unpack_args-step (lw.unpack n) (unpack-step n) (lw.rspine other).1 x 1 none b e
+
+pub assign_each-step : (unp : Res → LOperand → lw.Build → lw.Build) → Unp unp → (qs : List Res) (xs : List LOperand)
+    → Stays (lw.assign_each unp qs xs)
+assign_each-step unp hu (q ∷ qs) (x ∷ xs) b e =
+  let f1 = hu q x b e in
+  step-then b (unp q x b) (lw.assign_each unp qs xs (unp q x b)) f1 (assign_each-step unp hu qs xs (unp q x b) f1.0.1)
+assign_each-step unp hu qs xs b e = step-refl b e
+
+pub whole_node-step : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (unp : Res → LOperand → lw.Build → lw.Build)
+    → Unp unp → (c : lw.Ctx) (ps : List Res) (v : Res) → CodeC c (lw.whole_node go unp c ps v)
+whole_node-step go ih unp hu c ps v b e h =
+  let hx = ih c v b e h in
+  step-then b (go c v b).1 (lw.unpack_args unp ps (go c v b).0 1 none (go c v b).1) hx
+    (unpack_args-step unp hu ps (go c v b).0 1 none (go c v b).1 hx.0.1)
+
+pub destructure-on : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (unp : Res → LOperand → lw.Build → lw.Build)
+    → Unp unp → (c : lw.Ctx) (p v : Res) (b : lw.Build) → lw.Build.labels b ≤ lw.top → LB c b → (o : Option (List Res))
+    → St {A = LOperand} b (elim o [
+        | some vs ↦ cond (eqb (length vs) (length (lw.rspine p).1) && not (lw.has_assign vs))
+            (lw.call_of (l_global core (bytes "tuple")) (lw.values go c vs b).0
+              (lw.assign_each unp (lw.rspine p).1 (lw.values go c vs b).0 (lw.values go c vs b).1))
+            (lw.whole_node go unp c (lw.rspine p).1 v b)
+        | none ↦ lw.whole_node go unp c (lw.rspine p).1 v b
+      ])
+destructure-on go ih unp hu c p v b e h (some vs) =
+  let r = lw.values go c vs b in
+  let hr = values-step go ih c vs b e h in
+  let ba = lw.assign_each unp (lw.rspine p).1 r.0 r.1 in
+  let ha = assign_each-step unp hu (lw.rspine p).1 r.0 r.1 hr.0.1 in
+  let R : LOperand × lw.Build = lw.call_of (l_global core (bytes "tuple")) r.0 ba in
+  cond-of (St b) (eqb (length vs) (length (lw.rspine p).1) && not (lw.has_assign vs)) R (lw.whole_node go unp c (lw.rspine p).1 v b)
+    (step-then b ba R.1 (step-then b r.1 ba hr ha) (call_of-step (l_global core (bytes "tuple")) r.0 ba ha.0.1))
+    (whole_node-step go ih unp hu c (lw.rspine p).1 v b e h)
+destructure-on go ih unp hu c p v b e h none = whole_node-step go ih unp hu c (lw.rspine p).1 v b e h
+
+pub destructure_node-step : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (unp : Res → LOperand → lw.Build → lw.Build)
+    → Unp unp → (c : lw.Ctx) (p v : Res) → CodeC c (lw.destructure_node go unp c p v)
+destructure_node-step go ih unp hu c p v b e h = destructure-on go ih unp hu c p v b e h (lw.tuple_lit v)
+
+-- ---- `for`
+
+-- A `for`'s break label: its own exit, or an enclosing loop's.
+pub bb-on : (later : Bool) (o : List (ℕ × ℕ)) (ex n : ℕ) → ltb ex n ≡ true → loops_below n o ≡ true
+    → ltb (cond later (elim o [ | [] ↦ ex | l ∷ ls ↦ l.1 ]) ex) n ≡ true
+bb-on later [] ex n hx hl = cond-of (λ (z : ℕ). ltb z n ≡ true) later ex ex hx hx
+bb-on later (l ∷ ls) ex n hx hl =
+  cond-of (λ (z : ℕ). ltb z n ≡ true) later l.1 ex
+    (and-l (ltb l.1 n) (loops_below n ls) (and-r (ltb l.0 n) (ltb l.1 n && loops_below n ls) hl)) hx
+
+pub for_node-step : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) (later : Bool) (it body : Res)
+    → CodeC c (lw.for_node go c later it body)
+for_node-step go ih c later it body b e h =
+  let ri = go c it b in
+  let hi = ih c it b e h in
+  let m = lw.merge_slot c ri.1 in
+  let s0 = lw.call_of (l_global base (bytes "iterate")) (ri.0 ∷ []) m.1 in
+  let a0 = lw.set_to m.0 s0.0 s0.1 in
+  let tp = lw.new_label a0 in
+  let ct = lw.new_label tp.1 in
+  let ex = lw.new_label ct.1 in
+  let n = lw.emit (l_atom (l_slot m.0)) (lw.place tp.0 ex.1) in
+  let dn = lw.call_of (l_global base (bytes "===")) (n.0 ∷ lw.nothing_op ∷ []) n.1 in
+  let going = lw.call_of (l_global base (bytes "!")) (dn.0 ∷ []) dn.1 in
+  let b5 = lw.emit_ (l_gotoifnot going.0 ex.0) going.1 in
+  let ee = lw.field_op n.0 1 b5 in
+  let st = lw.field_op n.0 2 ee.1 in
+  let e0 : lw.Build.labels st.1 ≤ lw.top = grind in
+  let u0 : Up b st.1 = (grind (hi.0.0, hi.0.1), e0) in
+  let inner : lw.Ctx = record { slots = lw.Ctx.slots c; loops = (ct.0, lw.break_of later c ex.0) ∷ lw.Ctx.loops c; elem = ee.0;
+    target = lw.Ctx.target c; pos = lw.Ctx.pos c; count = lw.Ctx.count c; ssa = lw.Ctx.ssa c; toplevel = lw.Ctx.toplevel c } in
+  let hin : LB inner st.1 = λ lt1.
+      let L = lw.Build.labels st.1 in
+      let lb : loops_below L (lw.Ctx.loops c) ≡ true = up c b st.1 u0 h lt1 in
+      and-both (ltb ct.0 L) (ltb (lw.break_of later c ex.0) L && loops_below L (lw.Ctx.loops c)) (grind (lt1))
+        (and-both (ltb (lw.break_of later c ex.0) L) (loops_below L (lw.Ctx.loops c)) (bb-on later (lw.Ctx.loops c) ex.0 L (grind (lt1)) lb) lb) in
+  let rb = go inner body st.1 in
+  let hb = ih inner body st.1 e0 hin in
+  let s1 = lw.call_of (l_global base (bytes "iterate")) (ri.0 ∷ st.0 ∷ []) (lw.place ct.0 rb.1) in
+  let b9 = lw.emit_ (l_goto tp.0) (lw.set_to m.0 s1.0 s1.1) in
+  ((grind (u0.0, hb.0.0), hb.0.1),
+   λ P lt g.
+     let Q : List ℕ = ex.0 ∷ ct.0 ∷ P in
+     let l0 : lw.Build.labels st.1 < lw.top = grind (lt, hb.0.0) in
+     let g1 = hi.1 P (grind (l0)) g in
+     let g2 = emit-good P (l_call (l_global base (bytes "iterate") ∷ ri.0 ∷ [])) m.1 refl g1 in
+     let g3 = emit-good P (l_assign (l_to_slot m.0) (l_rhs_atom s0.0)) s0.1 refl g2 in
+     let g4 = new-good P a0 (grind (l0)) g3 in
+     let g5 = new-good (tp.0 ∷ P) tp.1 (grind (l0)) g4 in
+     let g6 = new-good (ct.0 ∷ tp.0 ∷ P) ct.1 l0 g5 in
+     let g7 = place-good tp.0 Q ex.1 (weaken (ex.0 ∷ ct.0 ∷ tp.0 ∷ P) (tp.0 ∷ Q) ex.1 (λ z mm. grind (mm)) g6) in
+     let g8 = emit-good Q (l_atom (l_slot m.0)) (lw.place tp.0 ex.1) refl g7 in
+     let g9 = emit-good Q (l_call (l_global base (bytes "===") ∷ n.0 ∷ lw.nothing_op ∷ [])) n.1 refl g8 in
+     let g10 = emit-good Q (l_call (l_global base (bytes "!") ∷ dn.0 ∷ [])) dn.1 refl g9 in
+     let g11 = emit-good Q (l_gotoifnot going.0 ex.0) going.1 (grind (l0)) g10 in
+     let g12 = emit-good Q (l_call (l_global core (bytes "getfield") ∷ n.0 ∷ l_literal (int 1) ∷ [])) b5 refl g11 in
+     let g13 = emit-good Q (l_call (l_global core (bytes "getfield") ∷ n.0 ∷ l_literal (int 2) ∷ [])) ee.1 refl g12 in
+     let g14 = hb.1 Q lt g13 in
+     let g15 = place-good ct.0 (ex.0 ∷ P) rb.1 (weaken Q (ct.0 ∷ ex.0 ∷ P) rb.1 (λ z mm. grind (mm)) g14) in
+     let g16 = emit-good (ex.0 ∷ P) (l_call (l_global base (bytes "iterate") ∷ ri.0 ∷ st.0 ∷ [])) (lw.place ct.0 rb.1) refl g15 in
+     let g17 = emit-good (ex.0 ∷ P) (l_assign (l_to_slot m.0) (l_rhs_atom s1.0)) s1.1 refl g16 in
+     let g18 = emit-good (ex.0 ∷ P) (l_goto tp.0) (lw.set_to m.0 s1.0 s1.1) (grind (l0, hb.0.0, lt)) g17 in
+     place-good ex.0 P b9 g18)
+
+-- ---- Definitions: no jumps and no labels
+
+pub main_read-step : (x : List ℕ) → Code (lw.main_read x)
+main_read-step x b e = emit-step (l_atom (l_global main x)) b e refl
+
+pub curly_ops-step : (ns : List (List ℕ × Option ℕ)) (st : List LOperand) → Code (lw.curly_ops ns st)
+curly_ops-step [] st b e = step-refl b e
+curly_ops-step ((x, k) ∷ rest) st b e =
+  elim k as (λ kk. Step b (lw.curly_ops ((x, kk) ∷ rest) st b).1) [
+    | none ↦
+        let hh = lw.main_read x b in
+        step-then b hh.1 (lw.curly_ops rest (st ++ (hh.0 ∷ [])) hh.1).1 (main_read-step x b e) (curly_ops-step rest (st ++ (hh.0 ∷ [])) hh.1 e)
+    | some n ↦
+        let keep = length st - (n + 1) in
+        let r = lw.emit (l_call (l_global core (bytes "apply_type") ∷ drop keep st)) b in
+        step-then b r.1 (lw.curly_ops rest (take keep st ++ (r.0 ∷ [])) r.1).1
+          (emit-step (l_call (l_global core (bytes "apply_type") ∷ drop keep st)) b e refl) (curly_ops-step rest (take keep st ++ (r.0 ∷ [])) r.1 e)
+  ]
+
+pub type_op-step : (t : Option PType) → Code (lw.type_op t)
+type_op-step (some (tname t)) b e = main_read-step t b e
+type_op-step (some (tcurly ns)) b e = curly_ops-step ns [] b e
+type_op-step (some tva_any) b e = step-refl b e
+type_op-step (some (tva t)) b e = main_read-step t b e
+type_op-step (some (tcore t)) b e = step-refl b e
+type_op-step none b e = step-refl b e
+
+pub type_ops-step : (ts : List (Option PType)) → Code (lw.type_ops ts)
+type_ops-step [] b e = step-refl b e
+type_ops-step (t ∷ ts) b e =
+  let hh = type_op-step t b e in
+  step-then b (lw.type_op t b).1 (lw.type_ops ts (lw.type_op t b).1).1 hh (type_ops-step ts (lw.type_op t b).1 hh.0.1)
+
+pub sup_operand-step : (s : Option (List ℕ)) → Code (lw.sup_operand s)
+sup_operand-step (some x) b e = main_read-step x b e
+sup_operand-step none b e = step-refl b e
+
+pub declared-step : (f : List ℕ) → Stays (lw.declared f)
+declared-step f b e =
+  let b1 = lw.emit_ (l_declare_function f) b in
+  step-then b b1 (lw.emit_ l_latestworld b1) (emit-step (l_declare_function f) b e refl) (emit-step l_latestworld b1 e refl)
+
+pub method_def-step : (f : List ℕ) (at : ℕ) (ns : List (List ℕ)) (ts : List (Option PType)) (body : Res) → Stays (lw.method_def f at ns ts body)
+method_def-step f at ns ts body b0 e =
+  let to = lw.type_ops ts b0 in
+  let hto = type_ops-step ts b0 e in
+  let b1 = to.1 in
+  let ds = lw.sat_add (lw.Build.base b1) (length (lw.Build.defs b1)) in
+  let b2 = lw.emit_ (l_define_method f to.0 ds) b1 in
+  let h2 = emit-step (l_define_method f to.0 ds) b1 hto.0.1 refl in
+  let d : lw.Def = record { names = ns; nargs = cond (eqb (length f) 0) (lw.sat_add (length ts) 0) (lw.sat_add (length ts) 1); isva = lw.last_va ts; body = body; site = at } in
+  let b3 = lw.add_def d b2 in
+  let h3 : Step b2 b3 = ((grind, hto.0.1), λ P lt g. g) in
+  let R : lw.Build = lw.emit_ l_latestworld b3 in
+  step-then b0 b1 R hto (step-then b1 b2 R h2 (step-then b2 b3 R h3 (emit-step l_latestworld b3 hto.0.1 refl)))
+
+pub new_fields-step : (t : List ℕ) (i k : ℕ) (ns : List (List ℕ)) (cs : List Bool) → Code (lw.new_fields t i k ns cs)
+new_fields-step t i k [] cs b e = step-refl b e
+new_fields-step t i k (x ∷ xs) [] b e = new_fields-step t (lw.sat_add i 1) (lw.sat_add k 1) xs [] b e
+new_fields-step t i k (x ∷ xs) (cc ∷ cs) b e =
+  let tr = lw.main_read t b in
+  let htr = main_read-step t b e in
+  let f = lw.emit (l_call (l_global core (bytes "fieldtype") ∷ tr.0 ∷ l_literal (int i) ∷ [])) tr.1 in
+  let hf = emit-step (l_call (l_global core (bytes "fieldtype") ∷ tr.0 ∷ l_literal (int i) ∷ [])) tr.1 e refl in
+  let v = lw.emit (l_call (l_global base (bytes "convert") ∷ f.0 ∷ l_slot k ∷ [])) f.1 in
+  let hv = emit-step (l_call (l_global base (bytes "convert") ∷ f.0 ∷ l_slot k ∷ [])) f.1 e refl in
+  let rv = lw.new_fields t (lw.sat_add i 1) (lw.sat_add k 1) xs cs v.1 in
+  let rb = lw.new_fields t (lw.sat_add i 1) (lw.sat_add k 1) xs cs b in
+  cond-of (St b) cc (v.0 ∷ rv.0, rv.1) (l_slot k ∷ rb.0, rb.1)
+    (step-then b tr.1 rv.1 htr (step-then tr.1 f.1 rv.1 hf (step-then f.1 v.1 rv.1 hv (new_fields-step t (lw.sat_add i 1) (lw.sat_add k 1) xs cs v.1 e))))
+    (new_fields-step t (lw.sat_add i 1) (lw.sat_add k 1) xs cs b e)
+
+pub struct_decl-step : (at : ℕ) (t : List ℕ) (s : Option (List ℕ)) (m : Bool) (ns : List (List ℕ)) (ts : List (Option PType))
+    → Code (lw.struct_decl_node at t s m ns ts)
+struct_decl-step at t s m ns ts b e =
+  let so = lw.sup_operand s b in
+  let hso = sup_operand-step s b e in
+  let to = lw.type_ops ts so.1 in
+  let hto = type_ops-step ts so.1 hso.0.1 in
+  let b0 = lw.emit_ (l_declare_struct t so.0 m ns to.0 []) to.1 in
+  let h0 = emit-step (l_declare_struct t so.0 m ns to.0 []) to.1 hto.0.1 refl in
+  let b1 = lw.emit_ l_latestworld b0 in
+  let h1 = emit-step l_latestworld b0 hto.0.1 refl in
+  let b2 = lw.method_def t at (bytes "#self#" ∷ ns) ts (sc.r_new t ns []) b1 in
+  let h2 = method_def-step t at (bytes "#self#" ∷ ns) ts (sc.r_new t ns []) b1 hto.0.1 in
+  let b3 = lw.method_def t at (bytes "#self#" ∷ ns) (replicate (length ts) none) (sc.r_new t ns (lw.conv_flags ts)) b2 in
+  let h3 = method_def-step t at (bytes "#self#" ∷ ns) (replicate (length ts) none) (sc.r_new t ns (lw.conv_flags ts)) b2 h2.0.1 in
+  let f2 : Step b b2 = step-then b so.1 b2 hso (step-then so.1 to.1 b2 hto (step-then to.1 b0 b2 h0 (step-then b0 b1 b2 h1 h2))) in
+  cond-of (Step b) (lw.any_flag (lw.conv_flags ts)) b3 b2 (step-then b b2 b3 f2 h3) f2
+
+pub closure_type-step : (t : List ℕ) → Stays (lw.closure_type t)
+closure_type-step t b e =
+  let b1 = lw.emit_ (l_declare_struct t (l_global core (bytes "Function")) false [] [] []) b in
+  step-then b b1 (lw.emit_ l_latestworld b1) (emit-step (l_declare_struct t (l_global core (bytes "Function")) false [] [] []) b e refl)
+    (emit-step l_latestworld b1 e refl)
+
+pub closure_method-step : (t : List ℕ) (at : ℕ) (ns : List (List ℕ)) (ts : List (Option PType)) (body : Res)
+    → Stays (lw.closure_method t at ns ts body)
+closure_method-step t at ns ts body b0 e =
+  let tr = lw.main_read t b0 in
+  let htr = main_read-step t b0 e in
+  let to = lw.type_ops ts tr.1 in
+  let hto = type_ops-step ts tr.1 e in
+  let b1 = to.1 in
+  let ds = lw.sat_add (lw.Build.base b1) (length (lw.Build.defs b1)) in
+  let b2 = lw.emit_ (l_define_method [] (tr.0 ∷ to.0) ds) b1 in
+  let h2 = emit-step (l_define_method [] (tr.0 ∷ to.0) ds) b1 hto.0.1 refl in
+  let d : lw.Def = record { names = ns; nargs = lw.sat_add (length ts) 1; isva = lw.last_va ts; body = lw.strip body; site = at } in
+  let b3 = lw.add_def d b2 in
+  let h3 : Step b2 b3 = ((grind, hto.0.1), λ P lt g. g) in
+  let R : lw.Build = lw.emit_ l_latestworld b3 in
+  step-then b0 tr.1 R htr (step-then tr.1 b1 R hto (step-then b1 b2 R h2 (step-then b2 b3 R h3 (emit-step l_latestworld b3 hto.0.1 refl))))
+
+pub hoist-step : (r : Res) → Stays (lw.hoist r)
+hoist-step (sc.r_closure t at ns ts cs body) b e =
+  let b1 = lw.closure_type t b in
+  let f1 = closure_type-step t b e in
+  let b2 = lw.hoist body b1 in
+  let f2 = hoist-step body b1 f1.0.1 in
+  let R : lw.Build = lw.closure_method t at ns ts body b2 in
+  cond-of (Step b) (lw.closure_ok ts cs) R b (step-then b b1 R f1 (step-then b1 b2 R f2 (closure_method-step t at ns ts body b2 f2.0.1)))
+    (step-refl b e)
+hoist-step (sc.r_more t a at ns ts cs body) b e =
+  let b2 = lw.hoist body b in
+  let f2 = hoist-step body b e in
+  let R : lw.Build = lw.closure_method t at ns ts body b2 in
+  cond-of (Step b) (lw.closure_ok ts cs) R b (step-then b b2 R f2 (closure_method-step t at ns ts body b2 f2.0.1)) (step-refl b e)
+hoist-step (sc.r_app f a) b e =
+  let f1 = hoist-step f b e in step-then b (lw.hoist f b) (lw.hoist a (lw.hoist f b)) f1 (hoist-step a (lw.hoist f b) f1.0.1)
+hoist-step (sc.set_slot k v) b e = hoist-step v b e
+hoist-step (sc.set_global x v) b e = hoist-step v b e
+hoist-step (sc.block ids body) b e = hoist-step body b e
+hoist-step (sc.init k v body) b e =
+  let f1 = hoist-step v b e in step-then b (lw.hoist v b) (lw.hoist body (lw.hoist v b)) f1 (hoist-step body (lw.hoist v b) f1.0.1)
+hoist-step (sc.loop l it body) b e =
+  let f1 = hoist-step it b e in step-then b (lw.hoist it b) (lw.hoist body (lw.hoist it b)) f1 (hoist-step body (lw.hoist it b) f1.0.1)
+hoist-step (sc.r_seq x y) b e =
+  let f1 = hoist-step x b e in step-then b (lw.hoist x b) (lw.hoist y (lw.hoist x b)) f1 (hoist-step y (lw.hoist x b) f1.0.1)
+hoist-step (sc.r_ssa_let x v body) b e =
+  let f1 = hoist-step v b e in step-then b (lw.hoist v b) (lw.hoist body (lw.hoist v b)) f1 (hoist-step body (lw.hoist v b) f1.0.1)
+hoist-step (sc.r_destructure pt v) b e =
+  let f1 = hoist-step pt b e in step-then b (lw.hoist pt b) (lw.hoist v (lw.hoist pt b)) f1 (hoist-step v (lw.hoist pt b) f1.0.1)
+hoist-step other b e = step-refl b e
+
+pub closure_node-step : (t : List ℕ) (at : ℕ) (ns : List (List ℕ)) (ts : List (Option PType)) (cs : List (List ℕ × ℕ × ℕ)) (body : Res)
+    → Code (lw.closure_node t at ns ts cs body)
+closure_node-step t at ns ts cs body b e =
+  let hb = lw.hoist (sc.r_closure t at ns ts cs body) b in
+  let fh = hoist-step (sc.r_closure t at ns ts cs body) b e in
+  let tr = lw.main_read t hb in
+  let htr = main_read-step t hb fh.0.1 in
+  let R : LOperand × lw.Build = lw.emit (l_new_struct (tr.0 ∷ [])) tr.1 in
+  cond-of (St b) (lw.closure_ok ts cs) R (lw.unsupported b)
+    (step-then b hb R.1 fh (step-then hb tr.1 R.1 htr (emit-step (l_new_struct (tr.0 ∷ [])) tr.1 fh.0.1 refl)))
+    (unsupported-step b e)
+
+-- A local function's later method (#1732): its method hoisted, then an instance of its type.
+pub more_node-step : (t : List ℕ) (a at : ℕ) (ns : List (List ℕ)) (ts : List (Option PType)) (cs : List (List ℕ × ℕ × ℕ)) (body : Res)
+    → Code (lw.more_node t a at ns ts cs body)
+more_node-step t a at ns ts cs body b e =
+  let hb = lw.hoist (sc.r_more t a at ns ts cs body) b in
+  let fh = hoist-step (sc.r_more t a at ns ts cs body) b e in
+  let tr = lw.main_read t hb in
+  let htr = main_read-step t hb fh.0.1 in
+  let R : LOperand × lw.Build = lw.emit (l_new_struct (tr.0 ∷ [])) tr.1 in
+  cond-of (St b) (lw.closure_ok ts cs) R (lw.unsupported b)
+    (step-then b hb R.1 fh (step-then hb tr.1 R.1 htr (emit-step (l_new_struct (tr.0 ∷ [])) tr.1 fh.0.1 refl)))
+    (unsupported-step b e)
+
+-- A method built: a call method (#1850) declares nothing and is `nothing`; any other is its function.
+pub method_built-step : (f : List ℕ) (at : ℕ) (ns : List (List ℕ)) (ts : List (Option PType)) (body : Res)
+    → Code (lw.method_built f at ns ts body)
+method_built-step f at ns ts body b e =
+  let b0 = lw.declared f b in
+  let f0 = declared-step f b e in
+  let b1 = lw.hoist body b0 in
+  let f1 = hoist-step body b0 f0.0.1 in
+  let b2 = lw.method_def f at ns ts (lw.strip body) b1 in
+  let f2 = method_def-step f at ns ts (lw.strip body) b1 f1.0.1 in
+  let R : LOperand × lw.Build = lw.emit (l_atom (l_global main f)) b2 in
+  let c1 = lw.hoist body b in
+  let k1 = hoist-step body b e in
+  let c2 = lw.method_def f at ns ts (lw.strip body) c1 in
+  let k2 = method_def-step f at ns ts (lw.strip body) c1 k1.0.1 in
+  cond-of (St b) (eqb (length f) 0) (lw.nothing_op, c2) R
+    (step-then b c1 c2 k1 k2)
+    (step-then b b0 R.1 f0 (step-then b0 b1 R.1 f1 (step-then b1 b2 R.1 f2 (emit-step (l_atom (l_global main f)) b2 f2.0.1 refl))))
+
+pub method_node-step : (f : List ℕ) (at : ℕ) (ns : List (List ℕ)) (ts : List (Option PType)) (body : Res)
+    → Code (lw.method_node f at ns ts body)
+method_node-step f at ns ts body b e =
+  cond-of (St b) (lw.va_ok ts) (lw.method_built f at ns ts body b) (lw.unsupported b) (method_built-step f at ns ts body b e) (unsupported-step b e)
+
+-- ---- Every tree
+
+pub cmp-labels : (n : ℕ) → Go (lw.cmp n)
+cmp-labels zero c r b e h = unsupported-step b e
+cmp-labels (suc n) c (sc.r_lit l) b e h = literal-step l b e
+cmp-labels (suc n) c (sc.r_quoted x) b e h = step-refl b e
+cmp-labels (suc n) c (sc.r_core x) b e h = core_op-step x b e
+cmp-labels (suc n) c (sc.slot k) b e h = emit-step (l_atom (l_slot (lw.sat_add k 1))) b e refl
+cmp-labels (suc n) c (sc.global x) b e h = rg-on x c b (lw.Ctx.target c) e
+cmp-labels (suc n) c (sc.set_slot k v) b e h =
+  let r = lw.cmp n c v b in
+  let hr = cmp-labels n c v b e h in
+  step-then b r.1 (lw.emit_ (l_assign (l_to_slot (lw.sat_add k 1)) (l_rhs_atom r.0)) r.1) hr
+    (emit-step (l_assign (l_to_slot (lw.sat_add k 1)) (l_rhs_atom r.0)) r.1 hr.0.1 refl)
+cmp-labels (suc n) c (sc.set_global x v) b e h =
+  let r = lw.cmp n c v b in
+  let hr = cmp-labels n c v b e h in
+  step-then b r.1 (lw.emit_ (l_assign (l_to_global main x) (l_rhs_atom r.0)) r.1) hr
+    (emit-step (l_assign (l_to_global main x) (l_rhs_atom r.0)) r.1 hr.0.1 refl)
+cmp-labels (suc n) c (sc.block ids body) b e h =
+  let f1 = newvars-step ids b e in
+  step-then b (lw.newvars ids b) (lw.cmp n c body (lw.newvars ids b)).1 f1
+    (cmp-labels n c body (lw.newvars ids b) f1.0.1 (up c b (lw.newvars ids b) f1.0 h))
+cmp-labels (suc n) c (sc.init k v (sc.block ids body)) b e h =
+  let r = lw.cmp n c v b in
+  let hr = cmp-labels n c v b e h in
+  let bn = lw.newvars ids r.1 in
+  let fn = newvars-step ids r.1 hr.0.1 in
+  let ba = lw.emit_ (l_assign (l_to_slot (lw.sat_add k 1)) (l_rhs_atom r.0)) bn in
+  let fa = emit-step (l_assign (l_to_slot (lw.sat_add k 1)) (l_rhs_atom r.0)) bn fn.0.1 refl in
+  let s1 : Step b ba = step-then b r.1 ba hr (step-then r.1 bn ba fn fa) in
+  step-then b ba (lw.cmp n c body ba).1 s1 (cmp-labels n c body ba s1.0.1 (up c b ba s1.0 h))
+cmp-labels (suc n) c (sc.init k v body) b e h =
+  let r = lw.cmp n c v b in
+  let hr = cmp-labels n c v b e h in
+  let ba = lw.emit_ (l_assign (l_to_slot (lw.sat_add k 1)) (l_rhs_atom r.0)) r.1 in
+  let s1 : Step b ba = step-then b r.1 ba hr (emit-step (l_assign (l_to_slot (lw.sat_add k 1)) (l_rhs_atom r.0)) r.1 hr.0.1 refl) in
+  step-then b ba (lw.cmp n c body ba).1 s1 (cmp-labels n c body ba s1.0.1 (up c b ba s1.0 h))
+cmp-labels (suc n) c (sc.r_seq x y) b e h =
+  let hx = cmp-labels n c x b e h in
+  step-then b (lw.cmp n c x b).1 (lw.cmp n c y (lw.cmp n c x b).1).1 hx
+    (cmp-labels n c y (lw.cmp n c x b).1 hx.0.1 (up c b (lw.cmp n c x b).1 hx.0 h))
+cmp-labels (suc n) c (sc.r_ssa_let x v body) b e h =
+  let r = lw.cmp n c v b in
+  let hr = cmp-labels n c v b e h in
+  step-then b r.1 (lw.cmp n (lw.with_ssa c x r.0) body r.1).1 hr (cmp-labels n (lw.with_ssa c x r.0) body r.1 hr.0.1 (up c b r.1 hr.0 h))
+cmp-labels (suc n) c (sc.r_ssa_ref x) b e h = ssa_ref-step (lw.ssa_op x (lw.Ctx.ssa c)) b e
+cmp-labels (suc n) c sc.void b e h = step-refl b e
+cmp-labels (suc n) c (sc.r_head hd) b e h = node-step (lw.cmp n) (cmp-labels n) c hd [] b e h
+cmp-labels (suc n) c (sc.r_app f a) b e h = app_node-step (lw.cmp n) (cmp-labels n) c (lw.rspine (sc.r_app f a)) b e h
+cmp-labels (suc n) c (sc.r_destructure p v) b e h = destructure_node-step (lw.cmp n) (cmp-labels n) (lw.unpack n) (unpack-step n) c p v b e h
+cmp-labels (suc n) c (sc.loop l it body) b e h = for_node-step (lw.cmp n) (cmp-labels n) c l it body b e h
+cmp-labels (suc n) c (sc.take_slot k) b e h = emit-step (l_assign (l_to_slot (lw.sat_add k 1)) (l_rhs_atom (lw.Ctx.elem c))) b e refl
+cmp-labels (suc n) c sc.r_elem b e h = step-refl b e
+cmp-labels (suc n) c (sc.take_global x) b e h = emit-step (l_assign (l_to_global main x) (l_rhs_atom (lw.Ctx.elem c))) b e refl
+cmp-labels (suc n) c (sc.r_fn_decl f) b e h =
+  let f0 = declared-step f b e in
+  step-then b (lw.declared f b) (lw.emit_ (l_atom (l_global main f)) (lw.declared f b)) f0 (emit-step (l_atom (l_global main f)) (lw.declared f b) f0.0.1 refl)
+cmp-labels (suc n) c (sc.r_type_decl t s) b e h =
+  let so = lw.sup_operand s b in
+  let hso = sup_operand-step s b e in
+  step-then b so.1 (lw.emit_ (l_declare_type t so.0) so.1) hso (emit-step (l_declare_type t so.0) so.1 hso.0.1 refl)
+cmp-labels (suc n) c (sc.r_struct_decl at t s m ns ts) b e h = struct_decl-step at t s m ns ts b e
+cmp-labels (suc n) c (sc.r_new t ns cs) b e h =
+  let tr = lw.main_read t b in
+  let htr = main_read-step t b e in
+  let fs = lw.new_fields t 1 2 ns cs tr.1 in
+  let hfs = new_fields-step t 1 2 ns cs tr.1 htr.0.1 in
+  let R : lw.Build = lw.emit_ (l_new_struct (tr.0 ∷ fs.0)) fs.1 in
+  step-then b tr.1 R htr (step-then tr.1 fs.1 R hfs (emit-step (l_new_struct (tr.0 ∷ fs.0)) fs.1 hfs.0.1 refl))
+cmp-labels (suc n) c (sc.r_method f at ns ts body) b e h = method_node-step f at ns ts body b e
+cmp-labels (suc n) c (sc.r_closure t at ns ts cs body) b e h = closure_node-step t at ns ts cs body b e
+cmp-labels (suc n) c (sc.r_more t a at ns ts cs body) b e h = more_node-step t a at ns ts cs body b e
+cmp-labels (suc n) c other b e h = unsupported-step b e
+
+-- ---- The theorem
+
+pub good-start : (k : ℕ) → Good [] (lw.empty_at k)
+good-start k = (refl, λ l lt nm. absurd (grind (lt)))
+
+-- A top-level statement's or a method body's build, its counter below `top`: good, nothing pending.
+pub lower_build-labels : (names : List (List ℕ)) (k : ℕ) (t : Bool) (r : Res) → lw.Build.labels (lw.lower_build names k t r) < lw.top
+    → Good [] (lw.lower_build names k t r)
+lower_build-labels names k t r lt =
+  let c0 : lw.Ctx = record { slots = length names; loops = []; elem = lw.nothing_op; target = none; pos = 0; count = 0; ssa = []; toplevel = t } in
+  let res = lw.cmp lw.fuel c0 r (lw.empty_at k) in
+  let hh = cmp-labels lw.fuel c0 r (lw.empty_at k) (grind) (λ l0. refl) in
+  emit-good [] (l_ret res.0) res.1 refl (hh.1 [] lt (good-start k))
+
+-- A label's entry is a statement's index, of code `m` long.
+abbrev pub in_code : List ℕ → ℕ → ℕ → Bool
+in_code ls m l = leb 1 (get_or ls l 0) && leb (get_or ls l 0) m
+
+pub one-labels : (ts ls : List ℕ) (m : ℕ) (s : LStmt) → ljump (in_code ls m) s ≡ true → stmt_labels m (stmt ts ls s) ≡ true
+one-labels ts ls m (l_goto l) h = h
+one-labels ts ls m (l_gotoifnot x l) h = h
+one-labels ts ls m other h = refl
+
+pub items-labels : (ts ls : List ℕ) (m : ℕ) (xs : List Item) → jumps (in_code ls m) xs ≡ true → stmts_labels m (stmts ts ls xs) ≡ true
+items-labels ts ls m [] h = refl
+items-labels ts ls m (item t s ∷ xs) h =
+  and-both (stmt_labels m (stmt ts ls s)) (stmts_labels m (stmts ts ls xs))
+    (one-labels ts ls m s (and-l (ljump (in_code ls m) s) (jumps (in_code ls m) xs) h))
+    (items-labels ts ls m xs (and-r (ljump (in_code ls m) s) (jumps (in_code ls m) xs) h))
+items-labels ts ls m (label l ∷ xs) h = items-labels ts ls m xs h
+
+-- In items that a statement ends, a placed label's entry is a statement's index.
+pub entry-in : (l : ℕ) (pre : List Item) (t : ℕ) (s : LStmt) (ts ls : List ℕ) → has_label l pre ≡ true → l < length ls
+    → (1 ≤ get_or (scan (pre ++ (item t s ∷ [])) 1 ts ls).1 l 0) × (get_or (scan (pre ++ (item t s ∷ [])) 1 ts ls).1 l 0 ≤ count (pre ++ (item t s ∷ [])))
+entry-in l pre t s ts ls h b =
+  let sp = scan-placed l pre 1 ts ls h b in
+  let e1 : get_or (scan (pre ++ (item t s ∷ [])) 1 ts ls).1 l 0 ≡ get_or (scan pre 1 ts ls).1 l 0 =
+    ap (λ (p : List ℕ × List ℕ). get_or p.1 l 0) (scan-append pre (item t s ∷ []) 1 ts ls) in
+  let cn = count-append pre (item t s ∷ []) in
+  (grind (sp.0, e1), grind (sp.1, e1, cn))
+
+-- Code that a statement ends, whose jumps are to labels below `n`, each placed, and whose labels' table is
+-- `n` long: every jump is to one of its statements.
+pub ended-labels : (pre : List Item) (t : ℕ) (s : LStmt) (ts0 ls0 : List ℕ) (n : ℕ) → length ls0 ≡ n
+    → jumps (below n) (pre ++ (item t s ∷ [])) ≡ true → ((l : ℕ) → l < n → has_label l (pre ++ (item t s ∷ [])) ≡ true)
+    → stmts_labels (length (stmts (scan (pre ++ (item t s ∷ [])) 1 ts0 ls0).0 (scan (pre ++ (item t s ∷ [])) 1 ts0 ls0).1 (pre ++ (item t s ∷ []))))
+        (stmts (scan (pre ++ (item t s ∷ [])) 1 ts0 ls0).0 (scan (pre ++ (item t s ∷ [])) 1 ts0 ls0).1 (pre ++ (item t s ∷ []))) ≡ true
+ended-labels pre t s ts0 ls0 n len hj hp =
+  let xs = pre ++ (item t s ∷ []) in
+  let tb = scan xs 1 ts0 ls0 in
+  let m = length (stmts tb.0 tb.1 xs) in
+  let lm : m ≡ count xs = stmts-length tb.0 tb.1 xs in
+  let f : (l : ℕ) → below n l ≡ true → in_code tb.1 m l ≡ true = λ l hl.
+      let hx : has_label l pre ≡ true = grind (hp l (grind (hl)), has-append l pre (item t s ∷ [])) in
+      let en = entry-in l pre t s ts0 ls0 hx (grind (hl, len)) in
+      grind (en.0, en.1, lm) in
+  items-labels tb.0 tb.1 m xs (jumps-mono (below n) (in_code tb.1 m) f xs hj)
+
+-- **Part 3 of `well_formed`** (#2035): with fewer than `top` labels, every jump of a lowered top-level
+-- statement's code, renumbered, is to one of its statements.
+pub lower-labels : (names : List (List ℕ)) (k : ℕ) (r : Res) → Linear.labels (lw.lower_at names k r) < lw.top
+    → stmts_labels (length (CodeInfo.code (renumber (lw.lower_at names k r)))) (CodeInfo.code (renumber (lw.lower_at names k r))) ≡ true
+lower-labels names k r lt =
+  let c0 : lw.Ctx = record { slots = length names; loops = []; elem = lw.nothing_op; target = none; pos = 0; count = 0; ssa = []; toplevel = true } in
+  let res = lw.cmp lw.fuel c0 r (lw.empty_at k) in
+  let bb = lw.lower_build names k true r in
+  let g = lower_build-labels names k true r lt in
+  ended-labels (lw.Build.items res.1) (lw.Build.temps res.1) (l_ret res.0) (replicate (lw.Build.temps bb) 0) (replicate (lw.Build.labels bb) 0)
+    (lw.Build.labels bb) (grind (lengths)) g.0 (λ l hl. g.1 l hl refl)
+
+-- And of a method's body.
+pub body-labels : (d : lw.Def) → Linear.labels (lw.body_of d) < lw.top
+    → stmts_labels (length (CodeInfo.code (renumber (lw.body_of d)))) (CodeInfo.code (renumber (lw.body_of d))) ≡ true
+body-labels d lt =
+  let c0 : lw.Ctx = record { slots = length (lw.Def.names d); loops = []; elem = lw.nothing_op; target = none; pos = 0; count = 0; ssa = [];
+    toplevel = false } in
+  let res = lw.cmp lw.fuel c0 (lw.Def.body d) (lw.empty_at 0) in
+  let bb = lw.lower_build (lw.Def.names d) 0 false (lw.Def.body d) in
+  let g = lower_build-labels (lw.Def.names d) 0 false (lw.Def.body d) lt in
+  ended-labels (lw.Build.items res.1) (lw.Build.temps res.1) (l_ret res.0) (replicate (lw.Build.temps bb) 0) (replicate (lw.Build.labels bb) 0)
+    (lw.Build.labels bb) (grind (lengths)) g.0 (λ l hl. g.1 l hl refl)

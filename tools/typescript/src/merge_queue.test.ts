@@ -1,12 +1,18 @@
 // Tests of tools/typescript/lib/merge_queue.ts (#1741): import clashes, the landing plan, and picking,
 // a PR's own commits and landing on fixture repositories, with a fake GitHub.
-import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { afterAll, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { definedName, deletedButImported, strayFiles, duplicateImports, duplicateTsImports, git, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Stack } from "../lib/merge_queue.ts";
+import { definedName, deletedButImported, strayFiles, duplicateImports, duplicateTsImports, git, importedButUndefined, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Runner, type Stack } from "../lib/merge_queue.ts";
+import { otherCheckout } from "./merge_queue.ts";
 
 const run = spawnRunner;
+
+/** Every temporary directory the tests make, removed after them (4,063 fixtures left in /tmp used up its inodes, B57). */
+const temps: string[] = [];
+const tempDir = (prefix: string) => { const d = mkdtempSync(join(tmpdir(), prefix)); temps.push(d); return d; };
+afterAll(() => { for (const d of temps) rmSync(d, { recursive: true, force: true }); });
 
 test("a name imported twice after a merge (B19's builtin_supers, B20's Decl)", () => {
   const text = [
@@ -58,6 +64,17 @@ test("a name one layer removes and another still uses (B31's closed_of)", () => 
   expect(removedButUsed(run, work, "origin/main")).toEqual([]);
 });
 
+test("a removed name that is another module's constructor is not used (B57's foreign)", () => {
+  const { work, commit } = fixture();
+  commit("e.antt", "pub foreign : ℕ → Bool\nforeign n = true\n", "define");
+  commit("s.antt", "mutual\n  pub data Value : Type 0 where\n    inst : ℕ → Value\n    foreign : Value\n", "a constructor");
+  commit("u.antt", "f : Value\nf = foreign\n", "a use of the constructor");
+  git(run, work, "push", "-q", "origin", "HEAD:main");
+  git(run, work, "fetch", "-q", "origin");
+  commit("e.antt", "pub other : ℕ → Bool\nother n = true\n", "a layer removes the function");
+  expect(removedButUsed(run, work, "origin/main")).toEqual([]);
+});
+
 const stack = (number: number, prs: [number, string][]): Stack => ({ number, base: "main", prs: prs.map(([n, s]) => ({ number: n, state: s })) });
 
 test("the plan: a stack's bottom layers at once, everything else alone", () => {
@@ -68,7 +85,7 @@ test("the plan: a stack's bottom layers at once, everything else alone", () => {
 
 /** A repository with an `origin` (bare) holding main, and a clone to work in. */
 function fixture(): { origin: string; work: string; commit: (file: string, text: string, msg: string) => string } {
-  const dir = mkdtempSync(join(tmpdir(), "merge-queue-"));
+  const dir = tempDir("merge-queue-");
   const origin = join(dir, "origin.git"), work = join(dir, "work");
   git(run, dir, "init", "-q", "--bare", "-b", "main", origin);
   git(run, dir, "clone", "-q", origin, work);
@@ -164,7 +181,7 @@ function fakeHub(origin: string, work: string, prs: Map<number, PrInfo>, stacks:
   const calls: string[] = [];
   const mergeInto = (n: number) => {
     const p = prs.get(n)!;
-    const tmp = mkdtempSync(join(tmpdir(), "hub-"));
+    const tmp = tempDir("hub-");
     git(run, tmp, "clone", "-q", origin, "c");
     const c = join(tmp, "c");
     git(run, c, "config", "user.name", "t"); git(run, c, "config", "user.email", "t@t");
@@ -203,7 +220,7 @@ test("landing: drafts readied, bases retargeted, main ends at the tested tree; a
   const wt = join(work, "..", "wt");
   git(run, work, "worktree", "add", "-q", "--detach", wt, "origin/main");
   const lines: string[] = [];
-  const env = { run, worktree: wt, hub, sleep: () => {}, log: (l: string) => lines.push(l), recorded: (n: number) => [n === 1 ? c1 : c2], currentPicks: (n: number) => [n === 1 ? c1 : c2] };
+  const env = { run, worktree: wt, hub, sleep: () => {}, log: (l: string) => lines.push(l), recorded: (n: number) => [n === 1 ? c1 : c2], currentPicks: (n: number) => [n === 1 ? c1 : c2], own: () => true };
   // a PR whose commits now differ from what was recorded and don't replay to the tested tree: nothing is pushed
   expect(land({ ...env, recorded: () => ["0000"], currentPicks: () => [c2] }, tested, [[1, [c1]], [2, [c2]]])).toBe(false);
   expect(hub.calls).toEqual([]);
@@ -232,7 +249,7 @@ test("a stack merges once GitHub knows its rebuilt layers mergeable", () => {
   git(run, work, "worktree", "add", "-q", "--detach", wt, "origin/main");
   const pid = (c: string) => run(["git", "patch-id", "--stable"], work, run(["git", "show", c], work).stdout).stdout.split(" ")[0]!;
   let sleeps = 0;
-  const env = { run, worktree: wt, hub, sleep: () => { sleeps++; }, log: () => {}, recorded: (n: number) => [pid(n === 1 ? c1 : c2)], currentPicks: (n: number) => [n === 1 ? c1 : c2] };
+  const env = { run, worktree: wt, hub, sleep: () => { sleeps++; }, log: () => {}, recorded: (n: number) => [pid(n === 1 ? c1 : c2)], currentPicks: (n: number) => [n === 1 ? c1 : c2], own: () => true };
   expect(land(env, c2, [[1, [c1]], [2, [c2]]])).toBe(true);
   expect(hub.calls).toEqual(["stack 2"]);
   expect(sleeps).toBeGreaterThanOrEqual(5);
@@ -262,7 +279,7 @@ test("landing goes on past a rebase whose commits replay to the tested tree, and
   const wt = join(work, "..", "wt");
   git(run, work, "worktree", "add", "-q", "--detach", wt, "origin/main");
   const lines: string[] = [];
-  const env = (picks: string[]) => ({ run, worktree: wt, hub: fakeHub(origin, work, prs, []), sleep: () => {}, log: (l: string) => lines.push(l), recorded: () => [pid(original)], currentPicks: () => picks });
+  const env = (picks: string[]) => ({ run, worktree: wt, hub: fakeHub(origin, work, prs, []), sleep: () => {}, log: (l: string) => lines.push(l), recorded: () => [pid(original)], currentPicks: () => picks, own: () => true });
   // a real change since assembly: stop, nothing pushed
   const stopped = env([rebased, changed]);
   expect(land(stopped, tested, [[1, [tested]]])).toBe(false);
@@ -271,6 +288,44 @@ test("landing goes on past a rebase whose commits replay to the tested tree, and
   const going = env([rebased]);
   expect(land(going, tested, [[1, [tested]]])).toBe(true);
   expect(lines.join("\n")).toContain("replayed give the tested tree");
+});
+
+test("another author's PR lands as it stands: a fixup pushed as a fast-forward, the squash pinned, no force", () => {
+  const { origin, work, commit } = fixture();
+  git(run, work, "checkout", "-q", "-b", "theirs", "origin/main");
+  const c1 = commit("x.txt", "x\n", "their layer");
+  git(run, work, "push", "-q", "origin", "theirs");
+  const theirHead = c1;
+  // the batch: their commit, then a fixup of the batch's own
+  git(run, work, "checkout", "-q", "-b", "batch", "origin/main");
+  run(["git", "cherry-pick", c1], work);
+  const fix = commit("x.txt", "x, fixed\n", "fixup for their layer");
+  const prs = new Map([[5, { number: 5, head: "napes/abc/theirs", base: "main", draft: false, state: "open", merged: false, title: "pr 5" } as PrInfo]]);
+  git(run, work, "push", "-q", "origin", "theirs:napes/abc/theirs");
+  const hub = fakeHub(origin, work, prs, []);
+  const pins: (string | undefined)[] = [];
+  const squash = hub.squash;
+  hub.squash = (n, t, sha) => { pins.push(sha); return squash(n, t, sha); };
+  const wt = join(work, "..", "wt");
+  git(run, work, "worktree", "add", "-q", "--detach", wt, "origin/main");
+  const pid = (c: string) => run(["git", "patch-id", "--stable"], work, run(["git", "show", c], work).stdout).stdout.split(" ")[0]!;
+  const lines: string[] = [];
+  const env = { run, worktree: wt, hub, sleep: () => {}, log: (l: string) => lines.push(l), recorded: () => [pid(c1)], currentPicks: () => [c1] };
+  // a linked stack holding their branch is refused, before anything is pushed
+  const stacked = { ...env, hub: { ...hub, stacks: () => [stack(9, [[5, "open"]])] } };
+  expect(land(stacked, fix, [[5, [c1, fix]]])).toBe(false);
+  expect(lines.join("\n")).toContain("never rewrites");
+  // a linked stack of their PRs alone, with no fixup, merges as it stands
+  const asIs = { ...env, hub: { ...hub, stacks: () => [stack(9, [[5, "open"]])], stackMerge: (top: number) => { pins.push(`stack ${top}`); return "merged"; }, pr: (n: number) => ({ ...hub.pr(n), merged: true }) } };
+  expect(land(asIs, c1, [[5, [c1]]])).toBe(false); // main never got c1: the tree check stops it
+  expect(pins).toEqual(["stack 5"]);
+  pins.length = 0;
+  expect(land(env, fix, [[5, [c1, fix]]])).toBe(true);
+  // their branch moved forward only: its old head is an ancestor of the pinned one
+  expect(pins.length).toBe(1);
+  expect(run(["git", "merge-base", "--is-ancestor", theirHead, pins[0]!], work).status).toBe(0);
+  expect(lines.join("\n")).toContain("a fast-forward");
+  expect(lines.at(-1)).toContain("MERGE OK");
 });
 
 test("a module one layer deletes and another still imports (B36's crate_size)", () => {
@@ -338,4 +393,45 @@ test("two layers that each add a builtin: the table merges by rows, and its outp
   expect(readFileSync(join(work, "out.txt"), "utf8")).toBe("a\nb\nc\ncount 3\n");
   expect(r.notes.join("\n")).toContain("regenerated 1 output(s)");
   expect(git(run, work, "status", "--porcelain")).toBe("");
+});
+
+test("the tool refuses a shell in another checkout than its own (B58)", () => {
+  const { work } = fixture();
+  expect(otherCheckout(work, work)).toBeNull();
+  expect(otherCheckout(join(work, "."), work)).toBeNull();
+  const other = fixture().work;
+  expect(otherCheckout(other, work)).not.toBeNull();
+});
+
+test("a fetch that loses a ref race with another fetch is tried again (B58)", () => {
+  let calls = 0;
+  const racy: Runner = (cmd) => {
+    calls++;
+    return calls < 3 ? { status: 1, stdout: "", stderr: "error: fetching ref refs/remotes/origin/main failed: incorrect old value provided" } : { status: 0, stdout: "ok\n", stderr: "" };
+  };
+  expect(git(racy, ".", "fetch", "-q", "origin")).toBe("ok");
+  expect(calls).toBe(3);
+  // Any other failure, or any other command, fails at once.
+  calls = 0;
+  expect(() => git(racy, ".", "push", "origin")).toThrow(/incorrect old value/);
+  expect(calls).toBe(1);
+});
+
+test("an import of a name its module no longer defines (B59's all_by)", () => {
+  const { work, commit } = fixture();
+  commit("crates/x/types/specs/Order.antt", "pub every : (ℕ → Bool) → List ℕ → Bool\nevery p xs = true\n", "main has every, not all_by");
+  commit("crates/x/types/specs/Ops.antt", "pub from Rattle.types.specs.Order use every as all_of\n", "a re-export");
+  git(run, work, "push", "-q", "origin", "HEAD:main");
+  git(run, work, "fetch", "-q", "origin");
+  commit("crates/x/types/lemmas/G.antt", [
+    "from Rattle.types.specs.Order use every,",
+    "    all_by",
+    "from Rattle.types.specs.Ops use all_of",
+    "from Rattle.types.crate.needs use some-goal",
+    "from std.Option use some",
+    "f : ℕ",
+  ].join("\n") + "\n", "a layer written against the old name");
+  expect(importedButUndefined(run, work, "origin/main").map(f => f.detail.split(":")[0])).toEqual(["`all_by` from Rattle.types.specs.Order"]);
+  commit("crates/x/types/lemmas/G.antt", "from Rattle.types.specs.Order use every\n", "fixed");
+  expect(importedButUndefined(run, work, "origin/main")).toEqual([]);
 });

@@ -1,0 +1,553 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Exp ⦃this_target : ThisTarget⦄ where
+
+-- The exponential's code (#1449): the series is the spec's, the bounds hold the brackets raised to 2^j
+-- at each squaring, and a decided interval holds them strictly, so its midpoint's rounding is the
+-- spec's (`ExpValue`'s `exp_in`).
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleGenerated.Prelude use Bool, false, true, ◌⊎◌, inl, inr
+from RattleIntegers.Integer use ℤ, pos, ◌-ℤ◌, positive_part, negative_part
+from Rattle.nat.specs use width
+from Rattle.nat.specs.Lemmas.Widths use width-of-bounds, width-bounds
+from Rattle.bigfloat.specs use exp_num, exp_den, exp_level, exp_scale, dy_num, dy_den, ExpAbove, ExpBelow, ExpValue, exp_nan, exp_inf, exp_inf_neg, exp_zero, Big, big_nan, big_inf, big_zero, above_pos, above_neg, below_pos, below_neg, exp_in, round_exact, big_fin, mp
+from RattleGenerated.Prelude use Some
+from Rattle.bigfloat.specs.Lemmas.Range use width-le, width-ge
+from Rattle.bigfloat.specs.Lemmas.Exp use exp_den-pos, exp_num-pos, high-mono, mul-pow, exp_scale-half
+from Rattle.bigfloat.crate.proofs.Ziv use width-below
+from Rattle.bigfloat.crate.needs use drop_bits-cast-result-then-wx-w-goal, drop_bits-returns-goal
+from Rattle.bigfloat.crate.needs use
+    exp_bounds-loop-i-preserved-goal, exp_bounds-loop-i-init-goal, exp_bounds-ratio_bounds-lo0-requires-goal,
+    exp_bounds-drop_down-l2-requires-goal, exp_bounds-drop_up-h2-requires-goal,
+    exp_bounds-overflow_mul-g-goal, exp_bounds-overflow_add-g-goal, exp_bounds-overflow_mul-h-goal,
+    exp_bounds-overflow_add-h-goal, exp_bounds-returns-clause-fits-goal, impl-BigFloat-exp_round-returns-goal,
+    impl-BigFloat-exp_round-exp_at-requires-goal, impl-BigFloat-exp-returns-clause-sound-goal,
+    exp_at-exp_bounds-lo-requires-goal, exp_at-returns-clause-low-goal, exp_at-returns-clause-high-goal, exp_at-returns-clause-fits-goal
+from Rattle.bigfloat.crate.needs use exp_decide-returns-clause-low-goal, exp_decide-returns-clause-high-goal, exp_decide-returns-clause-wide-goal
+from native.Bits use two-pow-pos, two-pow-le-two-pow, two-pow-lt-two-pow
+from native.Nat use one-le-pow, mul-le-mul_left, mul-le-mul_right, pow-add, pow-suc, div-add-mod, div-add-mod', div-mul-le_self, mod-lt, mul-lt-mul_of_pos_right, lt_of_mul-lt-mul_right, le_of_mul-le-mul_right, mul-pos
+from Rattle.bigfloat.specs.Lemmas.Range use pow-pow
+from Rattle.bigfloat.types use Mode
+from std.Path use ap, refl, sym, subst, ◌≡◌, ◌∙◌
+
+-- ---- Dropping bits
+
+-- x ≤ 2^(2w+2) has at most 2w + 3 bits.
+pub drop_bits-cast-result-then-wx-w {𝓁} : drop_bits-cast-result-then-wx-w-goal {𝓁}
+drop_bits-cast-result-then-wx-w known =
+    let wx = known.bit_length-wx.result in
+    let r = known.requires in
+    let wpos : 0 < wx = omega only (known.if-wx-w.is) in
+    let lt : known.args.x.now < 2 ^ (2 * known.args.w + 3) =
+      grind (r.0, two-pow-lt-two-pow (2 * known.args.w + 2) (2 * known.args.w + 3) (omega)) in
+    let b = width-below known.args.x.now wx (2 * known.args.w + 3) wpos (known.bit_length-wx.ensures.least wpos) lt in
+    omega only (b, r.1)
+
+pub drop_bits-returns {𝓁} : drop_bits-returns-goal {𝓁}
+drop_bits-returns known =
+    let wx = known.bit_length-wx.result in
+    let w = known.args.w in
+    let below = known.bit_length-wx.ensures.below in
+    elim known.if-wx-w.branch [
+      | inl way ↦
+          let r = known.requires in
+          let wpos : 0 < wx = omega only (way.if-wx-w.is) in
+          let lt : known.args.x.now < 2 ^ (2 * w + 3) = grind (r.0, two-pow-lt-two-pow (2 * w + 2) (2 * w + 3) (omega)) in
+          let b = width-below known.args.x.now wx (2 * w + 3) wpos (known.bit_length-wx.ensures.least wpos) lt in
+          let e : known.if-wx-w.value + (w + 1) ≡ wx = omega only (way.value-is, way.if-wx-w.is) in
+          let x2 : known.args.x.now < 2 ^ (known.if-wx-w.value + (w + 1)) = subst (λ t. known.args.x.now < 2 ^ t) (sym e) below in
+          (omega only (way.value-is, way.if-wx-w.is), omega only (way.value-is, b), x2)
+      | inr way ↦
+          let le = two-pow-le-two-pow wx (w + (w + 1)) (omega only (way.if-wx-w.is)) in
+          grind (way.value-is, way.if-wx-w.is, below, le)
+    ]
+
+-- ---- Deciding an interval
+
+-- n × 2^(P - Q) as a ratio, scaled by 2^Q: n·2^P over 2^(P - Q)'s denominator.
+pub dy-scale : (n P Q : ℕ) → dy_num n (pos P -ℤ pos Q) * 2 ^ Q ≡ n * 2 ^ P * dy_den (pos P -ℤ pos Q)
+dy-scale n P Q =
+    let pp : positive_part (pos P -ℤ pos Q) ≡ P - Q = grind in
+    let np : negative_part (pos P -ℤ pos Q) ≡ Q - P = grind in
+    let c : (Q ≤ P) ⊎ (P ≤ Q) = omega in
+    elim c [
+      | inl le ↦
+          let e : 2 ^ P ≡ 2 ^ (P - Q) * 2 ^ Q = grind (pow-add 2 (P - Q) Q, le) in
+          grind (pp, np, le, e)
+      | inr le ↦
+          let e : 2 ^ Q ≡ 2 ^ P * 2 ^ (Q - P) = grind (pow-add 2 P (Q - P), le) in
+          grind (pp, np, le, e)
+    ]
+
+-- Rearrangements, kept to variables so that `grind` doesn't look into the terms.
+pub scale-mul : (u c b X : ℕ) → u * c ≡ X → u * b * c ≡ X * b
+scale-mul u c b X e = grind (e)
+
+pub swap-last : (a b c d : ℕ) → a * b * c * d ≡ a * (b * d) * c
+swap-last a b c d = grind
+
+-- The answer's n is x's top bits, strictly below x.
+pub exp_decide-returns-clause-low {𝓁} : exp_decide-returns-clause-low-goal {𝓁}
+exp_decide-returns-clause-low known n E some =
+    let x = known.args.x.now in
+    let r = known.r.result in
+    let q = known.shr-n.result in
+    let rem : 0 < x % 2 ^ r = grind (known.is_zero.ensures.value, known.if-is_zero.is, known.low_bits.ensures.value) in
+    let parts = div-add-mod x (2 ^ r) in
+    let below : q * 2 ^ r < x = grind (parts, known.shr-n.ensures.value, rem) in
+    let P = known.args.px + r in
+    let sc = dy-scale q P known.args.qx in
+    let lt : q * 2 ^ r * (2 ^ known.args.px * dy_den (pos P -ℤ pos known.args.qx)) < x * (2 ^ known.args.px * dy_den (pos P -ℤ pos known.args.qx)) =
+      mul-lt-mul_of_pos_right below (grind (two-pow-pos known.args.px, two-pow-pos (negative_part (pos P -ℤ pos known.args.qx)))) in
+    grind (some, sc, lt, pow-add 2 known.args.px r)
+
+pub exp_decide-returns-clause-wide {𝓁} : exp_decide-returns-clause-wide-goal {𝓁}
+exp_decide-returns-clause-wide known n E some =
+    let q = known.shr-n.result in
+    let wl = known.bit_length.result in
+    let wq : width q ≡ wl = width-of-bounds q wl known.bit_length.ensures.below known.bit_length.ensures.least in
+    grind (some, wq, known.if-bit_length-precision.is)
+
+pub exp_decide-returns-clause-high {𝓁} : exp_decide-returns-clause-high-goal {𝓁}
+exp_decide-returns-clause-high known n E some =
+    let y = known.args.y.now in
+    let px = known.args.px in
+    let qx = known.args.qx in
+    let py = known.args.py in
+    let qy = known.args.qy in
+    let r = known.r.result in
+    let q = known.shr-n.result in
+    let L = py + qx in
+    let R = px + r + qy in
+    let n1 : known.add-n1.result ≡ q + 1 = grind (known.add-n1.ensures.value, known.from_u64.ensures.value) in
+    let yes : known.if-left-right.inside ≡ true = grind (known.if-not-inside.is) in
+    let cmp : y * 2 ^ L < (q + 1) * 2 ^ R =
+      elim known.if-left-right.branch [
+        | inl way ↦
+            let lt : y * 2 ^ (L - R) < q + 1 = grind (way.less-inside.ensures.value, way.shl.ensures.value, way.inside-is, yes, n1, known.left.is, known.right.is) in
+            let e : 2 ^ L ≡ 2 ^ (L - R) * 2 ^ R = grind (pow-add 2 (L - R) R, way.if-left-right.is, known.left.is, known.right.is) in
+            grind (e, mul-lt-mul_of_pos_right lt (two-pow-pos R))
+        | inr way ↦
+            let lt : y < (q + 1) * 2 ^ (R - L) =
+              grind (way.less-inside-else-left-right.ensures.value, way.shl-else-left-right.ensures.value, way.inside-is, yes, n1, known.left.is, known.right.is) in
+            let e : 2 ^ R ≡ 2 ^ (R - L) * 2 ^ L = grind (pow-add 2 (R - L) L, known.left.is, known.right.is, way.if-left-right.is) in
+            grind (e, mul-lt-mul_of_pos_right lt (two-pow-pos L))
+      ] in
+    let P = px + r in
+    let Ee = pos P -ℤ pos qx in
+    let Dd = dy_den Ee in
+    let sc = dy-scale (q + 1) P qx in
+    let big : y * 2 ^ L * Dd < (q + 1) * 2 ^ R * Dd = mul-lt-mul_of_pos_right cmp (two-pow-pos (negative_part Ee)) in
+    let l1 : y * 2 ^ py * Dd * 2 ^ qx ≡ y * 2 ^ L * Dd = grind (pow-add 2 py qx) in
+    let r0 : dy_num (q + 1) Ee * 2 ^ qy * 2 ^ qx ≡ (q + 1) * 2 ^ P * Dd * 2 ^ qy = scale-mul (dy_num (q + 1) Ee) (2 ^ qx) (2 ^ qy) ((q + 1) * 2 ^ P * Dd) sc in
+    let r2 : (q + 1) * 2 ^ P * Dd * 2 ^ qy ≡ (q + 1) * (2 ^ P * 2 ^ qy) * Dd = swap-last (q + 1) (2 ^ P) Dd (2 ^ qy) in
+    let r3 : (q + 1) * (2 ^ P * 2 ^ qy) * Dd ≡ (q + 1) * 2 ^ R * Dd = ap (λ t. (q + 1) * t * Dd) (sym (pow-add 2 P qy)) in
+    let r1 : dy_num (q + 1) Ee * 2 ^ qy * 2 ^ qx ≡ (q + 1) * 2 ^ R * Dd = r0 ∙ r2 ∙ r3 in
+    let all : y * 2 ^ py * Dd * 2 ^ qx < dy_num (q + 1) Ee * 2 ^ qy * 2 ^ qx =
+      subst (λ t. y * 2 ^ py * Dd * 2 ^ qx < t) (sym r1) (subst (λ t. t < (q + 1) * 2 ^ R * Dd) (sym l1) big) in
+    grind (some, lt_of_mul-lt-mul_right (2 ^ qx) all)
+
+-- ---- The bounds on the brackets
+
+pub mul-self-le : (x y : ℕ) → x ≤ y → x * x ≤ y * y
+mul-self-le x y le =
+    let a : x * x ≤ x * y = mul-le-mul_left x le in
+    let b : x * y ≤ y * y = mul-le-mul_right y le in
+    omega only (a, b)
+
+-- x^(2^(i+1)) is x^(2^i) squared.
+pub pow-two-pow-suc : (x i : ℕ) → x ^ (2 ^ (i + 1)) ≡ x ^ (2 ^ i) * x ^ (2 ^ i)
+pow-two-pow-suc x i =
+    let e : 2 ^ (i + 1) ≡ 2 ^ i * 2 = grind (pow-suc 2 i) in
+    let p : x ^ (2 ^ i * 2) ≡ (x ^ (2 ^ i)) ^ 2 = pow-pow x (2 ^ i) 2 in
+    let sq : (x ^ (2 ^ i)) ^ 2 ≡ x ^ (2 ^ i) * x ^ (2 ^ i) = grind (pow-suc (x ^ (2 ^ i)) 1, pow-suc (x ^ (2 ^ i)) 0) in
+    grind (e, p, sq)
+
+-- A squaring keeps a lower bound: lo·G·B ≤ A·W gives l2·X·B² ≤ A²·W when l2·T ≤ lo² and X·W = T·G².
+pub step-low : (lo G B A W l2 T X : ℕ) → lo * G * B ≤ A * W → l2 * T ≤ lo * lo → X * W ≡ T * G * G → 0 < W
+    → l2 * X * (B * B) ≤ (A * A) * W
+step-low lo G B A W l2 T X h d e wp =
+    let m1 : l2 * T * (G * G * (B * B)) ≤ lo * lo * (G * G * (B * B)) = mul-le-mul_right (G * G * (B * B)) d in
+    let sq = mul-self-le (lo * G * B) (A * W) h in
+    let e1 : l2 * X * (B * B) * W ≡ l2 * (X * W) * (B * B) = grind in
+    let e2 : l2 * (X * W) * (B * B) ≡ l2 * (T * G * G) * (B * B) = ap (λ t. l2 * t * (B * B)) e in
+    let e3 : l2 * (T * G * G) * (B * B) ≡ l2 * T * (G * G * (B * B)) = grind in
+    let e4 : lo * lo * (G * G * (B * B)) ≡ (lo * G * B) * (lo * G * B) = grind in
+    let e5 : (A * W) * (A * W) ≡ (A * A) * W * W = grind in
+    let all : l2 * X * (B * B) * W ≤ (A * A) * W * W = omega only (e1, e2, e3, e4, e5, m1, sq) in
+    le_of_mul-le-mul_right all wp
+
+-- And an upper one: U·W ≤ hi·H·B gives U²·W ≤ h2·X·B² when hi² ≤ h2·T and X·W = T·H².
+pub step-high : (hi H B U W h2 T X : ℕ) → U * W ≤ hi * H * B → hi * hi ≤ h2 * T → X * W ≡ T * H * H → 0 < W
+    → (U * U) * W ≤ h2 * X * (B * B)
+step-high hi H B U W h2 T X h d e wp =
+    let sq = mul-self-le (U * W) (hi * H * B) h in
+    let m1 : hi * hi * (H * H * (B * B)) ≤ h2 * T * (H * H * (B * B)) = mul-le-mul_right (H * H * (B * B)) d in
+    let e1 : (U * W) * (U * W) ≡ (U * U) * W * W = grind in
+    let e2 : (hi * H * B) * (hi * H * B) ≡ hi * hi * (H * H * (B * B)) = grind in
+    let e3 : h2 * T * (H * H * (B * B)) ≡ h2 * (T * H * H) * (B * B) = grind in
+    let e4 : h2 * (T * H * H) * (B * B) ≡ h2 * (X * W) * (B * B) = ap (λ t. h2 * t * (B * B)) (sym e) in
+    let e5 : h2 * (X * W) * (B * B) ≡ h2 * X * (B * B) * W = grind in
+    let all : (U * U) * W * W ≤ h2 * X * (B * B) * W = omega only (e1, e2, e3, e4, e5, m1, sq) in
+    le_of_mul-le-mul_right all wp
+
+-- 2^(2g + (t - w))·2^w is 2^t·2^g·2^g.
+pub step-pow : (g t w : ℕ) → w ≤ t → 2 ^ (2 * g + (t - w)) * 2 ^ w ≡ 2 ^ t * 2 ^ g * 2 ^ g
+step-pow g t w le = grind (pow-add 2 (2 * g + (t - w)) w, pow-add 2 t (2 * g), pow-add 2 g g, le)
+
+-- The series' ratio: its upper bracket is at most U_0 = 2 (high-mono).
+pub exp_bounds-ratio_bounds-lo0-requires {𝓁} : exp_bounds-ratio_bounds-lo0-requires-goal {𝓁}
+exp_bounds-ratio_bounds-lo0-requires known =
+    let a = known.args.a.now in
+    let dd = known.args.dd.now in
+    let n = known.args.n in
+    let ser = known.exp_series-num.ensures.value in
+    let dp : 0 < dd = omega only (known.requires.0) in
+    let two : exp_num a dd n + a ^ n ≤ 2 * exp_den a dd n = grind (high-mono a dd 0 n dp (omega only (known.requires.0))) in
+    (grind (ser, exp_den-pos a dd n dp), grind (known.add.ensures.value), grind (known.add.ensures.value, ser, two), known.requires.3)
+
+-- The bounds start as the series' ratio at w bits (`ratio_bounds`), each at most 2^(w+1).
+pub exp_bounds-loop-i-init {𝓁} : exp_bounds-loop-i-init-goal {𝓁}
+exp_bounds-loop-i-init known =
+    let ser = known.exp_series-num.ensures.value in
+    let rb = known.ratio_bounds-lo0.ensures in
+    (grind (rb.low, ser), grind (rb.high, ser, known.add.ensures.value), rb.small.0, rb.small.1, grind, grind, omega only,
+     known.requires.1, known.requires.2, known.requires.3)
+
+
+-- Each exponent is below 2^(i+1) ≤ 2^90 inside the loop, so doubling it fits.
+pub exp_bounds-overflow_mul-g {𝓁} : exp_bounds-overflow_mul-g-goal {𝓁}
+exp_bounds-overflow_mul-g known =
+    let inv = known.loop-i.invariant in
+    let le = two-pow-le-two-pow (known.loop-i.i + 1) 90 (omega only (known.loop-i-test.is, inv.7)) in
+    omega only (inv.4, le)
+
+pub exp_bounds-overflow_mul-h {𝓁} : exp_bounds-overflow_mul-h-goal {𝓁}
+exp_bounds-overflow_mul-h known =
+    let inv = known.loop-i.invariant in
+    let le = two-pow-le-two-pow (known.loop-i.i + 1) 90 (omega only (known.loop-i-test.is, inv.7)) in
+    omega only (inv.5, le)
+
+pub exp_bounds-overflow_add-g {𝓁} : exp_bounds-overflow_add-g-goal {𝓁}
+exp_bounds-overflow_add-g known =
+    let inv = known.loop-i.invariant in
+    let le = two-pow-le-two-pow (known.loop-i.i + 1) 90 (omega only (known.loop-i-test.is, inv.7)) in
+    omega only (inv.4, le, known.drop_down-l2.ensures.value.3)
+
+pub exp_bounds-overflow_add-h {𝓁} : exp_bounds-overflow_add-h-goal {𝓁}
+exp_bounds-overflow_add-h known =
+    let inv = known.loop-i.invariant in
+    let le = two-pow-le-two-pow (known.loop-i.i + 1) 90 (omega only (known.loop-i-test.is, inv.7)) in
+    omega only (inv.5, le, known.drop_up-h2.ensures.value.3)
+
+pub exp_bounds-returns-clause-fits {𝓁} : exp_bounds-returns-clause-fits-goal {𝓁}
+exp_bounds-returns-clause-fits known =
+    let inv = known.loop-i.invariant in
+    let le = two-pow-le-two-pow (known.loop-i.i + 1) 91 (omega only (inv.6, inv.7)) in
+    (omega only (inv.4, le), omega only (inv.5, le))
+
+-- A bound of at most 2^(w+1) squares to at most 2^(2w+2).
+pub exp_bounds-drop_down-l2-requires {𝓁} : exp_bounds-drop_down-l2-requires-goal {𝓁}
+exp_bounds-drop_down-l2-requires known =
+    let inv = known.loop-i.invariant in
+    let w = known.args.w in
+    let sq = mul-self-le known.loop-i.lo (2 ^ (w + 1)) inv.2 in
+    (grind (known.mul.ensures.value, sq, pow-add 2 (w + 1) (w + 1)), inv.9)
+
+pub exp_bounds-drop_up-h2-requires {𝓁} : exp_bounds-drop_up-h2-requires-goal {𝓁}
+exp_bounds-drop_up-h2-requires known =
+    let inv = known.loop-i.invariant in
+    let w = known.args.w in
+    let sq = mul-self-le known.loop-i.hi (2 ^ (w + 1)) inv.3 in
+    (grind (known.mul-2.ensures.value, sq, pow-add 2 (w + 1) (w + 1)), inv.9)
+
+-- A squaring takes the bounds on the brackets raised to 2^i to 2^(i+1) (step-low, step-high); each
+-- exponent at most doubles and adds 2.
+pub exp_bounds-loop-i-preserved {𝓁} : exp_bounds-loop-i-preserved-goal {𝓁}
+exp_bounds-loop-i-preserved known =
+    let inv = known.loop-i.invariant in
+    let a = known.args.a.now in
+    let dd = known.args.dd.now in
+    let n = known.args.n in
+    let w = known.args.w in
+    let i = known.loop-i.i in
+    let g = known.loop-i.g in
+    let h = known.loop-i.h in
+    let lo = known.loop-i.lo in
+    let hi = known.loop-i.hi in
+    let B = exp_den a dd n ^ (2 ^ i) in
+    let A = exp_num a dd n ^ (2 ^ i) in
+    let U = (exp_num a dd n + a ^ n) ^ (2 ^ i) in
+    let dl = known.drop_down-l2.ensures.value in
+    let du = known.drop_up-h2.ensures.value in
+    let l2 = known.drop_down-l2.result.0 in
+    let t = known.drop_down-l2.result.1 in
+    let h2 = known.drop_up-h2.result.0 in
+    let u = known.drop_up-h2.result.1 in
+    let ii : known.i.result ≡ i + 1 = grind (known.i.is) in
+    let gis : known.g.result ≡ 2 * g + (t - w) = grind (known.g.is) in
+    let his : known.h.result ≡ 2 * h + (u - w) = grind (known.h.is) in
+    let dlo : l2 * 2 ^ t ≤ lo * lo = grind (dl.0, known.mul.ensures.value) in
+    let dhi : hi * hi ≤ h2 * 2 ^ u = grind (du.0, known.mul-2.ensures.value) in
+    let sl = step-low lo (2 ^ g) B A (2 ^ w) l2 (2 ^ t) (2 ^ (2 * g + (t - w))) inv.0 dlo (step-pow g t w dl.2) (two-pow-pos w) in
+    let sh = step-high hi (2 ^ h) B U (2 ^ w) h2 (2 ^ u) (2 ^ (2 * h + (u - w))) inv.1 dhi (step-pow h u w du.2) (two-pow-pos w) in
+    let pB = pow-two-pow-suc (exp_den a dd n) i in
+    let pA = pow-two-pow-suc (exp_num a dd n) i in
+    let pU = pow-two-pow-suc (exp_num a dd n + a ^ n) i in
+    let up : 2 ^ (known.i.result + 1) ≡ 2 * 2 ^ (i + 1) = grind (ii, pow-suc 2 (i + 1)) in
+    (grind (sl, pB, pA, gis, ii), grind (sh, pB, pU, his, ii), dl.1, du.1,
+     omega only (inv.4, gis, ii, up, dl.3), omega only (inv.5, his, ii, up, du.3),
+     omega only (ii, known.loop-i-test.is), inv.7, inv.8, inv.9)
+
+-- ExpValue at equal arguments.
+pub exp-value-at : (mode : Mode) (p q : ℕ) (x y x' y' : Big) → x ≡ x' → y ≡ y' → ExpValue mode p q x' y' → ExpValue mode p q x y
+exp-value-at mode p q x y x' y' ex ey ev = subst (λ t. ExpValue mode p q t y) (sym ex) (subst (λ t. ExpValue mode p q x' t) (sym ey) ev)
+
+-- ---- A decided interval holds the brackets strictly
+
+-- u/v < X/W and X/W ≤ A/B: u/v < A/B, as the positive case's lower end needs.
+pub chain-low : (u v X B A W : ℕ) → u * W < X * v → X * B ≤ A * W → 0 < B → u * B < v * A
+chain-low u v X B A W h1 h2 bp =
+    let s1 : u * W * B < X * v * B = mul-lt-mul_of_pos_right h1 bp in
+    let s2 : X * B * v ≤ A * W * v = mul-le-mul_right v h2 in
+    let e1 : u * W * B ≡ u * B * W = grind in
+    let e2 : X * v * B ≡ X * B * v = grind in
+    let e3 : A * W * v ≡ v * A * W = grind in
+    lt_of_mul-lt-mul_right W (omega only (s1, s2, e1, e2, e3))
+
+-- U/B ≤ Y/W and Y/W < u/v: U/B < u/v, as its upper end needs.
+pub chain-high : (u v Y B U W : ℕ) → Y * v < u * W → U * W ≤ Y * B → 0 < B → v * U < u * B
+chain-high u v Y B U W h1 h2 bp =
+    let s1 : Y * v * B < u * W * B = mul-lt-mul_of_pos_right h1 bp in
+    let s2 : U * W * v ≤ Y * B * v = mul-le-mul_right v h2 in
+    let e1 : v * U * W ≡ U * W * v = grind in
+    let e2 : Y * B * v ≡ Y * v * B = grind in
+    let e3 : u * W * B ≡ u * B * W = grind in
+    lt_of_mul-lt-mul_right W (omega only (s1, s2, e1, e2, e3))
+
+-- For e^-y: u/v below the reciprocal of hi·H/W, which is below B/U.
+pub chain-neg-low : (u v rlo hi U B R H W Q : ℕ) → u * Q < rlo * W * v → rlo * hi ≤ R → U * W ≤ hi * H * B
+    → Q ≡ R * H → 0 < U → 0 < Q → u * U < v * B
+chain-neg-low u v rlo hi U B R H W Q h1 h2 h3 qe up qp =
+    let s1 : u * Q * U < rlo * W * v * U = mul-lt-mul_of_pos_right h1 up in
+    let s2 : rlo * (U * W) ≤ rlo * (hi * H * B) = mul-le-mul_left rlo h3 in
+    let s3 : rlo * hi * (H * B) ≤ R * (H * B) = mul-le-mul_right (H * B) h2 in
+    let e0 : rlo * (hi * H * B) ≡ rlo * hi * (H * B) = grind in
+    let s4 : v * (rlo * (U * W)) ≤ v * (R * (H * B)) = mul-le-mul_left v (omega only (s2, s3, e0)) in
+    let e1 : rlo * W * v * U ≡ v * (rlo * (U * W)) = grind in
+    let e2 : v * (R * (H * B)) ≡ v * B * Q = grind (qe) in
+    let e3 : u * Q * U ≡ u * U * Q = grind in
+    lt_of_mul-lt-mul_right Q (omega only (s1, s4, e1, e2, e3))
+
+-- And A/B, whose reciprocal is below 2^W/(lo·G) ≤ rhi·W/R, below u/v.
+pub chain-neg-high : (u v rhi lo A B R G W Q : ℕ) → rhi * W * v < u * Q → R ≤ rhi * lo → lo * G * B ≤ A * W
+    → Q ≡ R * G → 0 < A → 0 < Q → v * B < u * A
+chain-neg-high u v rhi lo A B R G W Q h1 h2 h3 qe ap qp =
+    let s1 : R * (v * B * G) ≤ rhi * lo * (v * B * G) = mul-le-mul_right (v * B * G) h2 in
+    let s2 : v * rhi * (lo * G * B) ≤ v * rhi * (A * W) = mul-le-mul_left (v * rhi) h3 in
+    let s3 : rhi * W * v * A < u * Q * A = mul-lt-mul_of_pos_right h1 ap in
+    let e1 : v * B * Q ≡ R * (v * B * G) = grind (qe) in
+    let e2 : rhi * lo * (v * B * G) ≡ v * rhi * (lo * G * B) = grind in
+    let e3 : v * rhi * (A * W) ≡ rhi * W * v * A = grind in
+    let e4 : u * Q * A ≡ u * A * Q = grind in
+    lt_of_mul-lt-mul_right Q (omega only (s1, s2, s3, e1, e2, e3, e4))
+
+pub impl-BigFloat-exp_round-returns {𝓁} : impl-BigFloat-exp_round-returns-goal {𝓁}
+impl-BigFloat-exp_round-returns known v some =
+    let m = known.args.m.now in
+    let e = known.args.e in
+    let q = known.args.q in
+    let p = known.args.precision in
+    let neg = known.args.negative in
+    let K = known.k.result in
+    let A0 = dy_num m (e -ℤ pos q) in
+    let D0 = dy_den (e -ℤ pos q) in
+    let kis : K ≡ e -ℤ pos q = grind (known.k.is) in
+    let a = known.if-k-gt0.a in
+    let d = known.if-k-lt0.d in
+    let aa : a ≡ A0 =
+      elim known.if-k-gt0.branch [
+        | inl way ↦ grind (way.a-is, way.shl-a.ensures.value, way.if-k-gt0.is, kis)
+        | inr way ↦ grind (way.a-is, way.clone-a.ensures.value, way.if-k-gt0.is, kis)
+      ] in
+    let ad : d ≡ D0 =
+      elim known.if-k-lt0.branch [
+        | inl way ↦ grind (way.d-is, way.shl-d.ensures.value, known.from_u64-one.ensures.value, way.if-k-lt0.is, kis)
+        | inr way ↦ grind (way.d-is, way.clone-d.ensures.value, known.from_u64-one.ensures.value, way.if-k-lt0.is, kis)
+      ] in
+    let dp : 0 < D0 = two-pow-pos (negative_part (e -ℤ pos q)) in
+    let F = known.in-Some.field-0 in
+    let Sc = exp_scale A0 D0 in
+    let Lv = exp_level A0 D0 in
+    let Scp : 0 < Sc = mul-pos dp (two-pow-pos Lv) in
+    let half : 2 * A0 < Sc = exp_scale-half A0 D0 dp in
+    let n = F.5 in
+    let N = exp_num A0 Sc n in
+    let D = exp_den A0 Sc n in
+    let B = D ^ (2 ^ Lv) in
+    let A = N ^ (2 ^ Lv) in
+    let U = (N + A0 ^ n) ^ (2 ^ Lv) in
+    let Bp : 0 < B = one-le-pow (2 ^ Lv) D (exp_den-pos A0 Sc n Scp) in
+    let Ap : 0 < A = one-le-pow (2 ^ Lv) N (exp_num-pos A0 Sc n Scp) in
+    let Up : 0 < U = one-le-pow (2 ^ Lv) (N + A0 ^ n) (grind (exp_num-pos A0 Sc n Scp)) in
+    let valid : 2 * A0 ≤ (n + 1) * Sc = grind (half) in
+    let bd = known.exp_at.ensures in
+    let lo = F.0 in
+    let g = F.1 in
+    let hi = F.2 in
+    let h = F.3 in
+    let W = 2 ^ F.4 in
+    let blow : lo * 2 ^ g * B ≤ A * W = grind (bd.low F.0 F.1 F.2 F.3 F.4 F.5 known.in-Some.is, aa, ad) in
+    let bhigh : U * W ≤ hi * 2 ^ h * B = grind (bd.high F.0 F.1 F.2 F.3 F.4 F.5 known.in-Some.is, aa, ad) in
+    elim known.match-decided.branch [
+      | inl way ↦
+          let nq = way.in-Some-decided.field-0.0 in
+          let ee = way.in-Some-decided.field-0.1 in
+          let vis : v ≡ mp p (round_exact known.args.mode p false (2 * nq + 1) (ee -ℤ pos 1)) =
+            grind (some, way.value-is, way.from_exact.ensures.value, way.mul_small_add.ensures.value) in
+          let cert : ExpValue known.args.mode p q (big_fin neg m e) (round_exact known.args.mode p false (2 * nq + 1) (ee -ℤ pos 1)) =
+            elim known.if-negative.branch [
+              | inl w ↦
+                  let dsome : w.exp_decide-decided.result ≡ Some (nq, ee) = grind (w.decided-is, way.in-Some-decided.is) in
+                  let dl = w.exp_decide-decided.ensures.low nq ee dsome in
+                  let dh = w.exp_decide-decided.ensures.high nq ee dsome in
+                  let dw = w.exp_decide-decided.ensures.wide nq ee dsome in
+                  let r = w.r.result in
+                  let R = 2 ^ r in
+                  let big : w.shl-big.result ≡ R = grind (w.shl-big.ensures.value, known.from_u64-one.ensures.value) in
+                  let nz : (0 < lo) × (0 < hi) = grind (w.if-is_zero-is_zero.is, w.is_zero.ensures.value, w.is_zero-then-negative.ensures.value) in
+                  let rlo = w.divrem-rlo.result.0 in
+                  let rlois : rlo ≡ R / hi = grind (w.divrem-rlo.ensures.quotient, big) in
+                  let rlohi : rlo * hi ≤ R = grind (rlois, div-mul-le_self R hi) in
+                  let rhi = w.if-is_zero.rhi in
+                  let q2 = w.divrem-q2.result.0 in
+                  let q2is : q2 ≡ R / lo = grind (w.divrem-q2.ensures.quotient, big) in
+                  let r2is : w.divrem-q2.result.1 ≡ R % lo = grind (w.divrem-q2.ensures.remainder, big) in
+                  let parts = div-add-mod' R lo in
+                  let rhilo : R ≤ rhi * lo =
+                    elim w.if-is_zero.branch [
+                      | inl x ↦ grind (x.rhi-is, x.if-is_zero.is, w.is_zero-then-negative-2.ensures.value, q2is, r2is, parts)
+                      | inr x ↦ grind (x.rhi-is, x.add-rhi.ensures.value, known.from_u64-one.ensures.value, q2is, r2is, parts, mod-lt R nz.0)
+                    ] in
+                  let Qh : 2 ^ (r + h) ≡ R * 2 ^ h = pow-add 2 r h in
+                  let Qg : 2 ^ (r + g) ≡ R * 2 ^ g = pow-add 2 r g in
+                  let lowc = chain-neg-low (dy_num nq ee) (dy_den ee) rlo hi U B R (2 ^ h) W (2 ^ (r + h)) dl rlohi bhigh Qh Up (two-pow-pos (r + h)) in
+                  let highc = chain-neg-high (dy_num (nq + 1) ee) (dy_den ee) rhi lo A B R (2 ^ g) W (2 ^ (r + g)) dh rhilo blow Qg Ap (two-pow-pos (r + g)) in
+                  let above : ExpAbove A0 D0 (dy_num nq ee) (dy_den ee) true = above_neg n valid lowc in
+                  let below : ExpBelow A0 D0 (dy_num (nq + 1) ee) (dy_den ee) true = below_neg n highc in
+                  let ni : neg ≡ true = w.if-negative.is in
+                  subst (λ s. ExpValue known.args.mode p q (big_fin s m e) (round_exact known.args.mode p false (2 * nq + 1) (ee -ℤ pos 1)))
+                    (sym ni) (exp_in true m e nq ee dw above below)
+              | inr w ↦
+                  let dsome : w.exp_decide-decided-else-negative.result ≡ Some (nq, ee) = grind (w.decided-is, way.in-Some-decided.is) in
+                  let dl = w.exp_decide-decided-else-negative.ensures.low nq ee dsome in
+                  let dh = w.exp_decide-decided-else-negative.ensures.high nq ee dsome in
+                  let dw = w.exp_decide-decided-else-negative.ensures.wide nq ee dsome in
+                  let lowc = chain-low (dy_num nq ee) (dy_den ee) (lo * 2 ^ g) B A W dl blow Bp in
+                  let highc = chain-high (dy_num (nq + 1) ee) (dy_den ee) (hi * 2 ^ h) B U W dh bhigh Bp in
+                  let above : ExpAbove A0 D0 (dy_num nq ee) (dy_den ee) false = above_pos n lowc in
+                  let below : ExpBelow A0 D0 (dy_num (nq + 1) ee) (dy_den ee) false = below_pos n valid highc in
+                  let ni : neg ≡ false = w.if-negative.is in
+                  subst (λ s. ExpValue known.args.mode p q (big_fin s m e) (round_exact known.args.mode p false (2 * nq + 1) (ee -ℤ pos 1)))
+                    (sym ni) (exp_in false m e nq ee dw above below)
+            ] in
+          (grind (vis), grind (vis, cert))
+      | inr way ↦ absurd (grind (some, way.value-is))
+    ]
+
+pub impl-BigFloat-exp_round-exp_at-requires {𝓁} : impl-BigFloat-exp_round-exp_at-requires-goal {𝓁}
+impl-BigFloat-exp_round-exp_at-requires known =
+    let K = known.k.result in
+    let d = known.if-k-lt0.d in
+    let ed : d ≡ dy_den K =
+      elim known.if-k-lt0.branch [
+        | inl way ↦ grind (way.d-is, way.shl-d.ensures.value, known.from_u64-one.ensures.value, way.if-k-lt0.is)
+        | inr way ↦ grind (way.d-is, way.clone-d.ensures.value, known.from_u64-one.ensures.value, way.if-k-lt0.is)
+      ] in
+    (grind (ed, two-pow-pos (negative_part K)), known.requires.sizes.0, known.requires.sizes.1)
+
+-- ---- The spec's brackets at a working precision (exp_at)
+
+pub exp_at-exp_bounds-lo-requires {𝓁} : exp_at-exp_bounds-lo-requires-goal {𝓁}
+exp_at-exp_bounds-lo-requires known =
+    let a = known.args.a.now in
+    let d = known.args.d.now in
+    let wa : width a ≡ known.bit_length-wa.result =
+      width-of-bounds a known.bit_length-wa.result known.bit_length-wa.ensures.below known.bit_length-wa.ensures.least in
+    let wd : width d ≡ known.bit_length-wd.result =
+      width-of-bounds d known.bit_length-wd.result known.bit_length-wd.ensures.below known.bit_length-wd.ensures.least in
+    let jj : known.if-wa-wd-3.j ≡ width a + 2 - width d =
+      elim known.if-wa-wd-3.branch [
+        | inl way ↦ grind (way.j-is, way.j.is, wa, wd)
+        | inr way ↦ grind (way.j-is, way.if-wa-wd-3.is, wa, wd)
+      ] in
+    let half = exp_scale-half a d known.requires.0 in
+    let ddis : known.shl-dd.result ≡ d * 2 ^ known.if-wa-wd-3.j = known.shl-dd.ensures.value in
+    (grind (half, ddis, jj), omega only (jj, wa, wd, known.if-wa-wd-2.is), omega only (known.wk.is),
+     omega only (known.wk.is, known.requires.2, jj, wa, wd, known.if-wa-wd-2.is))
+
+pub exp_at-returns-clause-low {𝓁} : exp_at-returns-clause-low-goal {𝓁}
+exp_at-returns-clause-low known lo g hi h wk n some =
+    let a = known.args.a.now in
+    let d = known.args.d.now in
+    let wa : width a ≡ known.bit_length-wa.result =
+      width-of-bounds a known.bit_length-wa.result known.bit_length-wa.ensures.below known.bit_length-wa.ensures.least in
+    let wd : width d ≡ known.bit_length-wd.result =
+      width-of-bounds d known.bit_length-wd.result known.bit_length-wd.ensures.below known.bit_length-wd.ensures.least in
+    let lv : known.if-wa-wd-3.j ≡ exp_level a d =
+      elim known.if-wa-wd-3.branch [
+        | inl way ↦ grind (way.j-is, way.j.is, wa, wd)
+        | inr way ↦ grind (way.j-is, way.if-wa-wd-3.is, wa, wd)
+      ] in
+    let sc : known.shl-dd.result ≡ exp_scale a d = grind (known.shl-dd.ensures.value, lv) in
+    grind (some, known.exp_bounds-lo.ensures.low, sc, lv)
+
+pub exp_at-returns-clause-high {𝓁} : exp_at-returns-clause-high-goal {𝓁}
+exp_at-returns-clause-high known lo g hi h wk n some =
+    let a = known.args.a.now in
+    let d = known.args.d.now in
+    let wa : width a ≡ known.bit_length-wa.result =
+      width-of-bounds a known.bit_length-wa.result known.bit_length-wa.ensures.below known.bit_length-wa.ensures.least in
+    let wd : width d ≡ known.bit_length-wd.result =
+      width-of-bounds d known.bit_length-wd.result known.bit_length-wd.ensures.below known.bit_length-wd.ensures.least in
+    let lv : known.if-wa-wd-3.j ≡ exp_level a d =
+      elim known.if-wa-wd-3.branch [
+        | inl way ↦ grind (way.j-is, way.j.is, wa, wd)
+        | inr way ↦ grind (way.j-is, way.if-wa-wd-3.is, wa, wd)
+      ] in
+    let sc : known.shl-dd.result ≡ exp_scale a d = grind (known.shl-dd.ensures.value, lv) in
+    grind (some, known.exp_bounds-lo.ensures.high, sc, lv)
+
+pub exp_at-returns-clause-fits {𝓁} : exp_at-returns-clause-fits-goal {𝓁}
+exp_at-returns-clause-fits known lo g hi h wk n some =
+    let f = known.exp_bounds-lo.ensures.fits in
+    let jb : known.if-wa-wd-3.j ≤ 90 =
+      elim known.if-wa-wd-3.branch [
+        | inl way ↦ omega only (way.j-is, way.j.is, known.if-wa-wd-2.is)
+        | inr way ↦ omega only (way.j-is)
+      ] in
+    let wkb : known.wk.result < 2 ^ 32 = omega only (known.wk.is, known.requires.2, jb) in
+    (grind (some, f.0), grind (some, f.1), grind (some, wkb))
+
+pub impl-BigFloat-exp-returns-clause-sound {𝓁} : impl-BigFloat-exp-returns-clause-sound-goal {𝓁}
+impl-BigFloat-exp-returns-clause-sound known v some =
+    let p = known.args.precision in
+    let mode = known.args.mode in
+    elim known.match-class.branch [
+      | inl way ↦
+          let vv : v ≡ mp p big_nan = grind (some, way.value-is, way.nan.ensures.value) in
+          (grind (vv), exp-value-at mode p _ _ _ _ _ (grind (way.in-Nan.is)) (grind (vv)) exp_nan)
+      | inr (inl way) ↦
+          elim way.if-negative.branch [
+            | inl w ↦
+                let vv : v ≡ mp p (big_zero false) = grind (some, way.value-is, w.value-is, w.zero.ensures.value) in
+                (grind (vv), exp-value-at mode p _ _ _ _ _ (grind (way.in-Inf.is, w.if-negative.is)) (grind (vv)) exp_inf_neg)
+            | inr w ↦
+                let vv : v ≡ mp p (big_inf false) = grind (some, way.value-is, w.value-is, w.inf.ensures.value) in
+                (grind (vv), exp-value-at mode p _ _ _ _ _ (grind (way.in-Inf.is, w.if-negative.is)) (grind (vv)) exp_inf)
+          ]
+      | inr (inr (inl way)) ↦
+          let vv : v ≡ mp p (round_exact mode p false 1 (pos 0)) =
+            grind (some, way.value-is, way.from_exact.ensures.value, way.from_u64.ensures.value) in
+          (grind (vv), exp-value-at mode p _ _ _ _ _ (grind (way.in-Zero.is)) (grind (vv)) (exp_zero known.fields_of-self.negative))
+      | inr (inr (inr way)) ↦ absurd (grind (some, way.value-is))
+    ]

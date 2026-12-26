@@ -1,0 +1,1 @@
+s = "a\xff\xc0\x80b"; println(collect(s)); println(length(s), " ", ncodeunits(s), " ", isvalid(s)); println(repr(s)); println(reinterpret(UInt32, s[2])); println(uppercase("straße ǆ"), " ", titlecase("ǆ abc")); d=Dict("b"=>1,"a"=>2,"c"=>3); println(d); println(Dict(:b=>1,:a=>2,:c=>3)); println(hash("a"), " ", hash(:a)); s2 = "αβ"; s2[2]

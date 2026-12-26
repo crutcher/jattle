@@ -20,8 +20,9 @@ from std.Option use Option, some, none
 from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
 from Rattle.types.specs.Lemmas.GSets use mem-node
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_same, at_set_other
-from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt, elim-some, elim-none, elim-some1
-from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret, bind, Keeps, keeps-ret, keeps-bind
+from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt, elim-some, elim-none, elim-some1, and-l, and-r
+from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret, bind, Keeps, keeps-ret, keeps-bind, Pre
+from Rattle.types.specs.Lemmas.GWalk use KeepsOn, NodeOk, walk-list, walk-front, walk-params, walk-app, walk-at, pairs-tt, front-tt, params-tt, tup-tt, var-tt, app-tt
 from Rattle.types.types use Node, Decl, Param, Ty, Declared, IntValue, BoolValue, SymValue, gstore-GNode, gstore-GArg,
     Closed, App, BVar, Free, All, GUnion, GTuple, GVararg, GTypeOf, GTy, GInt, GBool, GSym, Nominal, Tuple
 from Rattle.types.specs.Sets use has
@@ -38,15 +39,14 @@ from Rattle.types.specs.Lemmas.GMatch use ancestor_of-nominal
 from Rattle.types.specs use reaches
 from Rattle.types.types use NO_WRAPPER
 from Rattle.types.specs.Lemmas.Stable use member-ext
-from Rattle.types.specs.Lemmas.Atoms use and-l, and-r
 from Rattle.types.specs.Lemmas.Flags use tuple-values, sametag, nominal-tag, decl-lt, SupAbstract
 from Rattle.types.specs use nominal_le
-from Rattle.types.specs.Order use all_by
 from Rattle.types.specs.Flags use concrete, concrete_node, decl_abstract
 from Rattle.types.specs.GMatch use in_bv, inv_at, inv_node, inv_args, cov_at, cov_node, cov_list, cov_then, frag, frag_node,
     flat_arg, flat_args, flat_node
 from Rattle.facts.specs.Lemmas.Triple use Triple, triple-ret, triple-bind, triple-conseq, triple-carry
 use Rattle.types.specs.GMatch as sm
+from Rattle.facts.specs.Lemmas.Lists use every
 
 -- ---- What every step keeps
 
@@ -75,12 +75,6 @@ has-append c (y ∷ ys) x h = elim (dec (eqb c y)) [
 pub has-last : (c : ℕ) (l : List ℕ) → has c (l ++ (c ∷ [])) ≡ true
 has-last c [] = grind (refl)
 has-last c (y ∷ ys) = grind (has-last c ys)
-
--- An `elim` on an option keeps what both of its arms keep.
-pub keeps-opt : {X : Type 0} (o : Option X) (f : X → St sm.Cons ⊤ ⊤) (z : St sm.Cons ⊤ ⊤)
-    → ((x : X) → Keeps Grows (f x)) → Keeps Grows z → Keeps Grows (elim o [ | some x ↦ f x | none ↦ z ])
-keeps-opt (some x) f z hf hz = hf x
-keeps-opt none f z hf hz = hz
 
 pub keeps-fail : Keeps Grows sm.fail_m
 keeps-fail s = grows-refl s
@@ -152,77 +146,42 @@ keeps-cov_of k (IntValue a) = keeps-fail
 keeps-cov_of k (BoolValue a) = keeps-fail
 keeps-cov_of k (SymValue a) = keeps-fail
 
+-- `Grows` is a preorder, and the walk (`Lemmas/GWalk`, #1395) needs no guard for it.
+pub grows-pre : Pre Grows
+grows-pre = (grows-refl, grows-trans)
+
+pub kr-on : (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → KeepsR R → KeepsOn Grows (λ i p h. ⊤) R
+kr-on R kr inv p h u = kr inv p h
+
 pub keeps-match_list : (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → KeepsR R → (inv : Bool) (ys xs : List ℕ)
     → Keeps Grows (sm.match_list R inv ys xs)
-keeps-match_list R kr inv [] [] = keeps-ret-tt
-keeps-match_list R kr inv [] (x ∷ xs) = keeps-fail
-keeps-match_list R kr inv (a ∷ ys) [] = keeps-fail
-keeps-match_list R kr inv (a ∷ ys) (x ∷ xs) =
-  keeps-bind-g (R inv (Ty a) x) (λ u. sm.match_list R inv ys xs) (kr inv (Ty a) x) (λ u. keeps-match_list R kr inv ys xs)
+keeps-match_list R kr inv ys xs = walk-list Grows grows-pre keeps-fail (λ i p h. ⊤) R (kr-on R kr) inv ys xs (pairs-tt inv ys xs)
 
 pub keeps-match_front : (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → KeepsR R → (inv : Bool) (ys xs : List ℕ) (t : ℕ)
     → Keeps Grows (sm.match_front R inv ys xs t)
-keeps-match_front R kr inv [] [] t = keeps-ret-tt
-keeps-match_front R kr inv (a ∷ ys) [] t =
-  keeps-bind-g (R inv (Ty a) t) (λ u. sm.match_front R inv ys [] t) (kr inv (Ty a) t) (λ u. keeps-match_front R kr inv ys [] t)
-keeps-match_front R kr inv [] (x ∷ xs) t = keeps-fail
-keeps-match_front R kr inv (a ∷ ys) (x ∷ xs) t =
-  keeps-bind-g (R inv (Ty a) x) (λ u. sm.match_front R inv ys xs t) (kr inv (Ty a) x) (λ u. keeps-match_front R kr inv ys xs t)
+keeps-match_front R kr inv ys xs t = walk-front Grows grows-pre keeps-fail (λ i p h. ⊤) R (kr-on R kr) inv ys xs t (front-tt inv ys xs t)
 
 pub keeps-match_params : (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → KeepsR R → (qs : List Param) (xs : List gstore-GArg)
     → Keeps Grows (sm.match_params R qs xs)
-keeps-match_params R kr [] [] = keeps-ret-tt
-keeps-match_params R kr [] (x ∷ xs) = keeps-fail
-keeps-match_params R kr (q ∷ qs) [] = keeps-fail
-keeps-match_params R kr (q ∷ qs) (GTy k ∷ xs) =
-  keeps-bind-g (R true q k) (λ u. sm.match_params R qs xs) (kr true q k) (λ u. keeps-match_params R kr qs xs)
-keeps-match_params R kr (q ∷ qs) (GInt b ∷ xs) = keeps-match_params R kr qs xs
-keeps-match_params R kr (q ∷ qs) (GBool b ∷ xs) = keeps-match_params R kr qs xs
-keeps-match_params R kr (q ∷ qs) (GSym b ∷ xs) = keeps-match_params R kr qs xs
+keeps-match_params R kr qs xs = walk-params Grows grows-pre keeps-fail (λ i p h. ⊤) R (kr-on R kr) qs xs (params-tt qs xs)
 
-pub keeps-match_tuple : (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → KeepsR R → (inv : Bool) (n : Node) (xs : List ℕ)
-    → Keeps Grows (sm.match_tuple R inv n xs)
-keeps-match_tuple R kr inv (Tuple ys) xs = keeps-match_list R kr inv ys xs
-keeps-match_tuple R kr inv n xs = keeps-fail
-
-pub keeps-match_vararg : (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → KeepsR R → (inv : Bool) (n : Node) (xs : List ℕ) (t : ℕ)
-    → Keeps Grows (sm.match_vararg R inv n xs t)
-keeps-match_vararg R kr inv (Tuple ys) xs t = keeps-match_front R kr inv ys xs t
-keeps-match_vararg R kr inv n xs t = keeps-fail
-
-pub keeps-match_decl : (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → KeepsR R → (o : Option Decl) (xs : List gstore-GArg)
-    → Keeps Grows (sm.match_decl R o xs)
-keeps-match_decl R kr (some dd) xs = keeps-match_params R kr (Decl.params dd) xs
-keeps-match_decl R kr none xs = keeps-fail
-
-pub keeps-match_app : (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → KeepsR R → (ds : List Decl) (w : ℕ) (n : Node) (xs : List gstore-GArg)
-    → Keeps Grows (sm.match_app R ds w n xs)
-keeps-match_app R kr ds w (Nominal d) xs =
-  keeps-opt (sm.ancestor_of (length ds) ds w d) (λ e. sm.match_decl R (get_elem? ds e) xs) sm.fail_m
-    (λ e. keeps-match_decl R kr (get_elem? ds e) xs) keeps-fail
-keeps-match_app R kr ds w n xs = keeps-fail
-
-pub keeps-on_subject : (st : List Node) (p : Param) (k : Node → St sm.Cons ⊤ ⊤) → ((n : Node) → Keeps Grows (k n))
-    → Keeps Grows (sm.on_subject st p k)
-keeps-on_subject st p k hk = keeps-opt (sm.subject_node st p) k sm.fail_m hk keeps-fail
-
-pub keeps-match_node : (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → KeepsR R → (st : List Node) (ds : List Decl) (inv : Bool) (p : Param)
-    (n : gstore-GNode) → Keeps Grows (sm.match_node R st ds inv p n)
-keeps-match_node R kr st ds inv p (Closed c) = keeps-ret-tt
-keeps-match_node R kr st ds true p (BVar k) = keeps-add_pin st ds k p
-keeps-match_node R kr st ds false p (BVar k) = keeps-cov_of k p
-keeps-match_node R kr st ds inv p (GTuple xs) = keeps-on_subject st p (λ n. sm.match_tuple R inv n xs) (λ n. keeps-match_tuple R kr inv n xs)
-keeps-match_node R kr st ds inv p (GVararg xs t) =
-  keeps-on_subject st p (λ n. sm.match_vararg R inv n xs t) (λ n. keeps-match_vararg R kr inv n xs t)
-keeps-match_node R kr st ds inv p (App w xs) = keeps-on_subject st p (λ n. sm.match_app R ds w n xs) (λ n. keeps-match_app R kr ds w n xs)
-keeps-match_node R kr st ds inv p n = keeps-fail
+-- A node's step keeps `Grows`, given that the calls it makes do.
+pub agree-node : (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → KeepsR R → (st : List Node) (ds : List Decl) (inv : Bool) (p : Param)
+    (nd : gstore-GNode) → NodeOk Grows (λ i p h. ⊤) R st ds inv p nd
+agree-node R kr st ds inv p (Closed c) = tt
+agree-node R kr st ds true p (BVar k) = keeps-add_pin st ds k p
+agree-node R kr st ds false p (BVar k) = keeps-cov_of k p
+agree-node R kr st ds inv p (GTuple xs) = λ n e. tup-tt inv n xs
+agree-node R kr st ds inv p (GVararg xs t) = λ n e. var-tt inv n xs t
+agree-node R kr st ds inv p (App w xs) = λ n e. walk-app Grows grows-pre keeps-fail (λ i p h. ⊤) R (kr-on R kr) ds w n xs (app-tt ds w n xs)
+agree-node R kr st ds inv p nd = tt
 
 -- Every match keeps `Grows`.
 pub keeps-match_at : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) → KeepsR (sm.match_at f st ds g)
-keeps-match_at zero st ds g inv p h = keeps-fail
-keeps-match_at (suc f) st ds g inv p h =
-  keeps-opt (get_elem? g h) (λ n. sm.match_node (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) st ds inv p n) sm.fail_m
-    (λ n. keeps-match_node (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) (keeps-match_at f st ds g) st ds inv p n) keeps-fail
+keeps-match_at f st ds g inv p h =
+  walk-at Grows grows-pre keeps-fail (λ f2 i p2 h2. ⊤) st ds g
+    (λ f2 ih i2 p2 h2 nd e ok. agree-node (λ i3 p3 h3. sm.match_at f2 st ds g i3 p3 h3) (λ i3 p3 h3. ih i3 p3 h3 tt) st ds i2 p2 nd)
+    f inv p h tt
 
 -- ---- Agreeing with a witness
 
@@ -555,7 +514,7 @@ covs_t-tail st ds f g y ys tl t ch cr (vcons u us) e k w i = elim i [
 -- A tuple's elements against the body's, one by one.
 pub list-agrees : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ)
     → MatchOk f st ds g ρ σ → (us : Values) (ys xs : List ℕ) (F : ℕ)
-    → all_by (λ k. frag f g (length σ) k) xs ≡ true → all_by (λ k. concrete F st ds k) ys ≡ true
+    → every (λ k. frag f g (length σ) k) xs ≡ true → every (λ k. concrete F st ds k) ys ≡ true
     → each (λ w k. memA st ds w k) us ys ≡ true → eachG (λ s u j. memG f st ds g ρ s u j) σ us xs
     → Triple (Agrees st ds σ) (sm.match_list (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) false ys xs)
         (λ u t. Agrees st ds σ t × PinsL st ds f g ys xs t × CovsL st ds f g ys xs t)
@@ -568,11 +527,11 @@ list-agrees f st ds g ρ σ ih (vcons u us) [] xs F fr cr em mg = λ s a. absurd
 list-agrees f st ds g ρ σ ih (vcons u us) (y ∷ ys) [] F fr cr em mg = λ s a. absurd mg
 list-agrees f st ds g ρ σ ih (vcons u us) (y ∷ ys) (x ∷ xs) F fr cr em mg =
   let R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤ = λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2 in
-  let first = ih y x u F (and-l (frag f g (length σ) x) (all_by (λ k. frag f g (length σ) k) xs) fr)
-    (and-l (concrete F st ds y) (all_by (λ k. concrete F st ds k) ys) cr)
+  let first = ih y x u F (and-l (frag f g (length σ) x) (every (λ k. frag f g (length σ) k) xs) fr)
+    (and-l (concrete F st ds y) (every (λ k. concrete F st ds k) ys) cr)
     (and-l (memA st ds u y) (each (λ w k. memA st ds w k) us ys) em) mg.0 in
-  let rest = list-agrees f st ds g ρ σ ih us ys xs F (and-r (frag f g (length σ) x) (all_by (λ k. frag f g (length σ) k) xs) fr)
-    (and-r (concrete F st ds y) (all_by (λ k. concrete F st ds k) ys) cr)
+  let rest = list-agrees f st ds g ρ σ ih us ys xs F (and-r (frag f g (length σ) x) (every (λ k. frag f g (length σ) k) xs) fr)
+    (and-r (concrete F st ds y) (every (λ k. concrete F st ds k) ys) cr)
     (and-r (memA st ds u y) (each (λ w k. memA st ds w k) us ys) em) mg.1 in
   let carried = triple-carry Grows (λ t. PinsFor st ds f g x y t × CovsFor st ds f g x y t) (match_post-carry st ds f g x y)
     (Agrees st ds σ) (λ v t. Agrees st ds σ t × PinsL st ds f g ys xs t × CovsL st ds f g ys xs t)
@@ -598,7 +557,7 @@ cov_then-none st ds C (vcons u us) tl e q = absurd (grind (e))
 -- A `Vararg` tuple's elements: the fixed ones, then the rest each against the tail.
 pub front-agrees : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) (ρ : ℕ → Option ℕ) (σ : List ℕ)
     → MatchOk f st ds g ρ σ → (us : Values) (ys xs : List ℕ) (tl : ℕ) (F : ℕ)
-    → all_by (λ k. frag f g (length σ) k) xs ≡ true → frag f g (length σ) tl ≡ true → all_by (λ k. concrete F st ds k) ys ≡ true
+    → every (λ k. frag f g (length σ) k) xs ≡ true → frag f g (length σ) tl ≡ true → every (λ k. concrete F st ds k) ys ≡ true
     → each (λ w k. memA st ds w k) us ys ≡ true → each_thenG (λ s u j. memG f st ds g ρ s u j) σ us xs tl
     → Triple (Agrees st ds σ) (sm.match_front (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) false ys xs tl)
         (λ u t. Agrees st ds σ t × PinsT st ds f g ys xs tl t × CovsT st ds f g ys xs tl t)
@@ -611,9 +570,9 @@ front-agrees f st ds g ρ σ ih vnil (y ∷ ys) xs tl F fr ft cr em mg = λ s a.
 front-agrees f st ds g ρ σ ih (vcons u us) [] xs tl F fr ft cr em mg = λ s a. absurd (grind (em))
 front-agrees f st ds g ρ σ ih (vcons u us) (y ∷ ys) [] tl F fr ft cr em mg =
   let R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤ = λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2 in
-  let first = ih y tl u F ft (and-l (concrete F st ds y) (all_by (λ k. concrete F st ds k) ys) cr)
+  let first = ih y tl u F ft (and-l (concrete F st ds y) (every (λ k. concrete F st ds k) ys) cr)
     (and-l (memA st ds u y) (each (λ w k. memA st ds w k) us ys) em) mg.0 in
-  let rest = front-agrees f st ds g ρ σ ih us ys [] tl F fr ft (and-r (concrete F st ds y) (all_by (λ k. concrete F st ds k) ys) cr)
+  let rest = front-agrees f st ds g ρ σ ih us ys [] tl F fr ft (and-r (concrete F st ds y) (every (λ k. concrete F st ds k) ys) cr)
     (and-r (memA st ds u y) (each (λ w k. memA st ds w k) us ys) em) mg.1 in
   let carried = triple-carry Grows (λ t. PinsFor st ds f g tl y t × CovsFor st ds f g tl y t) (match_post-carry st ds f g tl y)
     (Agrees st ds σ) (λ v t. Agrees st ds σ t × PinsT st ds f g ys [] tl t × CovsT st ds f g ys [] tl t)
@@ -632,11 +591,11 @@ front-agrees f st ds g ρ σ ih (vcons u us) (y ∷ ys) [] tl F fr ft cr em mg =
     (λ v t r. (r.0.0, pins_t-tail st ds f g y ys tl t r.1.0 r.0.1, covs_t-tail st ds f g y ys tl t r.1.1 r.0.2)) both
 front-agrees f st ds g ρ σ ih (vcons u us) (y ∷ ys) (x ∷ xs) tl F fr ft cr em mg =
   let R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤ = λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2 in
-  let first = ih y x u F (and-l (frag f g (length σ) x) (all_by (λ k. frag f g (length σ) k) xs) fr)
-    (and-l (concrete F st ds y) (all_by (λ k. concrete F st ds k) ys) cr)
+  let first = ih y x u F (and-l (frag f g (length σ) x) (every (λ k. frag f g (length σ) k) xs) fr)
+    (and-l (concrete F st ds y) (every (λ k. concrete F st ds k) ys) cr)
     (and-l (memA st ds u y) (each (λ w k. memA st ds w k) us ys) em) mg.0 in
-  let rest = front-agrees f st ds g ρ σ ih us ys xs tl F (and-r (frag f g (length σ) x) (all_by (λ k. frag f g (length σ) k) xs) fr) ft
-    (and-r (concrete F st ds y) (all_by (λ k. concrete F st ds k) ys) cr)
+  let rest = front-agrees f st ds g ρ σ ih us ys xs tl F (and-r (frag f g (length σ) x) (every (λ k. frag f g (length σ) k) xs) fr) ft
+    (and-r (concrete F st ds y) (every (λ k. concrete F st ds k) ys) cr)
     (and-r (memA st ds u y) (each (λ w k. memA st ds w k) us ys) em) mg.1 in
   let carried = triple-carry Grows (λ t. PinsFor st ds f g x y t × CovsFor st ds f g x y t) (match_post-carry st ds f g x y)
     (Agrees st ds σ) (λ v t. Agrees st ds σ t × PinsT st ds f g ys xs tl t × CovsT st ds f g ys xs tl t)
@@ -662,7 +621,7 @@ vals_of v = vnil
 
 pub tuple-subject-node : (st : List Node) (ds : List Decl) (P : ℕ → Bool) (c : ℕ) (us : Values) (sc : Node)
     → get_elem? st c ≡ some sc → concrete_node P ds sc ≡ true → memA st ds (tuple us) c ≡ true
-    → (ys : List ℕ) × (get_elem? st c ≡ some (Tuple ys)) × (all_by P ys ≡ true)
+    → (ys : List ℕ) × (get_elem? st c ≡ some (Tuple ys)) × (every P ys ≡ true)
 tuple-subject-node st ds P c us (Tuple ys) at cn m = (ys, at, cn)
 tuple-subject-node st ds P c us (Nominal d) at cn m = absurd (grind (m, mem-at (teq st ds) st ds (tuple us) c (Nominal d) at))
 tuple-subject-node st ds P c us sc at cn m = absurd (grind (cn))
@@ -670,7 +629,7 @@ tuple-subject-node st ds P c us sc at cn m = absurd (grind (cn))
 -- A concrete type with a tuple value is a tuple type of concrete elements.
 pub tuple-subject : (st : List Node) (ds : List Decl) (F c : ℕ) (us : Values) → concrete F st ds c ≡ true
     → memA st ds (tuple us) c ≡ true
-    → (F' : ℕ) × (ys : List ℕ) × (get_elem? st c ≡ some (Tuple ys)) × (all_by (λ k. concrete F' st ds k) ys ≡ true)
+    → (F' : ℕ) × (ys : List ℕ) × (get_elem? st c ≡ some (Tuple ys)) × (every (λ k. concrete F' st ds k) ys ≡ true)
 tuple-subject st ds zero c us cc m = absurd (grind (cc))
 tuple-subject st ds (suc F) c us cc m = elim (dec_opt (get_elem? st c)) [
   | inl y ↦
@@ -774,8 +733,8 @@ match-node-agrees f st ds g ρ sp σ ih c (tuple ws) F (GVararg xs tl) fr cc m m
   let tm = tuple-mem st ds sp.0 c ts.1 ts.2 (tuple ws) m in
   let wu : ws ≡ tm.0 = ap vals_of tm.1 in
   let em : each (λ w k. memA st ds w k) ws ts.1 ≡ true = subst (λ x. each (λ w k. memA st ds w k) x ts.1 ≡ true) (sym wu) tm.2 in
-  let fa = and-l (all_by (λ k. frag f g (length σ) k) xs) (frag f g (length σ) tl) fr in
-  let ft = and-r (all_by (λ k. frag f g (length σ) k) xs) (frag f g (length σ) tl) fr in
+  let fa = and-l (every (λ k. frag f g (length σ) k) xs) (frag f g (length σ) tl) fr in
+  let ft = and-r (every (λ k. frag f g (length σ) k) xs) (frag f g (length σ) tl) fr in
   let la = front-agrees f st ds g ρ σ ih ws ts.1 xs tl ts.0 fa ft ts.3 em mg in
   let mp : sm.match_node R st ds false (Ty c) (GVararg xs tl) ≡ sm.match_front R false ts.1 xs tl =
     elim-some ts.2 in

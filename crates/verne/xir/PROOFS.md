@@ -5,9 +5,23 @@ What `xir` claims, and how each claim stands (#369; the format is `tools/typescr
 | Id | Claim | Status | Rests on |
 |---|---|---|---|
 | `xir.embed` | `embed` is `specs.embed`: each statement as `julia`, the other fields as they are | proved: `embed` | |
+| `xir.embed_all` | `embed_all` is `specs.embed_all`: each body embedded, in order | proved: `embed_all` | `xir.embed` |
 | `xir.erase` | `erase` is `specs.erase`: each statement as its Julia meaning, the other fields as they are | proved: `erase` | |
+| `xir.erase_all` | `erase_all` is `specs.erase_all`: each body erased, in order | proved: `erase_all` | `xir.erase` |
 | `xir.erase-embed` | `erase (embed c) ≡ c` for every `CodeInfo` | proved: `erase-embed` | |
+| `xir.erase_all-embed_all` | `erase_all (embed_all bs) ≡ bs` for a program's method bodies | proved: `erase_all-embed_all` | `xir.erase-embed` |
 | `xir.embed-erase` | on the Julia subset, `embed (erase x) ≡ x`, and `embed`'s image is in it | proved: `embed-erase` | |
+| `xir.stmt_at-embed` | statement `i` of `embed c` is `at_map julia` of `c`'s statement `i` | proved: `stmt_at-embed` | |
+| `xir.stmt_at-embed-some` | from `julia_stmt_at c i ≡ some s`, statement `i` of `embed c` is `some (julia s)` | proved: `stmt_at-embed-some` | `xir.stmt_at-embed` |
+| `xir.length-embed` | `embed c` has as many statements as `c` | proved: `length-embed` | |
+| `xir.slotnames-embed` | `embed c`'s `slotnames` are `c`'s | proved: `slotnames-embed` | |
+| `xir.nargs-embed` | `embed c`'s `nargs` is `c`'s | proved: `nargs-embed` | |
+| `xir.isva-embed` | `embed c`'s `isva` is `c`'s | proved: `isva-embed` | |
+| `xir.site-embed` | `embed c`'s `site` is `c`'s | proved: `site-embed` | |
+| `xir.length-embed_all` | `embed_all` keeps the count of bodies | proved: `length-embed_all` | |
+| `xir.embed_all-at` | body `b` of `embed_all cs` is `embed` of body `b` | proved: `embed_all-at` | |
+| `xir.embed_all-append` | `embed_all (xs ++ ys) ≡ embed_all xs ++ embed_all ys` | proved: `embed_all-append` | |
+| `xir.embed_all-julia_only` | every body of `embed_all cs` is in the Julia subset | proved: `embed_all-julia_only` | `xir.embed-erase` |
 | `xir.embed-well_formed` | `embed` keeps `ir`'s well-formedness, both ways | proved: `embed-well_formed` | `xir.erase-embed` |
 | `xir.round-trip` | on lowering's output (the run corpus and generated programs), `erase(embed(c))` gives `c` back and `well_formed`'s verdict | checked: `the_run_corpus_round_trips`, `generated_programs_round_trip` | `xir.embed`, `xir.erase` |
 | `xir.marks` | every function ends and never panics, but those that state an exemption with its reason (`#[partial]` for a test); a caller's proof uses both | proved: `marks` | |

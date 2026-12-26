@@ -1,8 +1,8 @@
 -- The core tree and `desugar` (#334): the forms that scopes see, from `ast`'s `Expr`, as JuliaLowering's
 -- `expand_forms_2` gives them to `resolve_scopes`. What scopes don't care about stays as `Expr`'s
 -- spine (a head applied to its arguments), with names as references.
-use Rattle.limits.specs as lim
-from Rattle.limits.types use Limits
+use Rattle.semantics.specs as lim
+from Rattle.semantics.types use Limits
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌
 from native.List use length, take
 from native.Bool use eqb
@@ -31,9 +31,11 @@ pub data Kind : Type 0 where
 
 pub data PType : Type 0 where
   tname : List ℕ → PType
-  -- A curly type, `Type{T}` (#655), `Union{…}` or `Tuple{…}` (#739), nested (#764): its nodes in
-  -- postorder, each a name (`none`) or a head applied to the last `k` nodes' types (`some k`).
-  -- `Union{Int, Tuple{}}` is `Int`, `Tuple` of 0, `Union` of 2.
+  -- A curly type, `Type{T}` (#655), `Union{…}` or `Tuple{…}` (#739), nested (#764): its nodes in the
+  -- order 1.14 reads them (#1925), each a name (`none`), or a head's close (`some k`), which applies the
+  -- type `k + 1` nodes back, the head's name, to the last `k`. A curly is its head's name, its
+  -- parameters' nodes, then its close: `Union{Int, Tuple{}}` is `Union`, `Int`, `Tuple`, `Tuple` of 0,
+  -- `Union` of 2.
   tcurly : List (List ℕ × Option ℕ) → PType
   -- The last parameter takes the rest of a call's arguments (#739): `ys...`, of type `Vararg{Any}`, and
   -- `ys::T...` with `T` a name, `Vararg{T}`.
@@ -294,7 +296,7 @@ abbrev pub curly_ok : List ℕ → ℕ → Bool
 curly_ok c n = (same c (bytes "Type") && eqb n 1) || same c (bytes "Union") || same c (bytes "Tuple")
 
 -- How deep a signature's curly may nest (#764): the profile's type depth (RFC 12, #1251), which is at least
--- its parse depth (`limits`' `layered`), so that what parses also lowers.
+-- its parse depth (`semantics`' `layered`), so that what parses also lowers.
 unfoldable pub curly_depth : ℕ
 curly_depth = Limits.type_depth lim.cli
 
@@ -303,16 +305,16 @@ abbrev pub curly_args : (Expr → Option (List (List ℕ × Option ℕ))) → Li
 curly_args f [] acc = some acc
 curly_args f (t ∷ ts) acc = elim (f t) [ | some ns ↦ curly_args f ts (acc ++ ns) | none ↦ none ]
 
--- A curly `c{T…}`'s nodes, its parameters' by `f`, then its own, when `curly_ok`.
+-- A curly `c{T…}`'s nodes, when `curly_ok`: its head's name, its parameters' nodes by `f`, then its close.
 abbrev pub curly_shape : (Expr → Option (List (List ℕ × Option ℕ))) → Expr → List Expr → Option (List (List ℕ × Option ℕ))
 curly_shape f (e_head h sp) (e_sym c s1 ∷ ts) =
   cond (same_head h Curly && curly_ok c (length ts))
-    (elim (curly_args f ts []) [ | some ns ↦ some (ns ++ ((c, some (length ts)) ∷ [])) | none ↦ none ])
+    (elim (curly_args f ts []) [ | some ns ↦ some ((c, none) ∷ (ns ++ ((c, some (length ts)) ∷ []))) | none ↦ none ])
     none
 curly_shape f other args = none
 
--- A type's nodes in postorder, `d` levels deep at most: a name is one node, a curly its parameters'
--- then its own.
+-- A type's nodes, head first (#1925), `d` levels deep at most: a name is one node, a curly its head's,
+-- its parameters', then its close.
 abbrev pub curly_nodes : ℕ → Expr → Option (List (List ℕ × Option ℕ))
 curly_nodes zero e = none
 curly_nodes (suc d) (e_sym t sp) = some ((t, none) ∷ [])
@@ -459,6 +461,16 @@ signature req pre = capply (head Tuple) (map req_param req ++ map opt_param pre)
 abbrev pub self_call : List (List ℕ × Option PType) → List (List ℕ × Option PType × Expr) → Core
 self_call req opt = capply (head Call) (ref (bytes "#self#") ∷ (map (λ x. ref x.0) req ++ map (λ x. ref x.0) opt))
 
+-- A call method's call of its own object (#1850), its parameters given, the callee first: `(q)(x, 2)`,
+-- as 1.14 calls it for a default.
+abbrev pub callee_call : List (List ℕ × Option PType) → List (List ℕ × Option PType × Expr) → Core
+callee_call req opt = capply (head Call) (map (λ x. ref x.0) req ++ map (λ x. ref x.0) opt)
+
+-- The call a method with fewer arguments makes: the function's own, through `#self#`; or for a call
+-- method (no name, #1850), its object's, the first parameter.
+abbrev pub split_call : List ℕ → List (List ℕ × Option PType) → List (List ℕ × Option PType × Expr) → Core
+split_call f req opt = cond (eqb (length f) 0) (callee_call req opt) (self_call req opt)
+
 -- The call `g`, given the defaults a method doesn't take, as 1.14's `optional_positional_defs` gives them:
 -- each but the last is a `let`'s variable around the rest, so a later default sees it, and its own value
 -- doesn't (`f(a, b = b)` reads the `b` outside); the last is the call's last argument, so the ones before
@@ -474,21 +486,48 @@ abbrev pub methods_split : (Expr → Core) → List ℕ → ℕ → List (List �
   → List (List ℕ × Option PType × Expr) → List (List ℕ × Option PType × Expr) → List (List ℕ × Option PType × Expr) → Core → Core
 methods_split d f at req opt pre [] body = method f at (signature req pre) body
 methods_split d f at req opt pre (x ∷ post) body =
-  seq (method f at (signature req pre) (fill d (self_call req pre) (x ∷ post)))
+  seq (method f at (signature req pre) (fill d (split_call f req pre) (x ∷ post)))
     (methods_split d f at req opt (pre ++ (x ∷ [])) post body)
 
--- A definition with defaults: its methods, or unsupported if a parameter isn't a name or a typed name
--- or a required one follows a default (Julia's error).
+-- A definition with defaults, given its parameters required before those written (a call method's
+-- callee, #1850): its methods, or unsupported if a parameter isn't a name or a typed name or a required
+-- one follows a default (Julia's error).
+abbrev pub defaults_with : (Expr → Core) → List ℕ → ℕ → List (List ℕ × Option PType) → List Expr → Core → Core
+defaults_with d f at req ps body =
+  let s = scan (req, [], true) ps in cond s.2 (methods_split d f at s.0 s.1 [] s.1 body) bad
+
 abbrev pub defaults_def : (Expr → Core) → List ℕ → ℕ → List Expr → Core → Core
-defaults_def d f at ps body =
-  let s = scan ([], [], true) ps in cond s.2 (methods_split d f at s.0 s.1 [] s.1 body) bad
+defaults_def d f at ps body = defaults_with d f at [] ps body
+
+-- A call method's callee (#1850), `(q::Q)` or `(::Q)`, as a parameter: `q`, or `#self#` for one with
+-- no name, of type `Q`; `bad` for anything else.
+abbrev pub self_typed : Span → List Expr → Core
+self_typed sp (t ∷ []) = elim (ptype_of t) [ | some p ↦ param (bytes "#self#") (some p) | none ↦ bad ]
+self_typed sp other = param_typed sp other
+
+abbrev pub self_shape : Expr → List Expr → Core
+self_shape (e_head h sp) args = cond (same_head h (HeadToken ColonColon)) (self_typed sp args) bad
+self_shape other args = bad
+
+abbrev pub self_param : Expr → Core
+self_param e = let (h, args) = spine e in self_shape h args
+
+-- A method on a type's objects (#1850), `(q::Q)(params…) = body`: as JuliaLowering's, it has no name
+-- (Julia's `nothing`), and its first parameter is the callee. With defaults, its methods split as a
+-- named function's, the callee required first, each with fewer arguments calling the object.
+abbrev pub call_def : (Expr → Core) → ℕ → Expr → List Expr → Core → Core
+call_def d at c ps body = cond (has_default ps)
+  (elim (pair_of (self_param c)) [ | some sx ↦ defaults_with d [] at (sx ∷ []) ps body | none ↦ bad ])
+  (method [] at (capply (head Tuple) (self_param c ∷ map param_of ps)) body)
 
 -- A signature `f(params…)`, with `f` a name, and the body: the method, or with defaults its methods
--- (#739). Any other signature (`where`, a return type, a qualified name) isn't supported yet.
+-- (#739); with `(q::Q)` for `f`, a call method (`call_def`). Any other signature (`where`, a return
+-- type, a qualified name) isn't supported yet.
 abbrev pub def_args : (Expr → Core) → ℕ → List Expr → Core → Core
 def_args d at (e_sym f _ ∷ ps) body =
   cond (has_default ps) (defaults_def d f at ps body) (method f at (capply (head Tuple) (map param_of ps)) body)
-def_args d at other body = bad
+def_args d at (c ∷ ps) body = call_def d at c ps body
+def_args d at [] body = bad
 
 -- An anonymous function's parameters, a tuple's elements (#1578): each a parameter, as a method's. One
 -- with a default isn't supported yet (a closure of several methods), nor are keywords.
@@ -817,6 +856,25 @@ abbrev pub arrow_of : (Expr → Core) → ℕ → List Expr → Core
 arrow_of d at (p ∷ body ∷ []) = arrow_shape d at p (spine p).0 (spine p).1 body
 arrow_of d at other = bad
 
+-- The name a call's computed callee is bound to (#1659): one no program can write.
+abbrev pub callee_name : List ℕ
+callee_name = bytes "#callee"
+
+-- Whether a desugared callee stands in its call as it is: a name, or a name of Core's (an intrinsic's path,
+-- `Core.Intrinsics.add_int`, which lowering calls directly at the top, #1648).
+abbrev pub stands_as_callee : Core → Bool
+stands_as_callee (ref x) = true
+stands_as_callee (core_ref x) = true
+stands_as_callee other = false
+
+-- A call (#1659): a callee that `stands_as_callee`, its spine as it is; any other (`(x -> x)(1)`,
+-- `k(1)(5)`, `pair[2](1)`) evaluated first and bound to `callee_name`, which the call reads, as
+-- JuliaLowering calls the statement's value (`%3 = (%2)(1)`, `(%3)(5)`).
+abbrev pub call_of : (Expr → Core) → Head → List Expr → Core
+call_of d h [] = head h
+call_of d h (g ∷ rest) = cond (stands_as_callee (d g)) (capply (app (head h) (d g)) (map d rest))
+  (ssa_let callee_name (d g) (capply (app (head h) (ssa_ref callee_name)) (map d rest)))
+
 -- `a.x`, a name after a dot, which ast quotes (#740, #296 layer 6): `getproperty(a, :x)`, as Julia
 -- lowers it; an intrinsic's path, its name (`dot_name`, #1595). Any other dot isn't supported.
 abbrev pub dot_of : (Expr → Core) → List Expr → Core
@@ -838,9 +896,11 @@ doc_root h other = false
 -- hints change no answer Julia gives except through undefined behaviour (an `@inbounds` index out of
 -- bounds, an `@assume_effects` that doesn't hold) or through `@boundscheck`, which they elide in code
 -- inlined under `@inbounds`. So lowering drops them: a definition or an expression they annotate is
--- kept, and a hint alone is `nothing`, as a `meta` statement's value is. `@boundscheck` (and
--- `@_boundscheck`) stays refused: whether its block runs depends on inlining, which Verne doesn't do
--- (rc1 at `-O1` skips it under an inlining caller's `@inbounds`).
+-- kept, and a hint alone is `nothing`, as a `meta` statement's value is. `@boundscheck blk` is `blk`,
+-- and `Base.@_boundscheck` is `true` (#2077, the maintainer's answer B): Julia's
+-- `if $(Expr(:boundscheck)) blk end` with the check always on. Julia runs it too, except in code it
+-- inlines under a caller's `@inbounds` (rc1 at `-O1`), where it may skip it; Verne inlines nothing, so
+-- it runs the check, which only turns that case's undefined behaviour into the check's own answer.
 
 -- `function f(x) … end`: a `function` with a body.
 abbrev pub fn_long : Expr → Bool
@@ -939,18 +999,20 @@ effects_kind xs = cond (effects_ok xs) (elim (last_of xs) [ | some x ↦ cond (f
 
 -- `@inline` and `@noinline` alone are hints; on a definition or any expression (a call site's, or
 -- `function f end`), the expression kept (JuliaLowering's `annotate_meta`, which 1.14 runs). `@inbounds x`
--- is `x`. `@propagate_inbounds` and `@nospecializeinfer` take a definition, or give back a name or a
--- literal (Julia's `pushmeta!` refuses any other expression).
+-- and `@boundscheck x` are `x`; `@_boundscheck` alone is `true` (kind 4). `@propagate_inbounds` and
+-- `@nospecializeinfer` take a definition, or give back a name or a literal (Julia's `pushmeta!` refuses
+-- any other expression).
 abbrev pub annot_kind : List ℕ → List Expr → ℕ
 annot_kind t xs =
   cond (purity_name t) (cond (eqb (length xs) 0) 3 0)
   (cond (meta_name t) (cond (eqb (length xs) 0) 1 0)
   (cond (specialize_name t) 1
   (cond (same t (bytes "@inline") || same t (bytes "@noinline")) (inline_kind xs)
-  (cond (same t (bytes "@inbounds")) (cond (eqb (length xs) 1) 2 0)
+  (cond (same t (bytes "@inbounds") || same t (bytes "@boundscheck")) (cond (eqb (length xs) 1) 2 0)
+  (cond (same t (bytes "@_boundscheck")) (cond (eqb (length xs) 0) 4 0)
   (cond (same t (bytes "@propagate_inbounds") || same t (bytes "@nospecializeinfer")) (one_def xs)
   (cond (same t (bytes "@constprop")) (constprop_kind xs)
-  (cond (same t (bytes "@assume_effects")) (effects_kind xs) 0)))))))
+  (cond (same t (bytes "@assume_effects")) (effects_kind xs) 0))))))))
 
 -- Docstrings (#2076). The parser makes `"…" x` the macro call `Core.@doc "…" x`, as JuliaSyntax does,
 -- and `@doc "…" x` is the same macro written out (no program can define a macro here, so `@doc` is
@@ -1040,8 +1102,24 @@ doc_eq other = false
 
 -- A definition that a docstring documents; also one under annotation macros (`@inline f(x) = …`), which
 -- `Docs.docm` expands first (#2077).
+-- Whether a macro call's macro keeps a definition one `Docs` can document: `@inbounds` and `@boundscheck`
+-- expand to a block or an `if` around it, which `Docs.docm` refuses ("cannot document the following
+-- expression", rc1), where the other annotation macros leave a definition.
+abbrev pub keeps_def : Expr → Bool
+keeps_def (e_app (e_head h sp) m) = elim (macro_name_of m) [
+  | some t ↦ cond (same t (bytes "@inbounds") || same t (bytes "@boundscheck")) false true
+  | none ↦ true
+]
+keeps_def (e_app g a) = keeps_def g
+keeps_def other = true
+
+-- A definition under macro calls that `Docs` documents (`fn_def`, each macro keeping it, #2077).
+abbrev pub doc_fn_def : Expr → Bool
+doc_fn_def (e_app f a) = cond (doc_root Macrocall f) (keeps_def f && doc_fn_def a) (fn_def (e_app f a))
+doc_fn_def other = false
+
 abbrev pub doc_defines : Expr → Bool
-doc_defines x = doc_kw x || doc_eq x || (doc_root Macrocall x && fn_def x)
+doc_defines x = doc_kw x || doc_eq x || (doc_root Macrocall x && doc_fn_def x)
 
 -- A macro call's documented expression, when it is a docstring that lowering supports: `@doc`, a string
 -- literal, and an expression documented alone or a definition.
@@ -1049,18 +1127,18 @@ abbrev pub doc_target : List Expr → Option Expr
 doc_target (m ∷ s ∷ x ∷ []) = cond (doc_macro m && doc_text s && (doc_only x || doc_defines x)) (some x) none
 doc_target other = none
 
--- An annotation macro's call, by `annot_kind` (#2077): kept, `nothing`, its last argument, or `false`.
+-- An annotation macro's call, by `annot_kind` (#2077): kept, `nothing`, its last argument, `false` or `true`.
 abbrev pub by_annot : (Expr → Core) → Head → List Expr → List Expr → ℕ → Core
 by_annot d h args xs k = cond (eqb k 1) (lit l_nothing)
   (cond (eqb k 2) (elim (last_of xs) [ | some x ↦ d x | none ↦ bad ])
-  (cond (eqb k 3) (lit (lit_bool false)) (generic d h args)))
+  (cond (eqb k 3) (lit (lit_bool false)) (cond (eqb k 4) (lit (lit_bool true)) (generic d h args))))
 
 -- The annotation macros that `Base` exports, which a program's `Main` sees by their bare names; the others
--- (`@propagate_inbounds`, `@constprop`, `@assume_effects`, `@nospecializeinfer`, the `@_…_meta`s) only as
--- `Base.@m`.
+-- (`@propagate_inbounds`, `@constprop`, `@assume_effects`, `@nospecializeinfer`, `@_boundscheck`, the
+-- `@_…_meta`s) only as `Base.@m`.
 abbrev pub exported_name : List ℕ → Bool
 exported_name t = same t (bytes "@inline") || same t (bytes "@noinline") || same t (bytes "@nospecialize")
-  || same t (bytes "@specialize") || same t (bytes "@inbounds")
+  || same t (bytes "@specialize") || same t (bytes "@inbounds") || same t (bytes "@boundscheck")
 
 abbrev pub macro_seen : Expr → List ℕ → Bool
 macro_seen (e_sym s sp) t = exported_name t
@@ -1081,8 +1159,8 @@ macrocall_of d h args = elim (doc_target args) [ | some x ↦ cond (doc_only x) 
 
 -- `x = v`, a declaration, a loop, a `let`, a definition, implicit multiplication (`2c`, Julia's `*(2, c)`, #395),
 -- `a <: b` (a head of its own in the syntax, Julia's call `<:(a, b)`, #740), `where` (#1235), a curly
--- (`curly_of`, whose `<:X` is a bound, #1235), a docstring (`macrocall_of`, #2076), or any other head
--- over its arguments.
+-- (`curly_of`, whose `<:X` is a bound, #1235), a docstring (`macrocall_of`, #2076), a call (`call_of`, whose
+-- callee may be any expression, #1659), or any other head over its arguments.
 abbrev pub by_head : (Expr → Core) → Head → Span → List Expr → Core
 by_head d h sp args =
     cond (same_head h (HeadToken Eq)) (eq_of d h sp args)
@@ -1097,7 +1175,7 @@ by_head d h sp args =
               (cond (same_head h (HeadToken Dot)) (dot_of d args)
               (cond (same_head h (HeadToken KwWhere)) (where_of d args)
               (cond (same_head h Curly) (curly_of d h args)
-                (cond (same_head h Call && has_dup (names_of args)) (app kw_repeat (generic d h args))
+                (cond (same_head h Call) (cond (has_dup (names_of args)) (app kw_repeat (generic d h args)) (call_of d h args))
                   (cond (same_head h (HeadToken Amp)) invalid
                     (cond (same_head h (HeadToken KwFunction)) (function_of d (Span.start sp) args)
                       (cond (same_head h (HeadToken KwAbstract)) (abstract_of args)

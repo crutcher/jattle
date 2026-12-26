@@ -9,18 +9,21 @@ from std.List use List, [], ◌∷◌
 from std.Option use Option, some, none
 from native.List use length
 from Rattle.types.types use builtins-FLOAT64, builtins-INT64
-from std.Path use ◌≡◌, refl
+from std.Path use ◌≡◌, refl, subst
 from text.TextBytes use bytes
 from Rattle.lexer.specs.Lex use same
 from RattleIeee.Float use Float
 from Rattle.base.specs use
-    Value, Values, tuple, range, int, float, bool, nothing, typ, ty_a, vnil, vcons, Outcome, ok, thrown, method_error, fixed, typed, IntKind, kind_bits,
+    Value, Values, unsupported, tuple, range, int, float, bool, nothing, typ, ty_a, vnil, vcons, Outcome, ok, thrown, method_error, construct_error, fixed, typed, IntKind, kind_bits, str, chr, substr, sub_text,
     u8k, i8k, u16k, i16k, u32k, i32k, u64k, i128k, u128k
 from native.Bool use ltb
 use Rattle.base.specs.Intrinsics as it
 use Rattle.base.specs.Int64 as i
 use Rattle.base.specs.Float64 as f
 use Rattle.eval.specs.Builtins as bt
+use Rattle.eval.specs.Text as tx
+use Rattle.eval.specs.Candidates as cd
+use Rattle.eval.specs.Ops as ops
 
 -- An outcome with the name of a `MethodError` that has no arguments replaced by `n`.
 abbrev pub renamed : List ℕ → Outcome → Outcome
@@ -160,9 +163,10 @@ binary-named o n a b =
   cond-named n (eqb o 16) _ _ refl (
   cond-named n (eqb o 21) _ _ refl (
   cond-named n (eqb o 22) _ _ refl (
+  cond-named n ((eqb o 1 || eqb o 2 || eqb o 3) && (bt.is_range a || bt.is_range b)) _ _ refl (
   cond-named n (leb 17 o && leb o 20 && (bt.is_seq a || bt.is_seq b)) _ _ (ordered-named o n a b) (
   cond-named n (bt.is_fixed a || bt.is_fixed b) _ _ (fixeds-named o n a b) (
-  cond-named n (bt.is_float a || bt.is_float b) _ _ (floats-named o n a b) (numbers-named o n a b)))))))))
+  cond-named n (bt.is_float a || bt.is_float b) _ _ (floats-named o n a b) (numbers-named o n a b))))))))))
 
 -- ---- One operand, and any number
 
@@ -246,7 +250,7 @@ pub index_plain-named : (n : List ℕ) (v i : Value) → Named n (bt.index_plain
 index_plain-named n v i = grind (element-named, float_index-named)
 
 pub range_at-named : (n : List ℕ) (a z k : ℕ) → Named n (bt.range_at a z k)
-range_at-named n a z k = cond-named n (i.less k 1 || i.less (bt.range_length a z) k) _ _ refl refl
+range_at-named n a z k = cond-named n (i.less k 1 || i.less z (i.add a (i.sub k 1)) || i.less (i.add a (i.sub k 1)) a) _ _ refl refl
 
 pub range_index-named : (n : List ℕ) (a z : ℕ) (i : Value) → Named n (bt.range_index a z i)
 range_index-named n a z i = grind (range_at-named)
@@ -346,9 +350,25 @@ repr_of-named n (v ∷ []) = grind_qf
 repr_of-named n (v ∷ w ∷ []) = refl
 repr_of-named n (v ∷ w ∷ x ∷ rest) = refl
 
+-- Two arguments (#2120: split by argument kinds, so that each search stays small).
+pub text_call2-named : (n : List ℕ) (o : ℕ) (x y : Value) → Named n (bt.text_call2 o x y)
+text_call2-named n o (str b) (int k) = grind_qf
+text_call2-named n o (str b) (range a z) = grind_qf
+text_call2-named n o (str a) (str b) = grind_qf
+text_call2-named n o (str b) (chr c) = grind_qf
+text_call2-named n o (chr c) (str b) = grind_qf
+text_call2-named n o (chr a) (chr b) = grind_qf
+text_call2-named n o (chr c) (int k) = grind_qf
+text_call2-named n o (chr c) (bool k) = grind_qf
+text_call2-named n o (int k) (chr c) = grind_qf
+text_call2-named n o (bool k) (chr c) = grind_qf
+text_call2-named n o x y = refl
+
 -- A string read by its bytes (#744): no `MethodError`.
 pub text_call-named : (n : List ℕ) (o : ℕ) (vs : List Value) → Named n (bt.text_call o vs)
-text_call-named n o vs = grind_qf
+text_call-named n o (x ∷ y ∷ []) = text_call2-named n o x y
+text_call-named n o (x ∷ y ∷ z ∷ []) = grind_qf
+text_call-named n o other = grind_qf
 
 -- `Char(x)` (#1582): no `MethodError`.
 pub char_call-named : (n : List ℕ) (vs : List Value) → Named n (bt.char_call vs)
@@ -360,9 +380,77 @@ widths_call-named n o vs = grind_qf
 
 -- `Float64`, `Int64` and `Bool` (#1649): `construct_error` names its arguments, and `convert`'s are named.
 pub conversion-named : (n : List ℕ) (o : ℕ) (vs : List Value) → Named n (bt.conversion o n vs)
-conversion-named n o [] = refl
-conversion-named n o (v ∷ []) = grind (convert-named)
-conversion-named n o (v ∷ w ∷ vs) = grind_qf
+conversion-named n o [] = cond-named n (cd.listed o []) (thrown (construct_error n [])) (bt.convert_one o n []) refl refl
+conversion-named n o (v ∷ []) =
+  cond-named n (cd.listed o (v ∷ [])) (thrown (construct_error n (v ∷ []))) (bt.convert_one o n (v ∷ [])) refl (grind (convert-named))
+conversion-named n o (v ∷ w ∷ vs) =
+  cond-named n (cd.listed o (v ∷ w ∷ vs)) (thrown (construct_error n (v ∷ w ∷ vs))) (bt.convert_one o n (v ∷ w ∷ vs)) refl grind_qf
+
+-- `SubString` and `String` (#2199) name no function in their errors.
+pub substring_call-named : (n : List ℕ) (vs : List Value) → Named n (bt.substring_call vs)
+substring_call-named n vs = grind_qf
+
+pub string_ctor-named : (n : List ℕ) (vs : List Value) → Named n (bt.string_ctor vs)
+string_ctor-named n vs = grind_qf
+
+-- `strip`, `lstrip`, `rstrip`, `chop` and `chomp` (#2199): views, or `SubString`'s own errors.
+pub sub_new-named : (n : List ℕ) (b : List ℕ) (p q : ℕ) → Named n (bt.sub_new b p q)
+sub_new-named n b p q = grind_qf
+
+pub sub_cut-named : (n : List ℕ) (v : Value) (p q : ℕ) → Named n (bt.sub_cut v p q)
+sub_cut-named n (str b) p q = sub_new-named n b p q
+sub_cut-named n (substr b o m) p q = grind (sub_new-named n b (i.add o p) (i.add o q))
+sub_cut-named n v p q = grind_qf
+
+pub whole-named : (n : List ℕ) (v : Value) → Named n (bt.whole v)
+whole-named n v = grind_qf
+
+pub raw_prefix-named : (n : List ℕ) (v : Value) (k : ℕ) → Named n (bt.raw_prefix v k)
+raw_prefix-named n v k = grind_qf
+
+pub trim-named : (n : List ℕ) (o : ℕ) (sp : Bool) (cs v : Value) (t : List ℕ) → Named n (bt.trim o sp cs v t)
+trim-named n o sp cs v t = grind (sub_cut-named n v (tx.first_kept t sp cs) (tx.last_kept t sp cs), sub_cut-named n v (tx.first_kept t sp cs) (tx.last_index t),
+  sub_cut-named n v 1 (tx.last_kept t sp cs), whole-named n v, sub_cut-named n v 1 (bt.prev_start t (tx.last_index t)), raw_prefix-named n v (tx.chomp_len t))
+
+pub strip_one-named : (n : List ℕ) (o : ℕ) (sp : Bool) (cs v : Value) → Named n (bt.strip_one o sp cs v)
+strip_one-named n o sp cs (str b) = trim-named n o sp cs (str b) b
+strip_one-named n o sp cs (substr b p m) = trim-named n o sp cs (substr b p m) (sub_text b p m)
+strip_one-named n o sp cs other = grind_qf
+
+pub strip_with-named : (n : List ℕ) (o : ℕ) (v c : Value) → Named n (bt.strip_with o v c)
+strip_with-named n o v (chr w) = strip_one-named n o false (chr w) v
+strip_with-named n o v (tuple xs) = grind (strip_one-named n o false (tuple xs) v)
+strip_with-named n o v other = grind_qf
+
+pub strip_call-named : (n : List ℕ) (o : ℕ) (vs : List Value) → Named n (bt.strip_call o vs)
+strip_call-named n o (v ∷ []) = strip_one-named n o true v v
+strip_call-named n o (v ∷ c ∷ []) = grind (strip_with-named n o v c)
+strip_call-named n o other = grind_qf
+
+-- ---- `literal_pow` (#940): `/` and `*` under the name it was called by
+
+pub inv_sq-named : (n : List ℕ) (x : Value) → Named n (bt.inv_sq n x)
+inv_sq-named n x = go (bt.inv_of n x) refl
+  where
+    go : (r : Outcome) → bt.inv_of n x ≡ r → Named n (bt.inv_sq n x)
+    go (ok i) q = rw (q) (apply-named ops.OP_TIMES n (i ∷ i ∷ []))
+    go (thrown e) q = rw (q) (subst (Named n) q (apply-named ops.OP_DIVIDE n (int 1 ∷ x ∷ [])))
+
+pub lit_pow-named : (n : List ℕ) (x : Value) (p : ℕ) → Named n (bt.lit_pow n x p)
+lit_pow-named n (int w) p =
+  cond-named n (eqb p 18446744073709551615) (bt.inv_of n (int w)) (cond (eqb p 18446744073709551614) (bt.inv_sq n (int w)) (thrown unsupported))
+    (apply-named ops.OP_DIVIDE n (int 1 ∷ int w ∷ []))
+    (cond-named n (eqb p 18446744073709551614) (bt.inv_sq n (int w)) (thrown unsupported) (inv_sq-named n (int w)) refl)
+lit_pow-named n (float f) p =
+  cond-named n (eqb p 18446744073709551615) (bt.inv_of n (float f)) (cond (eqb p 18446744073709551614) (bt.inv_sq n (float f)) (thrown unsupported))
+    (apply-named ops.OP_DIVIDE n (int 1 ∷ float f ∷ []))
+    (cond-named n (eqb p 18446744073709551614) (bt.inv_sq n (float f)) (thrown unsupported) (inv_sq-named n (float f)) refl)
+lit_pow-named n (bool b) p = cond-named n (leb 9223372036854775808 p) (bt.inv_of n (bool b)) (thrown unsupported) (apply-named ops.OP_DIVIDE n (int 1 ∷ bool b ∷ [])) refl
+lit_pow-named n x p = refl
+
+pub literal_pow_of-named : (n : List ℕ) (vs : List Value) → Named n (bt.literal_pow_of n vs)
+literal_pow_of-named n (f ∷ x ∷ int p ∷ []) = cond-named n (ops.is_pow (bt.value_op f)) (bt.lit_pow n x p) (thrown unsupported) (lit_pow-named n x p) refl
+literal_pow_of-named n vs = refl
 
 -- ---- Any call
 
@@ -372,13 +460,17 @@ unfolding bt.call
 call-named n vs =
   cond-named n (eqb (bt.op_of n) 0) _ _ refl (
   cond-named n (eqb (bt.op_of n) 25 || eqb (bt.op_of n) 26) _ _ refl (
+  cond-named n (bt.text_no_method (bt.op_of n) vs) _ _ refl (
   cond-named n (eqb (bt.op_of n) 50) _ _ (string_of-named n vs) (
   cond-named n (eqb (bt.op_of n) 51) _ _ (repr_of-named n vs) (
   cond-named n (bt.concat_call (bt.op_of n) vs) _ _ refl (
   cond-named n (bt.text_shape (bt.op_of n) vs) _ _ (text_call-named n (bt.op_of n) vs) (
   cond-named n (eqb (bt.op_of n) 57) _ _ (char_call-named n vs) (
   cond-named n (leb 58 (bt.op_of n) && leb (bt.op_of n) 68) _ _ (widths_call-named n (bt.op_of n) vs) (
-  cond-named n ((leb 52 (bt.op_of n) && leb (bt.op_of n) 56) || eqb (bt.op_of n) 69 || eqb (bt.op_of n) 70) _ _ refl (
+  cond-named n (eqb (bt.op_of n) 83) _ _ (substring_call-named n vs) (
+  cond-named n (eqb (bt.op_of n) 84) _ _ (string_ctor-named n vs) (
+  cond-named n (bt.strip_op (bt.op_of n)) _ _ (strip_call-named n (bt.op_of n) vs) (
+  cond-named n ((leb 52 (bt.op_of n) && leb (bt.op_of n) 56) || (leb 69 (bt.op_of n) && leb (bt.op_of n) 82)) _ _ refl (
   cond-named n (leb 28 (bt.op_of n) && leb (bt.op_of n) 30) _ _ (conversion-named n (bt.op_of n) vs) (
   cond-named n (eqb (bt.op_of n) 31) _ _ refl (
   cond-named n (eqb (bt.op_of n) 32) _ _ (length_of-named n vs) (
@@ -391,5 +483,6 @@ call-named n vs =
   cond-named n (eqb (bt.op_of n) 39) _ _ (iterate_call-named n vs) (
   cond-named n (eqb (bt.op_of n) 40) _ _ (index_end-named false n vs) (
   cond-named n (eqb (bt.op_of n) 41) _ _ (index_end-named true n vs) (
+  cond-named n (ops.is_literal_pow (bt.op_of n)) _ _ (literal_pow_of-named n vs) (
   cond-named n (leb 100 (bt.op_of n)) _ _ (intrinsic_named-named n n (bt.op_of n) vs) (
-  apply-named (bt.op_of n) n vs))))))))))))))))))))))
+  apply-named (bt.op_of n) n vs)))))))))))))))))))))))))))
