@@ -1,0 +1,104 @@
+-- Both roundings step a nonzero dividend one unit toward zero in the
+-- quadrant where truncation might be wrong. The result moves back one unit.
+from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from native.Nat use div-add-mod', div-eq_of_lt-le, div-le_self, mod-lt, suc-mul
+from std.Bool use Bool, cond, true, false, not, ◌&&◌
+from std.Path use ap, refl, ◌≡◌, ◌∙◌
+from julia.Bits use fits_quotient, sdiv
+from julia.Names use sdiv_int
+from Rattle.base.specs.Int64 use W, add, sub, quot, is_neg, mag, no_quotient, of_signed, rounded, signs_differ
+from fast.Divide use quotient, fits
+from fast.Guard use H
+
+abbrev pub M : ℕ
+M = W - 1
+
+-- Positive magnitudes. The old quotient is one larger exactly at a multiple.
+prev : (a b : ℕ) → 0 < a → 0 < b →
+  suc ((a - 1) / b) ≡ cond (eqb (a % b) 0) (a / b) (suc (a / b))
+prev a b ha hb = go (a / b) (a % b) (div-add-mod' a b) (mod-lt a hb)
+  where
+    go : (k m : ℕ) → k * b + m ≡ a → m < b →
+      suc ((a - 1) / b) ≡ cond (eqb m 0) k (suc k)
+    go zero zero p h = absurd (omega)
+    go (suc k) zero p h = ap suc (div-eq_of_lt-le {k = k} b (omega (suc-mul k b)) (omega (suc-mul k b)))
+    go k (suc m) p h =
+      let j : eqb (suc m) 0 ≡ false = grind in
+      rw j (ap suc (div-eq_of_lt-le {k = k} b (omega) (omega)))
+
+abbrev pub needs : Bool → ℕ → ℕ → Bool
+needs down x y = cond down (signs_differ x y) (not (signs_differ x y))
+
+abbrev pub act : Bool → ℕ → ℕ → Bool
+act down x y = needs down x y && not (eqb x 0)
+
+abbrev toward : ℕ → ℕ
+toward x = cond (is_neg x) (add x 1) (sub x 1)
+
+abbrev pub adjusted : Bool → ℕ → ℕ → ℕ
+adjusted down x y = cond (act down x y) (toward x) x
+
+abbrev pub delta : Bool → ℕ → ℕ → ℕ
+delta down x y = cond (act down x y) (cond down M 1) 0
+
+abbrev pub target : Bool → ℕ → ℕ → ℕ
+target down x y = cond (rounded x y && needs down x y)
+    (cond down (sub (quot x y) 1) (add (quot x y) 1)) (quot x y)
+
+-- Moving -1 to zero changes its sign, harmless because the quotient vanishes.
+smaller : (x y : ℕ) → 0 < x → x < W →
+  quot (toward x) y ≡ of_signed (signs_differ x y) ((mag x - 1) / mag y)
+smaller x y nz hx =
+  let mag_eq : mag (toward x) ≡ mag x - 1 = grind in
+  rw mag_eq (grind (div-le_self (mag x - 1) (mag y)))
+
+restore : (d : Bool) (k j : ℕ) (exact : Bool) → k ≤ H →
+  suc j ≡ cond exact k (suc k) →
+  add (of_signed d j) (cond d M 1) ≡
+    cond (not exact) (cond d (sub (of_signed d k) 1) (add (of_signed d k) 1)) (of_signed d k)
+restore false k j true h p = grind
+restore false k j false h p = grind
+restore true k j true h p = grind
+restore true k j false h p = grind
+
+active : (down : Bool) (x y : ℕ) → 0 < x → x < W → 0 < y → y < W → signs_differ x y ≡ down →
+  add (quot (toward x) y) (cond down M 1) ≡ target down x y
+active down x y nx hx ny hy sign =
+  let pos : 0 < mag x = grind in
+  let den : 0 < mag y = grind in
+  let small : mag x / mag y ≤ H = omega (div-le_self (mag x) (mag y), bound x hx) in
+  let want : rounded x y && needs down x y ≡ rounded x y = grind_qf in
+  rw (smaller x y nx hx, want, sign)
+    (restore down (mag x / mag y) ((mag x - 1) / mag y) (eqb (mag x % mag y) 0) small
+      (prev (mag x) (mag y) pos den))
+  where
+    bound : (a : ℕ) → a < W → mag a ≤ H
+    bound a ha = grind
+
+inactive : (down : Bool) (x y : ℕ) → act down x y ≡ false → add (quot x y) 0 ≡ target down x y
+inactive down x y off =
+  let fit : quot x y < W = grind in
+  let skipped : rounded x y && needs down x y ≡ false = grind (mod-lt-zero (mag y)) in
+  rw skipped (grind)
+  where
+    mod-lt-zero : (b : ℕ) → 0 % b ≡ 0
+    mod-lt-zero b = omega (div-add-mod' 0 b)
+
+adjust : (down : Bool) (x y : ℕ) → x < W → 0 < y → y < W →
+  add (quot (adjusted down x y) y) (delta down x y) ≡ target down x y
+adjust down x y hx ny hy = go (act down x y) refl
+  where
+    go : (b : Bool) → act down x y ≡ b →
+      add (quot (cond b (toward x) x) y) (cond b (cond down M 1) 0) ≡ target down x y
+    go false p = inactive down x y p
+    go true p = active down x y (grind) hx ny hy (grind_qf)
+
+-- This also discharges the guard of _sdiv_nocheck on the changed arguments.
+pub rounding : (down : Bool) (x y a c : ℕ) → x < W → y < W → no_quotient x y ≡ false →
+  a ≡ adjusted down x y → c ≡ delta down x y →
+  (fits_quotient sdiv_int 64 a y ≡ true) × (add (sdiv 64 a y) c ≡ target down x y)
+rounding down x y a c hx hy good n d =
+  let ny : 0 < y = grind in
+  let ok : no_quotient a y ≡ false = grind in
+  (fits a y ∙ ap not ok, rw (quotient a y, n, d) (adjust down x y hx ny hy))

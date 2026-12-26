@@ -1,0 +1,168 @@
+-- What a call reads, and when a different world can share its answer.
+from Prim.Native.Nat use ℕ, suc
+from native.Bool use eqb
+from std.Bool use Bool, cond, not, true, false, ◌||◌, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, sym, ◌≡◌, ◌∙◌
+from julia.State use Defs, Event, Method, Text, Ty, adds, removes, named, empty, typ, only
+from julia.Lists use upto, join
+from julia.Rows use Choice, Verdict, in_table, runs, nobody, several, unsettled, holds, fails, unsure
+from julia.Choice use
+    Candidate, Fit, fit, fits, misses, doubtful, PATIENCE, first_in, another, other_function, is_kind, among, removed, ask,
+    candidates, verdict, picked, ours
+from julia.Specific use decide
+from choosing.Hierarchy use Same
+from choosing.Questions use ask_eq, fit_eq, call
+from choosing.Order use order_eq
+
+abbrev pub Rows : Type 0
+Rows = List (ℕ × Ty)
+
+abbrev pub Result : Type 0
+Result = List Candidate × Option Text
+
+abbrev pub test : Defs → Ty → Ty → Fit
+test D a = fit (ask PATIENCE D) D [] a
+
+abbrev pub hidden : Defs → Ty → List ℕ → ℕ → Method → Bool
+hidden D a gone i m = another D a m.sig || among i gone || not (in_table none m.table)
+
+-- First apply the judge's exclusions. Optionally skip certified misses too.
+-- Absolute positions count *all* events, even those absent from this list.
+abbrev pub Safe : Defs → Ty → (Ty → Bool) → Type 0
+Safe D a cut = (s : Ty) → cut s ≡ true → test D a s ≡ misses
+
+abbrev pub rows : Defs → Ty → (Ty → Bool) → List ℕ → List Event → ℕ → Rows
+rows D a cut gone [] i = []
+rows D a cut gone (adds m ∷ es) i =
+  let tail = rows D a cut gone es (suc i) in
+  cond (hidden D a gone i m || cut m.sig) tail ((i, m.sig) ∷ tail)
+rows D a cut gone (_ ∷ es) i = rows D a cut gone es (suc i)
+
+abbrev pub key : Defs → ℕ → List Ty → (Ty → Bool) → Rows
+key D w ts cut = let es = upto w D.events in rows D (call ts) cut (removed es) es 0
+
+abbrev take : ℕ → Ty → Fit → Result → Result
+take i s f r = elim f [
+    fits vs _ _ ↦ (record { place = i; sig = s; statics = vs } ∷ r.0, r.1)
+  | misses ↦ (r.0, r.1)
+  | doubtful why ↦ (r.0, some why)
+  ]
+
+abbrev pub scan : (Ty → Fit) → Rows → Result
+scan check [] = ([], none)
+scan check ((i, s) ∷ rs) = take i s (check s) (scan check rs)
+
+skip : (check : Ty → Fit) (i : ℕ) (s : Ty) (rs : Rows) (hide drop : Bool) →
+  (drop ≡ true → check s ≡ misses) →
+  cond hide (scan check rs) (take i s (check s) (scan check rs)) ≡
+    scan check (cond (hide || drop) rs ((i, s) ∷ rs))
+skip check i s rs true drop p = refl
+skip check i s rs false false p = refl
+skip check i s rs false true p = rw (p refl) refl
+
+pub pruned : (D : Defs) (a : Ty) (cut : Ty → Bool) → Safe D a cut →
+  (gone : List ℕ) (es : List Event) (i : ℕ) →
+  candidates (ask PATIENCE D) D a gone es i ≡ scan (test D a) (rows D a cut gone es i)
+pruned D a cut safe gone [] i = refl
+pruned D a cut safe gone (adds m ∷ es) i =
+  let tail = pruned D a cut safe gone es (suc i) in
+  let hide = hidden D a gone i m in
+  (λ j. cond hide (tail j) (take i m.sig (test D a m.sig) (tail j))) ∙
+  skip (test D a) i m.sig (rows D a cut gone es (suc i)) hide (cut m.sig) (safe m.sig)
+pruned D a cut safe gone (x ∷ es) i = pruned D a cut safe gone es (suc i)
+
+-- Specificity after pruning, including ties and refusals.
+abbrev beats_all : (Ty → Ty → Verdict) → Candidate → List Candidate → Verdict
+beats_all better c [] = holds
+beats_all better c (d ∷ ds) = cond (eqb c.place d.place) (beats_all better c ds)
+  (decide (better c.sig d.sig) (beats_all better c ds) fails)
+
+abbrev win : (Ty → Ty → Verdict) → List Candidate → List Candidate → Choice
+win better all [] = several
+win better all (c ∷ cs) = elim (beats_all better c all) [
+    holds ↦ runs c.place c.statics
+  | fails ↦ win better all cs
+  | unsure why ↦ unsettled why
+  ]
+
+abbrev finish : (Ty → Ty → Verdict) → List Candidate → Option Text → Choice
+finish better cs (some why) = unsettled why
+finish better [] none = nobody
+finish better (c ∷ []) none = runs c.place c.statics
+finish better cs none = win better cs cs
+
+pub pick_eq : (D E : Defs) → Same D E → picked (ask PATIENCE D) D ≡ picked (ask PATIENCE E) E
+pick_eq D E h = λ j.
+  let sub : Ty → Ty → Verdict = λ a b. verdict ((ask_eq D E h PATIENCE j).below [] a b) in
+  finish (λ a b. decide (sub b a) fails (decide (sub a b) holds
+    (order_eq D E h sub PATIENCE j false [] (typ a) (typ b))))
+
+pub choose_key : (D E : Defs) → Same D E → (w v : ℕ) (ts : List Ty) (cut drop : Ty → Bool) →
+  Safe D (call ts) cut → Safe E (call ts) drop →
+  key D w ts cut ≡ key E v ts drop → ours.choose D w ts ≡ ours.choose E v ts
+choose_key D E h w v ts cut drop left right eq =
+  let a = call ts in
+  let xs = upto w D.events in
+  let ys = upto v E.events in
+  let same : candidates (ask PATIENCE D) D a (removed xs) xs 0 ≡ candidates (ask PATIENCE E) E a (removed ys) ys 0 =
+        pruned D a cut left (removed xs) xs 0 ∙
+        (λ j. scan (λ s. fit_eq D E h [] a s j) (eq j)) ∙
+        sym (pruned E a drop right (removed ys) ys 0) in
+  λ j. pick_eq D E h j (same j).0 (same j).1
+
+-- No fit was attempted for a hidden method. In the remaining rows, a
+-- definite miss contributes nothing. A doubtful fit must stay in order.
+abbrev definite : Fit → Bool
+definite misses = true
+definite _ = false
+
+abbrev pub cold : Defs → Ty → Ty → Bool
+cold D a s = definite (test D a s)
+
+sure : (f : Fit) → definite f ≡ true → f ≡ misses
+sure misses p = refl
+sure f p = absurd (grind (p))
+
+pub cold_safe : (D : Defs) (a : Ty) → Safe D a (cold D a)
+cold_safe D a s = sure (test D a s)
+
+other_eq : (D E : Defs) → Same D E → (f g : Ty) → other_function D f g ≡ other_function E f g
+other_eq D E h (named n ps) (named m empty) = λ j. not (eqb n m) && h.flag j m
+other_eq D E h (only x) (named m empty) = λ j. not (is_kind (named m empty)) && h.flag j m
+other_eq D E h f g = refl
+
+abbrev pub end : List Event → ℕ → ℕ
+end [] i = i
+end (x ∷ xs) i = end xs (suc i)
+
+gone_eq : (xs ys : List Event) → removed ys ≡ [] → removed (join xs ys) ≡ removed xs
+gone_eq [] ys no_loss = no_loss
+gone_eq (removes k ∷ xs) ys no_loss = λ j. k ∷ gone_eq xs ys no_loss j
+gone_eq (x ∷ xs) ys no_loss = gone_eq xs ys no_loss
+
+-- Only the suffix has to be tested. The induction handles all positions,
+-- including ignored non-method events that still advance the index.
+extend : (D E : Defs) → Same D E → (a : Ty) (gone : List ℕ) (xs ys : List Event) (i : ℕ) →
+  rows E a (cold E a) gone ys (end xs i) ≡ [] →
+  rows D a (cold D a) gone xs i ≡ rows E a (cold E a) gone (join xs ys) i
+extend D E h a gone [] ys i quiet = sym quiet
+extend D E h a gone (adds m ∷ xs) ys i quiet = λ j.
+  let tail = extend D E h a gone xs ys (suc i) quiet j in
+  let hide = other_eq D E h (first_in a) (first_in m.sig) j || among i gone || not (in_table none m.table) in
+  cond (hide || definite (fit_eq D E h [] a m.sig j)) tail ((i, m.sig) ∷ tail)
+extend D E h a gone (x ∷ xs) ys i quiet = extend D E h a gone xs ys (suc i) quiet
+
+pub reuse : (D E : Defs) → Same D E → (w v : ℕ) (ts : List Ty) (ys : List Event) →
+  upto v E.events ≡ join (upto w D.events) ys →
+  removed ys ≡ [] →
+  rows E (call ts) (cold E (call ts)) (removed (upto w D.events)) ys (end (upto w D.events) 0) ≡ [] →
+  ours.choose D w ts ≡ ours.choose E v ts
+reuse D E h w v ts ys prefix no_loss quiet =
+  let a = call ts in
+  let xs = upto w D.events in
+  choose_key D E h w v ts (cold D a) (cold E a) (cold_safe D a) (cold_safe E a)
+    (extend D E h a (removed xs) xs ys 0 quiet ∙
+      (λ j. rows E a (cold E a) (sym (gone_eq xs ys no_loss) j) (join xs ys) 0) ∙
+      (λ j. rows E a (cold E a) (removed (sym prefix j)) (sym prefix j) 0))

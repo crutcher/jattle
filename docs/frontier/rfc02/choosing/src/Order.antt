@@ -1,0 +1,166 @@
+from Prim.Native.Nat use ℕ, suc, zero
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, false, true, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+from julia.State use Defs, Ty, Val, Vals, Var, named, every, union, type, only, typ, bottom, var
+from julia.Types use open_ty, same_ty, alike, same_val, given, var_ref, upper, lower
+from julia.Rows use Verdict, holds, fails
+from julia.TypeRows use TYPE
+from julia.Specific use decide, says, either, both, opposite, is_kind, is_any, is_var, times, occurs
+from choosing.Hierarchy use Same, concrete_eq
+use julia.Known as K
+use julia.Specific as S
+
+mod _ (D E : Defs) (h : Same D E) (sub : Ty → Ty → Verdict) where
+  same_head_eq : S.same_head D sub ≡ S.same_head E sub
+  same_head_eq = refl
+
+  reaches_eq : (k : ℕ) → S.reaches D sub k ≡ S.reaches E sub k
+  reaches_eq zero = refl
+  reaches_eq (suc k) = λ i s t. same_head_eq i s t ||
+    (not (S.is_any s) && elim (h.parent i s) [ some u ↦ reaches_eq k i u t | none ↦ false ])
+
+  abbrev Rule : Type 0
+  Rule = Bool → S.Around → Val → Val → Verdict
+
+  -- Score is itself indexed by D, so move the six fields explicitly.
+  copy : (f : Rule) → S.Score D sub f → S.Score E sub f
+  copy f s = record { a = s.a; b = s.b; a_fixed = s.a_fixed; b_fixed = s.b_fixed; a_repeats = s.a_repeats; b_repeats = s.b_repeats }
+
+  scored_eq : (f : Rule) (e : S.Around) (xs ys : List Val) (s : S.Score D sub f) →
+    S.scored D sub f e xs ys s ≡ S.scored E sub f e xs ys (copy f s)
+  unfolding copy
+  scored_eq f e (x ∷ xs) (y ∷ ys) s = λ i.
+    let rest : Bool → Bool → Verdict = λ a b. scored_eq f e xs ys (record {
+      a = S.one_if D sub f a s.a; b = S.one_if D sub f b s.b;
+      a_fixed = s.a_fixed || (is_var y && S.is_other D sub f x);
+      b_fixed = s.b_fixed || (is_var x && S.is_other D sub f y);
+      a_repeats = s.a_repeats || S.again D sub f x xs;
+      b_repeats = s.b_repeats || S.again D sub f y ys;
+    }) i in
+    cond (S.is_free x || S.is_free y) (S.scoring D sub f e x y rest)
+      (decide (S.equal D sub [] x y) (S.scoring D sub f e x y rest) fails)
+  scored_eq f e xs ys s = refl
+
+  up_eq : (f : Rule) (k : ℕ) → S.upwards D sub f k ≡ S.upwards E sub f k
+  unfolding copy
+  up_eq f zero = refl
+  up_eq f (suc k) = λ i e n ps m qs higher. cond (eqb n m)
+    (cond higher holds (scored_eq f e (given ps) (given qs) (S.START D sub f) i))
+    (elim (h.parent i (named n ps)) [
+      some t ↦ elim t [ named n' ps' ↦ cond (is_any (named n' ps')) fails (up_eq f k i e n' ps' m qs true) | _ ↦ fails ]
+    | none ↦ fails ])
+
+  -- Interpolate the recursive calls and the two searches up the parent chain.
+  apart_step : (Ty → Ty → Bool) → (Ty → Ty → Bool) → Ty → Ty → Bool
+  apart_step climb f (union a a') b = f a b && f a' b
+  apart_step climb f a (union b b') = f a b && f a b'
+  apart_step climb f (var v) b = false
+  apart_step climb f a (var w) = false
+  apart_step climb f bottom b = true
+  apart_step climb f a bottom = true
+  apart_step climb f (type x) (type y) = S.params_apart D sub f (x ∷ []) (y ∷ [])
+  apart_step climb f (only x) (only y) = S.params_apart D sub f (x ∷ []) (y ∷ [])
+  apart_step climb f (named n ps) (named m qs) = cond (eqb n m) (S.params_apart D sub f (given ps) (given qs))
+    (not (climb (named n ps) (named m qs)) && not (climb (named m qs) (named n ps)))
+  apart_step climb f a b = not (climb a b) && not (climb b a)
+
+  pub apart_eq : (k : ℕ) → S.apart D sub k ≡ S.apart E sub k
+  unfolding apart_step
+  apart_eq zero = refl
+  apart_eq (suc k) = λ i a b. not (same_ty a b || is_any a || is_any b || alike K.TypeofBottom a)
+    && ((concrete_eq D E h a i && concrete_eq D E h b i) ||
+        apart_step (reaches_eq 40 i) (apart_eq k i) (S.unwrapped D sub a) (S.unwrapped D sub b))
+
+  -- Specific.by_case (354–441), with its two D-dependent helpers as parameters.
+  -- Conversion checks this case split against the original at both endpoints.
+  step : Rule → (Ty → Ty → Bool) → (S.Around → ℕ → Vals → ℕ → Vals → Bool → Verdict) → Rule
+  step more disjoint up inv e (typ s) (typ t) =
+    cond (is_tuple s && is_tuple t) (S.tuples D sub more inv e (members_of s) (members_of t))
+    (cond (not inv && is_any s) fails
+    (cond (not inv && is_any t && not (is_var (typ s))) holds
+    (forms inv e s t)))
+    where
+      is_tuple : Ty → Bool
+      is_tuple (named n ps) = eqb n K.Tuple′
+      is_tuple t = false
+      members_of : Ty → List Val
+      members_of (named n ps) = given ps
+      members_of t = []
+      inside_a : Var → Ty → Ty → Verdict
+      inside_a v s t = more inv ((v, occurs (var_ref v) s) ∷ e) (typ s) (typ t)
+      inside_b : Var → Ty → Ty → Verdict
+      inside_b v s t = more inv ((v, occurs (var_ref v) t) ∷ e) (typ s) (typ t)
+      left_union : Ty → Ty → Ty → Verdict
+      left_union s s' (every v t) = inside_b v (union s s') t
+      left_union s s' t = decide (S.inside D sub e (typ t) (typ (union s s'))) fails
+        (decide (either (more inv e (typ s) (typ t)) (more inv e (typ s') (typ t)))
+          (elim t [ union t1 t2 ↦ opposite (either (more inv e (typ t1) (typ (union s s'))) (more inv e (typ t2) (typ (union s s')))) | _ ↦ holds ]) fails)
+      right_union : Ty → Ty → Ty → Verdict
+      right_union (every v s) t t' = inside_a v s (union t t')
+      right_union s t t' = decide (either (more inv e (typ s) (typ t)) (more inv e (typ s) (typ t'))) (opposite (more inv e (typ (union t t')) (typ s))) fails
+      type_left : Ty → Ty → Verdict → Verdict
+      type_left s t next = cond inv next (cond (alike K.TypeofBottom t) fails (elim (S.inner D sub more (typ s)) [
+          typ x ↦ elim x [
+            var v ↦ cond (is_kind t) (decide (S.inside D sub e (typ K.Any) (typ (upper v))) next holds) next
+          | bottom ↦ decide (S.inside D sub e (typ t) (typ TYPE)) holds next
+          | _ ↦ cond (is_kind t) holds next
+          ]
+        | _ ↦ cond (is_kind t) holds next
+        ]))
+      two_vars : Var → Var → Verdict
+      two_vars v w = either
+        (both (more false e (typ (upper v)) (typ (upper w))) (opposite (more false e (typ (lower v)) (typ (lower w)))))
+        (both (more false e (typ (lower w)) (typ (lower v))) (opposite (more false e (typ (upper w)) (typ (upper v)))))
+      var_left : Var → Ty → Verdict
+      var_left v t =
+        let bounded : Verdict = more false e (typ (upper v)) (typ t) in
+        cond inv
+          (cond (same_ty (upper v) bottom) holds (cond (open_ty [] t) (decide (S.equal D sub e (typ (upper v)) (typ t)) (says (leb 2 (times e v))) bounded) fails))
+          (cond (is_any t && is_any (upper v) && leb 2 (times e v)) holds bounded)
+      var_right : Ty → Var → Verdict
+      var_right s w = cond inv
+        (cond (same_ty (upper w) bottom) fails
+          (cond (open_ty [] s)
+            (decide (more false e (typ s) (typ (upper w))) holds (decide (S.equal D sub e (typ s) (typ (upper w))) (says (ltb (times e w) 2)) fails))
+            (cond (disjoint s (upper w)) fails (decide (more false e (typ (upper w)) (typ s)) fails holds))))
+        (more false e (typ s) (typ (upper w)))
+      two_named : ℕ → Vals → ℕ → Vals → Verdict
+      two_named n ps m qs = cond (alike K.TypeofBottom (named n ps) && is_kind (named m qs)) holds (up e n ps m qs false)
+      rest : Ty → Ty → Verdict
+      rest (named n ps) (named m qs) = two_named n ps m qs
+      rest (named n ps) (type y) = cond (not inv && is_kind (named n ps)) (S.unbounded D sub more e y) fails
+      rest (var v) (var w) = two_vars v w
+      rest (var v) t = var_left v t
+      rest s (var w) = var_right s w
+      rest (every v s) t = inside_a v s t
+      rest s (every w t) = inside_b w s t
+      rest s t = fails
+      forms : Bool → S.Around → Ty → Ty → Verdict
+      forms i e' (union s s') t = left_union s s' t
+      forms i e' (type x) t = type_left (type x) t (after_type (type x) t)
+        where
+          after_type : Ty → Ty → Verdict
+          after_type s (union t t') = right_union s t t'
+          after_type s (type y) = S.same_kind D sub more e (S.inner D sub more (typ s)) y
+          after_type s (only y) = S.same_kind D sub more e (S.inner D sub more (typ s)) y
+          after_type s t = rest s t
+      forms i e' (only x) t = type_left (only x) t (after_type (only x) t)
+        where
+          after_type : Ty → Ty → Verdict
+          after_type s (union t t') = right_union s t t'
+          after_type s (type y) = S.same_kind D sub more e (S.inner D sub more (typ s)) y
+          after_type s (only y) = S.same_kind D sub more e (S.inner D sub more (typ s)) y
+          after_type s t = rest s t
+      forms i e' s (union t t') = right_union s t t'
+      forms i e' s t = rest s t
+  step more disjoint up inv e x (typ (var w)) = cond (is_var x) fails holds
+  step more disjoint up inv e x y = fails
+
+  pub order_eq : (k : ℕ) → S.more_specific D sub k ≡ S.more_specific E sub k
+  unfolding step
+  order_eq zero = refl
+  order_eq (suc k) = λ i inv e x y. cond (same_val x y) fails
+    (step (order_eq k i) (apart_eq 60 i) (up_eq (order_eq k i) 40 i) inv e x y)

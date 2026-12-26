@@ -1,0 +1,109 @@
+-- A first-slot filter for ordinary function calls. A true bit has to
+-- witness misses, including at the judge's actual patience bound.
+from Prim.Native.Nat use ℕ, suc, zero
+from native.Bool use eqb
+from std.Bool use Bool, not, true, false, and-false, ◌||◌, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use refl, ◌≡◌
+from julia.State use
+    Defs, Ref, Ty, Var, Vals, named, empty, more, typ, union, type, every, bottom, var, tvar
+from julia.Types use super_of, alike, var_ref
+from julia.Maps use side_self
+from julia.Choice use
+    Binder, ask, is_kind, is_bound, is_noted, is_type_type, unknown, no, fit, PATIENCE, misses, another, not_abstract
+from choosing.Store use Safe
+use julia.Known as K
+
+abbrev pub head : Ty → Vals → Ty
+head f rest = named K.Tuple′ (more (typ f) rest)
+
+pub record Ordinary (D : Defs) (n : ℕ) : Type 0 where
+  pub not_kind : is_kind (named n empty) ≡ false
+  pub not_bottom : alike K.TypeofBottom (named n empty) ≡ false
+  pub not_tuple : eqb n K.Tuple′ ≡ false
+  pub parent : super_of D (named n empty) ≡ some K.Function
+  pub above : super_of D K.Function ≡ some K.Any
+
+-- The built-in bucket exclusion uses the declaration flag, without
+-- making any assumption about the parent chain.
+pub other_bucket : (D : Defs) (n m : ℕ) (ps xs ys : Vals) → eqb n m ≡ false →
+  not_abstract D m ≡ true → another D (head (named n ps) xs) (head (named m empty) ys) ≡ true
+other_bucket D n m ps xs ys different closed = rw (different, closed) refl
+
+abbrev fresh : List Binder → Ref → Bool
+fresh e r = not (is_noted e r || is_bound e r)
+
+-- Peel where inside the first slot only when the very first name
+-- succeeds. Each such layer spends one comparison. Leave two for
+-- a final check at n and at Function.
+abbrev pub reject : ℕ → ℕ → List Binder → Ty → Bool
+reject n zero e t = false
+reject n (suc zero) e t = false
+reject n (suc (suc k)) e (every v t) = fresh e (var_ref v) && reject n (suc k) (unknown v t ∷ e) t
+reject n (suc (suc k)) e (named m qs) = not (eqb n m || alike K.Function (named m qs) || alike K.Any (named m qs) || eqb m K.Tuple′)
+reject n (suc (suc k)) e (type (typ (named m qs))) = true
+reject n (suc (suc k)) e (type (typ (var v))) = true
+reject n (suc (suc k)) e (type (typ (every v t))) = true
+reject n (suc (suc k)) e (type (typ bottom)) = true
+reject n (suc (suc k)) e (union (type (typ (named m empty))) (type (typ (named p empty)))) = true
+reject n (suc (suc k)) e t = false
+
+mod _ (D : Defs) (n : ℕ) (h : Ordinary D n) where
+  abbrev No : ℕ → List Binder → Ty → Type 0
+  No k e t = (ask k D).below e (named n empty) t ≡ no
+
+  unrelated : (k : ℕ) (e : List Binder) (m : ℕ) (qs : Vals) →
+    eqb n m ≡ false → alike K.Function (named m qs) ≡ false → alike K.Any (named m qs) ≡ false →
+    eqb m K.Tuple′ ≡ false → No (suc (suc k)) e (named m qs)
+  unrelated k e m qs a b c d = rw (c, a, d, h.parent, b, d, h.above) refl
+
+  under : (k : ℕ) (e : List Binder) (v : Var) (t : Ty) →
+    (is_noted e (var_ref v) || is_bound e (var_ref v)) ≡ false →
+    No k (unknown v t ∷ e) t → No (suc k) e (every v t)
+  under k e (tvar r x lo hi) t ok rest =
+    rw (h.not_kind, and-false (is_type_type (every (tvar r x lo hi) t)), ok, side_self r, rest, h.not_tuple) refl
+
+  pub no_slot : (k : ℕ) (e : List Binder) (t : Ty) → reject n k e t ≡ true → No k e t
+  no_slot zero e t p = absurd (grind (p))
+  no_slot (suc zero) e t p = absurd (grind (p))
+  no_slot (suc (suc k)) e (every v t) p = under (suc k) e v t (grind (p))
+    (no_slot (suc k) (unknown v t ∷ e) t (grind (p)))
+  no_slot (suc (suc k)) e (named m qs) p = unrelated k e m qs (grind (p)) (grind (p)) (grind (p)) (grind (p))
+  no_slot (suc (suc k)) e (type (typ (named m qs))) p = rw h.not_bottom refl
+  no_slot (suc (suc k)) e (type (typ (var v))) p = rw (h.not_bottom, h.not_kind) refl
+  no_slot (suc (suc k)) e (type (typ (every v t))) p = rw h.not_bottom refl
+  no_slot (suc (suc k)) e (type (typ bottom)) p = rw h.not_bottom refl
+  no_slot (suc (suc k)) e (union (type (typ (named m empty))) (type (typ (named b empty)))) p = rw h.not_bottom refl
+  no_slot (suc (suc k)) e t p = absurd (grind (p))
+
+  -- A tuple can bypass its member tests by same_ty. For each of the
+  -- accepted shapes the first slot already differs in the written form.
+  first : (e : List Binder) (xs ys : Vals) (t : Ty) →
+    reject n 59 e t ≡ true → fit (ask PATIENCE D) D e (head (named n empty) xs) (head t ys) ≡ misses
+  first e xs ys (named m qs) p =
+    let different : eqb n m ≡ false = grind (p) in
+    rw (no_slot 59 e (named m qs) p, different) refl
+  first e xs ys (every (tvar r x lo hi) t) p = rw (no_slot 59 e (every (tvar r x lo hi) t) p) refl
+  first e xs ys (type x) p = rw (no_slot 59 e (type x) p) refl
+  first e xs ys (union t u) p = rw (no_slot 59 e (union t u) p) refl
+  first e xs ys t p = absurd (grind (p))
+
+-- Whole-signature binders use fit_closed, spend no patience and do
+-- not call renamed. Keep the actual unknowns for the freshness test.
+abbrev pub cut : ℕ → List Binder → Ty → Bool
+cut n e (every v t) = cut n (unknown v t ∷ e) t
+cut n e (named m (more (typ t) ys)) = eqb m K.Tuple′ && reject n 59 e t
+cut n e s = false
+
+pub head_miss : (D : Defs) (n : ℕ) → Ordinary D n → (xs : Vals) (e : List Binder) (s : Ty) →
+  cut n e s ≡ true → fit (ask PATIENCE D) D e (head (named n empty) xs) s ≡ misses
+head_miss D n h xs e (every v t) p = rw (head_miss D n h xs (unknown v t ∷ e) t p) refl
+head_miss D n h xs e (named m (more (typ t) ys)) p =
+  let tuple : m ≡ K.Tuple′ = grind (p) in
+  rw tuple (first D n h e xs ys t (grind (p)))
+head_miss D n h xs e s p = absurd (grind (p))
+
+pub head_safe : (D : Defs) (n : ℕ) → Ordinary D n → (xs : Vals) →
+  Safe D (head (named n empty) xs) (cut n [])
+head_safe D n h xs = head_miss D n h xs []

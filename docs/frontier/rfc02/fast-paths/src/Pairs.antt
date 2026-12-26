@@ -1,0 +1,89 @@
+-- The bytes after the UInt8 conversions, pointer store and read_text.
+from Prim.Native.Nat use ℕ, zero, suc, ◌%◌, ◌/◌, ◌+◌, ◌*◌, ◌≤◌, ◌<◌, ◌^◌, ◌-◌
+from std.Bool use Bool, false, cond
+from std.List use List, [], ◌∷◌
+from fast.Table use packed
+from fast.Width use Width
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from native.Bool use eqb
+from native.Nat use pow-suc, one-le-pow
+from Rattle.base.specs.Print use decimal, decimal_go
+
+abbrev byte : ℕ → ℕ
+byte z = (0 + z % 256 % 256 * 1 + 0) / 1 % 256 % 256
+
+abbrev tens : ℕ → ℕ
+tens y = byte (packed (y % 100))
+abbrev ones : ℕ → ℕ
+ones y = byte (packed (y % 100) / 256)
+abbrev single : ℕ → ℕ
+single y = byte (48 + y % 10 % 256)
+
+-- A second byte store at the same address. The primitive preserves the
+-- parts of the old cell outside that byte.
+abbrev overwrite : ℕ → ℕ
+overwrite v = ((v + 0) % 1 + 45 + (v + 0) / 256 * 256) / 1 % 256 % 256
+
+-- With a sign and one digit left the last pair's first byte is overwritten.
+abbrev pub pairs : Bool → ℕ → ℕ → List ℕ → List ℕ
+pairs b zero y acc = cond b (45 ∷ acc) acc
+pairs b (suc zero) y acc = cond b (overwrite (tens y) ∷ ones y ∷ acc) (single y ∷ acc)
+pairs b (suc (suc n)) y acc = pairs b n (y / 100) (tens y ∷ ones y ∷ acc)
+
+abbrev pub output : Bool → ℕ → ℕ → List ℕ
+output b n y = pairs b n y []
+
+abbrev pub signed : Bool → List ℕ → List ℕ
+signed b xs = cond b (45 ∷ xs) xs
+
+mark : (z : ℕ) → overwrite z ≡ 45
+mark z = grind
+
+low : (m : ℕ) → ones m ≡ 48 + m % 10
+low m = grind
+
+high : (m : ℕ) → tens m ≡ 48 + m / 10 % 10
+high m = grind
+
+last : (m : ℕ) → single m ≡ 48 + m % 10
+last m = grind
+
+-- How many non-padded digits remain to be prepended to the accumulator.
+abbrev Left : ℕ → ℕ → Type 0
+Left zero m = m ≡ 0
+Left (suc n) m = (10 ^ n ≤ m) × (m < 10 ^ suc n)
+
+smaller : (n m : ℕ) → Left (suc n) m → (eqb m 0 ≡ false) × Left n (m / 10)
+smaller zero m (lo, hi) = (grind, omega)
+smaller (suc n) m (lo, hi) =
+  let a : 10 ^ n * 10 ≤ m = rw (← pow-suc 10 n) lo in
+  let b : m < 10 ^ suc n * 10 = rw (← pow-suc 10 (suc n)) hi in
+  (grind (one-le-pow n 10 (omega)), (omega, omega))
+
+empty : (f : ℕ) (acc : List ℕ) → decimal_go f 0 acc ≡ acc
+empty zero acc = refl
+empty (suc f) acc = refl
+
+same : (b : Bool) (n f m : ℕ) (acc : List ℕ) → n ≤ f → Left n m →
+  pairs b n m acc ≡ signed b (decimal_go f m acc)
+same b zero f m acc h p = rw (p, empty f acc) refl
+same b (suc n) zero m acc h p = absurd (omega)
+same b (suc zero) (suc f) m acc h p =
+  let (nz, z) = smaller 0 m p in
+  rw (nz, z, empty f ((48 + m % 10) ∷ acc), mark (tens m), low m, last m) refl
+same b (suc (suc n)) (suc zero) m acc h p = absurd (omega)
+same b (suc (suc n)) (suc (suc f)) m acc h p =
+  let (nz, s) = smaller (suc n) m p in
+  let (nz', t) = smaller n (m / 10) s in
+  let e : m / 10 / 10 ≡ m / 100 = omega in
+  rw (nz, nz', high m, low m, ← e)
+    (same b n f (m / 10 / 10) ((48 + m / 10 % 10) ∷ (48 + m % 10) ∷ acc) (omega) t)
+
+pub printed : (b : Bool) (m n : ℕ) → 0 < m → 0 < n → n ≤ 19 → Width m n →
+  output b n m ≡ signed b (decimal m)
+printed b m zero nz p h w = absurd (omega)
+printed b m (suc n) nz p h (lo, hi) =
+  let exp : suc n - 1 ≡ n = omega in
+  let good : eqb m 0 ≡ false = grind in
+  same b (suc n) 20 m [] (omega) (rw (← exp) lo, hi)
+  ∙ sym (ap (λ z. signed b (cond z [ 48 ] (decimal_go 20 m []))) good)

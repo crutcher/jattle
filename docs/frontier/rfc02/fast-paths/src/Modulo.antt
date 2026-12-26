@@ -1,0 +1,106 @@
+from Prim.Native.Nat use ℕ, bit_xor, ◌/◌, ◌≤◌, bit_and, ◌%◌, ◌-◌, ◌<◌, suc, zero
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, not, false, true, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌, subst
+from julia.State use returned
+from julia.Bits use lifted
+from julia.Driven use Host
+from Rattle.base.specs use ok, int
+use Rattle.base.specs.Int64 as h
+from fast.Common use i, run, trace, start, Agrees, Pair
+from fast.Common use cut, observe
+from julia.State use Val, State
+from julia.Verbs use give
+from julia.Intrinsics use DIVIDE
+from julia.Driven use drive, Talk
+from julia.Choice use ours
+from native.Bits use bit_xor-div-two-pow
+from native.Nat use mod-lt
+from Rattle.base.specs.Int64 use W
+
+abbrev pick : ℕ → ℕ → Bool
+pick r y = ltb (lifted 64 (h.bxor r y)) (lifted 64 0) && not (eqb r 0)
+
+abbrev result : ℕ → ℕ → ℕ
+result x y = h.add (h.rem x y) (cond (pick (h.rem x y) y) y 0)
+
+abbrev chosen : ℕ → Bool → Bool → Val
+chosen y a b = cond (eqb (bit_and (cond a 1 0) ((255 - cond (cond b true false) 1 0) % 2) % 2) 0) (i 0) (i y)
+
+choose : (y : ℕ) (a b : Bool) → chosen y a b ≡ i (cond (a && not b) y 0)
+choose y true true = refl
+choose y true false = refl
+choose y false true = refl
+choose y false false = refl
+
+mod _ (env : Host) (x y : ℕ) where
+  abbrev q : ℕ → State → Talk × State
+  q n s = drive ours env n ([], s)
+  abbrev begin : State
+  begin = start 113 [ i x, i y ]
+  abbrev r : ℕ
+  r = h.rem x y
+  abbrev divide : Bool → State
+  divide b = cut (q 4 begin).1 (cond b (give (i r)) DIVIDE)
+
+  split : q 5 begin ≡ ([], divide (not (eqb y 0)))
+  split = refl
+
+  abbrev ready : State
+  ready = (q 50 (divide true)).1
+  abbrev sign : Bool
+  sign = ltb (lifted 64 (h.bxor r y)) (lifted 64 0)
+  choice : q 1 ready ≡ ([], cut ready (give (chosen y sign (eqb r 0))))
+  choice = refl
+
+  tail : (z : ℕ) → run env 6 (cut ready (give (i z))) ≡ ([], some (returned (i (h.add r z))))
+  tail z = refl
+
+  success : 0 < y → run env 62 begin ≡ ([], some (returned (i (result x y))))
+  success nz =
+    let good : not (eqb y 0) ≡ true = grind in
+    ap (λ p. observe (drive ours env 57 p)) (split ∙ ap (λ b. ([], divide b)) good)
+    ∙ ap (λ p. observe (drive ours env 6 p))
+        (choice ∙ ap (λ v. ([], cut ready (give v))) (choose y sign (eqb r 0)))
+    ∙ tail (cond (pick r y) y 0)
+
+-- The xor tests the top bit. The positive remainder magnitude is below H,
+-- so restoring its sign preserves this bit except when the magnitude is zero.
+abbrev H : ℕ
+H = 9223372036854775808
+
+sign_bit : (r y : ℕ) → r < W → y < W →
+  ltb (lifted 64 (h.bxor r y)) (lifted 64 0) ≡ h.signs_differ r y
+sign_bit r y hr hy = go (h.is_neg r) (h.is_neg y) refl refl
+  where
+    top : (a b : ℕ) → r / H ≡ a → y / H ≡ b → h.bxor r y / H ≡ bit_xor a b
+    top a b p q = bit_xor-div-two-pow 63 r y ∙ ap (λ z. bit_xor z (y / H)) p ∙ ap (bit_xor a) q
+    go : (a b : Bool) → h.is_neg r ≡ a → h.is_neg y ≡ b →
+      ltb (lifted 64 (h.bxor r y)) (lifted 64 0) ≡ h.signs_differ r y
+    go false false p q = grind (top 0 0 (grind) (grind))
+    go false true p q = grind (top 0 1 (grind) (grind))
+    go true false p q = grind (top 1 0 (grind) (grind))
+    go true true p q = grind (top 1 1 (grind) (grind))
+
+correct : (m y : ℕ) (a : Bool) → m < H → y < W →
+  h.add (h.of_signed a m) (cond (pick (h.of_signed a m) y) y 0) ≡
+  cond (not (eqb m 0) && not (eqb (cond a 1 0) (cond (h.is_neg y) 1 0)))
+    (h.add (h.of_signed a m) y) (h.of_signed a m)
+correct m y false small hy = grind (sign_bit (h.of_signed false m) y (grind) hy)
+correct m y true small hy = grind (sign_bit (h.of_signed true m) y (grind) hy)
+
+bridge : (x y : ℕ) → 0 < y → y < W → h.modulo x y ≡ ok (int (result x y))
+bridge x y nz hy =
+  let pos : 0 < h.mag y = grind in
+  let short : h.mag y ≤ H = grind in
+  let small : h.mag x % h.mag y < H = omega (mod-lt (h.mag x) pos) in
+  let good : eqb y 0 ≡ false = grind in
+  rw good (ap (λ z. ok (int z)) (sym (correct (h.mag x % h.mag y) y (h.is_neg x) small hy)))
+
+pub modulo : Pair 113 62 h.modulo
+modulo env x zero hx hy = refl
+modulo env x (suc y) hx hy =
+  subst (Agrees (trace env 62 (start 113 [ i x, i (suc y) ])))
+    (sym (bridge x (suc y) (omega) hy)) (success env x (suc y) (omega))

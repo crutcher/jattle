@@ -1,0 +1,103 @@
+-- The two observations on declarations in the subtype and specificity rules.
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, not, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+from julia.State use Defs, Decl, Ty, Vals, Var, named, more, typ, bottom, abstract, Event, sets_super
+from julia.Types use super_of, open_ty, late_super, put_ty, bind, given
+from julia.Lists use nth, if_some, join, then_some
+from julia.Choice use leaf, leaves, not_abstract
+from julia.Layout use concrete, concretes
+use julia.Known as K
+
+pub record Same (D E : Defs) : Type 0 where
+  pub flag : not_abstract D ≡ not_abstract E
+  pub parent : super_of D ≡ super_of E
+
+mod _ (D E : Defs) (h : Same D E) where
+  mutual
+    pub leaf_eq : (t : Ty) → leaf D t ≡ leaf E t
+    leaf_eq (named n ps) = λ i. cond (eqb n K.Tuple′) (leaves_eq ps i)
+      (not (open_ty [] (named n ps)) && h.flag i n)
+    leaf_eq t = refl
+
+    leaves_eq : (ps : Vals) → leaves D ps ≡ leaves E ps
+    leaves_eq (more (typ t) vs) = λ i. leaf_eq t i && leaves_eq vs i
+    leaves_eq ps = refl
+
+  mutual
+    pub concrete_eq : (t : Ty) → concrete D t ≡ concrete E t
+    concrete_eq (named n ps) = λ i. not (open_ty [] (named n ps)) &&
+      cond (eqb n K.Tuple′) (concretes_eq ps i) (h.flag i n)
+    concrete_eq t = refl
+
+    concretes_eq : (ps : Vals) → concretes D ps ≡ concretes E ps
+    concretes_eq (more (typ bottom) vs) = concretes_eq vs
+    concretes_eq (more (typ t) vs) = λ i. concrete_eq t i && concretes_eq vs i
+    concretes_eq ps = refl
+
+-- A finite test for Same. At number n, even a missing declaration
+-- reads as (false, none). The parent template uses the first late
+-- declaration only when there was no parent at declaration time.
+abbrev pub Header : Type 0
+Header = Bool × Option (List Var × Ty)
+
+abbrev header : (ℕ → Option Ty) → ℕ → Option Decl → Header
+header late n none = (false, none)
+header late n (some d) =
+  (elim d.kind [ abstract ↦ false | _ ↦ true ],
+   if_some (elim d.super [ some t ↦ some t | none ↦ late n ]) (λ t. (d.params, t)))
+
+abbrev pub headers : Defs → ℕ → Header
+headers D n = header (late_super D.events) n (nth D.types n)
+
+abbrev apply_to : Vals → Header → Option Ty
+apply_to ps row = if_some row.1 (λ p. put_ty (bind p.0 (given ps)) p.1)
+
+abbrev parent_at : (ℕ → Option Ty) → ℕ → Option Decl → Vals → Option Ty
+parent_at late n row ps = then_some row (λ d. if_some (elim d.super [ some t ↦ some t | none ↦ late n ]) (put_ty (bind d.params (given ps))))
+
+parent_eq : (late : ℕ → Option Ty) (n : ℕ) (d : Option Decl) (ps : Vals) →
+  parent_at late n d ps ≡ apply_to ps (header late n d)
+parent_eq late n none ps = refl
+parent_eq late n (some d) ps = twice (elim d.super [ some t ↦ some t | none ↦ late n ])
+  where
+    twice : (x : Option Ty) → if_some x (put_ty (bind d.params (given ps))) ≡
+      if_some {A = List Var × Ty} (if_some x (λ t. (d.params, t))) (λ p. put_ty (bind p.0 (given ps)) p.1)
+    twice none = refl
+    twice (some t) = refl
+
+raw_flag : (late : ℕ → Option Ty) (n : ℕ) (d : Option Decl) → (header late n d).0 ≡
+  elim d [ some v ↦ elim v.kind [ abstract ↦ false | _ ↦ true ] | none ↦ false ]
+raw_flag late n none = refl
+raw_flag late n (some d) = refl
+
+pub same_headers : (D E : Defs) → headers D ≡ headers E → Same D E
+same_headers D E eq = record { flag = flags; parent = parents }
+  where
+    flags : not_abstract D ≡ not_abstract E
+    flags = λ i n. (sym (raw_flag (late_super D.events) n (nth D.types n)) ∙
+      (λ j. (eq j n).0) ∙ raw_flag (late_super E.events) n (nth E.types n)) i
+
+    one : (t : Ty) → super_of D t ≡ super_of E t
+    one (named n ps) = parent_eq (late_super D.events) n (nth D.types n) ps ∙
+      (λ j. apply_to ps (eq j n)) ∙ sym (parent_eq (late_super E.events) n (nth E.types n) ps)
+    one t = refl
+
+    parents : super_of D ≡ super_of E
+    parents = λ i t. one t i
+
+-- Appending anything without a late parent keeps the hierarchy when
+-- no declarations change. In particular this covers constants and methods.
+late_join : (xs ys : List Event) → late_super ys ≡ (λ n. none) →
+  late_super (join xs ys) ≡ late_super xs
+late_join [] ys p = p
+late_join (sets_super m t ∷ xs) ys p = λ i n. cond (eqb m n) (some t) (late_join xs ys p i n)
+late_join (x ∷ xs) ys p = late_join xs ys p
+
+pub append_same : (D : Defs) (xs : List Event) → late_super xs ≡ (λ n. none) →
+  Same D (record D { events = join D.events xs })
+append_same D xs p = same_headers D (record D { events = join D.events xs })
+  (λ i n. header (sym (late_join D.events xs p) i) n (nth D.types n))
