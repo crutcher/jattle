@@ -7,7 +7,9 @@
  *     bun tools/typescript/src/proof_steps.ts syntax --top 40         more goals (default 15)
  *     bun tools/typescript/src/proof_steps.ts syntax --tsv            one line per goal: name, E, K, then each call
  *     bun tools/typescript/src/proof_steps.ts --state DIR             another `.dev` state (`RATTLE_DEV_STATE`)
- *     bun tools/typescript/src/proof_steps.ts syntax --proofs         also the hand-written proofs' records
+ *     bun tools/typescript/src/proof_steps.ts syntax --proofs         also the hand-written proofs' records,
+ *                                                                     where the state has them (a fresh trial
+ *                                                                     writes none for proofs/ today)
  *     bun tools/typescript/src/proof_steps.ts syntax --fresh          run its .dev into a new state first
  *
  * Across crates (#2385):
