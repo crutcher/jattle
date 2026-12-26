@@ -1,0 +1,242 @@
+-- The match's walk, once, over any preorder (#1395).
+--
+-- An invariant of the open store's match (`sm.match_at`) is a relation `Rel` between the states before
+-- and after, which every step keeps: `Keeps Rel`. Each one was proved by the same induction over the
+-- match (list, front, parameters, tuple, `Vararg`, declaration, application, node, `match_at`), written
+-- out per invariant. Here it is written once, for any preorder `Rel` that the failing step keeps, and
+-- a guard `Ok` on the calls that a walk is asked about (variance, parameter, handle):
+-- - `Pairs`, `FrontPairs`, `ParamPairs` (and `TupPairs`, `VarPairs`, `DeclPairs`, `AppPairs` by the
+--   subject's node): the guard on each call that a list, a front, a type name's parameters make.
+--   `pairs-every` and the rest give them from `every` facts on the two sides.
+-- - `walk-list` … `walk-app`: those calls keep `Rel` if the guarded calls do (`KeepsOn`).
+-- - `NodeOk`, `walk-node`: what a node's step needs, a binder's step kept and its parts guarded.
+-- - `walk-at`: by fuel, every guarded call of `match_at` keeps `Rel`, given `NodeOk` for each node a
+--   guarded handle holds. `Ok` is indexed by the fuel, as the guards (`plain`, `frag`) are.
+-- GAgree's `Grows` (no guard), GPlain's `SamePins` and GWitness's `WR W` are instances.
+from Prim.Native.Nat use ℕ, suc, zero
+from RattleGenerated.Prelude use ⊤, inl, inr, ◌&&◌
+from Rattle.facts.specs.Lemmas.Lists use every
+from native.List use get_elem?, length
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use refl, sym, subst, ◌≡◌
+from Rattle.facts.specs.Lemmas.Cases use dec_opt
+from Rattle.facts.specs.Lemmas.State use St, ret, bind, Keeps, Pre, keeps-ret-pre, keeps-bind-pre
+from Rattle.types.types use Node, Decl, Param, Ty, Tuple, Nominal, gstore-GNode, gstore-GArg, GTy, Closed, BVar, GTuple, GVararg, App
+from Rattle.types.specs.Lemmas.Atoms use and-l, and-r
+use Rattle.types.specs.GMatch as sm
+
+-- An `elim` on an option keeps what each arm keeps, knowing which arm it took.
+pub keeps-opt-eq : {X : Type 0} (R : sm.Cons → sm.Cons → Type 0) (o : Option X) (f : X → St sm.Cons ⊤ ⊤) (z : St sm.Cons ⊤ ⊤)
+    → ((x : X) → o ≡ some x → Keeps R (f x)) → Keeps R z → Keeps R (elim o [ | some x ↦ f x | none ↦ z ])
+keeps-opt-eq R o f z hf hz = elim (dec_opt o) [
+  | inl y ↦ subst (λ q. Keeps R (elim q [ | some x ↦ f x | none ↦ z ])) (sym y.1) (hf y.0 y.1)
+  | inr n0 ↦ subst (λ q. Keeps R (elim q [ | some x ↦ f x | none ↦ z ])) (sym n0) hz
+]
+
+-- ---- The guard on each call
+
+-- A list's calls: each element `a` of the subject's list against its partner `x`.
+abbrev pub Pairs : (Bool → Param → ℕ → Type 0) → Bool → List ℕ → List ℕ → Type 0
+Pairs Ok inv (a ∷ ys) (x ∷ xs) = Ok inv (Ty a) x × Pairs Ok inv ys xs
+Pairs Ok inv ys xs = ⊤
+
+-- A front's calls: the subject's elements against the parts, then the rest against the tail `t`.
+abbrev pub FrontPairs : (Bool → Param → ℕ → Type 0) → Bool → List ℕ → List ℕ → ℕ → Type 0
+FrontPairs Ok inv (a ∷ ys) [] t = Ok inv (Ty a) t × FrontPairs Ok inv ys [] t
+FrontPairs Ok inv (a ∷ ys) (x ∷ xs) t = Ok inv (Ty a) x × FrontPairs Ok inv ys xs t
+FrontPairs Ok inv ys xs t = ⊤
+
+-- A type name's calls: each parameter against its argument, where that is a type, invariantly.
+abbrev pub ParamPairs : (Bool → Param → ℕ → Type 0) → List Param → List gstore-GArg → Type 0
+ParamPairs Ok (q ∷ qs) (GTy k ∷ xs) = Ok true q k × ParamPairs Ok qs xs
+ParamPairs Ok (q ∷ qs) (x ∷ xs) = ParamPairs Ok qs xs
+ParamPairs Ok qs xs = ⊤
+
+-- The same by the subject's node: a tuple's list, a `Vararg`'s front, a declaration's parameters.
+abbrev pub TupPairs : (Bool → Param → ℕ → Type 0) → Bool → Node → List ℕ → Type 0
+TupPairs Ok inv (Tuple ys) xs = Pairs Ok inv ys xs
+TupPairs Ok inv n xs = ⊤
+
+abbrev pub VarPairs : (Bool → Param → ℕ → Type 0) → Bool → Node → List ℕ → ℕ → Type 0
+VarPairs Ok inv (Tuple ys) xs t = FrontPairs Ok inv ys xs t
+VarPairs Ok inv n xs t = ⊤
+
+abbrev pub DeclPairs : (Bool → Param → ℕ → Type 0) → Option Decl → List gstore-GArg → Type 0
+DeclPairs Ok (some dd) xs = ParamPairs Ok (Decl.params dd) xs
+DeclPairs Ok none xs = ⊤
+
+-- An application's calls: those of the declaration of each ancestor the match may take.
+abbrev pub AppPairs : (Bool → Param → ℕ → Type 0) → List Decl → ℕ → Node → List gstore-GArg → Type 0
+AppPairs Ok ds w (Nominal d) xs = (e : ℕ) → sm.ancestor_of (length ds) ds w d ≡ some e → DeclPairs Ok (get_elem? ds e) xs
+AppPairs Ok ds w n xs = ⊤
+
+-- The guard from facts on the two sides: `A` of each subject element and `B` of each part.
+pub pairs-every : (Ok : Bool → Param → ℕ → Type 0) (inv : Bool) (A B : ℕ → Bool)
+    → ((a x : ℕ) → A a ≡ true → B x ≡ true → Ok inv (Ty a) x)
+    → (ys xs : List ℕ) → every A ys ≡ true → every B xs ≡ true → Pairs Ok inv ys xs
+pairs-every Ok inv A B ok (a ∷ ys) (x ∷ xs) ea eb =
+  (ok a x (and-l (A a) (every A ys) ea) (and-l (B x) (every B xs) eb),
+   pairs-every Ok inv A B ok ys xs (and-r (A a) (every A ys) ea) (and-r (B x) (every B xs) eb))
+pairs-every Ok inv A B ok ys xs ea eb = tt
+
+pub front-every : (Ok : Bool → Param → ℕ → Type 0) (inv : Bool) (A B : ℕ → Bool)
+    → ((a x : ℕ) → A a ≡ true → B x ≡ true → Ok inv (Ty a) x)
+    → (ys xs : List ℕ) (t : ℕ) → every A ys ≡ true → every B xs ≡ true → B t ≡ true → FrontPairs Ok inv ys xs t
+front-every Ok inv A B ok (a ∷ ys) [] t ea eb bt =
+  (ok a t (and-l (A a) (every A ys) ea) bt, front-every Ok inv A B ok ys [] t (and-r (A a) (every A ys) ea) eb bt)
+front-every Ok inv A B ok (a ∷ ys) (x ∷ xs) t ea eb bt =
+  (ok a x (and-l (A a) (every A ys) ea) (and-l (B x) (every B xs) eb),
+   front-every Ok inv A B ok ys xs t (and-r (A a) (every A ys) ea) (and-r (B x) (every B xs) eb) bt)
+front-every Ok inv A B ok ys xs t ea eb bt = tt
+
+-- The guard from a fact `B` on the parts alone.
+pub pairs-right : (Ok : Bool → Param → ℕ → Type 0) (inv : Bool) (B : ℕ → Bool) → ((a x : ℕ) → B x ≡ true → Ok inv (Ty a) x)
+    → (ys xs : List ℕ) → every B xs ≡ true → Pairs Ok inv ys xs
+pairs-right Ok inv B ok (a ∷ ys) (x ∷ xs) eb =
+  (ok a x (and-l (B x) (every B xs) eb), pairs-right Ok inv B ok ys xs (and-r (B x) (every B xs) eb))
+pairs-right Ok inv B ok ys xs eb = tt
+
+pub front-right : (Ok : Bool → Param → ℕ → Type 0) (inv : Bool) (B : ℕ → Bool) → ((a x : ℕ) → B x ≡ true → Ok inv (Ty a) x)
+    → (ys xs : List ℕ) (t : ℕ) → every B xs ≡ true → B t ≡ true → FrontPairs Ok inv ys xs t
+front-right Ok inv B ok (a ∷ ys) [] t eb bt = (ok a t bt, front-right Ok inv B ok ys [] t eb bt)
+front-right Ok inv B ok (a ∷ ys) (x ∷ xs) t eb bt =
+  (ok a x (and-l (B x) (every B xs) eb), front-right Ok inv B ok ys xs t (and-r (B x) (every B xs) eb) bt)
+front-right Ok inv B ok ys xs t eb bt = tt
+
+-- With no guard (`⊤` everywhere), every call is guarded.
+pub params-tt : (qs : List Param) (xs : List gstore-GArg) → ParamPairs (λ i p h. ⊤) qs xs
+params-tt (q ∷ qs) (GTy k ∷ xs) = (tt, params-tt qs xs)
+params-tt (q ∷ qs) (x ∷ xs) = params-tt qs xs
+params-tt qs xs = tt
+
+pub pairs-tt : (inv : Bool) (ys xs : List ℕ) → Pairs (λ i p h. ⊤) inv ys xs
+pairs-tt inv (a ∷ ys) (x ∷ xs) = (tt, pairs-tt inv ys xs)
+pairs-tt inv ys xs = tt
+
+pub front-tt : (inv : Bool) (ys xs : List ℕ) (t : ℕ) → FrontPairs (λ i p h. ⊤) inv ys xs t
+front-tt inv (a ∷ ys) [] t = (tt, front-tt inv ys [] t)
+front-tt inv (a ∷ ys) (x ∷ xs) t = (tt, front-tt inv ys xs t)
+front-tt inv ys xs t = tt
+
+pub tup-tt : (inv : Bool) (n : Node) (xs : List ℕ) → TupPairs (λ i p h. ⊤) inv n xs
+tup-tt inv (Tuple ys) xs = pairs-tt inv ys xs
+tup-tt inv n xs = tt
+
+pub var-tt : (inv : Bool) (n : Node) (xs : List ℕ) (t : ℕ) → VarPairs (λ i p h. ⊤) inv n xs t
+var-tt inv (Tuple ys) xs t = front-tt inv ys xs t
+var-tt inv n xs t = tt
+
+pub decl-tt : (o : Option Decl) (xs : List gstore-GArg) → DeclPairs (λ i p h. ⊤) o xs
+decl-tt (some dd) xs = params-tt (Decl.params dd) xs
+decl-tt none xs = tt
+
+pub app-tt : (ds : List Decl) (w : ℕ) (n : Node) (xs : List gstore-GArg) → AppPairs (λ i p h. ⊤) ds w n xs
+app-tt ds w (Nominal d) xs = λ e at. decl-tt (get_elem? ds e) xs
+app-tt ds w n xs = tt
+
+-- ---- The walk
+
+-- The guarded calls keep `Rel`.
+abbrev pub KeepsOn : (sm.Cons → sm.Cons → Type 0) → (Bool → Param → ℕ → Type 0) → (Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → Type 0
+KeepsOn Rel Ok R = (inv : Bool) (p : Param) (h : ℕ) → Ok inv p h → Keeps Rel (R inv p h)
+
+pub walk-list : (Rel : sm.Cons → sm.Cons → Type 0) → Pre Rel → Keeps Rel sm.fail_m
+    → (Ok : Bool → Param → ℕ → Type 0) (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → KeepsOn Rel Ok R
+    → (inv : Bool) (ys xs : List ℕ) → Pairs Ok inv ys xs → Keeps Rel (sm.match_list R inv ys xs)
+walk-list Rel pr fl Ok R kr inv [] [] ok = keeps-ret-pre {E = ⊤} Rel pr tt
+walk-list Rel pr fl Ok R kr inv (a ∷ ys) (x ∷ xs) ok =
+  keeps-bind-pre Rel pr (R inv (Ty a) x) (λ u. sm.match_list R inv ys xs) (kr inv (Ty a) x ok.0)
+    (λ u. walk-list Rel pr fl Ok R kr inv ys xs ok.1)
+walk-list Rel pr fl Ok R kr inv ys xs ok = fl
+
+pub walk-front : (Rel : sm.Cons → sm.Cons → Type 0) → Pre Rel → Keeps Rel sm.fail_m
+    → (Ok : Bool → Param → ℕ → Type 0) (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → KeepsOn Rel Ok R
+    → (inv : Bool) (ys xs : List ℕ) (t : ℕ) → FrontPairs Ok inv ys xs t → Keeps Rel (sm.match_front R inv ys xs t)
+walk-front Rel pr fl Ok R kr inv [] [] t ok = keeps-ret-pre {E = ⊤} Rel pr tt
+walk-front Rel pr fl Ok R kr inv (a ∷ ys) [] t ok =
+  keeps-bind-pre Rel pr (R inv (Ty a) t) (λ u. sm.match_front R inv ys [] t) (kr inv (Ty a) t ok.0)
+    (λ u. walk-front Rel pr fl Ok R kr inv ys [] t ok.1)
+walk-front Rel pr fl Ok R kr inv (a ∷ ys) (x ∷ xs) t ok =
+  keeps-bind-pre Rel pr (R inv (Ty a) x) (λ u. sm.match_front R inv ys xs t) (kr inv (Ty a) x ok.0)
+    (λ u. walk-front Rel pr fl Ok R kr inv ys xs t ok.1)
+walk-front Rel pr fl Ok R kr inv [] (x ∷ xs) t ok = fl
+
+pub walk-params : (Rel : sm.Cons → sm.Cons → Type 0) → Pre Rel → Keeps Rel sm.fail_m
+    → (Ok : Bool → Param → ℕ → Type 0) (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → KeepsOn Rel Ok R
+    → (qs : List Param) (xs : List gstore-GArg) → ParamPairs Ok qs xs → Keeps Rel (sm.match_params R qs xs)
+walk-params Rel pr fl Ok R kr [] [] ok = keeps-ret-pre {E = ⊤} Rel pr tt
+walk-params Rel pr fl Ok R kr (q ∷ qs) (GTy k ∷ xs) ok =
+  keeps-bind-pre Rel pr (R true q k) (λ u. sm.match_params R qs xs) (kr true q k ok.0)
+    (λ u. walk-params Rel pr fl Ok R kr qs xs ok.1)
+walk-params Rel pr fl Ok R kr (q ∷ qs) (x ∷ xs) ok = walk-params Rel pr fl Ok R kr qs xs ok
+walk-params Rel pr fl Ok R kr qs xs ok = fl
+
+pub walk-tuple : (Rel : sm.Cons → sm.Cons → Type 0) → Pre Rel → Keeps Rel sm.fail_m
+    → (Ok : Bool → Param → ℕ → Type 0) (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → KeepsOn Rel Ok R
+    → (inv : Bool) (n : Node) (xs : List ℕ) → TupPairs Ok inv n xs → Keeps Rel (sm.match_tuple R inv n xs)
+walk-tuple Rel pr fl Ok R kr inv (Tuple ys) xs ok = walk-list Rel pr fl Ok R kr inv ys xs ok
+walk-tuple Rel pr fl Ok R kr inv n xs ok = fl
+
+pub walk-vararg : (Rel : sm.Cons → sm.Cons → Type 0) → Pre Rel → Keeps Rel sm.fail_m
+    → (Ok : Bool → Param → ℕ → Type 0) (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → KeepsOn Rel Ok R
+    → (inv : Bool) (n : Node) (xs : List ℕ) (t : ℕ) → VarPairs Ok inv n xs t → Keeps Rel (sm.match_vararg R inv n xs t)
+walk-vararg Rel pr fl Ok R kr inv (Tuple ys) xs t ok = walk-front Rel pr fl Ok R kr inv ys xs t ok
+walk-vararg Rel pr fl Ok R kr inv n xs t ok = fl
+
+pub walk-decl : (Rel : sm.Cons → sm.Cons → Type 0) → Pre Rel → Keeps Rel sm.fail_m
+    → (Ok : Bool → Param → ℕ → Type 0) (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → KeepsOn Rel Ok R
+    → (o : Option Decl) (xs : List gstore-GArg) → DeclPairs Ok o xs → Keeps Rel (sm.match_decl R o xs)
+walk-decl Rel pr fl Ok R kr (some dd) xs ok = walk-params Rel pr fl Ok R kr (Decl.params dd) xs ok
+walk-decl Rel pr fl Ok R kr none xs ok = fl
+
+pub walk-app : (Rel : sm.Cons → sm.Cons → Type 0) → Pre Rel → Keeps Rel sm.fail_m
+    → (Ok : Bool → Param → ℕ → Type 0) (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → KeepsOn Rel Ok R
+    → (ds : List Decl) (w : ℕ) (n : Node) (xs : List gstore-GArg) → AppPairs Ok ds w n xs → Keeps Rel (sm.match_app R ds w n xs)
+walk-app Rel pr fl Ok R kr ds w (Nominal d) xs ok =
+  keeps-opt-eq Rel (sm.ancestor_of (length ds) ds w d) (λ e. sm.match_decl R (get_elem? ds e) xs) sm.fail_m
+    (λ e at. walk-decl Rel pr fl Ok R kr (get_elem? ds e) xs (ok e at)) fl
+walk-app Rel pr fl Ok R kr ds w n xs ok = fl
+
+-- What a node's step needs: a binder's step kept, and for a tuple, a `Vararg` or an application,
+-- whatever node the subject has, its calls guarded (an application's may instead be kept outright).
+abbrev pub NodeOk : (sm.Cons → sm.Cons → Type 0) → (Bool → Param → ℕ → Type 0) → (Bool → Param → ℕ → St sm.Cons ⊤ ⊤)
+    → List Node → List Decl → Bool → Param → gstore-GNode → Type 0
+NodeOk Rel Ok R st ds inv p (Closed c) = ⊤
+NodeOk Rel Ok R st ds inv p (BVar k) = Keeps Rel (cond inv (sm.add_pin st ds k p) (sm.cov_of k p))
+NodeOk Rel Ok R st ds inv p (GTuple xs) = (n : Node) → sm.subject_node st p ≡ some n → TupPairs Ok inv n xs
+NodeOk Rel Ok R st ds inv p (GVararg xs t) = (n : Node) → sm.subject_node st p ≡ some n → VarPairs Ok inv n xs t
+NodeOk Rel Ok R st ds inv p (App w xs) = (n : Node) → sm.subject_node st p ≡ some n → Keeps Rel (sm.match_app R ds w n xs)
+NodeOk Rel Ok R st ds inv p nd = ⊤
+
+pub walk-node : (Rel : sm.Cons → sm.Cons → Type 0) → Pre Rel → Keeps Rel sm.fail_m
+    → (Ok : Bool → Param → ℕ → Type 0) (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → KeepsOn Rel Ok R
+    → (st : List Node) (ds : List Decl) (inv : Bool) (p : Param) (nd : gstore-GNode) → NodeOk Rel Ok R st ds inv p nd
+    → Keeps Rel (sm.match_node R st ds inv p nd)
+walk-node Rel pr fl Ok R kr st ds inv p (Closed c) ok = keeps-ret-pre {E = ⊤} Rel pr tt
+walk-node Rel pr fl Ok R kr st ds inv p (BVar k) ok = ok
+walk-node Rel pr fl Ok R kr st ds inv p (GTuple xs) ok =
+  keeps-opt-eq Rel (sm.subject_node st p) (λ n. sm.match_tuple R inv n xs) sm.fail_m
+    (λ n e. walk-tuple Rel pr fl Ok R kr inv n xs (ok n e)) fl
+walk-node Rel pr fl Ok R kr st ds inv p (GVararg xs t) ok =
+  keeps-opt-eq Rel (sm.subject_node st p) (λ n. sm.match_vararg R inv n xs t) sm.fail_m
+    (λ n e. walk-vararg Rel pr fl Ok R kr inv n xs t (ok n e)) fl
+walk-node Rel pr fl Ok R kr st ds inv p (App w xs) ok =
+  keeps-opt-eq Rel (sm.subject_node st p) (λ n. sm.match_app R ds w n xs) sm.fail_m ok fl
+walk-node Rel pr fl Ok R kr st ds inv p nd ok = fl
+
+-- Every guarded call of the match keeps `Rel`, by fuel, given each node's needs at a guarded handle;
+-- `Ok f` guards the calls made with fuel `f`.
+pub walk-at : (Rel : sm.Cons → sm.Cons → Type 0) → Pre Rel → Keeps Rel sm.fail_m
+    → (Ok : ℕ → Bool → Param → ℕ → Type 0) (st : List Node) (ds : List Decl) (g : List gstore-GNode)
+    → ((f : ℕ) → KeepsOn Rel (Ok f) (sm.match_at f st ds g)
+        → (inv : Bool) (p : Param) (h : ℕ) (nd : gstore-GNode) → get_elem? g h ≡ some nd → Ok (suc f) inv p h
+        → NodeOk Rel (Ok f) (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) st ds inv p nd)
+    → (f : ℕ) → KeepsOn Rel (Ok f) (sm.match_at f st ds g)
+walk-at Rel pr fl Ok st ds g step zero inv p h ok = fl
+walk-at Rel pr fl Ok st ds g step (suc f) inv p h ok =
+  keeps-opt-eq Rel (get_elem? g h) (λ nd. sm.match_node (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) st ds inv p nd) sm.fail_m
+    (λ nd e. walk-node Rel pr fl (Ok f) (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) (walk-at Rel pr fl Ok st ds g step f)
+      st ds inv p nd (step f (walk-at Rel pr fl Ok st ds g step f) inv p h nd e ok))
+    fl

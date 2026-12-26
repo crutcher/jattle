@@ -21,7 +21,8 @@ from std.Path use ap, refl, sym, subst, ◌∙◌, ◌≡◌
 from Rattle.types.specs.Lemmas.GSets use mem-node
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set_same, at_set_other
 from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt, elim-some, elim-none, elim-some1
-from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret, bind, Keeps, keeps-ret, keeps-bind
+from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret, bind, Keeps, keeps-ret, keeps-bind, Pre
+from Rattle.types.specs.Lemmas.GWalk use KeepsOn, NodeOk, walk-list, walk-front, walk-params, walk-app, walk-at, pairs-tt, front-tt, params-tt, tup-tt, var-tt, app-tt
 from Rattle.types.types use Node, Decl, Param, Ty, Declared, IntValue, BoolValue, SymValue, gstore-GNode, gstore-GArg,
     Closed, App, BVar, Free, All, GUnion, GTuple, GVararg, GTypeOf, GTy, GInt, GBool, GSym, Nominal, Tuple
 from Rattle.types.specs.Sets use has
@@ -75,12 +76,6 @@ has-append c (y ∷ ys) x h = elim (dec (eqb c y)) [
 pub has-last : (c : ℕ) (l : List ℕ) → has c (l ++ (c ∷ [])) ≡ true
 has-last c [] = grind (refl)
 has-last c (y ∷ ys) = grind (has-last c ys)
-
--- An `elim` on an option keeps what both of its arms keep.
-pub keeps-opt : {X : Type 0} (o : Option X) (f : X → St sm.Cons ⊤ ⊤) (z : St sm.Cons ⊤ ⊤)
-    → ((x : X) → Keeps Grows (f x)) → Keeps Grows z → Keeps Grows (elim o [ | some x ↦ f x | none ↦ z ])
-keeps-opt (some x) f z hf hz = hf x
-keeps-opt none f z hf hz = hz
 
 pub keeps-fail : Keeps Grows sm.fail_m
 keeps-fail s = grows-refl s
@@ -152,77 +147,42 @@ keeps-cov_of k (IntValue a) = keeps-fail
 keeps-cov_of k (BoolValue a) = keeps-fail
 keeps-cov_of k (SymValue a) = keeps-fail
 
+-- `Grows` is a preorder, and the walk (`Lemmas/GWalk`, #1395) needs no guard for it.
+pub grows-pre : Pre Grows
+grows-pre = (grows-refl, grows-trans)
+
+pub kr-on : (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → KeepsR R → KeepsOn Grows (λ i p h. ⊤) R
+kr-on R kr inv p h u = kr inv p h
+
 pub keeps-match_list : (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → KeepsR R → (inv : Bool) (ys xs : List ℕ)
     → Keeps Grows (sm.match_list R inv ys xs)
-keeps-match_list R kr inv [] [] = keeps-ret-tt
-keeps-match_list R kr inv [] (x ∷ xs) = keeps-fail
-keeps-match_list R kr inv (a ∷ ys) [] = keeps-fail
-keeps-match_list R kr inv (a ∷ ys) (x ∷ xs) =
-  keeps-bind-g (R inv (Ty a) x) (λ u. sm.match_list R inv ys xs) (kr inv (Ty a) x) (λ u. keeps-match_list R kr inv ys xs)
+keeps-match_list R kr inv ys xs = walk-list Grows grows-pre keeps-fail (λ i p h. ⊤) R (kr-on R kr) inv ys xs (pairs-tt inv ys xs)
 
 pub keeps-match_front : (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → KeepsR R → (inv : Bool) (ys xs : List ℕ) (t : ℕ)
     → Keeps Grows (sm.match_front R inv ys xs t)
-keeps-match_front R kr inv [] [] t = keeps-ret-tt
-keeps-match_front R kr inv (a ∷ ys) [] t =
-  keeps-bind-g (R inv (Ty a) t) (λ u. sm.match_front R inv ys [] t) (kr inv (Ty a) t) (λ u. keeps-match_front R kr inv ys [] t)
-keeps-match_front R kr inv [] (x ∷ xs) t = keeps-fail
-keeps-match_front R kr inv (a ∷ ys) (x ∷ xs) t =
-  keeps-bind-g (R inv (Ty a) x) (λ u. sm.match_front R inv ys xs t) (kr inv (Ty a) x) (λ u. keeps-match_front R kr inv ys xs t)
+keeps-match_front R kr inv ys xs t = walk-front Grows grows-pre keeps-fail (λ i p h. ⊤) R (kr-on R kr) inv ys xs t (front-tt inv ys xs t)
 
 pub keeps-match_params : (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → KeepsR R → (qs : List Param) (xs : List gstore-GArg)
     → Keeps Grows (sm.match_params R qs xs)
-keeps-match_params R kr [] [] = keeps-ret-tt
-keeps-match_params R kr [] (x ∷ xs) = keeps-fail
-keeps-match_params R kr (q ∷ qs) [] = keeps-fail
-keeps-match_params R kr (q ∷ qs) (GTy k ∷ xs) =
-  keeps-bind-g (R true q k) (λ u. sm.match_params R qs xs) (kr true q k) (λ u. keeps-match_params R kr qs xs)
-keeps-match_params R kr (q ∷ qs) (GInt b ∷ xs) = keeps-match_params R kr qs xs
-keeps-match_params R kr (q ∷ qs) (GBool b ∷ xs) = keeps-match_params R kr qs xs
-keeps-match_params R kr (q ∷ qs) (GSym b ∷ xs) = keeps-match_params R kr qs xs
+keeps-match_params R kr qs xs = walk-params Grows grows-pre keeps-fail (λ i p h. ⊤) R (kr-on R kr) qs xs (params-tt qs xs)
 
-pub keeps-match_tuple : (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → KeepsR R → (inv : Bool) (n : Node) (xs : List ℕ)
-    → Keeps Grows (sm.match_tuple R inv n xs)
-keeps-match_tuple R kr inv (Tuple ys) xs = keeps-match_list R kr inv ys xs
-keeps-match_tuple R kr inv n xs = keeps-fail
-
-pub keeps-match_vararg : (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → KeepsR R → (inv : Bool) (n : Node) (xs : List ℕ) (t : ℕ)
-    → Keeps Grows (sm.match_vararg R inv n xs t)
-keeps-match_vararg R kr inv (Tuple ys) xs t = keeps-match_front R kr inv ys xs t
-keeps-match_vararg R kr inv n xs t = keeps-fail
-
-pub keeps-match_decl : (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → KeepsR R → (o : Option Decl) (xs : List gstore-GArg)
-    → Keeps Grows (sm.match_decl R o xs)
-keeps-match_decl R kr (some dd) xs = keeps-match_params R kr (Decl.params dd) xs
-keeps-match_decl R kr none xs = keeps-fail
-
-pub keeps-match_app : (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → KeepsR R → (ds : List Decl) (w : ℕ) (n : Node) (xs : List gstore-GArg)
-    → Keeps Grows (sm.match_app R ds w n xs)
-keeps-match_app R kr ds w (Nominal d) xs =
-  keeps-opt (sm.ancestor_of (length ds) ds w d) (λ e. sm.match_decl R (get_elem? ds e) xs) sm.fail_m
-    (λ e. keeps-match_decl R kr (get_elem? ds e) xs) keeps-fail
-keeps-match_app R kr ds w n xs = keeps-fail
-
-pub keeps-on_subject : (st : List Node) (p : Param) (k : Node → St sm.Cons ⊤ ⊤) → ((n : Node) → Keeps Grows (k n))
-    → Keeps Grows (sm.on_subject st p k)
-keeps-on_subject st p k hk = keeps-opt (sm.subject_node st p) k sm.fail_m hk keeps-fail
-
-pub keeps-match_node : (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → KeepsR R → (st : List Node) (ds : List Decl) (inv : Bool) (p : Param)
-    (n : gstore-GNode) → Keeps Grows (sm.match_node R st ds inv p n)
-keeps-match_node R kr st ds inv p (Closed c) = keeps-ret-tt
-keeps-match_node R kr st ds true p (BVar k) = keeps-add_pin st ds k p
-keeps-match_node R kr st ds false p (BVar k) = keeps-cov_of k p
-keeps-match_node R kr st ds inv p (GTuple xs) = keeps-on_subject st p (λ n. sm.match_tuple R inv n xs) (λ n. keeps-match_tuple R kr inv n xs)
-keeps-match_node R kr st ds inv p (GVararg xs t) =
-  keeps-on_subject st p (λ n. sm.match_vararg R inv n xs t) (λ n. keeps-match_vararg R kr inv n xs t)
-keeps-match_node R kr st ds inv p (App w xs) = keeps-on_subject st p (λ n. sm.match_app R ds w n xs) (λ n. keeps-match_app R kr ds w n xs)
-keeps-match_node R kr st ds inv p n = keeps-fail
+-- A node's step keeps `Grows`, given that the calls it makes do.
+pub agree-node : (R : Bool → Param → ℕ → St sm.Cons ⊤ ⊤) → KeepsR R → (st : List Node) (ds : List Decl) (inv : Bool) (p : Param)
+    (nd : gstore-GNode) → NodeOk Grows (λ i p h. ⊤) R st ds inv p nd
+agree-node R kr st ds inv p (Closed c) = tt
+agree-node R kr st ds true p (BVar k) = keeps-add_pin st ds k p
+agree-node R kr st ds false p (BVar k) = keeps-cov_of k p
+agree-node R kr st ds inv p (GTuple xs) = λ n e. tup-tt inv n xs
+agree-node R kr st ds inv p (GVararg xs t) = λ n e. var-tt inv n xs t
+agree-node R kr st ds inv p (App w xs) = λ n e. walk-app Grows grows-pre keeps-fail (λ i p h. ⊤) R (kr-on R kr) ds w n xs (app-tt ds w n xs)
+agree-node R kr st ds inv p nd = tt
 
 -- Every match keeps `Grows`.
 pub keeps-match_at : (f : ℕ) (st : List Node) (ds : List Decl) (g : List gstore-GNode) → KeepsR (sm.match_at f st ds g)
-keeps-match_at zero st ds g inv p h = keeps-fail
-keeps-match_at (suc f) st ds g inv p h =
-  keeps-opt (get_elem? g h) (λ n. sm.match_node (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) st ds inv p n) sm.fail_m
-    (λ n. keeps-match_node (λ i2 p2 h2. sm.match_at f st ds g i2 p2 h2) (keeps-match_at f st ds g) st ds inv p n) keeps-fail
+keeps-match_at f st ds g inv p h =
+  walk-at Grows grows-pre keeps-fail (λ f2 i p2 h2. ⊤) st ds g
+    (λ f2 ih i2 p2 h2 nd e ok. agree-node (λ i3 p3 h3. sm.match_at f2 st ds g i3 p3 h3) (λ i3 p3 h3. ih i3 p3 h3 tt) st ds i2 p2 nd)
+    f inv p h tt
 
 -- ---- Agreeing with a witness
 
