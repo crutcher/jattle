@@ -1,0 +1,87 @@
+-- The unsigned form of the binary gcd loop. Dropping powers of two on
+-- the left preserves gcd because the right operand is always odd.
+from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use ltb
+from native.Gcd use gcd
+from native.Nat use div-mul_cancel, dvd_of_mod-eq-zero, two-pow-succ
+from std.Bool use cond
+from std.List use [], ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from Rattle.core.specs.Numbers.Bits use TrailingZeros
+from unknown.BaseCalls use Callee
+from unknown.BaseCommon use i
+from unknown.BaseErrors use M
+from unknown.BaseGcd use divisor
+from unknown.BaseLoop use inner
+from unknown.BaseNumbers use
+    Odd, Split, both_odd, drop_twos, gap, gcd_le, gcd_turn, gcd_twos, gcd_zero_left,
+    less_than, low_odd, low_step, low_zeros, lz_split, mag, mag_lt, mag_pos, mag_small,
+    min_le, pos, quotient, smaller
+
+-- A trailing-zero count in the library contract determines the count
+-- obtained by inspecting the low bit repeatedly in Julia's definition.
+count : (w k q : ℕ) → k < w → Odd q → low_zeros w (q * 2 ^ k) ≡ k
+count zero k q h o = absurd omega
+count (suc w) zero q h o = low_odd (suc w) _ omega
+count (suc w) (suc k) q h o =
+  let twice : q * 2 ^ suc k ≡ (q * 2 ^ k) * 2 = rw (two-pow-succ k) omega in
+  low_step w _ (omega twice) ∙ ap suc
+    (ap (low_zeros w) (let e : q * 2 ^ suc k / 2 ≡ q * 2 ^ k = omega twice in e)
+    ∙ count w k q omega o)
+
+pub counted : (a z : ℕ) → TrailingZeros 64 a z → z ≡ low_zeros 64 a
+counted zero z t = unfold low_zeros in t.of_zero refl
+counted (suc n) z t =
+  let a = suc n in
+  let (hz, o) = t.below_one omega in
+  let e = div-mul_cancel (2 ^ z) (dvd_of_mod-eq-zero (2 ^ z) {n = a} t.zeros) in
+  sym (count 64 z (a / 2 ^ z) hz o) ∙ ap (low_zeros 64) e
+
+abbrev pub eligible : ℕ → ℕ → Type 0
+eligible x y = (0 < x) × (0 < y) × (x ≡ M → ⊥)
+
+abbrev pub least : ℕ → ℕ → ℕ
+least a b = cond (ltb b a) b a
+
+abbrev pub Inv : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Type 0
+Inv x y k a b z = (k < 64) × Odd b × (z ≡ low_zeros 64 a) × (gcd a b * 2 ^ k ≡ divisor x y)
+
+pub begin : (x y : ℕ) → x < 2 ^ 64 → y < 2 ^ 64 → eligible x y →
+  let a = mag 64 x in let b = mag 64 y in
+  let za = low_zeros 64 a in let zb = low_zeros 64 b in
+  Inv x y (least za zb) a (b / 2 ^ zb) za
+begin x y hx hy (px, py, ne) =
+  let a = mag 64 x in let b = mag 64 y in
+  let za = low_zeros 64 a in let zb = low_zeros 64 b in
+  let k = least za zb in
+  let (p, ea, oa, la) = lz_split 64 a (mag_pos x px hx) (mag_lt x hx) in
+  let (q, eb, ob, lb) = lz_split 64 b (mag_pos y py hy) (mag_lt y hy) in
+  let twos = ap (λ n. gcd n b) ea ∙ ap (gcd (p * 2 ^ za)) eb
+            ∙ gcd_twos p za q zb oa ob ∙ ap (λ n. gcd n q * 2 ^ k) (sym ea) in
+  rw (ap (λ n. n / 2 ^ zb) eb ∙ quotient q zb) (min_le za zb la lb, ob, refl, sym twos)
+
+pub bound : (a z : ℕ) → 0 < a → a < 2 ^ 64 → z ≡ low_zeros 64 a → z < 64
+bound a z h l e = rw e (lz_split 64 a h l).3
+
+pub turn : (x y k a b z : ℕ) → Inv x y k a b z → 0 < a → a < 2 ^ 64 →
+  let q = a / 2 ^ z in let d = gap q b in let m = least q b in
+  Inv x y k d m (low_zeros 64 d) × (d + m < a + b)
+turn x y k a b z (hk, o, ez, value) pa ha =
+  let (q, e, oq, hz) = subst (Split 64 a) (sym ez) (lz_split 64 a pa ha) in
+  let le : q ≤ a = omega (less_than q (2 ^ z) (pos z), e) in
+  let small = smaller q b (a + b - 1) o (omega oq) (omega (le, pa)) in
+  let same = gcd_turn q b ∙ sym (drop_twos q z b o) ∙ ap (λ n. gcd n b) (sym e) in
+  rw (ap (λ n. n / 2 ^ z) e ∙ quotient q z)
+    ((hk, both_odd q b oq o, refl, ap (λ n. n * 2 ^ k) same ∙ value), omega (small, pa))
+
+pub finish : (x y k a b z : ℕ) → Inv x y k a b z → a ≡ 0 → b * 2 ^ k ≡ divisor x y
+finish x y k a b z (_, _, _, value) e =
+  ap (λ n. n * 2 ^ k) (sym (ap (λ t. gcd t b) e ∙ gcd_zero_left b)) ∙ value
+
+pub small : (x y : ℕ) → x < 2 ^ 64 → eligible x y → divisor x y < M
+small x y hx (px, py, ne) =
+  omega (mag_small x hx ne, gcd_le (mag 64 x) (mag 64 y) (mag_pos x px hx))
+
+pub nested : (x y : ℕ) → x < 2 ^ 64 → y < 2 ^ 64 → eligible x y →
+  Callee 117 [ i x, i y ] (i (divisor x y))
+nested x y hx hy (px, py, ne) w g = inner w g x y px hx (mag_small x hx ne) py hy

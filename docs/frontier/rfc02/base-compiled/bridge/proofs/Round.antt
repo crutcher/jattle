@@ -1,0 +1,132 @@
+-- Relate the adjusted numerator used by Base to rounding a quotient
+-- toward negative or positive infinity in the interpreter.
+from RattleGenerated.Prelude use ThisTarget
+mod Round ⦃this_target : ThisTarget⦄ where
+from julia.Bits use sdiv
+from words.Rounding use byte
+from Rattle.bridge.crate.needs use fld-returns-goal, cld-returns-goal
+from Prim.Native.Nat use ℕ, bit_or, bit_xor, zero, suc, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bits use test_bit, test_bit-bit_or, bit_or-lt-two-pow
+from native.Bool use eqb
+from native.Nat use div-add-mod', div-eq_of_lt-le, div-le_self, mod-lt, zero-div
+from std.Logic use ◌⊎◌
+from std.Bool use Bool, false, true, cond, not, ◌&&◌, ◌||◌
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from unknown.BaseNumbers use ashr, below_zero
+use Rattle.base.specs.Int64 as m
+use words.Cld as up
+use words.Fld as down
+
+-- Moving one unit toward zero decreases the truncated magnitude
+-- precisely when the division was exact.
+step : (a b : ℕ) → 0 < a → 0 < b →
+  (a - 1) / b + 1 ≡ cond (eqb (a % b) 0) (a / b) (a / b + 1)
+step a b pa pb = go (a / b) (div-add-mod' a b) (mod-lt a pb)
+  where
+    go : (q : ℕ) → q * b + a % b ≡ a → a % b < b →
+      (a - 1) / b + 1 ≡ cond (eqb (a % b) 0) q (q + 1)
+    go zero e h = grind (div-eq_of_lt-le {k = 0} b {m = a - 1} omega omega)
+    go (suc q) e h = cases (eqb (a % b) 0) refl
+      where
+        cases : (t : Bool) → eqb (a % b) 0 ≡ t →
+          (a - 1) / b + 1 ≡ cond t (suc q) (suc q + 1)
+        cases true he = omega (div-eq_of_lt-le {k = q} b {m = a - 1} grind grind)
+        cases false he = omega (div-eq_of_lt-le {k = suc q} b {m = a - 1} grind grind)
+
+abbrev mask : Bool → ℕ
+mask p = cond p (m.W - 1) 0
+
+shift : (x : ℕ) → x < m.W → ashr 64 x 63 ≡ mask (m.is_neg x)
+unfolding ashr below_zero
+shift x h = grind
+
+high_or : (x y : ℕ) → x < m.W → y < m.W →
+  m.is_neg (bit_or x y) ≡ (m.is_neg x || m.is_neg y)
+unfolding test_bit
+high_or x y hx hy = grind (test_bit-bit_or x y 63, bit_or-lt-two-pow 64 x y hx hy)
+
+abbrev lower : ℕ → ℕ → Bool
+lower x y = not (eqb x 0) && m.signs_differ x y
+abbrev raise : ℕ → ℕ → Bool
+raise x y = not (eqb x 0) && not (m.signs_differ x y)
+abbrev toward : ℕ → ℕ
+toward x = cond (m.is_neg x) (m.add x 1) (m.sub x 1)
+
+sign : (x y : ℕ) → x < m.W → y < m.W →
+  down.nsign x y ≡ mask (m.is_neg x || (eqb x 0 && m.is_neg y))
+sign x y hx hy =
+  let t = m.add x (down.dsign x y) in
+  let h : t < m.W = grind in
+  rw (shift (bit_or x t) (bit_or-lt-two-pow 64 x t hx h), high_or x t hx h)
+    (grind (shift y hy))
+
+xor : (p q : Bool) → bit_xor (mask p) (mask q) ≡ mask (not (eqb (mask p) (mask q)))
+xor true true = refl
+xor true false = refl
+xor false true = refl
+xor false false = refl
+
+bias : (x y : ℕ) → x < m.W → y < m.W →
+  bit_xor (down.nsign x y) (down.dsign x y) ≡ mask (lower x y)
+bias x y hx hy = rw (sign x y hx hy, shift y hy, xor) grind
+
+floor : (x y : ℕ) → x < m.W → y < m.W →
+  down.numerator x y ≡ cond (lower x y) (toward x) x
+floor x y hx hy = rw (sign x y hx hy, shift y hy) grind
+
+ceil : (x y : ℕ) → x < m.W → y < m.W →
+  up.numerator x y ≡ cond (raise x y) (toward x) x
+ceil x y hx hy = grind
+
+increment : (x y : ℕ) → x < m.W → y < m.W →
+  byte (not (eqb (up.offset x y) 0)) ≡ byte (raise x y)
+increment x y hx hy = grind
+
+-- A change of sign while moving toward zero can occur only on landing
+-- at zero itself. Its quotient is zero for either sign.
+toward_quot : (x y : ℕ) → x < m.W → 0 < x →
+  sdiv 64 (toward x) y ≡ m.of_signed (m.signs_differ x y) ((m.mag x - 1) / m.mag y)
+toward_quot x y hx p =
+  let size : m.mag (toward x) ≡ m.mag x - 1 = grind in
+  let crossed : m.is_neg (toward x) ≡ m.is_neg x ⊎ (m.mag x - 1 ≡ 0) = grind in
+  grind (size, crossed, zero-div (m.mag y))
+
+mod _ (x y : ℕ) (hx : x < m.W) (hy : y < m.W) where
+  floor_guard : down.ok x y ≡ not (m.no_quotient x y)
+  floor_guard = rw (floor x y hx hy) grind
+  ceil_guard : up.ok x y ≡ not (m.no_quotient x y)
+  ceil_guard = rw (ceil x y hx hy) grind
+
+  floor_value : 0 < y → down.answer x y ≡
+    cond (m.rounded x y && m.signs_differ x y) (m.sub (m.quot x y) 1) (m.quot x y)
+  floor_value py = go (lower x y) refl
+    where
+      go : (p : Bool) → lower x y ≡ p →
+        down.answer x y ≡ cond (m.rounded x y && m.signs_differ x y) (m.sub (m.quot x y) 1) (m.quot x y)
+      go false e = rw (bias x y hx hy, floor x y hx hy, e)
+        (grind (mod-lt (m.mag x) {m = m.mag y} grind, div-add-mod' (m.mag x) (m.mag y)))
+      go true e =
+        let eq = step (m.mag x) (m.mag y) grind grind in
+        rw (bias x y hx hy, floor x y hx hy, e, toward_quot x y hx grind)
+          (grind (eq, div-le_self (m.mag x) (m.mag y), div-le_self (m.mag x - 1) (m.mag y)))
+
+  ceil_value : 0 < y → up.answer x y ≡
+    cond (m.rounded x y && not (m.signs_differ x y)) (m.add (m.quot x y) 1) (m.quot x y)
+  ceil_value py = go (raise x y) refl
+    where
+      go : (p : Bool) → raise x y ≡ p →
+        up.answer x y ≡ cond (m.rounded x y && not (m.signs_differ x y)) (m.add (m.quot x y) 1) (m.quot x y)
+      go false e = rw (increment x y hx hy, ceil x y hx hy, e)
+        (grind (mod-lt (m.mag x) {m = m.mag y} grind, div-add-mod' (m.mag x) (m.mag y)))
+      go true e =
+        let eq = step (m.mag x) (m.mag y) grind grind in
+        rw (increment x y hx hy, ceil x y hx hy, e, toward_quot x y hx grind)
+          (grind (eq, div-le_self (m.mag x) (m.mag y), div-le_self (m.mag x - 1) (m.mag y)))
+
+pub fld-returns {𝓁} : fld-returns-goal {𝓁}
+fld-returns t = grind (floor_guard t.args.x t.args.y t.ranges.x t.ranges.y,
+                        floor_value t.args.x t.args.y t.ranges.x t.ranges.y)
+
+pub cld-returns {𝓁} : cld-returns-goal {𝓁}
+cld-returns t = grind (ceil_guard t.args.x t.args.y t.ranges.x t.ranges.y,
+                        ceil_value t.args.x t.args.y t.ranges.x t.ranges.y)

@@ -11,6 +11,7 @@ The research of RFC 02 (crutcher/verne#921), with RFC 01 and 12. This branch, `r
 | [stackless](stackless) | An interpreter in Rattle with every call as data, under one contract that stays as it learns more | proved; covers very little so far |
 | [same-state](same-state) | A program never misses an object that nothing leads to: one proof for the whole definition, written by a script | proved, for objects without an address |
 | [needs](needs) | The seven things that RFC 02 wants from frames as data, each with a program, beside `main` and Julia; and five new uses tried small | runs with one command; several are theorems |
+| [base-compiled](base-compiled) | 15 methods of `Base` on `Int64`, compiled, each with a theorem for all inputs | proved; about half of the hand-written lines are shared |
 | [plain-rattle](plain-rattle) | Four Julia loops as compiled Rattle functions that return exactly what the definition's run returns; a script wrote them | proved; faster than `julia -O1` on these four |
 | [plain-gpu](plain-gpu) | Three of these functions as a map over an array on a graphics card, compared with Julia on 100 million inputs; what a proof for the card must assume | the map is proved from stated assumptions; the card itself is tested, not proved |
 | [fast-paths](fast-paths) | `main`'s hand-written operations on `Int64` against Julia's own code, for all inputs | proved, 13 functions |

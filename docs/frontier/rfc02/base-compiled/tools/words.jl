@@ -1,0 +1,16 @@
+# Collect Base's methods. The proofs start at the methods themselves.
+t001() = rem(-7, 3)
+t002() = div(-7, 3)
+t003() = mod(-7, 3)
+t004() = fld(-7, 3)
+t005() = cld(-7, 3)
+t006() = abs(-7)
+t007() = flipsign(7, -3)
+t008() = copysign(-7, 3)
+t009() = iseven(-6)
+t010() = isodd(7)
+t011() = trailing_zeros(16)
+t012() = divrem(-7, 3)
+# Include the constructor called on the checked rounding paths.
+t013() = fld(7, 0)
+t014() = cld(typemin(Int64), -1)
