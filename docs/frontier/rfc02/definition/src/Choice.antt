@@ -271,58 +271,70 @@ abbrev pub is_one : Defs → Var → Ty → Bool
 is_one D v a = (is_bottom (upper v) || leaf D (upper v) || leb 2 (loose (var_ref v) a) && not (tight (var_ref v) a))
   && (is_bottom (lower v) || leaf_or_var D (lower v))
 
--- `t` is a variable, and `u` its bound, or that one's
-abbrev pub is_under : Ty → Ty → Bool
-is_under (var (tvar r x lo hi)) u = same_ty hi u || is_under hi u
-is_under t u = false
-
--- or `u` is a variable, and `t` its lower bound
+-- `u` is a variable, and `t` its lower bound
 abbrev pub is_low : Ty → Ty → Bool
 is_low t (var v) = same_ty t (lower v)
 is_low t u = false
-
--- those that no other one of them bounds
-abbrev pub topmost : List Ty → List Ty → List Ty
-topmost all [] = []
-topmost all (t ∷ ts) = cond (bounded all) (topmost all ts) (t ∷ topmost all ts)
-  where
-    bounded : List Ty → Bool
-    bounded [] = false
-    bounded (u ∷ us) = is_under t u || is_low t u || bounded us
 
 -- An argument that is a type is looked up as `TypeEgal{x}`; as an argument of one concrete type with others it counts as its kind.
 abbrev pub as_kind : Ty → Ty
 as_kind (only (typ x)) = kind_of x
 as_kind t = t
 
--- **The diagonal rule:** `T` in `Tuple{T, T}`, if it stands in no invariant place, is one concrete type.
--- A variable whose upper bound is `Union{}` stands for nothing there, but its place counts: `Tuple{W, Real} where W<:Union{}` isn't below `Tuple{T, T}`.
-abbrev pub straight : Defs → List Ty → Bool
-straight D (t ∷ (u ∷ us)) = elim (some_type (t ∷ (u ∷ us))) [ [] ↦ true | a ∷ others ↦ elim (topmost (a ∷ others) (a ∷ others)) [
-      b ∷ more_of_them ↦ all_same b more_of_them && leaf_or_var D b
-    | [] ↦ false
-    ] ]
+-- a variable's upper bound, and that one's, until it is no variable
+abbrev pub uppers : Ty → List Ty
+uppers (var (tvar r x lo hi)) = hi ∷ uppers hi
+uppers t = []
+
+abbrev pub roof : Ty → Ty
+roof (var (tvar r x lo hi)) = roof hi
+roof t = t
+
+-- a variable's lower bound, and that one's, as long as that isn't one concrete type
+abbrev pub lowers : Defs → Ty → List Ty
+lowers D (var (tvar r x lo hi)) = cond (is_bottom lo || leaf D lo) [] (lo ∷ lowers D lo)
+lowers D t = []
+
+-- Does `t` lie below `u` whatever else is known? Of a variable on the left only its upper bound counts, and of one on the right its lower bound.
+-- Nothing is asked of a type with a variable inside (rc1, jltypes.c:696–732).
+abbrev pub simply_below : Ask → Defs → Ty → Ty → Bool
+simply_below J D t u = has_ty u (t ∷ uppers t) || is_bottom (roof t) || above_it (roof t) (u ∷ lowers D u)
   where
-    some_type : List Ty → List Ty
-    some_type [] = []
-    some_type (var v ∷ ts) = cond (is_bottom (upper v)) (some_type ts) (var v ∷ some_type ts)
-    some_type (s ∷ ts) = s ∷ some_type ts
-straight D ts = true
+    above_it : Ty → List Ty → Bool
+    above_it a [] = false
+    above_it a (b ∷ bs) = same_ty a b || is_any b || not (open_ty [] a || open_ty [] b) && is_yes (J.below [] a b) || above_it a bs
+
+-- What a variable has to contain, joined with its declared lower bound, one after the other: `ts` has the last one first. Of two that lie below each
+-- other the earlier one stays. A type that is a variable's lower bound lies below that one (subtype.c:969–990, jltypes.c:862–935).
+abbrev pub joined : Ask → Defs → Var → List Ty → List Ty
+joined J D v [] = members (lower v) []
+joined J D v (t ∷ ts) = let before = joined J D v ts in cond (below_one before) before (join (others before) (t ∷ []))
+  where
+    under_it : Ty → Ty → Bool
+    under_it a b = is_low a b || not (is_low b a) && simply_below J D a b
+    below_one : List Ty → Bool
+    below_one [] = false
+    below_one (u ∷ us) = under_it t u || below_one us
+    others : List Ty → List Ty
+    others [] = []
+    others (u ∷ us) = cond (under_it u t) (others us) (u ∷ others us)
+
+-- **The diagonal rule:** `T` in `Tuple{T, T}`, if it stands in no invariant place, is one concrete type (rc1, subtype.c:2015–2030).
+abbrev pub straight : Defs → List Ty → Bool
+straight D [] = true
+straight D (t ∷ []) = is_bottom t || leaf_or_var D t
+straight D ts = false
 
 -- What it contains by standing in a tuple; none: that breaks the diagonal rule. All that it has to contain counts, its lower bound too; and if that is
 -- no concrete type itself, then the variable needn't be one.
-abbrev pub contained : Defs → Binder → Option (List Ty)
-contained D b = let ts = b.contains in let lo = lower b.name in
+abbrev pub contained : Ask → Defs → Binder → Option (List Ty)
+contained J D b = let ts = b.contains in let lo = lower b.name in
   cond (b.fixed || leb (len ts) 1 || not (is_bottom lo || leaf D lo)) (some ts)
-    (let all = with_low lo (join ts b.above) in
-      cond (straight D all) (some ts) (cond (straight D (each as_kind all)) (some (each as_kind ts)) none))
-  where
-    with_low : Ty → List Ty → List Ty
-    with_low bottom ts = ts
-    with_low lo ts = lo ∷ ts
+    (let all = joined J D b.name (join ts b.above) in
+      cond (straight D all) (some ts) (cond (straight D (no_repeats (each as_kind all))) (some (each as_kind ts)) none))
 
-abbrev pub crooked : Defs → Binder → Bool
-crooked D b = elim b.pin [ some v ↦ false | none ↦ elim (contained D b) [ some ts ↦ false | none ↦ true ] ]
+abbrev pub crooked : Ask → Defs → Binder → Bool
+crooked J D b = elim b.pin [ some v ↦ false | none ↦ elim (contained J D b) [ some ts ↦ false | none ↦ true ] ]
 
 -- What it turned out to be. None: nothing was asked of it.
 abbrev pub meant : Binder → Option Val
@@ -359,39 +371,20 @@ is_sure J e b = b.sure || had_to b.maybe
     had_to [] = false
     had_to ((a, earlier) ∷ others) = not (any_holds J e (each (J.below e a) earlier)) || had_to others
 
--- a variable's upper bound, and that one's, until it is no variable
-abbrev pub roof : Ty → Ty
-roof (var (tvar r x lo hi)) = roof hi
-roof t = t
-
--- What a variable has to contain, joined with its declared lower bound: without those that lie below another. Of a variable in there only the declared
--- upper bound counts, and of a type with one inside nothing (rc1, jltypes.c:696–732). A type that is such a variable's lower bound lies below it
--- (subtype.c:984–987).
-abbrev pub joined : Ask → Var → List Ty → List Ty
-joined J v ts = kept [] (no_repeats (members (lower v) ts))
-  where
-    kept : List Ty → List Ty → List Ty
-    kept done [] = done
-    kept done (t ∷ ts) = cond (below_one (join done ts)) (kept done ts) (kept (join done (t ∷ [])) ts)
-      where
-        below_one : List Ty → Bool
-        below_one [] = false
-        below_one (u ∷ us) = is_any u || is_low t u || not (is_low u t || open_ty [] (roof t) || open_ty [] u) && is_yes (J.below [] (roof t) u) || below_one us
-
 -- The same, for a method's static parameter (rc1, subtype.c:1880–1947, 2122–2138). All that it has to contain and its declared lower bound are joined.
 -- One concrete type gives the parameter its value. Another type does only without a declared lower bound: with one there are several that would do. If a
 -- variable of ours is left in there, it has none. A variable that has to contain nothing has its lower bound, if it stood in an invariant place of another
 -- bound, and else a value only if nothing but `Union{}` lies below its upper bounds. An argument that is a type gives its kind, but not where the
 -- variable bounds another one.
 abbrev pub given_as : Ask → Defs → List Binder → Binder → Option Val
-given_as J D e b = elim b.pin [ some v ↦ cond (is_sure J e b) (some (with_low v)) none | none ↦ cond (is_sure J e b) (elim (join (or_else (contained D b) []) b.above) [
-    [] ↦ cond (is_bottom (lower b.name)) least (one (joined J b.name []) true)
-  | t ∷ ts ↦ one (no_repeats (as_told (joined J b.name (t ∷ ts)))) (is_bottom (lower b.name))
+given_as J D e b = elim b.pin [ some v ↦ cond (is_sure J e b) (some (with_low v)) none | none ↦ cond (is_sure J e b) (elim (join (or_else (contained J D b) []) b.above) [
+    [] ↦ cond (is_bottom (lower b.name)) least (one (joined J D b.name []) true)
+  | t ∷ ts ↦ one (no_repeats (as_told (joined J D b.name (t ∷ ts)))) (is_bottom (lower b.name))
   ]) least ]
   where
     -- it equals `t`, but rc1 doesn't look at the lower bound if that is its upper bound
     with_low : Val → Val
-    with_low (typ t) = typ (cond (open_ty [] (lower b.name)) t (union_of (joined J b.name (t ∷ []))))
+    with_low (typ t) = typ (cond (open_ty [] (lower b.name)) t (union_of (joined J D b.name (t ∷ []))))
     with_low v = v
     has_ours : List Ty → Bool
     has_ours [] = false
@@ -558,7 +551,7 @@ up_to_bounds J e t v = cond (same_ty t (lower v)) (yes e) (below_bound J e t (up
 abbrev pub in_bounds : Ask → Defs → List Binder → Binder → Val → Answer
 in_bounds J D e b (typ t) = let v = b.name in each_way (sure_if (is_sure J (b ∷ e) b) e) (elim b.pin [
     some x ↦ and_then (from_outside e t (up_to_bounds J e t v)) (λ e'. cond (not (eqb (open_lengths e) (open_lengths e'))) no
-      (cond (is_bottom (lower v) || same_ty t (upper v)) (yes e') (ours_below J D t (joined J v (t ∷ [])) e')))
+      (cond (is_bottom (lower v) || same_ty t (upper v)) (yes e') (ours_below J D t (joined J D v (t ∷ [])) e')))
   | none ↦ all_up_to e (no_repeats (join b.contains b.above))
   ])
   where
@@ -572,19 +565,19 @@ abbrev pub stays_within : Ask → Defs → Binder → List Ty → List Binder �
 stays_within J D b [] e = yes e
 stays_within J D b (u ∷ us) e = and_then (elim b.pin [
     some v ↦ elim v [ typ t ↦ apart e (J.below [] t u) | _ ↦ no ]
-  | none ↦ ours_below J D u (joined J b.name (join b.contains b.above)) e
+  | none ↦ ours_below J D u (joined J D b.name (join b.contains b.above)) e
   ]) (stays_within J D b us)
 
 -- If only the kinds of its types are one type, that has to fit its bound too
 abbrev pub kinds_fit : Ask → Defs → Binder → Answer
-kinds_fit J D b = elim (contained D b) [
+kinds_fit J D b = elim (contained J D b) [
     some ts ↦ elim ts [ t ∷ others ↦ cond (elim b.pin [ some v ↦ true | none ↦ false ] || open_ty [] (upper b.name) || all_same t b.contains) (yes []) (J.below [] t (upper b.name)) | [] ↦ yes [] ]
   | none ↦ yes []
   ]
 
 abbrev pub closing : Ask → Defs → List Binder → Answer
 closing J D [] = no
-closing J D (b ∷ e) = if_so (fits_pin J b.pin (join b.contains b.above)) (and_then (stays_within J D b b.within e) (λ e'. cond (crooked D b) no
+closing J D (b ∷ e) = if_so (fits_pin J b.pin (join b.contains b.above)) (and_then (stays_within J D b b.within e) (λ e'. cond (crooked J D b) no
   (if_so (kinds_fit J D b) (elim (meant b) [ none ↦ yes e' | some v ↦ in_bounds J D e' b v ]))))
 
 -- ---- Below
@@ -835,11 +828,18 @@ equal_open J D e (every v p) (named m qs) = both_ways J D e (every v p) (named m
 equal_open J D e (named n ps) (every w q) = both_ways J D e (named n ps) (every w q)
 equal_open J D e p q = no
 
+-- What it contained before it was pinned lay below its own upper bound then. The pin alone doesn't say so if that is a variable with bounds that
+-- contradict each other (rc1, subtype.c:1412–1421).
 abbrev pub equal_var : Ask → List Binder → Val → Var → Answer
 equal_var J e p v = elim (found (var_ref v) e) [
     none ↦ apart e (same_param J p (typ (var v)))
-  | some b ↦ elim b.pin [ none ↦ yes (changed (var_ref v) (λ c. record c { pin = some p; sure = true }) e) | some x ↦ apart (changed (var_ref v) (λ c. record c { sure = true }) e) (same_param J x p) ]
+  | some b ↦ elim b.pin [ none ↦ if_so (all_below (upper b.name) (join b.contains b.above)) (yes (changed (var_ref v) (λ c. record c { pin = some p; sure = true }) e)) | some x ↦ apart (changed (var_ref v) (λ c. record c { sure = true }) e) (same_param J x p) ]
   ]
+  where
+    all_below : Ty → List Ty → Answer
+    all_below hi [] = yes []
+    all_below hi (var w ∷ ts) = cond (open_ty [] hi) (yes []) (if_so (J.below [] (var w) hi) (all_below hi ts))
+    all_below hi (t ∷ ts) = all_below hi ts
 
 abbrev pub equal_by : Ask → Defs → List Binder → Val → Val → Answer
 equal_by J D e p (typ (var v)) = equal_var J e p v

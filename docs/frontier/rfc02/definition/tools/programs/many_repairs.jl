@@ -267,3 +267,19 @@ function t058()
         x::Tuple{TextInTuple,"a"}
     end
 end
+
+# F69. What a variable has to contain is joined with its lower bound, one after the other, and that join has to be one concrete type.
+function t059()
+    ((Tuple{W,W} where Int<:W<:Int) <: (Tuple{S,S} where S>:Int),
+     (Tuple{V,Int} where {W>:Number,W<:V<:Int}) <: (Tuple{U,U} where U),
+     (Tuple{Int,V} where {W>:Number,W<:V<:Int}) <: (Tuple{U,U} where U),
+     (Tuple{T,T} where {W>:Any,W<:T<:Union{}}) <: (Tuple{U,U} where U>:Vector{Int}),
+     (Tuple{Tuple{V},V} where {W>:Integer,W<:V<:Union{}}) <: (Tuple{Tuple{U},U} where U))
+end
+# F69. What a variable contained before it was pinned lay below its own bound.
+function t060()
+    ((Tuple{W,Type{V}} where {W>:Vector,W<:V<:Union{}}) <: (Tuple{U,Type{U}} where U<:Vector),
+     (Tuple{Tuple{W},Vector{T}} where {W>:Number,W<:T<:Union{}}) <: (Tuple{Tuple{U},Vector{U}} where U<:Real),
+     (Tuple{U,Vector{U}} where U>:Int) <: (Tuple{W,Vector{V}} where {W>:Any,V>:W}),
+     (Tuple{Vector{U},Vector{U}} where U>:Union{Nothing,Int}) <: (Tuple{Vector{T},Vector{T}} where {W<:Number,W<:V<:Union{Nothing,Int},T>:V}))
+end

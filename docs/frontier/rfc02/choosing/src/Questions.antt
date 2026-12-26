@@ -12,14 +12,14 @@ from julia.State use Defs, Event, adds, Ty, Val, Vals, Var, bottom, every, made,
 from julia.Lists use nth, each, join, len, or_else
 from julia.Maps use same_ref
 from julia.Types use
-    pack, alike, any_free, given, kind_of, lower, members, no_repeats, open_ty, put_ty, same_ty, same_val, union_of, upper, var_ref
+    pack, alike, any_free, given, has_ty, kind_of, lower, members, no_repeats, open_ty, put_ty, same_ty, same_val, union_of, upper, var_ref
 from julia.Rows use Verdict, Choice, runs, nobody, unsettled
 from julia.Choice use
     Answer, Ask, Binder, Fit, ANY_TYPE, ONE_TYPE, PATIENCE, all_equal, all_same, alternatives, and_then, apart,
     arms, as_kind, as_now, ask, below_var, can't_tell, changed, either, equal_every, equal_var, fit, fit_closed,
-    misses, doubtful, each_way, fits, fits_pin, fitting, from_outside, held, is_any, is_bottom, is_bound, is_kind, is_member,
-    is_noted, is_one_of, is_sure, is_type_type, is_yes, joined, loose, meant, mentions, mentions_val, no, one_of_them, open_lengths, open_still,
-    or_fit, or_try, renamed, same_param, sure_if, tight, topmost, tuples, unknown, up_to_bounds, verdict, way, within_kinds,
+    misses, doubtful, roof, uppers, each_way, fits, fits_pin, fitting, from_outside, held, is_any, is_bottom, is_bound, is_kind, is_member,
+    is_noted, is_one_of, is_sure, is_type_type, is_low, is_yes, loose, meant, mentions, mentions_val, no, one_of_them, open_lengths, open_still,
+    or_fit, or_try, renamed, same_param, sure_if, tight, tuples, unknown, up_to_bounds, verdict, way, within_kinds,
     yes, if_so, ours
 from choosing.Hierarchy use Same, leaf_eq
 from choosing.Order use apart_eq
@@ -32,34 +32,53 @@ mod _ (leaf : Ty → Bool) (disjoint : (Ty → Ty → Verdict) → Ty → Ty →
   abbrev is_one : Var → Ty → Bool
   is_one v a = (is_bottom (upper v) || leaf (upper v) || leb 2 (loose (var_ref v) a) && not (tight (var_ref v) a))
     && (is_bottom (lower v) || leaf_or_var (lower v))
-  abbrev straight : List Ty → Bool
-  straight (t ∷ (u ∷ us)) = elim (some_type (t ∷ (u ∷ us))) [ [] ↦ true | a ∷ others ↦ elim (topmost (a ∷ others) (a ∷ others)) [
-        b ∷ more_of_them ↦ all_same b more_of_them && leaf_or_var b
-      | [] ↦ false
-      ] ]
+  -- a variable's lower bound, and that one's, as long as that isn't one concrete type
+  abbrev lowers : Ty → List Ty
+  lowers (var (tvar r x lo hi)) = cond (is_bottom lo || leaf lo) [] (lo ∷ lowers lo)
+  lowers t = []
+
+  -- Does `t` lie below `u` whatever else is known? Of a variable on the left only its upper bound counts, and of one on the right its lower bound.
+  -- Nothing is asked of a type with a variable inside (rc1, jltypes.c:696–732).
+  abbrev simply_below : Ask → Ty → Ty → Bool
+  simply_below J t u = has_ty u (t ∷ uppers t) || is_bottom (roof t) || above_it (roof t) (u ∷ lowers u)
     where
-      some_type : List Ty → List Ty
-      some_type [] = []
-      some_type (var v ∷ ts) = cond (is_bottom (upper v)) (some_type ts) (var v ∷ some_type ts)
-      some_type (s ∷ ts) = s ∷ some_type ts
-  straight ts = true
+      above_it : Ty → List Ty → Bool
+      above_it a [] = false
+      above_it a (b ∷ bs) = same_ty a b || is_any b || not (open_ty [] a || open_ty [] b) && is_yes (J.below [] a b) || above_it a bs
+
+  -- What a variable has to contain, joined with its declared lower bound, one after the other: `ts` has the last one first. Of two that lie below each
+  -- other the earlier one stays. A type that is a variable's lower bound lies below that one (subtype.c:969–990, jltypes.c:862–935).
+  abbrev joined : Ask → Var → List Ty → List Ty
+  joined J v [] = members (lower v) []
+  joined J v (t ∷ ts) = let before = joined J v ts in cond (below_one before) before (join (others before) (t ∷ []))
+    where
+      under_it : Ty → Ty → Bool
+      under_it a b = is_low a b || not (is_low b a) && simply_below J a b
+      below_one : List Ty → Bool
+      below_one [] = false
+      below_one (u ∷ us) = under_it t u || below_one us
+      others : List Ty → List Ty
+      others [] = []
+      others (u ∷ us) = cond (under_it u t) (others us) (u ∷ others us)
+
+  -- **The diagonal rule:** `T` in `Tuple{T, T}`, if it stands in no invariant place, is one concrete type (rc1, subtype.c:2015–2030).
+  abbrev straight : List Ty → Bool
+  straight [] = true
+  straight (t ∷ []) = is_bottom t || leaf_or_var t
+  straight ts = false
 
   -- What it contains by standing in a tuple; none: that breaks the diagonal rule. All that it has to contain counts, its lower bound too; and if that is
   -- no concrete type itself, then the variable needn't be one.
-  abbrev contained : Binder → Option (List Ty)
-  contained b = let ts = b.contains in let lo = lower b.name in
+  abbrev contained : Ask → Binder → Option (List Ty)
+  contained J b = let ts = b.contains in let lo = lower b.name in
     cond (b.fixed || leb (len ts) 1 || not (is_bottom lo || leaf lo)) (some ts)
-      (let all = with_low lo (join ts b.above) in
-        cond (straight all) (some ts) (cond (straight (each as_kind all)) (some (each as_kind ts)) none))
-    where
-      with_low : Ty → List Ty → List Ty
-      with_low bottom ts = ts
-      with_low lo ts = lo ∷ ts
+      (let all = joined J b.name (join ts b.above) in
+        cond (straight all) (some ts) (cond (straight (no_repeats (each as_kind all))) (some (each as_kind ts)) none))
 
-  abbrev crooked : Binder → Bool
-  crooked b = elim b.pin [ some v ↦ false | none ↦ elim (contained b) [ some ts ↦ false | none ↦ true ] ]
+  abbrev crooked : Ask → Binder → Bool
+  crooked J b = elim b.pin [ some v ↦ false | none ↦ elim (contained J b) [ some ts ↦ false | none ↦ true ] ]
   abbrev given_as : Ask → List Binder → Binder → Option Val
-  given_as J e b = elim b.pin [ some v ↦ cond (is_sure J e b) (some (with_low v)) none | none ↦ cond (is_sure J e b) (elim (join (or_else (contained b) []) b.above) [
+  given_as J e b = elim b.pin [ some v ↦ cond (is_sure J e b) (some (with_low v)) none | none ↦ cond (is_sure J e b) (elim (join (or_else (contained J b) []) b.above) [
       [] ↦ cond (is_bottom (lower b.name)) least (one (joined J b.name []) true)
     | t ∷ ts ↦ one (no_repeats (as_told (joined J b.name (t ∷ ts)))) (is_bottom (lower b.name))
     ]) least ]
@@ -87,7 +106,7 @@ mod _ (leaf : Ty → Bool) (disjoint : (Ty → Ty → Verdict) → Ty → Ty →
       as_told : List Ty → List Ty
       as_told ts = cond (eqb (len b.within) 0 && (leb 2 (len b.contains) && not b.fixed || eqb (len b.contains) 1 && eqb (len b.above) 0)) (each as_kind ts) ts
   abbrev kinds_fit : Ask → Binder → Answer
-  kinds_fit J b = elim (contained b) [
+  kinds_fit J b = elim (contained J b) [
       some ts ↦ elim ts [ t ∷ others ↦ cond (elim b.pin [ some v ↦ true | none ↦ false ] || open_ty [] (upper b.name) || all_same t b.contains) (yes []) (J.below [] t (upper b.name)) | [] ↦ yes [] ]
     | none ↦ yes []
     ]
@@ -127,7 +146,7 @@ mod _ (leaf : Ty → Bool) (disjoint : (Ty → Ty → Verdict) → Ty → Ty →
 
   abbrev closing : Ask → List Binder → Answer
   closing J [] = no
-  closing J (b ∷ e) = if_so (fits_pin J b.pin (join b.contains b.above)) (and_then (stays_within J b b.within e) (λ e'. cond (crooked b) no
+  closing J (b ∷ e) = if_so (fits_pin J b.pin (join b.contains b.above)) (and_then (stays_within J b b.within e) (λ e'. cond (crooked J b) no
     (if_so (kinds_fit J b) (elim (meant b) [ none ↦ yes e' | some v ↦ in_bounds J e' b v ]))))
 
 -- Lines 550–555, 578–582, 605–615, 629–631, 697–725, 753–762, 776–798.
