@@ -12,7 +12,7 @@ bazel build //crates/verne/types/driver:types_driver_unproved
 printf 'normal %s\n' 000111 | bazel-bin/crates/verne/types/driver/types_driver_unproved
 ```
 
-- **Input:** `normal p`, `idem p`, `sub p`, `ms p`, `dispatch p`, `typeof p`, `vhash p`, `gthash p`, `flags p`, `thash p`, `layout p`, `subenv p`, `subopen p` or `gnorm p`, a program as its bytes in hex, two digits to a byte (`driver::hex_bytes`, #1657): a leading `00` is a byte of the program (`Int64`), an odd number of digits reads as if led by `0`, and a program that isn't hex is answered `error`. Each byte is:
+- **Input:** `normal p`, `idem p`, `sub p`, `ms p`, `dispatch p`, `typeof p`, `vhash p`, `gthash p`, `flags p`, `thash p`, `layout p`, `subenv p`, `wdispatch p`, `subopen p` or `gnorm p`, a program as its bytes in hex, two digits to a byte (`driver::hex_bytes`, #1657): a leading `00` is a byte of the program (`Int64`), an odd number of digits reads as if led by `0`, and a program that isn't hex is answered `error`. Each byte is:
   - a leaf, 0 to 15: `Int64`, `Int8`, `Float64`, `Bool`, `Nothing`, `Real`, `Integer`, `Signed`,
     `Any`, `Union{}`, `Number`, `DataType`, `Union`, `UnionAll`, `Core.TypeEq`, `Core.TypeofBottom`;
   - 66: `UnitRange{Int64}`;
@@ -34,6 +34,17 @@ printf 'normal %s\n' 000111 | bazel-bin/crates/verne/types/driver/types_driver_u
   called at `a` (`jl_type_intersection_with_env`), `no` where `a <: b` is false, and `open` where Julia
   leaves a parameter undefined (`f(::Tuple{T,T}) where T>:Integer` at `(1, true)`), which any answer
   agrees with: `sub_env`'s values are checked by `try_env`, so any it gives shows `a <: b`.
+- **`wdispatch p`** (#1234): `p` is `n` (1 or 2), each binder's bounds (as `subenv`'s), `m`, a program
+  as above whose top type is a call's and the `m` below it signatures, the byte 255, and a body as
+  `subenv`'s: the `where` signature `body where T1, …`. The table is the `where` signature (entry 0,
+  live from world 1), then the others in order (entry `k` from world `k + 1`), and the call is in world
+  `m + 1`. It prints `runs k` (`dispatch::dispatch`), and for entry 0 its static parameters
+  (`dispatch::static_params`), each in hex; `none`; `ambiguous`; `refused` where dispatch gives up, or
+  where the body isn't a tuple or has a union with `Any` (Julia makes `Union{Any, Type{T}}` `Any`,
+  which changes `T`'s count for the diagonal rule); `bad` where a signature or the call isn't a tuple.
+  Julia's side defines the methods in the same order, the `where` one from an expression that names its
+  variables, and finds the call's with `which`; `ambiguous` where no method is found but one has the
+  call's type under its signature, and `open` where a static parameter is left undefined.
 - **`subopen p`** (#1385, #1386): `p` is a left side, the byte 255, and a right side. A side is `n` (1 or 2 on
   the left, 0 to 2 on the right), each binder's bounds outermost first (as `subenv`'s, and 3 for
   `Int64<:T<:Int64`), and an open program for its body (as `subenv`'s body). It prints `yes` where
@@ -70,6 +81,6 @@ printf 'normal %s\n' 000111 | bazel-bin/crates/verne/types/driver/types_driver_u
   whole input, and the tests check `respond` on cases from the regression file, against what the driver
   wrote for them when the difftest agreed with Julia.
 - **Unproved:** it only parses the programs and writes the answers. What it prints comes from
-  `sub_closed` (for `subenv`), `search_open` (for `subopen`), `apply_g`, `apply_tuple_g`, `union_g` and `show_open` (for `gnorm`), `union_of`, `tuple_of`, `show_type`, `is_subtype_fast` (for `sub`), `more_specific` (for `ms`), `dispatch::dispatch` (for `dispatch`), the flags and `isbits`, the type-hash rule (for `thash`), values' `objectid` and `hash` (for `vhash`), `UnionAll`s' (for `gthash`), each proved to its spec.
+  `sub_closed` (for `subenv`), `search_open` (for `subopen`), `apply_g`, `apply_tuple_g`, `union_g` and `show_open` (for `gnorm`), `union_of`, `tuple_of`, `show_type`, `is_subtype_fast` (for `sub`), `more_specific` (for `ms`), `dispatch::dispatch` (for `dispatch`; with `dispatch::static_params`, for `wdispatch`), the flags and `isbits`, the type-hash rule (for `thash`), values' `objectid` and `hash` (for `vhash`), `UnionAll`s' (for `gthash`), each proved to its spec.
 - **Against Julia:** `tools/typescript/src/difftest.ts types` compares every answer with Julia's. A driver that
   mapped `Real` to `Integer` made 181 of 1,000 cases differ.

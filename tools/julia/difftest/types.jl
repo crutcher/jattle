@@ -136,6 +136,75 @@ function dispatch_of(t)
     string("runs ", index[m])
 end
 
+# `wdispatch` (#1234): `n` (1 or 2), the binders' bound codes (as `subenv`'s), `m`, a closed program whose
+# top is a call's type and the `m` below it signatures without binders, 255, and an open program for a
+# `where` signature's body (as `subenv`'s). The `where` signature is defined first, then the others in
+# order, each as a method of a fresh function; `which` finds the call's method in the newest world:
+# `runs k` for the `k`th definition (from 0), with, for the `where` one, its static parameters
+# (`jl_type_intersection_with_env`, each in hex); else `ambiguous` if some method applies (the call's
+# type under its signature), else `none`; `open` where Julia leaves a static parameter undetermined, which any answer
+# agrees with; `bad` where a signature or the call isn't a tuple, or a definition fails.
+# A type as an expression that builds it, its variables by name (`print` may write an alias in their place).
+# In this Julia `Type{T}` isn't a `DataType` (it is a `Core.TypeEq`), so it is written as `Type{…}`.
+type_expr(t) = t isa TypeVar ? t.name :
+    t isa Core.TypeofVararg ? Expr(:curly, Vararg, type_expr(t.T)) :
+    t isa Union ? Expr(:curly, Union, map(type_expr, Base.uniontypes(t))...) :
+    t isa UnionAll ? Expr(:where, type_expr(t.body), Expr(:comparison, t.var.lb, :<:, t.var.name, :<:, t.var.ub)) :
+    Base.isType(t) ? Expr(:curly, Type, type_expr(t.parameters[1])) :
+    t isa DataType && !isempty(t.parameters) ? Expr(:curly, t.name.wrapper, map(type_expr, t.parameters)...) : t
+
+function wdispatch_of(bs)
+    isempty(bs) && return "error"
+    n = Int(bs[1])
+    sep = findfirst(==(0xff), bs)
+    (1 <= n <= 2 && sep !== nothing && sep >= 3 + n) || return "error"
+    m = Int(bs[2+n])
+    st = try stack_from(bs[3+n:sep-1]) catch; return "error" end
+    length(st) < m + 1 && return "short"
+    sigs, ct = st[end-m:end-1], st[end]
+    vars = binders_of(bs[2:1+n])
+    body = open_body(bs[sep+1:end], vars)
+    body === nothing && return "error"
+    (istuple(body) && all(istuple, sigs) && istuple(ct)) || return "bad"
+    name = gensym("wdispatch")
+    f = Core.eval(Main, :(function $name end))
+    # The `where` signature as an expression: its variables by name, so the definition binds them.
+    wheres = [Expr(:comparison, v.lb, :<:, v.name, :<:, v.ub) for v in vars]
+    texts = Any[type_expr(p isa Core.TypeofVararg ? p.T : p) for p in body.parameters]
+    index = Dict{Method,Int}()
+    for (k, s) in enumerate(Any[body; sigs])
+        ps = collect(s.parameters)
+        args = [Symbol("a", i) for i in eachindex(ps)]
+        ts = k == 1 ? texts : Any[p isa Core.TypeofVararg ? p.T : p for p in ps]
+        decl = [p isa Core.TypeofVararg ? :($(args[i])::$(ts[i])...) : :($(args[i])::$(ts[i])) for (i, p) in enumerate(ps)]
+        call = Expr(:call, name, decl...)
+        before = Set(methods(f))
+        ok = try
+            # A binder that the signature doesn't mention draws lowering's warning, on standard error.
+            redirect_stderr(devnull) do
+                Core.eval(Main, Expr(:(=), k == 1 ? Expr(:where, call, wheres...) : call, k))
+            end
+            true
+        catch
+            false
+        end
+        ok || return "bad"
+        new = [x for x in methods(f) if !(x in before)]
+        length(new) == 1 || return "bad"
+        index[new[1]] = k - 1
+    end
+    T = Tuple{ct.parameters...}
+    meth = try which(f, T) catch; nothing end
+    # The call's type may be abstract (`Tuple{Int64, Real}`): a method applies if the call's type is
+    # under its signature, not where they only meet, as `methods_including_ambiguous` finds.
+    meth === nothing && return any(x -> Tuple{typeof(f), ct.parameters...} <: x.sig, methods(f)) ? "ambiguous" : "none"
+    k = index[meth]
+    k == 0 || return string("runs ", k)
+    env = collect(ccall(:jl_type_intersection_with_env, Any, (Any, Any), Tuple{typeof(f), ct.parameters...}, meth.sig)[2])
+    (length(env) == n && all(x -> x isa Type, env)) || return "open"
+    join(["runs 0"; [bytes2hex(codeunits(repr(x))) for x in env]], " ")
+end
+
 # A value built by the program, and `repr(typeof(v))` in hex (#652): bytes 0 to 4 push `1`, `1.0`,
 # `true`, `nothing`, `1:3`, and 5 to 9 the types `Int64`, `Union{}`, `Union{Bool, Int64}`, `Type{Int64}` and
 # `Tuple{Int64}` (#1004); `32 + n` makes a tuple of the top `n`.
@@ -444,6 +513,8 @@ const BYTE_OPS = Dict(
     "ms" => ms_of,
     # What a call runs, over a table of signatures defined in order (#640).
     "dispatch" => dispatch_of,
+    # What a call runs, over a `where` signature and others defined after it, with the static parameters (#1234).
+    "wdispatch" => wdispatch_of,
     # A value's type (#652).
     "typeof" => typeof_of,
     # A value's objectid, hash and hash with a seed (#1652).
