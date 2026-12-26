@@ -67,6 +67,12 @@ def make_case(spec, ops, c):
     return (op, args)
 
 
+def line(op, args):
+    """An operation line, as the driver and Julia read it: each operand in hex, a program's (bytes) two
+    digits a byte, so its leading zeros stay. Here since ast.py, where the split had put it, went (#1990)."""
+    return " ".join([op] + [a.hex() if isinstance(a, bytes) else format(a, "x") for a in args])
+
+
 def show_stream(stream):
     return " ".join(format(v, "x") for v in stream)
 
