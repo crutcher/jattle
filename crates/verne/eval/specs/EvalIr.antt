@@ -42,8 +42,8 @@ use Rattle.types.specs.Atoms as sa
 use Rattle.dispatch.specs as dp
 use Rattle.eval.specs.Ambiguity as am
 use Rattle.eval.specs.Closest as cl
-from Rattle.dispatch.types use Entry, Runs, NoMethod, Ambiguous, GaveUp
-from Rattle.types.types use Node, Any, TypeOf, Nominal, Tuple, Decl, builtins-ANYTYPE, builtins-UNION, builtins-COUNT, builtins-FUNCTION, builtins-NUMBER, builtins-ABSTRACTARRAY_INT64_1
+from Rattle.dispatch.types use Entry, Runs, NoMethod, Ambiguous, GaveUp, Dispatched
+from Rattle.types.types use Node, Any, TypeOf, Nominal, Tuple, Decl, builtins-ANYTYPE, builtins-UNION, builtins-COUNT, builtins-FUNCTION, builtins-NUMBER, builtins-NO_SUPER, builtins-ABSTRACTARRAY_INT64_1
 use Rattle.types.specs.Flags as fl
 use Rattle.types.specs.Nodes as nd
 from Rattle.types.specs.Show use show_type, valid_name, decl_name_shown
@@ -399,6 +399,113 @@ bare_m fv vs m = cond (is_typ fv)
   (zoom machine_process (λ p. ((cs.bare_ctor fv vs (Process.defs p)).0, pr.set_defs (cs.bare_ctor fv vs (Process.defs p)).1 p)) m)
   (throw (not_callable fv vs) m)
 
+-- ---- The program's methods of Base's functions (#2064, docs/design/arrays.md §8)
+
+-- Whether a program may add methods to Base's function `n` (#2064). For these, Base 1.14 has no method
+-- that takes as its first argument a type the program declares under its own abstract types
+-- (`owned_arg`), but `firstindex(a, d)` and `lastindex(a, d)`, which take `Any` there and are less
+-- specific than any of the program's (probed on rc1). So where a program's method applies, it is the
+-- one Julia runs; where none does, the builtin (Base's methods of its other receivers) is.
+abbrev pub opens : List ℕ → Bool
+opens n = same n (bytes "iterate") || same n (bytes "getindex") || same n (bytes "length")
+  || same n (bytes "firstindex") || same n (bytes "lastindex")
+
+-- Whether a value is an instance of a type the program declared (past the operations' declarations and
+-- `Core.IntrinsicFunction`'s): only such a first argument can meet a program's method of `opens`' functions,
+-- as `define_typed` allows them only on the program's own types.
+abbrev pub program_decl : ℕ → Bool
+program_decl d = ltb b.INTRINSIC_DECL d
+
+abbrev pub program_value : Value → Bool
+program_value (instance d n x) = program_decl d
+program_value (ref d c n) = program_decl d
+program_value other = false
+
+-- Whether a call of Base's `g` on `xs` may meet a program's method.
+abbrev pub may_take : List ℕ → List Value → Bool
+may_take g [] = false
+may_take g (x ∷ xs) = program_value x && opens g
+
+-- What dispatch finds for a call of `fv` on `xs`, its type interned as `s_apply` interns it; none where
+-- the type can't be had (then the builtin answers).
+abbrev pub probe : Value → List Value → Machine → Option Dispatched × Machine
+probe fv xs m =
+  let p = Machine.process m in
+  let defs = Process.defs p in
+  let ty = call_type (pr.Defs.store defs) fv xs in
+  let m2 = with_process (pr.set_defs (d.with_store ty.0 defs) p) m in
+  elim ty.1 [
+    | none ↦ (none, m2)
+    | some ct ↦ (cond (ltb ct (2 ^ 32) && leb (length ty.0) (2 ^ 32) && ss.wf_from ty.0 0)
+        (some (dp.dispatch ty.0 (pr.Defs.decls defs) [] (pr.Defs.table defs) (Machine.world m) ct)) none, m2)
+  ]
+
+-- A builtin's `MethodError` for Base's `g` on `xs` (#2064): it stands where no method of the program's
+-- applies; where one does, the builtin went past a method that Julia's own `first`, `last` or
+-- destructuring would call, so the call is refused.
+abbrev pub hidden : Exception → MS Machine Called
+hidden (method_error g xs) m = cond (may_take g xs) (elim (b.fn_of_op (b.op_of g)) [
+    | some fv ↦ elim (probe fv xs m).0 [
+        | some NoMethod ↦ (stop (method_error g xs), (probe fv xs m).1)
+        | some other ↦ (stop unsupported, (probe fv xs m).1)
+        | none ↦ (stop (method_error g xs), (probe fv xs m).1)
+      ]
+    | none ↦ (stop (method_error g xs), m)
+  ]) (stop (method_error g xs), m)
+hidden other m = (stop other, m)
+
+-- A builtin's call on values with the program's methods in mind (#2064): its value, or its error unless
+-- `hidden` refuses it.
+abbrev pub guarded : List ℕ → List Value → MS Machine Called
+guarded n vs m = elim (invoke n vs m).0 [
+    | done v ↦ (done (ready v), (invoke n vs m).1)
+    | stop e ↦ hidden e (invoke n vs m).1
+  ]
+
+-- A call of Base's function `n` on values in a run with the program's methods (#2064): the program's
+-- method where one applies (or `MethodError` if several do, as `s_apply`), else the builtin (`guarded`).
+-- Where dispatch gives up on a `where` signature (#1234), the call is refused, never the builtin's.
+abbrev pub s_found : Option (List CodeInfo) → List ℕ → Value → List Value → Option Dispatched → MS Machine Called
+s_found bs n fv vs (some NoMethod) = guarded n vs
+s_found bs n fv vs (some (Runs k)) = s_apply bs (decl_of fv) fv vs
+s_found bs n fv vs (some (Ambiguous a)) = s_apply bs (decl_of fv) fv vs
+s_found bs n fv vs (some GaveUp) = throw unsupported
+s_found bs n fv vs none = guarded n vs
+
+abbrev pub s_builtin : Option (List CodeInfo) → List ℕ → List Value → MS Machine Called
+s_builtin bs n vs m = cond (may_take n vs) (elim (b.fn_of_op (b.op_of n)) [
+    | some fv ↦ s_found bs n fv vs (probe fv vs m).0 (probe fv vs m).1
+    | none ↦ guarded n vs m
+  ]) (guarded n vs m)
+
+-- `builtin_call` in a run with the program's methods (#2064): Base's function by its name, as
+-- `s_builtin` calls it.
+abbrev pub s_named : Option (List CodeInfo) → CodeInfo → Operand → List Operand → MS Machine Called
+s_named bs ci f args = bind (callee_m ci f) (λ n. bind (traverse (read_m ci) args) (λ vs.
+  cond (is_apply_type f) (ready_m (apply_type_m vs)) (cond (is_type_var f) (ready_m (type_var_m vs)) (s_builtin bs n vs))))
+
+-- Whether declaration `t` is the program's, under the program's own abstract types up to `Any`, with
+-- `f` steps to go (#2064): no builtin type is above it, so none of Base's methods takes its instances.
+abbrev pub owned_from : ℕ → List Decl → ℕ → Bool
+owned_from zero ds t = false
+owned_from (suc f) ds t = cond (program_decl t) (elim (get_elem? ds t) [
+    | some dc ↦ cond (eqb (Decl.sup dc) builtins-NO_SUPER) true (owned_from f ds (Decl.sup dc))
+    | none ↦ false
+  ]) false
+
+-- Whether a method's first argument's type, after its callee's, is such a declaration's (#2064).
+abbrev pub owned_arg : List Node → List Decl → List Value → Bool
+owned_arg st ds (typ (ty_a h) n ∷ rest) = elim (get_elem? st h) [
+    | some (Nominal t) ↦ owned_from (length ds) ds t
+    | some other ↦ false
+    | none ↦ false
+  ]
+owned_arg st ds other = false
+
+-- Whether a builtin's function, by its declaration, is one `opens` names (#2064).
+abbrev pub opens_decl : ℕ → Bool
+opens_decl dl = elim (b.builtin_of (function dl [])) [ | some n ↦ opens n | none ↦ false ]
+
 -- A call of a callee read as a value: a global of Main (`read_global`: Base's behind a name Main doesn't bind
 -- or imports, #656), or what an earlier statement read (1.14's `%1 = Main.f`, #667); then its arguments,
 -- then the call of the value (667c-1). A value that a builtin runs is that
@@ -407,9 +514,12 @@ bare_m fv vs m = cond (is_typ fv)
 -- method bodies (`eval_ir`, as lowering's theorem has it) dispatches nothing: the arguments read, a type is
 -- constructed as `cs.bare_ctor` says (#2435) and any other value throws `not_callable` (`bare_m`), as
 -- `reval` and the tree evaluator do.
+-- In a run with method bodies, a builtin's call goes through `s_builtin` (#2064): a method of the program's
+-- on Base's function before the builtin.
 abbrev pub user_call : (CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → CodeInfo → Operand → List Operand → MS Machine Value
 user_call r bs ci g args = bind (read_m ci g) (λ fv. elim (b.builtin_of fv) [
-    | some n ↦ bind (traverse (read_m ci) args) (λ vs. invoke n vs)
+    | some n ↦ cond (has_bodies bs) (bind (traverse (read_m ci) args) (λ vs. bind (s_builtin bs n vs) (run_called r bs)))
+        (bind (traverse (read_m ci) args) (λ vs. invoke n vs))
     | none ↦ bind (traverse (read_m ci) args) (λ vs. cond (has_bodies bs) (apply r bs (decl_of fv) fv vs) (bare_m fv vs))
   ])
 
@@ -444,11 +554,12 @@ abbrev pub splats : List Value → Step (List Value)
 splats [] = done []
 splats (c ∷ cs) = elim (splat_v c) [ | done xs ↦ map_step (λ ys. xs ++ ys) (splats cs) | stop y ↦ stop y ]
 
--- A value called on values, with `r` running a method's body: a builtin's, by its name; any other value's
--- method by dispatch, as `user_call` calls one (with no bodies, `not_callable`).
+-- A value called on values, with `r` running a method's body: a builtin's, by its name (with the program's
+-- methods, `s_builtin`'s, as `user_call` calls one, #2064); any other value's method by dispatch, as
+-- `user_call` calls one (with no bodies, `not_callable`).
 abbrev pub value_call : (CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → Value → List Value → MS Machine Value
 value_call r bs fv vs = elim (b.builtin_of fv) [
-    | some n ↦ invoke n vs
+    | some n ↦ cond (has_bodies bs) (bind (s_builtin bs n vs) (run_called r bs)) (invoke n vs)
     | none ↦ cond (has_bodies bs) (apply r bs (decl_of fv) fv vs) (throw (not_callable fv vs))
   ]
 
@@ -466,12 +577,13 @@ splat_m r bs ci (it ∷ f ∷ args) = bind (read_m ci it) (λ iv. bind (read_m c
 splat_m r bs ci other = throw unsupported
 
 -- A call, with `r` running a method's body: its callee, then its arguments in order, then the builtin or
--- the method; or `Core.kwcall`, or `Core._apply_iterate`.
+-- the method; or `Core.kwcall`, or `Core._apply_iterate`. By Base's name in a run with method bodies,
+-- `s_named` (#2064).
 abbrev pub call_with : (CodeInfo → Machine → Result × Machine) → Option (List CodeInfo) → CodeInfo → List Operand → MS Machine Value
 call_with r bs ci [] = throw unsupported
 call_with r bs ci (f ∷ args) = cond (is_kwcall f) (kwcall_m ci args)
   (cond (is_apply_iterate f) (splat_m r bs ci args)
-  (cond (by_name f) (builtin_call ci f args) (user_call r bs ci f args)))
+  (cond (by_name f) (cond (has_bodies bs) (bind (s_named bs ci f args) (run_called r bs)) (builtin_call ci f args)) (user_call r bs ci f args)))
 
 -- ---- Statements
 
@@ -549,10 +661,14 @@ isva_at bs b = elim (get_elem? (prog_bodies bs) b) [ | some ci ↦ CodeInfo.isva
 -- `T`, a declared type; or `Type{P}` (#1700), a method of the type `P` as its constructors are (`P`'s
 -- `Core.TypeEgal`, `d.callee_node`'s), defined as `(::Type{P})(x) = …` or as an inner constructor. Any
 -- other first value isn't supported, nor `Type{Any}`, as `callee_node` refuses `Any`.
--- A method on a builtin's function (#2064, `Base.f(…) = …`) isn't supported yet: its calls don't dispatch.
+-- A method on a builtin's function (#2064, `Base.f(…) = …`) only of one `opens` names, and only on the
+-- program's own type first (`owned_arg`), so that it never replaces one of Base's methods.
 abbrev pub define_typed : List Value → ℕ → Bool → MS Machine Control
 define_typed (typ (ty_a h) n ∷ vs) k va m = elim (get_elem? (pr.Defs.store (Process.defs (Machine.process m))) h) [
-  | some (Nominal dl) ↦ cond (b.op_decl dl) (stop unsupported, m) (define_vals (Nominal dl) vs k va m)
+  | some (Nominal dl) ↦ cond (b.op_decl dl)
+      (cond (opens_decl dl && owned_arg (pr.Defs.store (Process.defs (Machine.process m))) (pr.Defs.decls (Process.defs (Machine.process m))) vs)
+        (define_vals (Nominal dl) vs k va m) (stop unsupported, m))
+      (define_vals (Nominal dl) vs k va m)
   | some (TypeOf t) ↦ elim (d.callee_node (pr.Defs.store (Process.defs (Machine.process m))) (some (constant (typ (ty_a t) [])))) [
       | some c ↦ define_vals c vs k va m
       | none ↦ (stop unsupported, m)
@@ -892,14 +1008,15 @@ run_program fuel ci bs =
 -- enters its method (`s_apply`), where `user_call` runs it to its end.
 abbrev pub s_user_call : Option (List CodeInfo) → CodeInfo → Operand → List Operand → MS Machine Called
 s_user_call bs ci g args = bind (read_m ci g) (λ fv. elim (b.builtin_of fv) [
-    | some n ↦ ready_m (bind (traverse (read_m ci) args) (λ vs. invoke n vs))
+    | some n ↦ cond (has_bodies bs) (bind (traverse (read_m ci) args) (λ vs. s_builtin bs n vs))
+        (ready_m (bind (traverse (read_m ci) args) (λ vs. invoke n vs)))
     | none ↦ bind (traverse (read_m ci) args) (λ vs. cond (has_bodies bs) (s_apply bs (decl_of fv) fv vs) (ready_m (bare_m fv vs)))
   ])
 
 -- `value_call` in the machine: a method's body entered, where `value_call` runs it to its end.
 abbrev pub s_value_call : Option (List CodeInfo) → Value → List Value → MS Machine Called
 s_value_call bs fv vs = elim (b.builtin_of fv) [
-    | some n ↦ ready_m (invoke n vs)
+    | some n ↦ cond (has_bodies bs) (s_builtin bs n vs) (ready_m (invoke n vs))
     | none ↦ cond (has_bodies bs) (s_apply bs (decl_of fv) fv vs) (throw (not_callable fv vs))
   ]
 
@@ -919,7 +1036,7 @@ abbrev pub s_call_with : Option (List CodeInfo) → CodeInfo → List Operand �
 s_call_with bs ci [] = throw unsupported
 s_call_with bs ci (f ∷ args) = cond (is_kwcall f) (ready_m (kwcall_m ci args))
   (cond (is_apply_iterate f) (s_splat_m bs ci args)
-  (cond (by_name f) (ready_m (builtin_call ci f args)) (s_user_call bs ci f args)))
+  (cond (by_name f) (cond (has_bodies bs) (s_named bs ci f args) (ready_m (builtin_call ci f args))) (s_user_call bs ci f args)))
 
 abbrev pub s_rhs_with : Option (List CodeInfo) → CodeInfo → Rhs → MS Machine Called
 s_rhs_with bs ci (rhs_call xs) = s_call_with bs ci xs
