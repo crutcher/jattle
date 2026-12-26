@@ -25,6 +25,8 @@
 
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+# Scratch files go under $TMPDIR when it is set, as mktemp's do (/tmp ran out of inodes, B57).
+TMP="${TMPDIR:-/tmp}"
 
 # The reference Julia, one version for every tool: tools/reference_julia (#366).
 reference_julia=$(cat tools/reference_julia)
@@ -160,8 +162,8 @@ EOF
 echo "none"
 
 step "Every crate's README meets docs/CRATES.md's baseline"
-bun tools/typescript/src/crate_docs.ts > /tmp/crate_docs.$$ || { grep -v " ok$" /tmp/crate_docs.$$; rm -f /tmp/crate_docs.$$; fail "a crate's README is missing or lacks a section that docs/CRATES.md requires"; }
-rm -f /tmp/crate_docs.$$
+bun tools/typescript/src/crate_docs.ts > $TMP/crate_docs.$$ || { grep -v " ok$" $TMP/crate_docs.$$; rm -f $TMP/crate_docs.$$; fail "a crate's README is missing or lacks a section that docs/CRATES.md requires"; }
+rm -f $TMP/crate_docs.$$
 echo "all of them"
 step "The crate groups' rules hold (#778)"
 bun tools/typescript/src/group_check.ts || fail "a crate breaks its group's rules: see crates/README.md and tools/typescript/src/group_check_exceptions.txt"
@@ -175,9 +177,9 @@ bun tools/typescript/src/version_tags.ts > /dev/null || fail "a spec's version t
 echo "all of them"
 
 step "The proof ledgers check (#369)"
-bun tools/typescript/src/proof_ledger.ts > /tmp/proof_ledger.$$ 2>&1 || { cat /tmp/proof_ledger.$$; rm -f /tmp/proof_ledger.$$; fail "a proof ledger names a claim, theorem or check that doesn't exist"; }
-head -1 /tmp/proof_ledger.$$
-rm -f /tmp/proof_ledger.$$
+bun tools/typescript/src/proof_ledger.ts > $TMP/proof_ledger.$$ 2>&1 || { cat $TMP/proof_ledger.$$; rm -f $TMP/proof_ledger.$$; fail "a proof ledger names a claim, theorem or check that doesn't exist"; }
+head -1 $TMP/proof_ledger.$$
+rm -f $TMP/proof_ledger.$$
 # A warning, not a failure: a new public contract wants a ledger row, or a reason it needs none.
 if git rev-parse --verify -q origin/main >/dev/null; then
   bun tools/typescript/src/proof_ledger.ts --missing --since origin/main | grep ' has a contract' | sed 's/^/warning: /' || true
@@ -191,11 +193,11 @@ echo "measured (tools/typescript/src/crate_size.ts lists every crate)"
 # The static checks, before Bazel, so that what fails in seconds doesn't fail after the build's
 # minutes (the spill log: twelve presubmits failed late on rules like these, about 15 minutes each).
 step "The tools' own tests pass"
-python3 -m unittest discover -s tools/python -p '*_test.py' > /tmp/py_tools.$$ 2>&1 || { tail -40 /tmp/py_tools.$$; rm -f /tmp/py_tools.$$; fail "a test of tools/ fails"; }
-tail -3 /tmp/py_tools.$$
-rm -f /tmp/py_tools.$$
-tools/shell/handoff_test.sh > /tmp/handoff_test.$$ 2>&1 || { cat /tmp/handoff_test.$$; rm -f /tmp/handoff_test.$$; fail "tools/shell/handoff_test.sh fails"; }
-rm -f /tmp/handoff_test.$$
+python3 -m unittest discover -s tools/python -p '*_test.py' > $TMP/py_tools.$$ 2>&1 || { tail -40 $TMP/py_tools.$$; rm -f $TMP/py_tools.$$; fail "a test of tools/ fails"; }
+tail -3 $TMP/py_tools.$$
+rm -f $TMP/py_tools.$$
+tools/shell/handoff_test.sh > $TMP/handoff_test.$$ 2>&1 || { cat $TMP/handoff_test.$$; rm -f $TMP/handoff_test.$$; fail "tools/shell/handoff_test.sh fails"; }
+rm -f $TMP/handoff_test.$$
 # A crate's one record (NAME.txt) or its records one per file (NAME/, #1710).
 for known in tests/mutants/*.txt tests/mutants/*/; do
   [ -e "$known" ] || continue
@@ -205,8 +207,8 @@ done
 
 if [ -f tools/typescript/package.json ]; then
   step "The TypeScript tools type-check and their tests pass (tools/typescript/README.md)"
-  (cd tools/typescript && bun install --frozen-lockfile > /dev/null && bun run test) > /tmp/ts_tools.$$ 2>&1 || { tail -20 /tmp/ts_tools.$$; rm -f /tmp/ts_tools.$$; fail "the TypeScript tools fail"; }
-  rm -f /tmp/ts_tools.$$
+  (cd tools/typescript && bun install --frozen-lockfile > /dev/null && bun run test) > $TMP/ts_tools.$$ 2>&1 || { tail -20 $TMP/ts_tools.$$; rm -f $TMP/ts_tools.$$; fail "the TypeScript tools fail"; }
+  rm -f $TMP/ts_tools.$$
 fi
 
 step "The names the tools look up on GitHub resolve (spill 041)"
@@ -229,15 +231,15 @@ case $code in
 esac
 
 step "The lexer's and parser's specs check with AnTT alone (#610)"
-tools/shell/spec_check.sh > /tmp/spec_check.$$ 2>&1 || { tail -20 /tmp/spec_check.$$; rm -f /tmp/spec_check.$$; fail "tools/shell/spec_check.sh fails: the spec tools' standalone project can't be built"; }
-tail -1 /tmp/spec_check.$$
-rm -f /tmp/spec_check.$$
+tools/shell/spec_check.sh > $TMP/spec_check.$$ 2>&1 || { tail -20 $TMP/spec_check.$$; rm -f $TMP/spec_check.$$; fail "tools/shell/spec_check.sh fails: the spec tools' standalone project can't be built"; }
+tail -1 $TMP/spec_check.$$
+rm -f $TMP/spec_check.$$
 
 step "The law fixtures: AnTT accepts each use and refuses each false claim, as its header says (#843)"
 # Each crate's fixtures/accept and fixtures/reject, with the antt spec_check.sh runs (tools/typescript/src/law_fixtures.ts).
-bun tools/typescript/src/law_fixtures.ts > /tmp/law_fixtures.$$ 2>&1 || { grep -v '^ok ' /tmp/law_fixtures.$$ | tail -30; rm -f /tmp/law_fixtures.$$; fail "a law fixture isn't judged as its header says: see tools/typescript/src/law_fixtures.ts"; }
-grep -v '^ok ' /tmp/law_fixtures.$$
-rm -f /tmp/law_fixtures.$$
+bun tools/typescript/src/law_fixtures.ts > $TMP/law_fixtures.$$ 2>&1 || { grep -v '^ok ' $TMP/law_fixtures.$$ | tail -30; rm -f $TMP/law_fixtures.$$; fail "a law fixture isn't judged as its header says: see tools/typescript/src/law_fixtures.ts"; }
+grep -v '^ok ' $TMP/law_fixtures.$$
+rm -f $TMP/law_fixtures.$$
 
 step "Every path an ADR names exists (adr/README.md)"
 bun tools/typescript/src/adr_refs.ts || fail "an ADR names machinery that moved: keep its reference current"
