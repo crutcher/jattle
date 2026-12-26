@@ -46,6 +46,7 @@ from Rattle.eval.specs.Process use Process, Global, Event, write, stdout, find, 
     printed, emit, wrote
 from Rattle.eval.specs.Process use process_dh
 from Rattle.eval.specs.Reflect use call_process, heap_args, run_builtin
+use Rattle.eval.specs.Reflect as rf
 from Rattle.facts.specs.Lemmas.Lens use zoom
 from Rattle.eval.specs.EvalIr use read_global
 from Rattle.eval.specs.Eval use kw_read_error
@@ -164,6 +165,34 @@ store-agrees n v s rs m =
         let a = assignable-globals_of n (State.globals s) nm in
         let am = assign-modules n v (globals_of (State.globals s)) nm in
         (grind (m.0, a, nm), (grind (m.0, a, nm, am, assign-globals_of n v (State.globals s)), grind (m.0, m.1, a, nm), grind (m.0, m.2, a, nm), grind (m.0, m.3, a, nm)))
+  ] refl
+
+-- A call on a module assigns only a global whose binding takes the value (#2352): `module_store` gives
+-- a name only when `main_blocks` has nothing against it.
+pub store-blocks : (k : ℕ) (vs : List Value) (gs : List Global) (a : List ℕ × Value) → md.module_store k vs gs ≡ some a
+    → md.main_blocks a.0 gs ≡ none
+store-blocks k vs gs a h =
+  elim (md.set_args vs) as (λ o. md.set_args vs ≡ o → md.main_blocks a.0 gs ≡ none) [
+    | some t ↦ λ sa. elim (md.main_blocks t.1 gs) as (λ o2. md.main_blocks t.1 gs ≡ o2 → md.main_blocks a.0 gs ≡ none) [
+        | some e ↦ λ mb. absurd (grind (h, sa, mb))
+        | none ↦ λ mb.
+            let same_a : some (t.1, t.2) ≡ some a = grind (h, sa, mb) in
+            let a0 : a.0 ≡ t.1 = grind (same_a) in
+            grind (a0, mb)
+      ] refl
+    | none ↦ λ sa. absurd (grind (h, sa))
+  ] refl
+
+-- So the tree evaluator's assignment through Main is never a module's name: a module's is a constant
+-- (`find-modules`), which `main_blocks` refuses.
+pub store-not-module : (k : ℕ) (vs : List Value) (g : List Global) (a : List ℕ × Value)
+    → md.module_store k vs (module_globals ++ g) ≡ some a → named_module a.0 ≡ none
+store-not-module k vs g a h =
+  let nb = store-blocks k vs (module_globals ++ g) a h in
+  let fm = find-modules a.0 g in
+  elim (named_module a.0) as (λ o. named_module a.0 ≡ o → named_module a.0 ≡ none) [
+    | some x ↦ λ nm. absurd (grind (nb, fm, nm))
+    | none ↦ λ nm. nm
   ] refl
 
 -- ---- Output
@@ -835,7 +864,18 @@ named-flow n vs ws s1 rs1 eq m =
         -- A call on a module (#2352) reads the bindings, which match, and keeps the state.
         elim (md.is_module_call (b.op_of n) vs) as (λ c. md.is_module_call (b.op_of n) vs ≡ c
             → ((rv.invoke_r n ws rs1).0 ≡ rv.flow_of (e.named_call n vs s1).0) × Matches (e.named_call n vs s1).1 (rv.invoke_r n ws rs1).1) [
-          | true ↦ λ mc. (grind (pq, mc, eq, m.0), (grind (pq, mc, eq, m.0), grind (pq, mc, eq, m.1), grind (pq, mc, eq, m.2), grind (pq, mc, eq, m.3)))
+          | true ↦ λ mc.
+              let G = state_globals s1 in
+              elim (md.module_store (b.op_of n) vs G) as (λ o. md.module_store (b.op_of n) vs G ≡ o
+                  → ((rv.invoke_r n ws rs1).0 ≡ rv.flow_of (e.named_call n vs s1).0) × Matches (e.named_call n vs s1).1 (rv.invoke_r n ws rs1).1) [
+                | some a ↦ λ ms.
+                    -- It assigns a global, which is no module's, alike in both.
+                    let nb = store-not-module (b.op_of n) vs (globals_of (State.globals s1)) a ms in
+                    let am = assign-modules a.0 a.1 (globals_of (State.globals s1)) nb in
+                    let ag = assign-globals_of a.0 a.1 (State.globals s1) in
+                    (grind (pq, mc, ms, eq, m.0), (grind (pq, mc, ms, eq, m.0, am, ag), grind (pq, mc, ms, eq, m.0, m.1), grind (pq, mc, ms, eq, m.0, m.2), grind (pq, mc, ms, eq, m.0, m.3)))
+                | none ↦ λ ms. (grind (pq, mc, ms, eq, m.0), (grind (pq, mc, ms, eq, m.0), grind (pq, mc, ms, eq, m.0, m.1), grind (pq, mc, ms, eq, m.0, m.2), grind (pq, mc, ms, eq, m.0, m.3)))
+              ] refl
           | false ↦ λ mc. (grind (pq, mc, eq, m.2), (grind (pq, mc, eq, m.0), grind (pq, mc, eq, m.1), grind (pq, mc, eq, m.2), grind (pq, mc, eq, m.3)))
         ] refl
     | false ↦ λ pq.
@@ -845,9 +885,9 @@ named-flow n vs ws s1 rs1 eq m =
           ap (λ dd. heap_args (Defs.decls dd) (Process.heap p) n ws) m.2 ∙ ap (λ h. heap_args (Defs.decls (State.defs s1)) h n ws) m.3
             ∙ ap (λ z. heap_args (Defs.decls (State.defs s1)) (State.heap s1) n z) (sym eq) in
         let l : e.named_call n vs s1 ≡ plain-l n wa s1 =
-          ap (λ t. cond t (cond (md.is_module_call (b.op_of n) vs) (md.module_call (b.op_of n) vs (state_globals s1), s1) (zoom e.state_dh (λ x. call_process n vs x.0 x.1) s1)) (plain-l n wa s1)) pq in
+          ap (λ t. cond t (cond (md.is_module_call (b.op_of n) vs) (md.module_call (b.op_of n) vs (state_globals s1), elim (md.module_store (b.op_of n) vs (state_globals s1)) [ | some a ↦ set_global a.0 a.1 s1 | none ↦ s1 ]) (zoom e.state_dh (λ x. call_process n vs x.0 x.1) s1)) (plain-l n wa s1)) pq in
         let r : run_builtin n ws p ≡ plain-r n wa p =
-          ap (λ t. cond t (cond (md.is_module_call (b.op_of n) ws) (md.module_call (b.op_of n) ws (Process.globals p), p) (zoom process_dh (λ x. call_process n ws x.0 x.1) p)) (plain-r n (heap_args (Defs.decls (Process.defs p)) (Process.heap p) n ws) p)) pq
+          ap (λ t. cond t (cond (md.is_module_call (b.op_of n) ws) (md.module_call (b.op_of n) ws (Process.globals p), elim (md.module_store (b.op_of n) ws (Process.globals p)) [ | some a ↦ rf.main_assign a.0 a.1 p | none ↦ p ]) (zoom process_dh (λ x. call_process n ws x.0 x.1) p)) (plain-r n (heap_args (Defs.decls (Process.defs p)) (Process.heap p) n ws) p)) pq
             ∙ ap (λ w. plain-r n w p) ha in
         subst (λ z. Alike z (run_builtin n ws p) rs1) (sym l)
           (subst (λ z. Alike (plain-l n wa s1) z rs1) (sym r) (plain-flow n wa s1 rs1 m))

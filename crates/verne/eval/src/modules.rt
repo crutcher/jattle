@@ -8,7 +8,7 @@ use crate::builtins;
 use crate::eval::{base_name, named_module};
 use crate::eval_ir::core_name;
 use crate::ops;
-use crate::process::{find, held, BindingKind, Global};
+use crate::process::{assign_error, find, held, BindingKind, Global};
 use lexer::scan::same;
 
 ghost { use Rattle.eval.specs.Modules as md };
@@ -134,7 +134,7 @@ fn module_op(k: u64) -> bool
     ensures { result ≡ md.module_op k }
 {
     ops::is_getglobal(k) | ops::is_isdefined(k) | ops::is_isdefinedglobal(k) | ops::is_isconst(k)
-        | ops::is_parentmodule(k) | ops::is_nameof(k) | ops::is_fullname(k)
+        | ops::is_parentmodule(k) | ops::is_nameof(k) | ops::is_fullname(k) | ops::is_setglobal(k)
 }
 
 /// Whether the arguments start with a module (`md.module_first`).
@@ -154,7 +154,7 @@ fn module_first(vs: &[Value]) -> bool
 pub fn is_module_call(k: u64, vs: &[Value]) -> bool
     ensures { result ≡ md.is_module_call k vs.now }
 {
-    module_op(k) | (ops::is_getproperty(k) & module_first(vs))
+    module_op(k) | ((ops::is_getproperty(k) | ops::is_setproperty(k)) & module_first(vs))
 }
 
 /// `TypeError: in NM, expected E, got a value of type T`.
@@ -289,6 +289,92 @@ fn about(which: u8, vs: &[Value]) -> Outcome
     }
 }
 
+/// Why Main's global `n` can't be assigned through Main (`md.main_blocks`).
+fn main_blocks(n: &[u8], gs: &[Global]) -> Option<Exception>
+    ensures { result ≡ md.main_blocks n.now gs.now }
+{
+    match find(gs, n) {
+        Some(BindingKind::Assigned(_)) => None,
+        Some(BindingKind::Declared) => None,
+        Some(BindingKind::Constant(v)) => Some(assign_error(n, &Some(BindingKind::Constant(v)))),
+        Some(BindingKind::Imported) => Some(Exception::Unsupported),
+        Some(BindingKind::Typed(_, _)) => Some(Exception::Unsupported),
+        None => Some(Exception::Unsupported),
+    }
+}
+
+/// Assigning module `k`'s global `n` to `v`: `v`, or why it can't be (`md.set_out`).
+fn set_out(k: u32, n: &[u8], v: &Value, gs: &[Global]) -> Outcome
+    ensures { result ≡ md.set_out k n.now v.now gs.now }
+{
+    if k != 0 {
+        return Outcome::Thrown(Exception::Unsupported);
+    }
+    match main_blocks(n, gs) {
+        Some(e) => Outcome::Thrown(e),
+        None => Outcome::Ok(v.clone()),
+    }
+}
+
+/// `setglobal!(M, :x, v)` (`md.setglobal_m`).
+fn setglobal_m(vs: &[Value], gs: &[Global]) -> Outcome
+    ensures { result ≡ md.setglobal_m vs.now gs.now }
+{
+    if vs.len() < 3 {
+        return builtins::arity_thrown(b"setglobal!", true, 3);
+    }
+    if vs.len() > 4 {
+        return builtins::arity_thrown(b"setglobal!", false, 4);
+    }
+    if vs.len() == 4 {
+        return Outcome::Thrown(Exception::Unsupported);
+    }
+    match &vs[0] {
+        Value::Module(k, _) => match &vs[1] {
+            Value::Symbol(x) => set_out(*k, x, &vs[2], gs),
+            w => type_error_in(b"setglobal!", b"Symbol", w),
+        },
+        v => type_error_in(b"setglobal!", b"Module", v),
+    }
+}
+
+/// `setproperty!(M, :x, v)` (`md.setproperty_m`).
+fn setproperty_m(vs: &[Value], gs: &[Global]) -> Outcome
+    ensures { result ≡ md.setproperty_m vs.now gs.now }
+{
+    if vs.len() != 3 {
+        return Outcome::Thrown(Exception::Unsupported);
+    }
+    match (&vs[0], &vs[1]) {
+        (Value::Module(k, _), Value::Symbol(x)) => set_out(*k, x, &vs[2], gs),
+        _ => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+/// The global of Main a call of operation `k` on `vs` assigns, and its value (`md.module_store`).
+pub fn module_store(k: u64, vs: &[Value], gs: &[Global]) -> Option<(Vec<u8>, Value)>
+    ensures { result ≡ md.module_store k vs.now gs.now }
+{
+    if !(ops::is_setglobal(k) | ops::is_setproperty(k)) {
+        return None;
+    }
+    if vs.len() != 3 {
+        return None;
+    }
+    match (&vs[0], &vs[1]) {
+        (Value::Module(m, _), Value::Symbol(n)) => {
+            if *m != 0 {
+                return None;
+            }
+            match main_blocks(n, gs) {
+                Some(_) => None,
+                None => Some((n.as_ref().clone(), vs[2].clone())),
+            }
+        }
+        _ => None,
+    }
+}
+
 /// A call of operation `k` on `vs` that `is_module_call`, Main's bindings being `gs` (`md.module_call`).
 pub fn module_call(k: u64, vs: &[Value], gs: &[Global]) -> Outcome
     ensures { result ≡ md.module_call k vs.now gs.now }
@@ -309,6 +395,10 @@ pub fn module_call(k: u64, vs: &[Value], gs: &[Global]) -> Outcome
         about(1, vs)
     } else if ops::is_fullname(k) {
         about(2, vs)
+    } else if ops::is_setglobal(k) {
+        setglobal_m(vs, gs)
+    } else if ops::is_setproperty(k) {
+        setproperty_m(vs, gs)
     } else {
         Outcome::Thrown(Exception::Unsupported)
     }

@@ -6,17 +6,17 @@
 from Prim.Native.Nat use ℕ
 from native.Bool use eqb
 from std.Bool use Bool, cond, true, false, ◌||◌, ◌&&◌
-from std.List use List, [], ◌∷◌
+from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from text.TextBytes use bytes
 from Rattle.lexer.specs.Lex use same
-from Rattle.base.specs use Value, Outcome, ok, thrown, unsupported, undef_var_error, main_scope, typ, ty_a, float, nothing,
+from Rattle.base.specs use Value, Outcome, ok, thrown, unsupported, undef_var_error, main_scope, Exception, error_exception, typ, ty_a, float, nothing,
     main_module, base_module, core_module, module_v, symbol, bool, tuple, of_list, type_error_in
 from RattleIeee.Float use binary64
 from RattleIeee.Bits use of_bits
 from Rattle.types.specs.Typeof use type_value
 from Rattle.eval.specs.BaseNames use is_base_export
-from Rattle.eval.specs.Process use Global, BindingKind, constant, imported, find, held, is_imported, unbound_error
+from Rattle.eval.specs.Process use Global, BindingKind, constant, imported, assigned, declared, typed, find, held, is_imported, unbound_error, assign_error
 use Rattle.eval.specs.Builtins as b
 use Rattle.eval.specs.Ops as ops
 
@@ -136,7 +136,7 @@ module_const k n gs = cond (eqb k 0) (main_const n gs) (sure (module_get k n gs)
 -- Whether `k` is one of the operations on modules alone.
 abbrev pub module_op : ℕ → Bool
 module_op k = ops.is_getglobal k || ops.is_isdefined k || ops.is_isdefinedglobal k || ops.is_isconst k
-  || ops.is_parentmodule k || ops.is_nameof k || ops.is_fullname k
+  || ops.is_parentmodule k || ops.is_nameof k || ops.is_fullname k || ops.is_setglobal k
 
 -- Whether the arguments start with a module.
 abbrev pub module_first : List Value → Bool
@@ -144,9 +144,9 @@ module_first (module_v k n ∷ vs) = true
 module_first other = false
 
 -- Whether a call of operation `k` on `vs` is a module's (`module_call`): one of `module_op`'s, or
--- `getproperty` of a module.
+-- `getproperty` or `setproperty!` of a module.
 abbrev pub is_module_call : ℕ → List Value → Bool
-is_module_call k vs = module_op k || (ops.is_getproperty k && module_first vs)
+is_module_call k vs = module_op k || ((ops.is_getproperty k || ops.is_setproperty k) && module_first vs)
 
 -- `TypeError: in NM, expected E, got a value of type T`, for `v` given to `nm`.
 abbrev pub type_error_out : List ℕ → List ℕ → Value → Outcome
@@ -224,6 +224,66 @@ abbrev pub about : ℕ → List Value → Outcome
 about w (module_v k n ∷ []) = cond (made k) (about_m w k n) (thrown unsupported)
 about w vs = thrown unsupported
 
+-- ---- Assigning a module's global (#2352, layer 3)
+
+-- Why Main's binding `k` of `n` can't take a value through the module, if it can't: none for an untyped
+-- global, assigned or only declared; a constant's error. An import's error names the module that owns the
+-- binding, which Verne doesn't hold, and a typed global's conversion isn't supported here yet.
+abbrev pub kind_blocks : List ℕ → BindingKind → Option Exception
+kind_blocks n (assigned v) = none
+kind_blocks n declared = none
+kind_blocks n (constant v) = some (assign_error n (some (constant v)))
+kind_blocks n imported = some unsupported
+kind_blocks n (typed h ov) = some unsupported
+
+-- Why Main's global `n` can't be assigned through Main (`setglobal!(Main, :n, v)`, `Main.n = v`), Main's
+-- bindings being `gs`, if it can't: only a global that exists takes a value so (1.14). A name Main has
+-- no binding for is refused: 1.14 says it doesn't exist (`Global Main.n does not exist and cannot be
+-- assigned.`) or is Base's (`cannot assign a value to imported variable Base.n from module Main`), but a
+-- `global n` or a method that assigns `n` declares it, which Verne's lowering doesn't record yet (#2525).
+abbrev pub main_blocks : List ℕ → List Global → Option Exception
+main_blocks n gs = elim (find n gs) [ | some k ↦ kind_blocks n k | none ↦ some unsupported ]
+
+-- Why module `k`'s global `n` can't be assigned through it: Main's by `main_blocks`. Base's and Core's
+-- are refused: their errors depend on which of them owns the binding (`Base.Main = 1` is an import's
+-- error, `Core.Core = 1` a constant's), which Verne doesn't hold.
+abbrev pub module_blocks : ℕ → List ℕ → List Global → Option Exception
+module_blocks k n gs = cond (eqb k 0) (main_blocks n gs) (some unsupported)
+
+-- Assigning module `k`'s global `n` to `v`: `v`, or why it can't be.
+abbrev pub set_out : ℕ → List ℕ → Value → List Global → Outcome
+set_out k n v gs = elim (module_blocks k n gs) [ | some e ↦ thrown e | none ↦ ok v ]
+
+-- `setglobal!(M, :x, v)`: `v`, module `M`'s global taking it (`module_store`), with Julia's `TypeError`s
+-- (`global_at`) and its `ArgumentError` for fewer than three arguments or more than four. An order (a
+-- fourth) isn't supported.
+abbrev pub setglobal_m : List Value → List Global → Outcome
+setglobal_m [] gs = b.arity_thrown (bytes "setglobal!") true 3
+setglobal_m (m ∷ []) gs = b.arity_thrown (bytes "setglobal!") true 3
+setglobal_m (m ∷ x ∷ []) gs = b.arity_thrown (bytes "setglobal!") true 3
+setglobal_m (m ∷ x ∷ v ∷ []) gs = global_at (bytes "setglobal!") (λ k n. set_out k n v gs) m x
+setglobal_m (m ∷ x ∷ v ∷ o ∷ []) gs = thrown unsupported
+setglobal_m (m ∷ x ∷ v ∷ o ∷ y ∷ vs) gs = b.arity_thrown (bytes "setglobal!") false 4
+
+-- `setproperty!(M, :x, v)`, which `M.x = v` lowers to: as `setglobal!`, for a module and a `Symbol`; anything
+-- else is refused (Julia's `MethodError`). A typed global, which it would convert to, is refused too.
+abbrev pub setproperty_m : List Value → List Global → Outcome
+setproperty_m (m ∷ x ∷ v ∷ []) gs = on_module (λ k n. set_out k n v gs) m x
+setproperty_m vs gs = thrown unsupported
+
+-- The name and value a call assigns, if it assigns any: a module, a `Symbol` and a value.
+abbrev pub set_args : List Value → Option (ℕ × List ℕ × Value)
+set_args (module_v k m ∷ symbol n ∷ v ∷ []) = some (k, n, v)
+set_args vs = none
+
+-- The global of Main a call of operation `k` on `vs` assigns, and its value: `setglobal!`'s or
+-- `setproperty!`'s, when it gives the value (`set_out`). The state's bindings take it (`run_builtin_at`).
+abbrev pub module_store : ℕ → List Value → List Global → Option (List ℕ × Value)
+module_store k vs gs = cond (ops.is_setglobal k || ops.is_setproperty k) (elim (set_args vs) [
+    | some a ↦ cond (eqb a.0 0) (elim (main_blocks a.1 gs) [ | some e ↦ none | none ↦ some (a.1, a.2) ]) none
+    | none ↦ none
+  ]) none
+
 -- A call of operation `k` on `vs` that `is_module_call`, Main's bindings being `gs`.
 abbrev pub module_call : ℕ → List Value → List Global → Outcome
 module_call k vs gs =
@@ -234,4 +294,6 @@ module_call k vs gs =
     (cond (ops.is_isconst k) (isconst_m vs gs)
     (cond (ops.is_parentmodule k) (about 0 vs)
     (cond (ops.is_nameof k) (about 1 vs)
-    (cond (ops.is_fullname k) (about 2 vs) (thrown unsupported))))))))
+    (cond (ops.is_fullname k) (about 2 vs)
+    (cond (ops.is_setglobal k) (setglobal_m vs gs)
+    (cond (ops.is_setproperty k) (setproperty_m vs gs) (thrown unsupported))))))))))
