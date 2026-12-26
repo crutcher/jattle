@@ -49,6 +49,7 @@ struct Names {
 
 /// Code being written: the objects so far, and the jumps whose targets count `ir`'s statements.
 struct Writer {
+    module: u64,
     out: Vec<u64>,
     /// Where each statement of `ir` starts, and where its value is, both from 1.
     starts: Vec<u64>,
@@ -61,15 +62,213 @@ struct Writer {
 
 /// What a statement's code is in: the file's name, and the program's text (for lines).
 struct Place<'a> {
+    module: u64,
     file: u64,
     text: &'a [u8],
 }
 
 impl K {
-    /// `include_string(Main, text, file)` by our front end.
+    /// Two fresh syntax nodes compare by identity. On these small trees
+    /// compare the stored fields as well, including any undefined ones.
+    fn trial_tree(&mut self, a: Val, b: Val, depth: u32) -> R<bool> {
+        if self.egal(a, b)? {
+            return Ok(true);
+        }
+        if a.t != b.t || depth == 0 {
+            return Ok(false);
+        }
+        if a.t != self.base_global("Syntax")?.w && a.t != self.base_global("SyntaxContext")?.w
+            && a.t != self.base_global("ScopeLayer")?.w {
+            return Ok(false);
+        }
+        for i in 0..self.nfields(a.t) {
+            match (self.get_field(a, i)?, self.get_field(b, i)?) {
+                (None, None) => {}
+                (Some(x), Some(y)) => {
+                    if !self.trial_tree(x, y, depth - 1)? {
+                        return Ok(false);
+                    }
+                }
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
+    /// An exception about a missing method or name can carry the world of this call.
+    /// Require it to name exactly the two worlds we asked for and compare the rest.
+    fn trial_equal(&mut self, a: Val, b: Val, threw: bool, before: u64, after: u64) -> R<&'static str> {
+        if self.egal(a, b)? {
+            return Ok("egal");
+        }
+        if a.t != b.t {
+            return Ok("different");
+        }
+        if threw && (a.t == self.known.methoderror || a.t == self.known.undefvarerror) {
+            let index = if a.t == self.known.methoderror { 2 } else { 1 };
+            let mut i = 0;
+            while i < 3 {
+                let (Some(x), Some(y)) = (self.get_field(a, i)?, self.get_field(b, i)?) else { return Ok("different") };
+                if i == index {
+                    if x.w != before || y.w != after {
+                        return Ok("different");
+                    }
+                } else if self.trial_equal(x, y, false, before, after)? == "different" {
+                    return Ok("different");
+                }
+                i += 1;
+            }
+            return Ok("world");
+        }
+        if threw {
+            let n = self.nfields(a.t);
+            if n == 0 {
+                return Ok("different");
+            }
+            for i in 0..n {
+                match (self.get_field(a, i)?, self.get_field(b, i)?) {
+                    (None, None) => {}
+                    (Some(x), Some(y)) => {
+                        if self.trial_equal(x, y, false, before, after)? == "different" {
+                            return Ok("different");
+                        }
+                    }
+                    _ => return Ok("different"),
+                }
+            }
+            return Ok("fields");
+        }
+        // Two separately allocated collections may have equal contents.
+        // Use the unmodified image's isequal. Keep bit values exact.
+        if self.type_flags(a.t) & crate::kernel::IS_BITS == 0 {
+            let f = self.base_global("isequal")?;
+            match self.call_julia(f, &[a, b], before) {
+                Ok(v) if v == self.bool_(true) => return Ok("isequal"),
+                Err(Stop::Throw(_)) | Ok(_) => {}
+                Err(e) => return Err(e),
+            }
+            if self.trial_tree(a, b, 4)? {
+                return Ok("tree");
+            }
+        }
+        Ok("different")
+    }
+
+    /// Small diagnostics only. Equality never depends on how the value prints.
+    fn trial_display(&mut self, value: Val) -> R<String> {
+        let x = self.boxed(value);
+        if value.t == self.known.undefvarerror || value.t == self.known.methoderror {
+            if let Some(v) = self.get_field(value, 0)? {
+                let f = self.boxed(v);
+                return Ok(format!("{}: {}", self.show(x), self.show(f)));
+            }
+        }
+        Ok(self.show(x))
+    }
+
+    /// Research entry through verne_include(module, source, (filename, calls...)).
+    /// Each call is a tuple (function, arguments...). The caller supplies reusable inputs.
+    fn front_trials(&mut self, module: u64, text: Val, tests: Val) -> R<Val> {
+        let file = self.trial_field(tests, 0)?;
+        if file.t != self.known.string {
+            not_supported!("expected a filename for the method");
+        }
+        let before = self.world;
+        let ours = self.front.ours;
+        let start = self.run.added.len();
+        self.front_include(module, text, file)?;
+        let after = self.world;
+        if self.front.ours != ours + 1 || self.front.given != 0 {
+            not_supported!("a trial requires Verne lowering throughout");
+        }
+        let end = self.run.added.len();
+        eprintln!("installed\t{}", end - start);
+        let mut seen: Vec<Val> = Vec::new();
+        for i in 1..self.nfields(tests.t) {
+            let call = self.trial_field(tests, i)?;
+            let mut duplicate = false;
+            for earlier in &seen {
+                if self.egal(*earlier, call)? {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if duplicate {
+                continue;
+            }
+            seen.push(call);
+            let mut values = Vec::new();
+            let mut types = Vec::new();
+            for j in 0..self.nfields(call.t) {
+                let v = self.trial_field(call, j)?;
+                types.push(self.lookup_type(v)?);
+                values.push(v);
+            }
+            if values.is_empty() {
+                not_supported!("expected a call");
+            }
+            use crate::dispatch::Choice;
+            let Choice::Found(old, _) = self.choose(&types, before)? else { continue };
+            let Choice::Found(new, _) = self.choose(&types, after)? else { continue };
+            if old >= self.image_end || self.mem.ld(old + 8) != module || self.mem.ld(new + 8) != module
+                || self.mem.byte(old + 28) & 1 != 0 || self.mem.byte(new + 28) & 1 == 0
+                || !self.run.added[start..end].iter().any(|p| p.1 == new)
+                || !self.types_equal(self.mem.ld(old + 48), self.mem.ld(new + 48))? {
+                continue;
+            }
+            let (threw, a) = self.trial_call(&values, before, old)?;
+            let (raised, b) = self.trial_call(&values, after, new)?;
+            let how = if threw != raised { "different" } else { self.trial_equal(a, b, threw, before, after)? };
+            let (x, y) = (self.trial_display(a)?, self.trial_display(b)?);
+            eprintln!("pair\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:?}\t{:?}\t{}", i, old, new,
+                self.symbol_text(self.mem.ld(old + 16)), self.mem.ldn(old + 24, 4),
+                self.symbol_text(self.mem.ld(old)), threw, raised, how != "different", x, y, how);
+        }
+        Ok(self.nothing())
+    }
+
+    fn trial_field(&mut self, tuple: Val, i: u64) -> R<Val> {
+        if self.is_tuple_type(tuple.t) && i < self.nfields(tuple.t) {
+            if let Some(x) = self.get_field(tuple, i)? {
+                return Ok(x);
+            }
+        }
+        not_supported!("missing field in a trial tuple")
+    }
+
+    /// Demand a sample inside the chosen body, even if it takes only one step.
+    fn trial_call(&mut self, values: &[Val], world: u64, method: u64) -> R<(bool, Val)> {
+        self.host.flush();
+        println!("--begin-call--");
+        let samples = std::mem::take(&mut self.run.samples);
+        let profile = self.run.profile;
+        self.run.profile = true;
+        self.run.pause = self.run.steps + 1;
+        let result = self.call_julia(values[0], &values[1..], world);
+        let hit = self.run.samples.iter().enumerate().any(|(i, n)| *n != 0 && self.run.code.codes[i].method == method);
+        self.run.profile = profile;
+        self.run.samples = samples;
+        self.run.pause = if profile { self.run.steps + 1 } else { self.run.limit + 1 };
+        self.host.flush();
+        println!("--end-call--");
+        let outcome = match result {
+            Ok(v) => (false, v),
+            Err(Stop::Throw(e)) => (true, e),
+            Err(e) => return Err(e),
+        };
+        if !hit {
+            not_supported!("no step in the expected method")
+        }
+        Ok(outcome)
+    }
+
+    /// `include_string(module, text, file)` by our front end.
     pub fn front_include(&mut self, module: u64, text: Val, file: Val) -> R<Val> {
-        if module != self.roots.main {
-            not_supported!("our front end: code in a module other than Main");
+        if self.tag(module) != self.known.module {
+            not_supported!("our front end: expected a module");
+        }
+        if self.is_tuple_type(file.t) {
+            return self.front_trials(module, text, file);
         }
         if text.t != self.known.string || file.t != self.known.string {
             not_supported!("our front end: a program that isn't a String");
@@ -90,7 +289,7 @@ impl K {
                 None => not_supported!("our front end: a tree that isn't an `Expr`"),
             };
             for e in top_stmts(top) {
-                last = self.front_statement(e, &Place { file, text: &src })?;
+                last = self.front_statement(e, &Place { module, file, text: &src })?;
             }
         }
         if errors {
@@ -99,9 +298,9 @@ impl K {
         Ok(last)
     }
 
-    fn front_names(&self) -> Names {
+    fn front_names(&self, module: u64) -> Names {
         let mut names = Names { known: Vec::new(), others: Vec::new() };
-        for b in self.svec_items(self.mem.ld(self.roots.main + 16)) {
+        for b in self.svec_items(self.mem.ld(module + 16)) {
             if b == 0 || b == self.roots.nothing {
                 break;
             }
@@ -122,7 +321,7 @@ impl K {
     }
 
     fn front_statement(&mut self, e: Expr, at: &Place) -> R<Val> {
-        let names = self.front_names();
+        let names = self.front_names(at.module);
         let (code, bodies, _, _, naming) = lower_stmt_warns(&names.known, &names.others, &self.front.naming, 0, copy_expr(&e));
         let ci = match code {
             Ok(ci) => ci,
@@ -151,7 +350,7 @@ impl K {
             eprintln!("{}", String::from_utf8_lossy(t.bytes()));
         }
         let info = self.front_code(&ci, &bodies, at)?;
-        self.run.modules.push(self.roots.main);
+        self.run.modules.push(at.module);
         let r = self.run_thunk(info);
         self.run.modules.pop();
         r
@@ -179,8 +378,8 @@ impl K {
         let text = self.string(&text);
         let name = self.symbol_bytes(at.file);
         let file = self.string(&name);
-        let main = self.obj(self.roots.main);
-        self.call_julia(f, &[main, text, file], self.world)
+        let module = self.obj(at.module);
+        self.call_julia(f, &[module, text, file], self.world)
     }
 
     // ---- Objects
@@ -193,10 +392,6 @@ impl K {
 
     fn f_core(&mut self, name: &str) -> u64 {
         self.f_ref(self.roots.core, name.as_bytes())
-    }
-
-    fn f_main(&mut self, name: &[u8]) -> u64 {
-        self.f_ref(self.roots.main, name)
     }
 
     fn f_int(&mut self, n: u64) -> u64 {
@@ -267,9 +462,9 @@ impl K {
     }
 
     /// A global: `ir` writes an intrinsic of a top-level statement by its path, and one of a body as `Core`'s.
-    fn f_global(&mut self, m: Module, name: &[u8]) -> R<u64> {
+    fn f_global(&mut self, module: u64, m: Module, name: &[u8]) -> R<u64> {
         Ok(match m {
-            Module::Main => self.f_main(name),
+            Module::Main => self.f_ref(module, name),
             Module::Base => self.f_ref(self.roots.base, name),
             Module::Core => {
                 let path = b"Core.Intrinsics.";
@@ -329,16 +524,16 @@ impl K {
         self.w_add(w, x);
     }
 
-    /// An operand as one of rc1's: a global of Main, which a call doesn't take there, is read by a statement of its own.
+    /// An operand as one of rc1's: a global of the current module, which a call doesn't take there, is read by a statement of its own.
     fn w_operand(&mut self, w: &mut Writer, x: &Operand) -> R<u64> {
         Ok(match x {
             Operand::Slot(n) => self.f_number(self.known.slotnumber, *n as u64),
             Operand::Ssa(n) => self.f_number(self.known.ssavalue, w.values[*n]),
             Operand::Global(Module::Main, name) => {
-                let g = self.f_main(name);
+                let g = self.f_ref(w.module, name);
                 self.w_add(w, g)
             }
-            Operand::Global(m, name) => self.f_global(*m, name)?,
+            Operand::Global(m, name) => self.f_global(w.module, *m, name)?,
             Operand::Literal(v) => self.f_literal(v)?,
         })
     }
@@ -351,16 +546,16 @@ impl K {
         Ok(out)
     }
 
-    /// `declare_global(Main, :x, strong)`, and the world advanced.
+    /// `declare_global(module, :x, strong)`, and the world advanced.
     fn w_declare(&mut self, w: &mut Writer, name: &[u8], strong: bool) -> R<()> {
-        let (s, b, m) = (self.f_symbol(name), self.f_bool(strong), self.roots.main);
+        let (s, b, m) = (self.f_symbol(name), self.f_bool(strong), w.module);
         self.w_core(w, "declare_global", &[m, s, b])?;
         self.w_newest(w)
     }
 
-    /// `Main.x = v` as rc1 writes it: converted to the binding's type, then `setglobal!`.
+    /// A global assignment as rc1 writes it: converted to the binding's type, then `setglobal!`.
     fn w_set_global(&mut self, w: &mut Writer, name: &[u8], v: u64) -> R<()> {
-        let (s, m) = (self.f_symbol(name), self.roots.main);
+        let (s, m) = (self.f_symbol(name), w.module);
         let t = self.w_core(w, "get_binding_type", &[m, s])?;
         let tmp = self.w_slot(w);
         self.w_expr(w, "=", &[tmp, v])?;
@@ -402,7 +597,7 @@ impl K {
         let callee = if f.len() == 0 {
             self.w_operand(w, &ts[0])?
         } else {
-            let g = self.f_main(f);
+            let g = self.f_ref(w.module, f);
             let g = self.w_add(w, g);
             self.w_core(w, "TypeEqOf", &[g])?
         };
@@ -423,15 +618,15 @@ impl K {
         let line = self.f_quoted(line.w);
         let signature = self.w_signature(w, callee, &types, body.isva, line)?;
         let code = self.front_code(body, &[], at)?;
-        let name = if f.len() == 0 { self.roots.nothing } else { self.f_main(f) };
-        self.w_core(w, "define_method", &[self.roots.main, name, signature, code])?;
+        let name = if f.len() == 0 { self.roots.nothing } else { self.f_ref(w.module, f) };
+        self.w_core(w, "define_method", &[w.module, name, signature, code])?;
         Ok(())
     }
 
     /// An abstract type, as rc1 declares one.
     fn w_abstract(&mut self, w: &mut Writer, name: &[u8], sup: &Operand) -> R<()> {
         self.w_declare(w, name, false)?;
-        let (s, m) = (self.f_symbol(name), self.roots.main);
+        let (s, m) = (self.f_symbol(name), w.module);
         let none = self.w_core(w, "svec", &[])?;
         let t = self.w_core(w, "_abstracttype", &[m, s, none])?;
         let sup = self.w_operand(w, sup)?;
@@ -441,7 +636,7 @@ impl K {
         let there = self.w_core(w, "isdefinedglobal", &[m, s, no])?;
         let here = w.out.len() as u64;
         self.w_ifnot(w, there, here + 6);
-        let g = self.f_main(name);
+        let g = self.f_ref(w.module, name);
         let old = self.w_add(w, g);
         let same = self.w_core(w, "_equiv_typedef", &[old, t])?;
         self.w_ifnot(w, same, here + 6);
@@ -456,7 +651,7 @@ impl K {
     /// methods of their own in `ir`.
     fn w_struct(&mut self, w: &mut Writer, name: &[u8], sup: &Operand, mutable: bool, fields: &[Vec<u8>], types: &[Operand]) -> R<()> {
         self.w_declare(w, name, false)?;
-        let (s, m) = (self.f_symbol(name), self.roots.main);
+        let (s, m) = (self.f_symbol(name), w.module);
         let var = self.w_core(w, "TypeVar", &[s])?;
         let params = self.w_core(w, "svec", &[])?;
         let mut names = Vec::new();
@@ -475,7 +670,7 @@ impl K {
         let tmp = self.w_slot(w);
         let here = w.out.len() as u64;
         self.w_ifnot(w, there, here + 5);
-        let g = self.f_main(name);
+        let g = self.f_ref(w.module, name);
         let old = self.w_add(w, g);
         self.w_expr(w, "=", &[tmp, old])?;
         self.w_goto(w, here + 6);
@@ -493,7 +688,7 @@ impl K {
 
     /// The type of a function without a name, as rc1 makes one.
     fn w_closure_type(&mut self, w: &mut Writer, name: &[u8]) -> R<()> {
-        let (s, m) = (self.f_symbol(name), self.roots.main);
+        let (s, m) = (self.f_symbol(name), w.module);
         let none = self.w_core(w, "svec", &[])?;
         let lowering = self.f_ref(self.roots.base, b"JuliaLowering");
         let lowering = self.w_add(w, lowering);
@@ -520,7 +715,7 @@ impl K {
             }
             Stmt::Atom(x) => {
                 let x = match x {
-                    Operand::Global(m, name) => self.f_global(*m, name)?,
+                    Operand::Global(m, name) => self.f_global(w.module, *m, name)?,
                     x => self.w_operand(w, x)?,
                 };
                 self.w_add(w, x);
@@ -577,7 +772,7 @@ impl K {
             }
             Stmt::DeclareFunction(f) => {
                 let s = self.f_symbol(f);
-                self.w_core(w, "define_method", &[self.roots.main, s])?;
+                self.w_core(w, "define_method", &[w.module, s])?;
             }
             Stmt::DefineMethod(f, ts, b) => self.w_method(w, f, ts, &bodies[*b], at)?,
             Stmt::LatestWorld => self.w_newest(w)?,
@@ -600,7 +795,7 @@ impl K {
             Stmt::DeclareConst(x, v) => {
                 let v = self.w_operand(w, v)?;
                 let x = self.f_symbol(x);
-                self.w_core(w, "declare_const", &[self.roots.main, x, v])?;
+                self.w_core(w, "declare_const", &[w.module, x, v])?;
             }
             Stmt::ReserveStruct(_, _, _, _) | Stmt::FillStruct(_, _) => {
                 not_supported!("our front end: a struct whose fields name it, which the translation doesn't know");
@@ -615,7 +810,7 @@ impl K {
     fn front_code(&mut self, ci: &CodeInfo, bodies: &[CodeInfo], at: &Place) -> R<u64> {
         let top = ci.site.is_none() as u64;
         let slots = ci.slotnames.len() as u64;
-        let mut w = Writer { out: Vec::new(), starts: vec![top], values: vec![0], jumps: Vec::new(), slots, tmp: 0 };
+        let mut w = Writer { module: at.module, out: Vec::new(), starts: vec![top], values: vec![0], jumps: Vec::new(), slots, tmp: 0 };
         for s in &ci.code {
             w.starts.push(w.out.len() as u64 + 1);
             self.w_statement(&mut w, s, bodies, at)?;
@@ -681,7 +876,7 @@ impl K {
         for n in [b"#self#" as &[u8], b"mapexpr", b"mod", b"code", b"filename"] {
             ci.slotnames.push(n.to_vec());
         }
-        let x = self.front_code(&ci, &[], &Place { file: self.roots.nothing, text: b"" })?;
+        let x = self.front_code(&ci, &[], &Place { module: self.roots.main, file: self.roots.nothing, text: b"" })?;
         let code = self.vector_any(&[call, ret])?;
         self.mem.st(x, code);
         Ok(x)
