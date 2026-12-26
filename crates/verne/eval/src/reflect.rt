@@ -642,6 +642,74 @@ fn convert_h(h: u32, v: &Value, ds: &mut Defs) -> Outcome
     }
 }
 
+/// A typed global of Main assigned (`rf.typed_set`, #2351): `v` converted to its type, the binding keeping
+/// the type; a conversion's error leaves the binding as it was.
+fn typed_set(n: &[u8], h: u32, v: &Value, p: &mut Process) -> Outcome
+    ensures { result ≡ (rf.typed_set n.now h v.now p.old).0 }
+    ensures { p.new ≡ (rf.typed_set n.now h v.now p.old).1 }
+{
+    match convert_h(h, v, &mut p.defs) {
+        Outcome::Ok(w) => {
+            process::set_kind(&mut p.globals, n, process::BindingKind::Typed(h, Some(w.clone())));
+            Outcome::Ok(w)
+        }
+        Outcome::Thrown(e) => Outcome::Thrown(e),
+    }
+}
+
+/// An assignment to a global of Main that `assignable` refused (`rf.store_typed`, #2351): a typed one's,
+/// converted; any other, `assign_error`'s exception.
+pub fn store_typed(n: &[u8], v: &Value, p: &mut Process) -> Outcome
+    ensures { result ≡ (rf.store_typed n.now v.now p.old).0 }
+    ensures { p.new ≡ (rf.store_typed n.now v.now p.old).1 }
+{
+    let k = process::find(&p.globals, n);
+    match process::type_held(&k) {
+        Some(h) => typed_set(n, h, v, p),
+        None => Outcome::Thrown(process::assign_error(n, &k)),
+    }
+}
+
+/// Whether two types are one (`rf.same_type`, #2351): each a subtype of the other.
+fn same_type(ds: &Defs, a: u32, b: u32) -> bool
+    ensures { result ≡ rf.same_type ds.now a b }
+{
+    is_subtype(&ds.store, &ds.decls, a, b) & is_subtype(&ds.store, &ds.decls, b, a)
+}
+
+/// Whether a binding's type is `h` (`rf.has_type`, #2351).
+fn has_type(ds: &Defs, h: u32, g: Option<u32>) -> bool
+    ensures { result ≡ rf.has_type ds.now h g }
+{
+    match g {
+        Some(g) => same_type(ds, g, h),
+        None => false,
+    }
+}
+
+/// `global n::T` (`rf.declare_global_t`, #2351), `T`'s value given: its type set, kept, or Julia's error.
+pub fn declare_global_t(n: &[u8], t: &Value, p: &mut Process) -> Outcome
+    ensures { result ≡ (rf.declare_global_t n.now t.now p.old).0 }
+    ensures { p.new ≡ (rf.declare_global_t n.now t.now p.old).1 }
+{
+    match t {
+        Value::Type(TyRef::TyA(h), _) => {
+            let k = process::find(&p.globals, n);
+            let c = process::type_case(has_type(&p.defs, *h, process::type_held(&k)), is_any(&p.defs.store, *h), &k);
+            if c == 0 {
+                process::set_kind(&mut p.globals, n, process::BindingKind::Typed(*h, None));
+                Outcome::Ok(Value::Nothing)
+            } else if c == 1 {
+                Outcome::Ok(Value::Nothing)
+            } else {
+                Outcome::Thrown(process::type_error_of(n, &k))
+            }
+        }
+        Value::Type(_, _) => Outcome::Thrown(Exception::Unsupported),
+        _ => not_type(b"declare_global", t),
+    }
+}
+
 /// `convert(T, x)` (`rf.convert_of`, #740): `convert_h` to `T`.
 pub(crate) fn convert_of(t: &Value, v: &Value, ds: &mut Defs) -> Outcome
     ensures { result ≡ (rf.convert_of t.now v.now ds.old).0 }

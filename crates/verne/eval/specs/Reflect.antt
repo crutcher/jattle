@@ -20,7 +20,7 @@ use Rattle.base.specs.Print as pt
 from Rattle.lexer.specs.Lex use same
 from native.List use get_elem?, get_or, length, take, drop
 from Rattle.facts.specs.Lemmas.State use map_step
-from Rattle.eval.specs.Process use Process, Defs, printed, set_defs, set_dh, Cell, process_dh
+from Rattle.eval.specs.Process use Process, Defs, printed, set_defs, set_dh, Cell, process_dh, find, set_globals, set_kind, typed, type_case, type_error_of, type_held, assign_error
 from Rattle.facts.specs.Lemmas.Lens use Lens, zoom
 from Rattle.facts.specs.Lemmas.Reader use magnify
 from native.List use set
@@ -353,6 +353,44 @@ convert_tuple st ds k t v = convert_num t v
 abbrev pub convert_h : ℕ → Value → Defs → Outcome × Defs
 convert_h h v ds =
   with_type (λ st k. cond (sa.is_sub st (Defs.decls ds) k h) (ok v) (convert_tuple st (Defs.decls ds) k (convert_target st h) v)) (t.lookup_v (Defs.store ds) v) ds
+
+-- A typed global of Main assigned (#2351): `v` converted to its type (`convert_h`, as 1.14's `setglobal!`
+-- converts, and as `setproperty!` converts a typed field's), the binding keeping its type; a conversion's
+-- error leaves the binding as it was. A binding with no type is `assign_error`'s exception (#656: a
+-- constant's; an import's isn't supported), which `assignable` refused.
+abbrev pub typed_set : List ℕ → ℕ → Value → Process → Outcome × Process
+typed_set n h v p = elim (convert_h h v (Process.defs p)).0 [
+  | ok w ↦ (ok w, set_globals (set_kind n (typed h (some w)) (Process.globals p)) (set_defs (convert_h h v (Process.defs p)).1 p))
+  | thrown e ↦ (thrown e, set_defs (convert_h h v (Process.defs p)).1 p)
+]
+
+abbrev pub store_typed : List ℕ → Value → Process → Outcome × Process
+store_typed n v p = elim (type_held (find n (Process.globals p))) [
+  | some h ↦ typed_set n h v p
+  | none ↦ (thrown (assign_error n (find n (Process.globals p))), p)
+]
+
+-- Whether two types are one (#2351, 1.14's `jl_types_equal`): each a subtype of the other.
+abbrev pub same_type : Defs → ℕ → ℕ → Bool
+same_type ds a b = sa.is_sub (Defs.store ds) (Defs.decls ds) a b && sa.is_sub (Defs.store ds) (Defs.decls ds) b a
+
+-- Whether a binding's type is `h` (#2351).
+abbrev pub has_type : Defs → ℕ → Option ℕ → Bool
+has_type ds h (some g) = same_type ds g h
+has_type ds h none = false
+
+-- `global n::T` (#2351; 1.14's `Core.declare_global(Main, :n, true, T)`), `T`'s value given: a type
+-- becomes the type of a binding that has none (`type_case`), the same type again changes nothing, and
+-- any other is Julia's error (`type_error_of`). A value that isn't a type is Julia's `TypeError`; a
+-- parametric type's value isn't supported yet.
+abbrev pub declare_global_t : List ℕ → Value → Process → Outcome × Process
+declare_global_t n (typ (ty_a h) tn) p =
+  let k = find n (Process.globals p) in
+  let c = type_case (has_type (Process.defs p) h (type_held k)) (is_any (Defs.store (Process.defs p)) h) k in
+  cond (eqb c 0) (ok nothing, set_globals (set_kind n (typed h none) (Process.globals p)) p)
+    (cond (eqb c 1) (ok nothing, p) (thrown (type_error_of n k), p))
+declare_global_t n (typ g tn) p = (thrown unsupported, p)
+declare_global_t n v p = (not_type (bytes "declare_global") v, p)
 
 -- `convert(T, x)`: `convert_h` to `T`.
 abbrev pub convert_of : Value → Value → Defs → Outcome × Defs

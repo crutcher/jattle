@@ -40,6 +40,8 @@ function error_code(msg)
     # `const` inside a function, and of a local (#1867).
     startswith(msg, "syntax: unsupported `const` inside function") && return "const_fn"
     startswith(msg, "syntax: unsupported `const` declaration on local variable") && return "const_local"
+    # A global's type declared inside a function (#2351).
+    startswith(msg, "syntax: type declarations for global variables must be at top level, not inside a function") && return "global_type_fn"
     "other"
 end
 

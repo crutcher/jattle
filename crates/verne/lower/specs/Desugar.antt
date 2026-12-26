@@ -117,6 +117,9 @@ pub data Core : Type 0 where
   struct_decl : ℕ → List ℕ → Option (List ℕ) → Bool → List (List ℕ) → List (Option PType) → Bool → Core
   -- `const x = v` (#1867): `x` declared constant to the value an enclosing `ssa_let` binds to `const_ssa`.
   const_decl : List ℕ → Core
+  -- `x::T` declared (#2351, #2080): the name and its type's expression, unevaluated (a global's is evaluated
+  -- at the declaration; a local's at each assignment, as 1.14 lowers them).
+  typed_decl : List ℕ → Core → Core
   -- What no parse gives (or out of fuel).
   bad : Core
 
@@ -124,6 +127,7 @@ pub data Core : Type 0 where
 abbrev pub csize : Core → ℕ
 csize (app f a) = csize f + csize a + 1
 csize (assign x sp v) = csize v + 1
+csize (typed_decl x t) = csize t + 1
 csize (scope k b) = csize b + 1
 csize (let_in k x v b) = csize v + csize b + 1
 csize (ssa_let x v b) = csize v + csize b + 1
@@ -209,14 +213,30 @@ decl_all mk [] = bad
 decl_all mk (x ∷ []) = mk x
 decl_all mk (x ∷ xs) = seq (mk x) (decl_all mk xs)
 
--- One declaration of `local` or `global` (`mk`): a name, or a name and its value.
+-- A typed name, `x::T` (#2351).
+abbrev pub is_typed_name : Expr → Bool
+is_typed_name (e_app (e_app (e_head c csp) (e_sym x _)) t) = same_head c (HeadToken ColonColon)
+is_typed_name other = false
+
+abbrev pub typed_var : Expr → List ℕ
+typed_var (e_app (e_app (e_head c csp) (e_sym x _)) t) = x
+typed_var other = []
+
+-- `x::T = w` (#2351, #2080): `x` declared of type `T`, then assigned `w`.
+abbrev pub typed_assign : (Expr → Core) → Span → Expr → Core → Core
+typed_assign d sp (e_app (e_app (e_head c csp) (e_sym x _)) t) w = seq (typed_decl x (d t)) (assign x sp w)
+typed_assign d sp other w = bad
+
+-- One declaration of `local` or `global` (`mk`): a name, or a name and its value; either typed (#2351).
 abbrev pub decl1 : (Expr → Core) → (List ℕ → Core) → Expr → Core
 decl1 d mk (e_sym x _) = mk x
-decl1 d mk (e_app (e_app (e_head h sp) (e_sym x _)) v) = cond (same_head h (HeadToken Eq)) (seq (mk x) (assign x sp (d v))) bad
+decl1 d mk (e_app (e_app (e_head h sp) (e_sym x _)) v) = cond (same_head h (HeadToken Eq)) (seq (mk x) (assign x sp (d v)))
+  (cond (same_head h (HeadToken ColonColon)) (seq (mk x) (typed_decl x (d v))) bad)
 decl1 d mk (e_app (e_app (e_named t sp) (e_sym x _)) v) =
   seq (mk x) (assign x sp (op_call t (ref x) v (d v)))
 decl1 d mk (e_app (e_app (e_head h sp) l) v) =
-  cond (same_head h (HeadToken Eq) && pat (d l)) (seq (decl_all mk (pnames (d l))) (destructure (d l) sp (d v))) bad
+  cond (same_head h (HeadToken Eq) && is_typed_name l) (seq (mk (typed_var l)) (typed_assign d sp l (d v)))
+  (cond (same_head h (HeadToken Eq) && pat (d l)) (seq (decl_all mk (pnames (d l))) (destructure (d l) sp (d v))) bad)
 decl1 d mk other = bad
 
 abbrev pub decls : (Expr → Core) → (List ℕ → Core) → List Expr → Core
@@ -604,6 +624,7 @@ has_def (type_decl t s) = true
 has_def (struct_decl at t s m ns ts dc) = true
 has_def (app f a) = has_def f || has_def a
 has_def (assign x sp v) = has_def v
+has_def (typed_decl x t) = has_def t
 has_def (seq a b) = has_def a || has_def b
 has_def (scope k b) = has_def b
 has_def (let_in k x v b) = has_def v || has_def b
@@ -633,10 +654,10 @@ setter other v = bad
 
 abbrev pub eq_of : (Expr → Core) → Head → Span → List Expr → Core
 eq_of d h sp (e_sym x _ ∷ v ∷ []) = assign x sp (d v)
-eq_of d h sp (l ∷ v ∷ []) = cond (is_call l) (def_of d (Span.start sp) l (d v))
+eq_of d h sp (l ∷ v ∷ []) = cond (is_typed_name l) (typed_assign d sp l (d v)) (cond (is_call l) (def_of d (Span.start sp) l (d v))
   (cond (is_where l) (def_where d (Span.start sp) l (d v))
   (cond (is_getter (d l)) (setter (d l) (d v))
-    (cond (pat (d l)) (destructure (d l) sp (d v)) (generic d h (l ∷ v ∷ [])))))
+    (cond (pat (d l)) (destructure (d l) sp (d v)) (generic d h (l ∷ v ∷ []))))))
 eq_of d h sp args = generic d h args
 
 -- ---- Keyword names (#397)

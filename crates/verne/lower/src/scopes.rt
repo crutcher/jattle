@@ -59,6 +59,8 @@ pub enum Error {
     ConstFunction,
     /// `const x = v` with `x` a local (#1867, `sc.const_local`).
     ConstLocal,
+    /// `x::T` of a global inside a function (#2351, `sc.global_type_fn`).
+    GlobalTypeFn,
 }
 
 impl Model for Error {
@@ -71,6 +73,7 @@ impl Model for Error {
     ghost DupParam = { sc.dup_param };
     ghost ConstFunction = { sc.const_function };
     ghost ConstLocal = { sc.const_local };
+    ghost GlobalTypeFn = { sc.global_type_fn };
 }
 
 /// The resolution so far (`sc.State`): each binding id's name, the warnings, the first error.
@@ -311,6 +314,11 @@ fn direct(c: &Core) -> Direct
         Core::Method(f, _, _) => Direct { assigned: one(copy(f)), decls: Vec::new() },
         // A constant's name is assigned (#1867).
         Core::ConstDecl(x) => Direct { assigned: one(copy(x)), decls: Vec::new() },
+        // So is a typed name (#2351).
+        Core::TypedDecl(x, t) => {
+            let mine = Direct { assigned: one(copy(x)), decls: Vec::new() };
+            join(mine, direct(t))
+        }
         _ => none_direct(),
     }
 }
@@ -408,6 +416,7 @@ fn first_assign(x: &[u8], c: &Core) -> Option<Span>
         Core::SsaLet(_, p) => first_of(first_assign(x, &p.0), first_assign(x, &p.1)),
         Core::LetIn(_, _, p) => first_assign(x, &p.0),
         Core::LoopFor(_, p) => first_of(first_assign(x, &p.0), first_assign(x, &p.1)),
+        Core::TypedDecl(_, t) => first_assign(x, t),
         _ => None,
     }
 }
@@ -486,6 +495,16 @@ fn open_block(
 }
 
 // ---- Definitions (#656)
+
+/// Whether a scope is inside a method's (`sc.in_method`, #2351): a method's frame binds `#self#`.
+fn in_method(env: &[Frame]) -> bool
+    ensures { result ≡ sc.in_method env.now }
+{
+    match lookup(env, b"#self#") {
+        Some(_) => true,
+        None => false,
+    }
+}
 
 /// Whether every enclosing scope is the top one (`sc.at_top`).
 fn at_top(env: &[Frame]) -> bool
@@ -649,6 +668,7 @@ fn outers(c: &Core) -> Vec<Vec<u8>>
             out
         }
         Core::Assign(_, _, v) => outers(v),
+        Core::TypedDecl(_, t) => outers(t),
         Core::Seq(p) => {
             let mut out = outers(&p.0);
             let mut more = outers(&p.1);
@@ -695,6 +715,7 @@ fn jl_first(c: &Core) -> Option<Error>
     match c {
         Core::App(p) => jl_or_else(jl_first(&p.0), &p.1),
         Core::Assign(_, _, v) => jl_first(v),
+        Core::TypedDecl(_, t) => jl_first(t),
         Core::Scope(_, b) => jl_first(b),
         Core::LetIn(_, _, p) => jl_or_else(jl_first(&p.0), &p.1),
         Core::LoopFor(_, p) => jl_or_else(jl_first(&p.0), &p.1),
@@ -731,6 +752,7 @@ fn has_invalid(c: &Core) -> bool
     match c {
         Core::App(p) => has_invalid(&p.0) | has_invalid(&p.1),
         Core::Assign(_, _, v) => has_invalid(v),
+        Core::TypedDecl(_, t) => has_invalid(t),
         Core::Scope(_, b) => has_invalid(b),
         Core::LetIn(_, _, p) => has_invalid(&p.0) | has_invalid(&p.1),
         Core::LoopFor(_, p) => has_invalid(&p.0) | has_invalid(&p.1),
@@ -751,6 +773,7 @@ fn has_const(c: &Core) -> bool
     match c {
         Core::App(p) => has_const(&p.0) | has_const(&p.1),
         Core::Assign(_, _, v) => has_const(v),
+        Core::TypedDecl(_, t) => has_const(t),
         Core::Scope(_, b) => has_const(b),
         Core::LetIn(_, _, p) => has_const(&p.0) | has_const(&p.1),
         Core::LoopFor(_, p) => has_const(&p.0) | has_const(&p.1),
@@ -771,6 +794,7 @@ fn fn_const(c: &Core) -> bool
     match c {
         Core::App(p) => fn_const(&p.0) | fn_const(&p.1),
         Core::Assign(_, _, v) => fn_const(v),
+        Core::TypedDecl(_, t) => fn_const(t),
         Core::Scope(_, b) => fn_const(b),
         Core::LetIn(_, _, p) => fn_const(&p.0) | fn_const(&p.1),
         Core::LoopFor(_, p) => fn_const(&p.0) | fn_const(&p.1),
@@ -905,6 +929,19 @@ fn res(known: &[Vec<u8>], env: &mut Vec<Frame>, h: bool, c: Core, st: State) -> 
                 (Res::Bad, st1)
             } else {
                 (Res::Const(x), st)
+            }
+        }
+        // `x::T` (#2351, #2080): a typed local isn't supported yet (#2080); a global's, in a method, is
+        // 1.14's error; at the top, not supported yet.
+        Core::TypedDecl(x, _) => {
+            if is_local(env, &x) {
+                (Res::Bad, st)
+            } else if in_method(env) {
+                let mut st1 = st;
+                fail(&mut st1, Error::GlobalTypeFn);
+                (Res::Bad, st1)
+            } else {
+                (Res::Bad, st)
             }
         }
         Core::StructDecl(at, t, s, m, ns, ts, dc) => {

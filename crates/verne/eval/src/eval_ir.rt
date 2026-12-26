@@ -202,6 +202,8 @@ pub fn read_global(n: &[u8], p: &Process) -> Outcome
     match find(&p.globals, n) {
         // An imported binding's value is Base's (667c-1).
         Some(BindingKind::Imported) => base_name(n),
+        // A typed global with no value (#2351): Julia's message for it isn't supported yet.
+        Some(BindingKind::Typed(_, None)) => Outcome::Thrown(Exception::Unsupported),
         Some(k) => match held(k) {
             Some(v) => Outcome::Ok(v),
             None => Outcome::Thrown(Exception::UndefVarError(copy_bytes(n), VarScope::Main)),
@@ -890,6 +892,24 @@ fn declared_type(t: &[u8], dc: Decl, m: &mut Machine) -> Stepped
     if define::type_bindable(&k) { new_type(t, dc, m) } else { Stepped::Fail(Exception::Unsupported) }
 }
 
+/// A process operation's outcome as a statement's (`spec.go_on`, #2351).
+fn go_on(o: Outcome) -> Stepped
+    ensures { result ≡ spec.go_on o }
+{
+    match o {
+        Outcome::Ok(_) => Stepped::Done(Control::Next),
+        Outcome::Thrown(e) => Stepped::Fail(e),
+    }
+}
+
+/// `declare_global x t`'s work on the value of `t` (`spec.declare_global_v`, #2351).
+fn declare_global_v(x: &[u8], t: &Value, m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.declare_global_v x.now t.now m.old).0 }
+    ensures { m.new ≡ (spec.declare_global_v x.now t.now m.old).1 }
+{
+    go_on(crate::reflect::declare_global_t(x, t, &mut m.process))
+}
+
 /// `declare_const x v`'s work on the value of `v` (`spec.declare_const_v`, #1867).
 fn declare_const_v(x: &[u8], v: Value, m: &mut Machine) -> Stepped
     ensures { result ≡ (spec.declare_const_v x.now v m.old).0 }
@@ -1561,6 +1581,10 @@ pub fn s_step(ci: &CodeInfo, i: usize, st: &Stmt, m: &mut Machine, bodies: &Opti
         Stmt::DefineMethod(f, ts, b) => plain(define_stmt(ci, f, ts, *b, isva_at(bodies, *b), m)),
         Stmt::DeclareConst(x, v) => match read(ci, v, m) {
             Outcome::Ok(w) => plain(declare_const_v(x, w, m)),
+            Outcome::Thrown(e) => SStepped::Fail(e),
+        },
+        Stmt::DeclareGlobal(x, v) => match read(ci, v, m) {
+            Outcome::Ok(w) => plain(declare_global_v(x, &w, m)),
             Outcome::Thrown(e) => SStepped::Fail(e),
         },
         Stmt::DeclareType(t, x) => match read(ci, x, m) {

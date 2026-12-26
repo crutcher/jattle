@@ -158,6 +158,8 @@ pub enum Core {
     StructDecl(usize, Vec<u8>, Option<Vec<u8>>, bool, Vec<Vec<u8>>, Vec<Option<PType>>, bool),
     /// `const x = v` (#1867): `x` declared constant to the value bound to `#const`.
     ConstDecl(Vec<u8>),
+    /// `x::T` declared (#2351, #2080): the name and its type's expression, unevaluated.
+    TypedDecl(Vec<u8>, Box<Core>),
     Bad,
 }
 
@@ -194,6 +196,7 @@ impl Model for Core {
     ghost TypeDecl = { ds.type_decl };
     ghost StructDecl = { ds.struct_decl };
     ghost ConstDecl = { ds.const_decl };
+    ghost TypedDecl = { ds.typed_decl };
     ghost Bad = { ds.bad };
 }
 
@@ -389,6 +392,10 @@ fn eq_of(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
         match rest.pop() {
             Some(l) => match rest.pop() {
                 Some(v) => {
+                    // `x::T = v` (#2351, #2080): `x` declared of type `T`, then assigned.
+                    if is_typed_name(&l) {
+                        return typed_assign(n, sp, l, dsg(n, v));
+                    }
                     if is_call(&l) {
                         let value = dsg(n, v);
                         return def_of(n, sp.start, l, value);
@@ -520,6 +527,63 @@ fn is_sym(e: &Expr) -> bool
     }
 }
 
+/// A typed name, `x::T` (`ds.is_typed_name`, #2351).
+fn is_typed_name(e: &Expr) -> bool
+    ensures { result ≡ ds.is_typed_name e.now }
+{
+    match e {
+        Expr::App(p) => match &p.0 {
+            Expr::App(q) => match (&q.0, &q.1) {
+                (Expr::Head(c, _), Expr::Sym(_, _)) => same_head(*c, Head::Token(TokenKind::ColonColon)),
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// A typed name's name (`ds.typed_var`, #2351).
+fn typed_var(e: &Expr) -> Vec<u8>
+    ensures { result ≡ ds.typed_var e.now }
+{
+    match e {
+        Expr::App(p) => match &p.0 {
+            Expr::App(q) => match (&q.0, &q.1) {
+                (Expr::Head(_, _), Expr::Sym(x, _)) => x.clone(),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// `x::T = w` (`ds.typed_assign`, #2351, #2080): `x` declared of type `T`, then assigned `w`.
+fn typed_assign(n: u64, sp: Span, l: Expr, w: Core) -> Core
+    ensures { result ≡ ds.typed_assign (ds.dsg n) sp l w }
+{
+    match l {
+        Expr::App(p) => {
+            let (g, t) = *p;
+            match g {
+                Expr::App(q) => {
+                    let (h, lhs) = *q;
+                    match (h, lhs) {
+                        (Expr::Head(_, _), Expr::Sym(x, _)) => {
+                            let ty = dsg(n, t);
+                            Core::Seq(Box::new((Core::TypedDecl(x.clone(), Box::new(ty)), Core::Assign(x, sp, Box::new(w)))))
+                        }
+                        _ => Core::Bad,
+                    }
+                }
+                _ => Core::Bad,
+            }
+        }
+        _ => Core::Bad,
+    }
+}
+
 /// A declaration's maker: `global` or `local`.
 fn decl(global: bool, x: Vec<u8>) -> Core
     ensures { result ≡ ds.mk global x }
@@ -544,12 +608,22 @@ fn decl1(n: u64, global: bool, e: Expr) -> Core
                                 if same_head(hd, Head::Token(TokenKind::Eq)) {
                                     let value = dsg(n, v);
                                     Core::Seq(Box::new((decl(global, x.clone()), Core::Assign(x, sp, Box::new(value)))))
+                                } else if same_head(hd, Head::Token(TokenKind::ColonColon)) {
+                                    // `local x::T` (#2351, #2080): declared, then typed.
+                                    let t = dsg(n, v);
+                                    Core::Seq(Box::new((decl(global, x.clone()), Core::TypedDecl(x, Box::new(t)))))
                                 } else {
                                     Core::Bad
                                 }
                             }
-                            // `local a, b = v`: each name declared, then the destructuring.
+                            // `local a, b = v`: each name declared, then the destructuring; `local x::T = v`,
+                            // `x` declared, typed, then assigned (#2351).
                             other => {
+                                if same_head(hd, Head::Token(TokenKind::Eq)) & is_typed_name(&other) {
+                                    let x = typed_var(&other);
+                                    let value = dsg(n, v);
+                                    return Core::Seq(Box::new((decl(global, x), typed_assign(n, sp, other, value))));
+                                }
                                 let p = dsg(n, other);
                                 if same_head(hd, Head::Token(TokenKind::Eq)) & pat(&p) {
                                     let names = pnames(&p);
@@ -1649,6 +1723,7 @@ pub fn has_def(c: &Core) -> bool
         Core::StructDecl(_, _, _, _, _, _, _) => true,
         Core::App(p) => has_def(&p.0) | has_def(&p.1),
         Core::Assign(_, _, v) => has_def(v),
+        Core::TypedDecl(_, t) => has_def(t),
         Core::Seq(p) => has_def(&p.0) | has_def(&p.1),
         Core::Scope(_, b) => has_def(b),
         Core::LetIn(_, _, p) => has_def(&p.0) | has_def(&p.1),
