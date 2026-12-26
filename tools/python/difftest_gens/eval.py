@@ -183,7 +183,7 @@ def gen_call_vword(c):
 
 # The string builtins (#2120): their count in tools/julia/difftest/eval.jl's STR_NAMES, and the driver's
 # `str_name`. To be ported to TypeScript with the other eval generators (#1989).
-STR_NAMES = 36
+STR_NAMES = 41
 
 
 def gen_str_name(c):
@@ -199,10 +199,13 @@ def gen_str_arity(c):
 # The pieces strings are made of. Each is one character as Julia's `iterate` groups bytes: ASCII (letters, a
 # space, the escapes `show` writes, a zero byte), two-, three- and four-byte characters, and bad UTF-8 (a lone
 # continuation byte, a lead cut short, an overlong form, a surrogate, past U+10FFFF, 0xff), and the letters and
-# digits that follow a backslash in an escape (`unescape_string`).
+# digits that follow a backslash in an escape (`unescape_string`); and white space for `strip` (#2199): `\r`,
+# U+00A0, U+0085, U+2028, U+3000, U+200B (not white space) and an overlong U+0020 of three bytes (white space).
 STR_PIECES = [b"a", b"b", b"Z", b" ", b"\n", b"\t", b'"', b"\\", b"$", b"\x00", "\u00e9".encode(), "\u2200".encode(),
               "\U0001f600".encode(), b"\x80", b"\xbf", b"\xc3", b"\xe2\x88", b"\xf0\x9f\x98", b"\xc0\x80",
-              b"\xed\xa0\x80", b"\xf4\x90\x80\x80", b"\xff", b"x", b"u", b"U", b"7", b"f", b"0"]
+              b"\xed\xa0\x80", b"\xf4\x90\x80\x80", b"\xff", b"x", b"u", b"U", b"7", b"f", b"0",
+              b"\r", "\u00a0".encode(), "\u0085".encode(), "\u2028".encode(), "\u3000".encode(), "\u200b".encode(),
+              b"\xe0\x80\xa0"]
 
 
 def gen_str_bytes(c):
