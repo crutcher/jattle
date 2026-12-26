@@ -184,6 +184,21 @@ function defines_any(ex)
     return out
 end
 
+"""
+Whether a definition adds a method to a function the file doesn't define: `Base.isless(a::T, b::T) =
+…`, `<(a::T, b::T) = …` after `import Base.<`, or a call of an object, `(T::Type{<:Real})(x::R) = …`.
+No later statement names such a method, so the extractor keeps it when it mentions a name it needs.
+"""
+function extends(ex)
+    while ex isa Expr && ex.head == :macrocall && length(ex.args) >= 3; ex = ex.args[end]; end
+    ex isa Expr && (ex.head == :function || (ex.head == :(=) && is_definition_lhs(ex.args[1]))) || return false
+    sig = ex.args[1]
+    while sig isa Expr && sig.head in (:where, :(::)); sig = sig.args[1]; end
+    sig isa Expr && sig.head == :call || return false
+    f = sig.args[1]
+    return (f isa Expr && f.head in (:., :(::), :curly)) || (f isa Symbol && isdefined(CLEAN, f))
+end
+
 function kind_of(ex)
     ex isa Expr || return "other"
     h = ex.head
@@ -232,6 +247,43 @@ function mutated!(out, ex)
     return out
 end
 
+const COMPARISON_PREC = Base.operator_precedence(:(==))
+"An operator Test reads as a comparison (`get_test_result`): `==`, or any undotted one of comparison precedence (`<`, `≈`, `isa`, `in`, …)."
+is_comparison_op(op) = op isa Symbol && first(string(op)) != '.' && (op === :(==) || Base.operator_precedence(op) == COMPARISON_PREC)
+
+"""
+A comparison test's terms and operators (#2557), as Test's `get_test_result` sees them: `a == b`,
+`(≈)(a, b)`, `a < b <= c`, `A <: B`, each under a `!` or not; and `isequal(a, b)`, `isapprox(a, b)`, which
+the maintainer's decision counts with them. Test evaluates every term once and then the chain; the
+program prints the verdict and then each term's `repr`. `nothing` for any other expression, or one with
+a splat.
+"""
+function comparison(x)
+    neg = false
+    if k(x) == JS.K"call" && length(kids(x)) == 2 && Expr(x).args[1] === :!
+        neg = true
+        x = kids(x)[2]
+    end
+    ex = Expr(x)
+    ex isa Expr || return nothing
+    c = kids(x)
+    any(n -> k(n) == JS.K"...", c) && return nothing
+    out(ops, terms, infix) = Dict{String,Any}("neg" => neg, "ops" => string.(ops), "terms" => [span(t) for t in terms], "infix" => infix)
+    if k(x) == JS.K"comparison"
+        ops = ex.args[2:2:end]
+        all(is_comparison_op, ops) || return nothing
+        return out(ops, c[1:2:end], true)
+    elseif (k(x) == JS.K"<:" || k(x) == JS.K">:") && length(c) == 2
+        return out([ex.head], c, true)
+    elseif k(x) == JS.K"call" && length(c) == 3 && length(ex.args) == 3
+        op = ex.args[1]
+        terms = JS.is_infix_op_call(x) ? c[[1, 3]] : c[[2, 3]]
+        is_comparison_op(op) && return out([op], terms, true)
+        op in (:isequal, :isapprox) && return out([op], terms, false)
+    end
+    return nothing
+end
+
 modname(a) = a isa Expr && a.head == :. ? repeat(".", count(==(:.), a.args)) * join(string.(filter(!=(:.), a.args)), ".") : string(a)
 
 control(ex) = ex isa Expr ? (ex.head in (:break, :continue, :return) || (!(ex.head in (:for, :while, :function, :(->))) && any(control, ex.args))) : false
@@ -264,6 +316,7 @@ function statement(n, file_names)
                     d["call"] = Dict("f" => span(c[1]), "args" => [span(a) for a in c[2:end]])
                 end
             end
+            t == "test" && (c = comparison(x); c === nothing || (d["cmp"] = c))
             ex, use, macros = names(x)
             for a in kws; _, u, m = names(a); union!(use, u); union!(macros, m); end
             put_names!(d, use, macros, file_names)
@@ -283,8 +336,23 @@ function statement(n, file_names)
     elseif kd == JS.K"if"
         c = kids(n)
         d = container("if", n, c[2], file_names)
-        d["buried"] = vcat([tests_in(x) for x in c[3:end]]...)
-        foreach(b -> b["why"] = "else", d["buried"])
+        # Each `elseif` and `else` branch is a container of its own (`alt`): its tests run when the
+        # conditions before it are false and its own is true, so its header is `if !(a) && (b)`.
+        alts = Any[]
+        conds = Any[(c[1], true)]
+        rest = length(c) >= 3 ? c[3] : nothing
+        while rest !== nothing
+            if k(rest) == JS.K"elseif"
+                rc = kids(rest)
+                isempty(tests_in(rc[2])) || push!(alts, branch(n, rc[2], vcat(conds, [(rc[1], false)]), file_names))
+                push!(conds, (rc[1], true))
+                rest = length(rc) >= 3 ? rc[3] : nothing
+            else
+                isempty(tests_in(rest)) || push!(alts, branch(n, rest, conds, file_names))
+                rest = nothing
+            end
+        end
+        isempty(alts) || (d["alt"] = alts)
         return d
     elseif kd == JS.K"module"  # a test file's own module: its body is the program's top level
         return Dict{String,Any}("k" => "module", "s" => span(n)[1], "e" => span(n)[2], "line" => line(n),
@@ -297,7 +365,11 @@ function statement(n, file_names)
     d = Dict{String,Any}("k" => kind_of(ex), "s" => span(n)[1], "e" => span(n)[2], "line" => line(n),
         "def" => unique(defines(ex)), "inf" => inferred_in(n))
     control(ex) && (d["ctl"] = true)
-    d["mut"] = sort!([String(x) for x in mutated!(Set{Symbol}(), ex) if x in file_names])
+    mut = mutated!(Set{Symbol}(), ex)
+    # A call made for its effect, `write(io, x)`, `seek(io, 0)`: its first argument may change too.
+    ex isa Expr && ex.head == :call && length(ex.args) >= 2 && ex.args[2] isa Symbol && push!(mut, ex.args[2])
+    d["mut"] = sort!([String(x) for x in mut if x in file_names])
+    d["k"] == "def" && extends(ex) && (d["extends"] = true)
     if d["k"] == "using"
         d["mods"] = [modname(a isa Expr && a.head == :(:) ? a.args[1] : a) for a in ex.args]
     end
@@ -322,6 +394,20 @@ function container(kind, n, body, file_names)
     else
         uses!(hu, hm, header)
     end
+    put_names!(d, hu, hm, file_names)
+    d["body"] = [statement(c, file_names) for c in kids(body)]
+    return d
+end
+
+"""
+An `elseif` or `else` branch of the `if` `ifnode`, as a container whose header the extractor writes
+from `cond`: each condition before it negated, and its own (for an `elseif`) as it is, each `[s, e, neg]`.
+"""
+function branch(ifnode, body, conds, file_names)
+    hu = Set{Symbol}(); hm = Set{String}()
+    foreach(((x, _),) -> uses!(hu, hm, Expr(x)), conds)
+    d = Dict{String,Any}("k" => "if", "s" => span(ifnode)[1], "e" => span(ifnode)[2], "line" => line(body),
+        "def" => Symbol[], "inf" => inferred_in(ifnode), "cond" => [[span(x)..., neg ? 1 : 0] for (x, neg) in conds])
     put_names!(d, hu, hm, file_names)
     d["body"] = [statement(c, file_names) for c in kids(body)]
     return d

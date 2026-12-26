@@ -1,8 +1,10 @@
 /**
  * Julia's own tests as small programs (#2551): each `@test ex` of a test file becomes a program that
  * runs the setup `ex` needs and prints `repr(ex)`; each `@test_throws T ex` one that runs the setup and
- * then `ex`, so that the program ends with `ex`'s error. Neither checks the test's own claim: what the
- * program should print is what the reference Julia prints when it runs it.
+ * then `ex`, so that the program ends with `ex`'s error. A comparison (`a == b`, `a ≈ b`, `a < b <= c`,
+ * `isequal(a, b)`, under a `!` or not) prints its verdict and then each term's `repr`, a line each
+ * (#2557). None checks the test's own claim: what the program should print is what the reference Julia
+ * prints when it runs it.
  *
  * The file's shape comes from `tools/julia/julia_tests_read.jl` (JuliaSyntax, in the reference Julia):
  * a tree of statements, each with its byte span, the names it defines and uses, and, for `@testset`s,
@@ -12,11 +14,13 @@
  * The setup of a test is picked frame by frame, from the body that holds the test out to the file:
  * - in each body, the statements before the test (and after it, in a loop's body, as the next turn sees
  *   them) that define a name the test needs, or change one in place (`push!(v, 1)`, the first argument of
- *   a `!` function), or that break or continue a loop; a picked statement's names are needed in turn,
- *   until nothing more is picked;
- * - each enclosing `for`, `while`, `let` and `if` is kept around the test with its header, as written
- *   (an `if`'s first branch only); a `@testset … begin` becomes the `let` that Test makes of it, and a
- *   `@testset … for` its loop; a `begin` block adds nothing;
+ *   a `!` function, or of a call made for its effect, `write(io, x)`), or add a method that mentions one
+ *   to a function the file doesn't define (`Base.isless(a::T, b::T) = …`), or that break or continue a
+ *   loop; a picked statement's names are needed in turn, until nothing more is picked;
+ * - each enclosing `for`, `while`, `let` and `if` is kept around the test with its header, as written,
+ *   and an `elseif` or `else` branch as `if !(a) && (b)`: the conditions before it false, its own true;
+ *   a `@testset … begin` becomes the `let` that Test makes of it, and a `@testset … for` its loop; a
+ *   `begin` block adds nothing;
  * - the file's `using` and `import` lines are kept when a name the program needs is defined by none of
  *   the file, Base or Core (by Test, or by a package).
  * A name a loop or `let` binds hides the same name outside it. Too much setup is harmless, as Julia's
@@ -46,6 +50,25 @@ export interface Stmt {
   kw?: number[][];
   kwnames?: string[];
   call?: { f: number[]; args: number[][] };
+  /** A definition that adds a method to a function the file doesn't define (`Base.isless(a::T, b::T) = …`). */
+  extends?: boolean;
+  cmp?: Comparison;
+  /** An `if`'s `elseif` and `else` branches that hold tests, each an `if` of its own with `cond`. */
+  alt?: Stmt[];
+  /** A branch's conditions: each one's span, and whether it is negated (1): `if !(a) && (b)`. */
+  cond?: number[][];
+}
+
+/**
+ * A comparison test's parts (#2557), as Test's `get_test_result` reads them: the terms' spans, the
+ * operators between them (one for a call), whether they are written between the terms (`a == b`, `a < b
+ * <= c`, `A <: B`) or called (`isequal(a, b)`), and whether a `!` wraps the whole.
+ */
+export interface Comparison {
+  neg: boolean;
+  ops: string[];
+  terms: number[][];
+  infix: boolean;
 }
 
 /** A test file's shape: its path under the Julia tree, and its top-level statements (or why none). */
@@ -138,7 +161,10 @@ function pickInFrame(frame: Frame, needed: Set<string>): Stmt[] {
     for (const st of candidates) {
       if (picked.has(st)) continue;
       const wanted =
-        intersects(st.def, needed) || (st.k === "other" && intersects(st.mut, needed)) || (loop && st.ctl === true);
+        intersects(st.def, needed) ||
+        (st.k === "other" && intersects(st.mut, needed)) ||
+        (st.extends === true && intersects(st.use, needed)) ||
+        (loop && st.ctl === true);
       if (!wanted) continue;
       picked.add(st);
       for (const n of st.use ?? []) needed.add(n);
@@ -147,6 +173,10 @@ function pickInFrame(frame: Frame, needed: Set<string>): Stmt[] {
   }
   return frame.body.filter((st) => picked.has(st));
 }
+
+/** An `elseif` or `else` branch's header: `if !(a) && (b)`, its conditions as written, `@inferred` dropped. */
+const branchHeader = (src: Buffer, b: Stmt) =>
+  "if " + (b.cond ?? []).map(([s = 0, e = 0, neg = 0]) => `${neg === 1 ? "!" : ""}(${stripInferred(src, s, e, b.inf).trim()})`).join(" && ");
 
 /** The program's lines for a test, inside out: each frame's setup, and the frames' headers around them. */
 function assemble(src: Buffer, frames: Frame[], last: string, needed: Set<string>): { text: string; setup: Stmt[] } {
@@ -165,7 +195,7 @@ function assemble(src: Buffer, frames: Frame[], last: string, needed: Set<string
       for (const n of owner.def ?? []) needed.delete(n);
       for (const n of owner.use ?? []) needed.add(n);
       const indent = (xs: string[]) => xs.map((x) => "    " + x.replace(/\n/g, "\n    "));
-      const header = frame.how === "let" ? "let" : stripInferred(src, owner.s, owner.he ?? owner.s, owner.inf).trimEnd();
+      const header = frame.how === "let" ? "let" : owner.cond !== undefined ? branchHeader(src, owner) : stripInferred(src, owner.s, owner.he ?? owner.s, owner.inf).trimEnd();
       lines = [header, ...indent(lines), "end"];
     }
     inner = lines;
@@ -187,6 +217,36 @@ function withKeywords(src: Buffer, t: Stmt): string | null {
   const args = c.args.map(([s = 0, e = 0]) => stripInferred(src, s, e, t.inf).trim());
   const kws = (t.kw ?? []).map(([s = 0, e = 0]) => slice(src, s, e).trim());
   return `(${f})(${args.join(", ")}; ${kws.join(", ")})`;
+}
+
+/** The names a comparison's program binds its terms to; a test whose text holds one isn't split into terms. */
+const OPERAND = "operand_";
+
+/**
+ * A comparison test's last lines (#2557, the maintainer's decision: "verdict and operands"): each term
+ * evaluated once, in order, as Test does, then the verdict and each term's `repr`, a line each, so that
+ * a Verne that computes both sides wrong the same way still differs from Julia. `null` for a test that
+ * isn't a comparison, or whose text already uses the names the program would bind.
+ */
+export function comparisonLines(src: Buffer, t: Stmt): string | null {
+  const c = t.cmp;
+  if (c === undefined || c.ops.length !== c.terms.length - 1 || c.ops.length === 0) return null;
+  const terms = c.terms.map(([s = 0, e = 0]) => stripInferred(src, s, e, t.inf).trim());
+  const kws = (t.kw ?? []).map(([s = 0, e = 0]) => slice(src, s, e).trim());
+  if ([...terms, ...kws].some((x) => x.includes(OPERAND))) return null;
+  const names = terms.map((_, i) => `${OPERAND}${i + 1}`);
+  let verdict: string;
+  if (kws.length > 0) {
+    if (names.length !== 2) return null;
+    verdict = `(${c.ops[0]})(${names.join(", ")}; ${kws.join(", ")})`;
+  } else if (c.infix) {
+    verdict = names.map((n, i) => (i === 0 ? n : `${c.ops[i - 1]} ${n}`)).join(" ");
+  } else {
+    verdict = `${c.ops[0]}(${names.join(", ")})`;
+  }
+  if (c.neg) verdict = `!(${verdict})`;
+  const lets = names.map((n, i) => `${n} = (${terms[i]})`).join(", ");
+  return [`let ${lets}`, `    println(repr(${verdict}))`, ...names.map((n) => `    println(repr(${n}))`), "end"].join("\n");
 }
 
 /** The header comment every program starts with. */
@@ -216,6 +276,7 @@ export function extract(shape: FileShape, src: Buffer, source: string): Extracte
       const frames: Frame[] = [...outer, { body, index, owner, how }];
       for (const b of st.buried ?? []) out.push({ id: idOf(b.line), path: shape.path, line: b.line, kind: b.k, skip: b.why });
       if (st.k === "testset" && st.loop !== undefined) return visit([st.loop], st, "flat", frames);
+      for (const alt of st.alt ?? []) visit(alt.body ?? [], alt, "wrap", frames);
       if (CONTAINERS.has(st.k) && st.body !== undefined) return visit(st.body, st, howOf(st), frames);
       if (!TEST_KINDS.has(st.k)) return;
       out.push(one(st, frames));
@@ -228,18 +289,23 @@ export function extract(shape: FileShape, src: Buffer, source: string): Extracte
     const kwnames = st.kwnames ?? [];
     if (kwnames.includes("broken")) return { ...base, skip: "broken" };
     if (kwnames.includes("skip")) return { ...base, skip: "skip" };
+    const compared = st.k === "test" ? comparisonLines(src, st) : null;
     let ex: string | null;
-    if (kwnames.length > 0) {
+    if (compared !== null) {
+      ex = compared;
+    } else if (kwnames.length > 0) {
       ex = st.k === "test" ? withKeywords(src, st) : null;
       if (ex === null) return { ...base, skip: "keywords" };
     } else {
       ex = stripInferred(src, st.x?.[0] ?? 0, st.x?.[1] ?? 0, st.inf).trim();
     }
-    const last = st.k === "test" ? `println(repr(${ex}))` : ex;
+    const last = compared ?? (st.k === "test" ? `println(repr(${ex}))` : ex);
     const { text, setup } = assemble(src, frames, last, new Set(st.use ?? []));
-    const ext = new Set([...(st.ext ?? []), ...setup.flatMap((x) => x.ext ?? [])]);
-    const testNames = new Set([...(st.testnames ?? []), ...setup.flatMap((x) => x.testnames ?? [])]);
-    const macros = [...(st.mac ?? []), ...setup.flatMap((x) => x.mac ?? [])];
+    // What the program holds: the test, its setup, and the headers of the frames around it.
+    const held = [st, ...setup, ...frames.flatMap((f) => (f.owner !== null && f.how === "wrap" ? [f.owner] : []))];
+    const ext = new Set(held.flatMap((x) => x.ext ?? []));
+    const testNames = new Set(held.flatMap((x) => x.testnames ?? []));
+    const macros = held.flatMap((x) => x.mac ?? []);
     let need: Need;
     let prelude: string[] = [];
     if (ext.size > 0) {

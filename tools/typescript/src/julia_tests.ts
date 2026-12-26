@@ -6,9 +6,10 @@
  * picked). What a program should give is what the reference Julia gives when it runs it, never the
  * test's own claim.
  *
- *     bun tools/typescript/src/julia_tests.ts survey [PATH...]     what the tests need, counted, per group; by
- *                                                                  default every file of test/ and
- *                                                                  stdlib/NAME/test that holds a test
+ *     bun tools/typescript/src/julia_tests.ts survey [--files] [PATH...]
+ *                                                                  what the tests need, counted, per group (per
+ *                                                                  file, --files); by default every file of
+ *                                                                  test/ and stdlib/NAME/test that holds a test
  *     bun tools/typescript/src/julia_tests.ts run [PATH...]        extract, run on Julia and on Verne, and tally
  *                                                                  agree / differ / refused; by default the
  *                                                                  files of tests/conformance/julia_tests/files.txt
@@ -16,7 +17,8 @@
  *                                                                  the same, then adds each program that agrees
  *                                                                  to the expected-pass set (passing.txt)
  *     bun tools/typescript/src/julia_tests.ts check                every program of the expected-pass set must
- *                                                                  still be extracted the same and agree
+ *                                                                  still be extracted the same and agree, and
+ *                                                                  every known difference must still differ
  *
  * PATH is a file of the Julia tree, `test/int.jl`. The tree is the reference Julia's at the commit that
  * `tests/conformance/julia_tests/files.txt` pins, read from the clone at `JULIA_SRC` (default
@@ -25,11 +27,19 @@
  * program (id, verdict, hash, detail), to `build/julia_tests/report.tsv`. Julia's runs are remembered
  * in the reuse store (`lib/reuse.ts`'s `storeDir()`, under `julia-tests/`), keyed by the program's
  * bytes and which Julia ran it. Verne is the built binary: `bazel build //crates/verne/cli/verne` first.
+ * Each program runs on Verne twice, as `binary_check.ts` runs the conformance programs (#1566): by the
+ * default evaluator (the recursion) and with `--machine`; it agrees only if both agree with Julia, and a
+ * verdict that only the machine gives says `[--machine]`.
  *
  * The expected-pass set, `tests/conformance/julia_tests/passing.txt`, only grows: `check` fails for a
  * program in it that no longer agrees, that is no longer extracted, or that the extractor now writes
  * otherwise (its hash), and `run` names the programs outside it that agree, which `run --update` adds.
  * A program leaves the set only by hand, with the reason in the commit.
+ *
+ * Known differences, `tests/conformance/julia_tests/known_differences.txt` (`ID # why, #ISSUE`), are
+ * programs on which Verne is known to differ from Julia, each for a filed bug. A run counts them as
+ * `known`, not `differ`; `check` runs them too, and fails for one that no longer differs, which then
+ * leaves the list (and `run --update` adds it to the set if it agrees).
  *
  * Exits 0; 1 for a failed check; 2 for a usage error or a missing tool.
  */
@@ -84,6 +94,24 @@ export function formatPassing(set: Map<string, string>): string {
   return head + [...set].sort(([a], [b]) => byCodePoint(a, b)).map(([id, h]) => `${id}\t${h}\n`).join("");
 }
 
+/**
+ * `known_differences.txt`: an id a line, then `#` and why it differs, which must cite the issue filed
+ * for it (`#N`); blank lines and lines that start with `#` are comments.
+ */
+export function parseKnown(text: string): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    if (line === "" || line.startsWith("#")) continue;
+    const at = line.indexOf(" #");
+    const id = (at < 0 ? line : line.slice(0, at)).trim();
+    const why = at < 0 ? "" : line.slice(at + 2).trim();
+    if (!/#\d+/.test(why)) throw new Exit(`error: known_differences.txt: ${id} cites no issue (\`ID # why, #N\`)`, 2);
+    out.set(id, why);
+  }
+  return out;
+}
+
 /** A program's hash, as `passing.txt` records it: its text's SHA-256, the first 16 digits. */
 export const programHash = (program: string) => createHash("sha256").update(program).digest("hex").slice(0, 16);
 
@@ -135,8 +163,11 @@ function extractAll(commit: string, files: string[]): Extracted[] {
 
 // ---- survey
 
-/** The survey's table: per group (Base's `test/`, each stdlib package, the totals), the tests by kind, need and skip. */
-export function survey(all: Extracted[]): string {
+/**
+ * The survey's table: per group (Base's `test/`, each stdlib package, the totals; or each file, `byFile`),
+ * the tests by kind, need and skip.
+ */
+export function survey(all: Extracted[], byFile = false): string {
   const groups = new Map<string, Map<string, number>>();
   const add = (g: string, col: string) => {
     const m = groups.get(g) ?? new Map<string, number>();
@@ -145,7 +176,7 @@ export function survey(all: Extracted[]): string {
   };
   for (const x of all) {
     const std = x.path.startsWith("stdlib/");
-    for (const g of [std ? `stdlib/${x.path.split("/")[1]}` : "test", std ? "= stdlib" : "= Base", "= all"]) {
+    for (const g of [byFile ? x.path : std ? `stdlib/${x.path.split("/")[1]}` : "test", std ? "= stdlib" : "= Base", "= all"]) {
       add(g, x.need ?? x.skip ?? "?");
       add(g, `kind:${x.kind}`);
     }
@@ -209,7 +240,7 @@ async function pool<T, R>(items: T[], jobs: number, f: (t: T) => Promise<R>): Pr
 /** A program's verdict. `julia_error` and `no_throw` are the extractor's failures: Julia didn't do what the test did. */
 export interface Verdict {
   id: string;
-  verdict: "agree" | "differ" | "refused" | "julia_error" | "no_throw" | "timeout" | "skipped";
+  verdict: "agree" | "differ" | "known" | "refused" | "julia_error" | "no_throw" | "timeout" | "skipped";
   detail: string;
   hash: string;
 }
@@ -231,7 +262,23 @@ export function judge(kind: string, julia: Outcome, verne: Outcome, path: string
   return why === null ? { verdict: "agree", detail: "" } : { verdict: "differ", detail: `${verne.status} | ${why.split("\n")[0]}` };
 }
 
-async function runAll(all: Extracted[]): Promise<Verdict[]> {
+type Judged = Omit<Verdict, "id" | "hash">;
+
+/**
+ * One verdict from the two evaluators' (#1566): the recursion's, unless it agrees and the machine's
+ * doesn't, which then stands, marked `[--machine]`. (The machine is run only when the recursion agrees.)
+ */
+export function bothPasses(recursion: Judged, machine: Judged): Judged {
+  if (recursion.verdict !== "agree" || machine.verdict === "agree") return recursion;
+  return { ...machine, detail: `[--machine] ${machine.detail}` };
+}
+
+/** A verdict with the known differences applied: a listed program that differs is `known`, with why. */
+export function withKnown(v: Judged, why: string | undefined): Judged {
+  return why !== undefined && v.verdict === "differ" ? { verdict: "known", detail: `${why} | ${v.detail}` } : v;
+}
+
+async function runAll(all: Extracted[], known: Map<string, string>): Promise<Verdict[]> {
   requireReferenceJulia();
   if (!existsSync(BINARY)) throw new Exit(`error: no ${BINARY}: bazel build //crates/verne/cli/verne`, 2);
   const programs = join(BUILD, "programs");
@@ -253,8 +300,9 @@ async function runAll(all: Extracted[]): Promise<Verdict[]> {
       expected = await runOne(julia, path, 300);
       if (!expected.timedOut) writeFileSync(kept, JSON.stringify(expected));
     }
-    const verne = await runOne([BINARY], path, 60);
-    return { id: x.id, hash, ...judge(x.kind, expected, verne, path) };
+    const recursion = judge(x.kind, expected, await runOne([BINARY], path, 60), path);
+    const machine = recursion.verdict === "agree" ? judge(x.kind, expected, await runOne([BINARY, "--machine"], path, 60), path) : recursion;
+    return { id: x.id, hash, ...withKnown(bothPasses(recursion, machine), known.get(x.id)) };
   });
 }
 
@@ -274,38 +322,51 @@ export function tally(vs: Verdict[]): string {
 }
 
 /**
- * What a run means for the expected-pass set: the programs of it that fail (no longer agree, or are
- * written otherwise), those of it that the files no longer give, and those outside it that agree.
+ * What a run means for the expected-pass set and the known differences: the set's programs that fail
+ * (no longer agree, or are written otherwise), the programs of either that the files no longer give,
+ * those outside the set that agree, and the known differences that no longer differ.
  */
-export function ratchet(passing: Map<string, string>, files: string[], vs: Verdict[]): { bad: Verdict[]; missing: string[]; fresh: Verdict[] } {
+export function ratchet(
+  passing: Map<string, string>,
+  files: string[],
+  vs: Verdict[],
+  known: Map<string, string> = new Map(),
+): { bad: Verdict[]; missing: string[]; fresh: Verdict[]; stale: Verdict[] } {
   const ran = new Set(vs.map((v) => v.id));
   const bad = vs.filter((v) => passing.has(v.id) && (v.verdict !== "agree" || passing.get(v.id) !== v.hash));
-  const missing = [...passing.keys()].filter((id) => files.includes(id.split(":")[0] ?? "") && !ran.has(id));
+  const inFiles = (id: string) => files.includes(id.split(":")[0] ?? "");
+  const missing = [...new Set([...passing.keys(), ...known.keys()])].filter((id) => inFiles(id) && !ran.has(id)).sort(byCodePoint);
   const fresh = vs.filter((v) => v.verdict === "agree" && !passing.has(v.id));
-  return { bad, missing, fresh };
+  const stale = vs.filter((v) => known.has(v.id) && v.verdict !== "known");
+  return { bad, missing, fresh, stale };
 }
 
 export async function main(argv: string[]): Promise<number> {
   try {
     const [command = "", ...rest] = argv;
     const update = rest.includes("--update");
-    const paths = rest.filter((a) => a !== "--update");
+    const byFile = rest.includes("--files");
+    const paths = rest.filter((a) => a !== "--update" && a !== "--files");
     const { commit, files } = parseFiles(readFileSync(join(DIR, "files.txt"), "utf8"));
     const passingPath = join(DIR, "passing.txt");
     const passing = parsePassing(existsSync(passingPath) ? readFileSync(passingPath, "utf8") : "");
+    const knownPath = join(DIR, "known_differences.txt");
+    const known = parseKnown(existsSync(knownPath) ? readFileSync(knownPath, "utf8") : "");
+    for (const id of known.keys()) if (passing.has(id)) throw new Exit(`error: ${id} is both in passing.txt and a known difference`, 2);
     if (command === "survey") {
-      console.log(survey(extractAll(commit, paths.length > 0 ? paths : allTestFiles(tree(commit)))).trimEnd());
+      console.log(survey(extractAll(commit, paths.length > 0 ? paths : allTestFiles(tree(commit))), byFile).trimEnd());
       return 0;
     }
-    if (command !== "run" && command !== "check") throw new Exit("usage: julia_tests.ts survey [PATH...] | run [--update] [PATH...] | check", 2);
+    if (command !== "run" && command !== "check") throw new Exit("usage: julia_tests.ts survey [--files] [PATH...] | run [--update] [PATH...] | check", 2);
+    const checked = (id: string) => passing.has(id) || known.has(id);
     const chosen =
-      command === "check" ? [...new Set([...passing.keys()].map((id) => id.split(":")[0] ?? ""))].sort(byCodePoint) : paths.length > 0 ? paths : files;
+      command === "check" ? [...new Set([...passing.keys(), ...known.keys()].map((id) => id.split(":")[0] ?? ""))].sort(byCodePoint) : paths.length > 0 ? paths : files;
     const all = extractAll(commit, chosen);
-    const vs = await runAll(command === "check" ? all.filter((x) => passing.has(x.id)) : all);
+    const vs = await runAll(command === "check" ? all.filter((x) => checked(x.id)) : all, known);
     mkdirSync(BUILD, { recursive: true });
     writeFileSync(join(BUILD, "report.tsv"), vs.map((v) => `${v.id}\t${v.verdict}\t${v.hash}\t${v.detail}\n`).join(""));
     console.log(tally(vs).trimEnd());
-    const { bad, missing, fresh } = ratchet(passing, chosen, vs);
+    const { bad, missing, fresh, stale } = ratchet(passing, chosen, vs, known);
     if (update) {
       for (const v of fresh) passing.set(v.id, v.hash);
       writeFileSync(passingPath, formatPassing(passing));
@@ -315,7 +376,8 @@ export async function main(argv: string[]): Promise<number> {
     }
     for (const v of bad) console.log(`FAIL ${v.id}: ${v.verdict === "agree" ? "extracted otherwise (its hash changed)" : `${v.verdict}: ${v.detail}`}`);
     for (const id of missing) console.log(`FAIL ${id}: no longer extracted`);
-    return bad.length + missing.length > 0 ? 1 : 0;
+    for (const v of stale) console.log(`FAIL ${v.id}: a known difference that is now ${v.verdict}: take it off known_differences.txt`);
+    return bad.length + missing.length + stale.length > 0 ? 1 : 0;
   } catch (e) {
     if (e instanceof Exit) {
       console.error(e.message);
