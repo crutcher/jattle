@@ -124,9 +124,9 @@ def gen_closure_run_program(c):
     statements matters to the names, which print now and then (`println(f)`, its type, in a tuple). No
     closure reads a variable of an enclosing scope (captures aren't lowered yet). Now and then the program
     ends in a call that has no method (#1661): an anonymous function called with too many arguments or
-    one its typed parameter doesn't take, or a struct's instance called; `run` compares the exception by
-    its name, `MethodError`. A local function is never called so: verne refuses its `MethodError` (#1732),
-    and `run` doesn't take refusals."""
+    one its typed parameter doesn't take, a local function of one or two methods (#1732) with too many,
+    or a struct's instance called; `run` compares the exception by its name, `MethodError`. A local
+    function in a `let` has a second method now and then, on the same closure type (#1732)."""
     small = lambda: b"%d" % c.draw(9)
 
     def body(params):
@@ -163,7 +163,9 @@ def gen_closure_run_program(c):
                 stmts.append(pick(c, [b"println(" + name + b")", b"println(typeof(" + name + b"))", b"println((" + name + b", 1))"]))
         elif form == 3:
             shown = pick(c, [b"", b"\n    println(g)", b"\n    println(typeof(g))"])
-            stmts.append(b"let a = " + small() + b"\n    g(z) = " + body([b"z"]) + b"\n    println(g(" + small() + b"))" + shown + b"\nend")
+            # A second method now and then (#1732): both on the one type.
+            more = b"\n    g(z, w) = " + body([b"z", b"w"]) + b"\n    println(g(" + small() + b", " + small() + b"))" if c.draw(1) else b""
+            stmts.append(b"let a = " + small() + b"\n    g(z) = " + body([b"z"]) + more + b"\n    println(g(" + small() + b"))" + shown + b"\nend")
         elif form == 4:
             stmts.append(b"function h" + name + b"(a)\n    k = x -> " + body([b"x"]) + b"\n    k(a) + 1\nend")
             stmts.append(b"println(h" + name + b"(" + small() + b"))")
@@ -190,9 +192,14 @@ def gen_closure_run_program(c):
             stmts.append(b"nest() = () -> z -> " + body([b"z"]) + b"\nprintln(nest()()(" + small() + b"))")
     # A call with no method (#1661), which ends the run.
     if c.draw(3) == 0:
-        k = c.draw(2)
+        k = c.draw(3)
         if k == 0:
             stmts.append(b"bad = x -> " + body([b"x"]) + b"\nbad(" + small() + b", " + small() + b")")
+        elif k == 3:
+            # A local function of one or two methods (#1732), called with three arguments: the methods
+            # match different counts, so their order doesn't rest on Julia's method table (#690).
+            more = b"\n    bad(z, w) = " + body([b"z", b"w"]) if c.draw(1) else b""
+            stmts.append(b"let\n    bad(z) = " + body([b"z"]) + more + b"\n    bad(" + small() + b", " + small() + b", " + small() + b")\nend")
         elif k == 1:
             stmts.append(b"bad = (x::Int) -> " + body([b"x"]) + b"\nbad(" + small() + b".5)")
         else:

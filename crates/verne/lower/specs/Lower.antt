@@ -44,7 +44,7 @@ from Rattle.ir.specs.Linear use
 from Rattle.lower.specs.Scopes use
     Res, r_lit, r_quoted, r_head, r_app, r_kw, slot, global, set_slot, set_global, block, init, r_seq, void, r_destructure, loop,
     take_slot, take_global, r_elem, r_fn_decl, r_method, r_type_decl, r_struct_decl, r_new
-from Rattle.lower.specs.Scopes use r_core, r_ssa_let, r_ssa_ref, r_closure, r_bad
+from Rattle.lower.specs.Scopes use r_core, r_ssa_let, r_ssa_ref, r_closure, r_more, r_bad
 from Rattle.types.specs.Typeof use type_value
 from Rattle.eval.specs.EvalIr use core_value
 use Rattle.eval.specs.Eval as e
@@ -792,6 +792,7 @@ closure_ok ts (c ∷ cs) = false
 -- before, by `hoist`); one not lowered yet, unsupported there.
 abbrev pub strip : Res → Res
 strip (r_closure t at ns ts cs body) = cond (closure_ok ts cs) (r_new t [] []) r_bad
+strip (r_more t a at ns ts cs body) = cond (closure_ok ts cs) (r_new t [] []) r_bad
 strip (r_app f a) = r_app (strip f) (strip a)
 strip (set_slot k v) = set_slot k (strip v)
 strip (set_global x v) = set_global x (strip v)
@@ -821,6 +822,8 @@ closure_type t b = emit_ l_latestworld (emit_ (l_declare_struct t (l_global core
 -- type, then those of the closures in its body, then its method.
 abbrev pub hoist : Res → Build → Build
 hoist (r_closure t at ns ts cs body) b = cond (closure_ok ts cs) (closure_method t at ns ts body (hoist body (closure_type t b))) b
+-- A local function's later method (#1732): its method alone, on the type its first definition declared.
+hoist (r_more t a at ns ts cs body) b = cond (closure_ok ts cs) (closure_method t at ns ts body (hoist body b)) b
 hoist (r_app f a) b = hoist a (hoist f b)
 hoist (set_slot k v) b = hoist v b
 hoist (set_global x v) b = hoist v b
@@ -836,6 +839,14 @@ hoist other b = b
 abbrev pub closure_node : List ℕ → ℕ → List (List ℕ) → List (Option PType) → List (List ℕ × ℕ × ℕ) → Res → Build → LOperand × Build
 closure_node t at ns ts cs body b = cond (closure_ok ts cs)
   (let tr = main_read t (hoist (r_closure t at ns ts cs body) b) in emit (l_new_struct (tr.0 ∷ [])) tr.1)
+  (unsupported b)
+
+-- A local function's later method where it stands at top level (#1732): its method, then an instance of
+-- the type, the value (the closure its first definition made, as a type with no fields has one instance).
+-- The type is read into a statement of its own, as an argument must be (`main_read`, #1925).
+abbrev pub more_node : List ℕ → ℕ → ℕ → List (List ℕ) → List (Option PType) → List (List ℕ × ℕ × ℕ) → Res → Build → LOperand × Build
+more_node t a at ns ts cs body b = cond (closure_ok ts cs)
+  (let tr = main_read t (hoist (r_more t a at ns ts cs body) b) in emit (l_new_struct (tr.0 ∷ [])) tr.1)
   (unsupported b)
 
 -- A method, its parameters' kinds allowed (`va_ok`): the closures in its body defined first (#1578).
@@ -885,6 +896,7 @@ cmp (suc n) c (r_struct_decl at t s m ns ts) b = struct_decl_node at t s m ns ts
 cmp (suc n) c (r_new t ns cs) b = let tr = main_read t b in let fs = new_fields t 1 2 ns cs tr.1 in emit (l_new_struct (tr.0 ∷ fs.0)) fs.1
 cmp (suc n) c (r_method f at ns ts body) b = method_node f at ns ts body b
 cmp (suc n) c (r_closure t at ns ts cs body) b = closure_node t at ns ts cs body b
+cmp (suc n) c (r_more t a at ns ts cs body) b = more_node t a at ns ts cs body b
 cmp (suc n) c other b = unsupported b
 
 -- Enough fuel for any tree that fits in memory.
