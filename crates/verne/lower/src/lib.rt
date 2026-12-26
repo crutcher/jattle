@@ -2235,6 +2235,391 @@ fn ccall_of(n: u64, rev: Vec<Expr>) -> Core
     }
 }
 
+/// `@ccall`'s option's error (`ds.mcc_opt`, #2083): 0 for `gc_safe = true` or `= false`; a name other than
+/// `gc_safe` 12, a value not `true` or `false` 13, anything else 15.
+fn mcc_opt(e: &Expr) -> u8
+    ensures { result ≡ ds.mcc_opt e.now }
+{
+    match e {
+        Expr::App(p) => match &p.0 {
+            Expr::App(q) => match (&q.0, &q.1) {
+                (Expr::Head(h, _), Expr::Sym(nm, _)) => {
+                    if !same_head(*h, Head::Token(TokenKind::Eq)) {
+                        return 15;
+                    }
+                    if !same(nm, b"gc_safe") {
+                        return 12;
+                    }
+                    if is_bool(&p.1) { 0 } else { 13 }
+                }
+                _ => 15,
+            },
+            _ => 15,
+        },
+        _ => 15,
+    }
+}
+
+/// A literal `true` or `false` (`ds.is_bool`).
+fn is_bool(e: &Expr) -> bool
+    ensures { result ≡ ds.is_bool e.now }
+{
+    match e {
+        Expr::Lit(Lit::Bool(_), _) => true,
+        _ => false,
+    }
+}
+
+/// An option's value (`ds.opt_gc`): `gc_safe = true`'s.
+fn opt_gc(e: &Expr) -> bool
+    ensures { result ≡ ds.opt_gc e.now }
+{
+    match e {
+        Expr::App(p) => match (&p.0, &p.1) {
+            (Expr::App(q), Expr::Lit(Lit::Bool(b), _)) => match &q.0 {
+                Expr::Head(_, _) => *b,
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// With two options or more (`ds.mcc_many`), the arguments given the latest first: the first option's
+/// error, then 14.
+fn mcc_many(rev: &[Expr]) -> u8
+    ensures { result ≡ ds.mcc_many (reverse rev.now) }
+{
+    match rev.split_last() {
+        Some((o, init)) => {
+            if init.len() == 0 {
+                return 14;
+            }
+            let k = mcc_opt(o);
+            if k == 0 { mcc_many(init) } else { k }
+        }
+        None => 14,
+    }
+}
+
+/// Whether a spine's head is a call's (`ds.call_head`).
+fn call_head(h: &Expr) -> bool
+    ensures { result ≡ ds.call_head h.now }
+{
+    match h {
+        Expr::Head(hd, _) => same_head(*hd, Head::Call),
+        _ => false,
+    }
+}
+
+/// Whether a spine's head is `::`'s (`ds.colons_head`).
+fn colons_head(h: &Expr) -> bool
+    ensures { result ≡ ds.colons_head h.now }
+{
+    match h {
+        Expr::Head(hd, _) => same_head(*hd, Head::Token(TokenKind::ColonColon)),
+        _ => false,
+    }
+}
+
+/// Whether a spine's head is `parameters`' (`ds.params_head`).
+fn params_head(h: &Expr) -> bool
+    ensures { result ≡ ds.params_head h.now }
+{
+    match h {
+        Expr::Head(hd, _) => same_head(*hd, Head::Parameters),
+        _ => false,
+    }
+}
+
+/// `x::T` (`ds.is_typed`).
+fn is_typed(e: &Expr) -> bool
+    ensures { result ≡ ds.is_typed e.now }
+{
+    match e {
+        Expr::App(p) => match &p.0 {
+            Expr::App(q) => match &q.0 {
+                Expr::Head(h, _) => same_head(*h, Head::Token(TokenKind::ColonColon)),
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// `x::T`'s type (`ds.typed_ty`), a copy.
+fn typed_ty(e: &Expr) -> Expr
+    ensures { result ≡ ds.typed_ty e.now }
+{
+    match e {
+        Expr::App(p) => match &p.0 {
+            Expr::App(q) => match &q.0 {
+                Expr::Head(_, _) => ast::copy_expr(&p.1),
+                _ => ast::copy_expr(e),
+            },
+            _ => ast::copy_expr(e),
+        },
+        _ => ast::copy_expr(e),
+    }
+}
+
+/// `x::T`'s argument (`ds.typed_arg`), a copy.
+fn typed_arg(e: &Expr) -> Expr
+    ensures { result ≡ ds.typed_arg e.now }
+{
+    match e {
+        Expr::App(p) => match &p.0 {
+            Expr::App(q) => match &q.0 {
+                Expr::Head(_, _) => ast::copy_expr(&q.1),
+                _ => ast::copy_expr(e),
+            },
+            _ => ast::copy_expr(e),
+        },
+        _ => ast::copy_expr(e),
+    }
+}
+
+/// Whether every argument is typed (`ds.all_typed`).
+fn all_typed(xs: &[Expr]) -> bool
+    ensures { result ≡ ds.all_typed xs.now }
+{
+    for x in xs {
+        if !is_typed(x) {
+            return false;
+        }
+    }
+    true
+}
+
+/// The types of typed arguments, in order (`map ds.typed_ty`).
+fn typed_tys(xs: &[Expr]) -> Vec<Expr>
+    ensures { result ≡ map ds.typed_ty xs.now }
+{
+    let mut out: Vec<Expr> = Vec::new();
+    for x in xs {
+        out.push(typed_ty(x));
+    }
+    out
+}
+
+/// The arguments of typed arguments, in order (`map ds.typed_arg`).
+fn typed_args(xs: &[Expr]) -> Vec<Expr>
+    ensures { result ≡ map ds.typed_arg xs.now }
+{
+    let mut out: Vec<Expr> = Vec::new();
+    for x in xs {
+        out.push(typed_arg(x));
+    }
+    out
+}
+
+/// What `$` may not interpolate as a pointer (`ds.interp_literal`): a string, a quoted name, a tuple.
+fn interp_literal(e: &Expr) -> bool
+    ensures { result ≡ ds.interp_literal e.now }
+{
+    match e {
+        Expr::Lit(Lit::Str(_), _) => true,
+        Expr::Quoted(_) => true,
+        _ => is_tuple(e),
+    }
+}
+
+/// `@ccall`'s callee's error (`ds.callee_err`): 0 for a name, `:f`, `lib.f` or `$p`; 16 for any other
+/// callee, 17 for `$` of a literal.
+fn callee_err(e: &Expr) -> u8
+    ensures { result ≡ ds.callee_err e.now }
+{
+    match e {
+        Expr::Sym(_, _) => 0,
+        Expr::Quoted(q) => match &**q {
+            Expr::Sym(_, _) => 0,
+            _ => 16,
+        },
+        Expr::App(p) => match (&p.0, &p.1) {
+            (Expr::App(q), Expr::Quoted(y)) => match (&q.0, &**y) {
+                (Expr::Head(h, _), Expr::Sym(_, _)) => if same_head(*h, Head::Token(TokenKind::Dot)) { 0 } else { 16 },
+                _ => 16,
+            },
+            (Expr::Head(h, _), x) => {
+                if !same_head(*h, Head::Token(TokenKind::Dollar)) {
+                    return 16;
+                }
+                if interp_literal(x) { 17 } else { 0 }
+            }
+            _ => 16,
+        },
+        _ => 16,
+    }
+}
+
+/// `@ccall`'s target (`ds.mcc_target`): its entry's name and its library's expression, or none and the
+/// pointer's.
+fn mcc_target(n: u64, f: Expr) -> (Option<Vec<u8>>, Core)
+    ensures { result ≡ ds.mcc_target (ds.dsg n) f }
+{
+    match f {
+        Expr::Sym(x, _) => (Some(x), Core::Lit(Lit::Nothing)),
+        Expr::Quoted(q) => match *q {
+            Expr::Sym(x, _) => (Some(x), Core::Lit(Lit::Nothing)),
+            _ => (None, Core::Bad),
+        },
+        Expr::App(p) => {
+            let (g, a) = *p;
+            match g {
+                Expr::App(q) => {
+                    let (h0, l) = *q;
+                    match (h0, a) {
+                        (Expr::Head(_, _), Expr::Quoted(y)) => match *y {
+                            Expr::Sym(x, _) => (Some(x), dsg(n, l)),
+                            _ => (None, Core::Bad),
+                        },
+                        _ => (None, Core::Bad),
+                    }
+                }
+                Expr::Head(_, _) => (None, dsg(n, a)),
+                _ => (None, Core::Bad),
+            }
+        }
+        _ => (None, Core::Bad),
+    }
+}
+
+/// `@ccall`'s call (`ds.macro_call`): its target, `gc_safe`, its return type's, `nreq`, how many arguments
+/// and their parts (none: a splatted type).
+fn macro_call(t: (Option<Vec<u8>>, Core), gs: bool, rt: Core, nreq: usize, k: usize,
+    p: Option<(Vec<(Vec<u8>, Core)>, Vec<(Vec<u8>, Core)>, Vec<Core>, Vec<Core>, Vec<Core>)>) -> Core
+    ensures { result ≡ ds.macro_call t gs rt nreq k p }
+{
+    match p {
+        Some(parts) => {
+            let (entry, tgt) = t;
+            let f = ir::Foreign { entry, conv: b"ccall".to_vec(), effects: 0, gc_safe: gs, nreq, nargs: k };
+            ffi_call(f, tgt, rt, parts)
+        }
+        None => Core::FfiErr(7),
+    }
+}
+
+/// `@ccall`'s typed arguments, given the latest first, `nreq` of them required (`ds.mcc_built`).
+fn mcc_built(n: u64, gs: bool, t: (Option<Vec<u8>>, Core), r: Expr, nreq: usize, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.mcc_built (ds.dsg n) gs t r nreq (reverse rev) }
+{
+    let trev = typed_tys(&rev);
+    let xrev = typed_args(&rev);
+    let k = rev.len();
+    let empty: (Vec<(Vec<u8>, Core)>, Vec<(Vec<u8>, Core)>, Vec<Core>, Vec<Core>, Vec<Core>) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let parts = args_from(n, 1, k, trev, &None, xrev, empty);
+    macro_call(t, gs, dsg(n, r), nreq, k, parts)
+}
+
+/// `@ccall`'s arguments before a `;` and after it, each given the latest first (`ds.mcc_va`).
+fn mcc_va(n: u64, gs: bool, t: (Option<Vec<u8>>, Core), asrev: Vec<Expr>, vsrev: Vec<Expr>, r: Expr) -> Core
+    ensures { result ≡ ds.mcc_va (ds.dsg n) gs t (reverse asrev) (reverse vsrev) r }
+{
+    if !all_typed(&asrev) {
+        return Core::FfiErr(10);
+    }
+    if asrev.len() == 0 {
+        return Core::FfiErr(11);
+    }
+    if !all_typed(&vsrev) {
+        return Core::FfiErr(10);
+    }
+    let nreq = asrev.len();
+    let mut all = vsrev;
+    let mut before = asrev;
+    all.append(&mut before);
+    mcc_built(n, gs, t, r, nreq, all)
+}
+
+/// `@ccall`'s arguments after the callee, given the latest first (`ds.mcc_args`): a `parameters` first
+/// holds the varargs.
+fn mcc_args(n: u64, gs: bool, t: (Option<Vec<u8>>, Core), rev: Vec<Expr>, r: Expr) -> Core
+    ensures { result ≡ ds.mcc_args (ds.dsg n) gs t (reverse rev) r }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        Some(p) => {
+            let (h, vsrev) = spine(ast::copy_expr(&p));
+            if params_head(&h) {
+                return mcc_va(n, gs, t, rest, vsrev, r);
+            }
+            rest.push(p);
+            if all_typed(&rest) { mcc_built(n, gs, t, r, 0, rest) } else { Core::FfiErr(10) }
+        }
+        None => mcc_built(n, gs, t, r, 0, rest),
+    }
+}
+
+/// `@ccall`'s call, its callee and arguments given the latest first, and its return type (`ds.mcc_call`).
+fn mcc_call(n: u64, gs: bool, rev: Vec<Expr>, r: Expr) -> Core
+    ensures { result ≡ ds.mcc_call (ds.dsg n) gs (reverse rev) r }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        Some(f) => {
+            let k = callee_err(&f);
+            if k != 0 {
+                return Core::FfiErr(k);
+            }
+            mcc_args(n, gs, mcc_target(n, f), rest, r)
+        }
+        None => Core::FfiErr(16),
+    }
+}
+
+/// `@ccall`'s signature, its spine's head over its arguments given the latest first (`ds.mcc_sig`).
+fn mcc_sig(n: u64, gs: bool, h: Expr, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.mcc_sig (ds.dsg n) gs h (reverse rev) }
+{
+    let code = if call_head(&h) { 9 } else { 18 };
+    if rev.len() != 2 {
+        return Core::FfiErr(code);
+    }
+    let mut rest = rev;
+    let Some(c) = rest.pop() else {
+        return Core::FfiErr(code)
+    };
+    let Some(r) = rest.pop() else {
+        return Core::FfiErr(code)
+    };
+    if colons_head(&h) & is_call(&c) {
+        let (_, crev) = spine(c);
+        return mcc_call(n, gs, crev, r);
+    }
+    Core::FfiErr(code)
+}
+
+/// `@ccall`'s arguments after its name, given the latest first (`ds.ccall_macro_of`, #2083): an option or
+/// none, then the signature.
+fn ccall_macro_of(n: u64, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.ccall_macro_of (ds.dsg n) (reverse rev) }
+{
+    if rev.len() >= 3 {
+        return Core::FfiErr(mcc_many(&rev));
+    }
+    let mut rest = rev;
+    let Some(first) = rest.pop() else {
+        return Core::Bad
+    };
+    match rest.pop() {
+        Some(ex) => {
+            let k = mcc_opt(&first);
+            if k != 0 {
+                return Core::FfiErr(k);
+            }
+            let (h, erev) = spine(ex);
+            mcc_sig(n, opt_gc(&first), h, erev)
+        }
+        None => {
+            let (h, erev) = spine(first);
+            mcc_sig(n, false, h, erev)
+        }
+    }
+}
+
 /// A foreign global's address (`ds.global_addr`): `foreignglobal` of its entry, on its target's operand.
 fn global_addr(e: Option<Vec<u8>>, tgt: Core) -> Core
     ensures { result ≡ ds.global_addr e tgt }
@@ -4331,7 +4716,7 @@ fn kind_of(m: &Expr, t: &[u8], rev: &[Expr]) -> u64
 }
 
 /// An annotation macro's call, its arguments given the latest first (`ds.annot_of`, #2077): kept,
-/// `nothing`, its last argument, or `false`.
+/// `nothing`, its last argument, or `false`; `@ccall`, its foreign call (`ccall_macro_of`, #2083).
 fn annot_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
     ensures { result ≡ ds.annot_of (ds.dsg n) hd (reverse rev) }
 {
@@ -4339,9 +4724,12 @@ fn annot_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
     match rest.pop() {
         Some(m) => {
             let kind = match macro_name_of(&m) {
-                Some(t) => kind_of(&m, &t, &rest),
+                Some(t) => if same(&t, b"@ccall") { 5 } else { kind_of(&m, &t, &rest) },
                 None => 0,
             };
+            if kind == 5 {
+                return ccall_macro_of(n, rest);
+            }
             if kind == 1 {
                 return Core::Lit(Lit::Nothing);
             }

@@ -18,6 +18,7 @@ from Rattle.syntax.types use Comparison, Macrocall
 from Rattle.lexer.specs.Lex use same
 from text.TextBytes use bytes
 from Rattle.lexer.types use Eq, KwLocal, KwGlobal, KwWhile, KwFor, KwLet, KwOuter, Amp, KwFunction, ColonColon, KwAbstract, Subtype, KwStruct, KwQuote, Dot
+from Rattle.lexer.types use Dollar
 from Rattle.lexer.types use KwWhere, Supertype, Arrow, KwMacro, KwPrimitive, KwConst, KwModule, KwBaremodule, KwDo
 from Rattle.lexer.types use KwReturn
 from Rattle.syntax.specs.Classes use same_head
@@ -1387,6 +1388,128 @@ cglobal_of d (nm ∷ []) = global_addr (ctarget d nm).0 (ctarget d nm).1
 cglobal_of d (nm ∷ t ∷ []) = ptr_cast (d t) (global_addr (ctarget d nm).0 (ctarget d nm).1)
 cglobal_of d other = ffi_err 8
 
+-- `@ccall` (#2083), as JuliaLowering's `ccall_macro_parse` and `ccall_macro_lower`: `@ccall [gc_safe = b]
+-- f(x::T, …; v::V, …)::R` is the `ccall` of `f` with convention `ccall`, its types the annotations' and
+-- `nreq` the arguments before the `;` (0 with none), built as `ccall`'s are. Its syntax errors, in
+-- JuliaLowering's order, are codes 9 to 18 (`ffi_err`): a call with no return type (9), an argument with
+-- no type (10), varargs with no argument before them (11), an option's name not `gc_safe` (12), its value
+-- not `true` or `false` (13), two options (14), an option not `name = value` (15), a callee not a name,
+-- `lib.f` or `$p` (16), `$` of a literal name or tuple (17), no call (18).
+
+-- A literal `true` or `false`.
+abbrev pub is_bool : Expr → Bool
+is_bool (e_lit (lit_bool b) sp) = true
+is_bool other = false
+
+-- An option's error, 0 for `gc_safe = true` or `= false`.
+abbrev pub mcc_opt : Expr → ℕ
+mcc_opt (e_app (e_app (e_head h sp) (e_sym n ns)) v) = cond (same_head h (HeadToken Eq))
+  (cond (same n (bytes "gc_safe")) (cond (is_bool v) 0 13) 12) 15
+mcc_opt other = 15
+
+-- An option's value: `gc_safe = true`'s.
+abbrev pub opt_gc : Expr → Bool
+opt_gc (e_app (e_app (e_head h sp) n) (e_lit (lit_bool b) bs)) = b
+opt_gc other = false
+
+-- With two options or more, the first's error, then 14: the arguments, the last of them the signature.
+abbrev pub mcc_many : List Expr → ℕ
+mcc_many [] = 14
+mcc_many (o ∷ rest) = cond (eqb (length rest) 0) 14 (cond (eqb (mcc_opt o) 0) (mcc_many rest) (mcc_opt o))
+
+-- Whether a spine's head is a call's, or `::`'s, or `parameters`'.
+abbrev pub call_head : Expr → Bool
+call_head (e_head h sp) = same_head h Call
+call_head other = false
+
+abbrev pub colons_head : Expr → Bool
+colons_head (e_head h sp) = same_head h (HeadToken ColonColon)
+colons_head other = false
+
+abbrev pub params_head : Expr → Bool
+params_head (e_head h sp) = same_head h Parameters
+params_head other = false
+
+-- `x::T`, an argument and its type.
+abbrev pub is_typed : Expr → Bool
+is_typed (e_app (e_app (e_head h sp) a) t) = same_head h (HeadToken ColonColon)
+is_typed other = false
+
+abbrev pub typed_ty : Expr → Expr
+typed_ty (e_app (e_app (e_head h sp) a) t) = t
+typed_ty other = other
+
+abbrev pub typed_arg : Expr → Expr
+typed_arg (e_app (e_app (e_head h sp) a) t) = a
+typed_arg other = other
+
+abbrev pub all_typed : List Expr → Bool
+all_typed [] = true
+all_typed (x ∷ xs) = is_typed x && all_typed xs
+
+-- What `$` may interpolate as a pointer: not a string, a quoted name or a tuple.
+abbrev pub interp_literal : Expr → Bool
+interp_literal (e_lit (l_str s) sp) = true
+interp_literal (e_quoted x) = true
+interp_literal other = is_tuple other
+
+-- A callee's error: 0 for a name, `:f`, `lib.f` or `$p`.
+abbrev pub callee_err : Expr → ℕ
+callee_err (e_sym x sp) = 0
+callee_err (e_quoted (e_sym x sp)) = 0
+callee_err (e_app (e_app (e_head h sp) l) (e_quoted (e_sym x xs))) = cond (same_head h (HeadToken Dot)) 0 16
+callee_err (e_app (e_head h sp) x) = cond (same_head h (HeadToken Dollar)) (cond (interp_literal x) 17 0) 16
+callee_err other = 16
+
+-- A callee's target: its entry's name and its library's expression (`nothing` for none), or none and the
+-- pointer's.
+abbrev pub mcc_target : (Expr → Core) → Expr → Option (List ℕ) × Core
+mcc_target d (e_sym x sp) = (some x, lit l_nothing)
+mcc_target d (e_quoted (e_sym x sp)) = (some x, lit l_nothing)
+mcc_target d (e_app (e_app (e_head h sp) l) (e_quoted (e_sym x xs))) = (some x, d l)
+mcc_target d (e_app (e_head h sp) x) = (none, d x)
+mcc_target d other = (none, bad)
+
+-- The call, given its target, `gc_safe`, its return type's expression, `nreq` and its arguments' parts.
+abbrev pub macro_call : Option (List ℕ) × Core → Bool → Core → ℕ → ℕ → Option Parts → Core
+macro_call t gs rt nreq k none = ffi_err 7
+macro_call t gs rt nreq k (some p) =
+  ffi_call (record { entry = t.0; conv = bytes "ccall"; effects = 0; gc_safe = gs; nreq = nreq; nargs = k }) t.1 rt p
+
+-- The typed arguments `as`, `nreq` of them required.
+abbrev pub mcc_built : (Expr → Core) → Bool → Option (List ℕ) × Core → Expr → ℕ → List Expr → Core
+mcc_built d gs t r nreq ys = macro_call t gs (d r) nreq (length ys)
+  (args_from d 1 (length ys) (map typed_ty ys) none (map typed_arg ys) ([], [], [], [], []))
+
+-- The arguments `as` before a `;` and `vs` after it.
+abbrev pub mcc_va : (Expr → Core) → Bool → Option (List ℕ) × Core → List Expr → List Expr → Expr → Core
+mcc_va d gs t ys vs r = cond (all_typed ys)
+  (cond (eqb (length ys) 0) (ffi_err 11) (cond (all_typed vs) (mcc_built d gs t r (length ys) (ys ++ vs)) (ffi_err 10)))
+  (ffi_err 10)
+
+-- The arguments after the callee, a `parameters` first holding the varargs.
+abbrev pub mcc_args : (Expr → Core) → Bool → Option (List ℕ) × Core → List Expr → Expr → Core
+mcc_args d gs t (p ∷ ys) r = cond (params_head (spine p).0) (mcc_va d gs t ys (spine p).1 r)
+  (cond (all_typed (p ∷ ys)) (mcc_built d gs t r 0 (p ∷ ys)) (ffi_err 10))
+mcc_args d gs t [] r = mcc_built d gs t r 0 []
+
+-- The signature's call, its callee and arguments, and its return type `r`.
+abbrev pub mcc_call : (Expr → Core) → Bool → List Expr → Expr → Core
+mcc_call d gs (f ∷ ys) r = cond (eqb (callee_err f) 0) (mcc_args d gs (mcc_target d f) ys r) (ffi_err (callee_err f))
+mcc_call d gs [] r = ffi_err 16
+
+-- The signature, its spine's head `h` over its arguments: `f(…)::R`.
+abbrev pub mcc_sig : (Expr → Core) → Bool → Expr → List Expr → Core
+mcc_sig d gs h (c ∷ r ∷ []) = cond (colons_head h && is_call c) (mcc_call d gs (spine c).1 r) (ffi_err (cond (call_head h) 9 18))
+mcc_sig d gs h other = ffi_err (cond (call_head h) 9 18)
+
+-- `@ccall`'s arguments: an option or none, then the signature. With none, Julia's `ArgumentError`, refused.
+abbrev pub ccall_macro_of : (Expr → Core) → List Expr → Core
+ccall_macro_of d [] = bad
+ccall_macro_of d (ex ∷ []) = mcc_sig d false (spine ex).0 (spine ex).1
+ccall_macro_of d (o ∷ ex ∷ []) = cond (eqb (mcc_opt o) 0) (mcc_sig d (opt_gc o) (spine ex).0 (spine ex).1) (ffi_err (mcc_opt o))
+ccall_macro_of d (o ∷ o2 ∷ x ∷ more) = ffi_err (mcc_many (o ∷ o2 ∷ x ∷ more))
+
 -- The name a call's computed callee is bound to (#1659): one no program can write.
 abbrev pub callee_name : List ℕ
 callee_name = bytes "#callee"
@@ -1680,7 +1803,7 @@ own_kind other k = k
 
 abbrev pub annot_of : (Expr → Core) → Head → List Expr → Core
 annot_of d h (m ∷ xs) = elim (macro_name_of m) [
-  | some t ↦ by_annot d h (m ∷ xs) xs (own_kind m (cond (macro_seen m t) (annot_kind t xs) 0))
+  | some t ↦ cond (same t (bytes "@ccall")) (ccall_macro_of d xs) (by_annot d h (m ∷ xs) xs (own_kind m (cond (macro_seen m t) (annot_kind t xs) 0)))
   | none ↦ generic d h (m ∷ xs)
 ]
 annot_of d h [] = generic d h []
@@ -1730,7 +1853,7 @@ in_module m_base e = in_base e
 in_module other e = e
 
 -- A macro call: a docstring, its expression kept (a definition) or `nothing` (a name or a signature),
--- the text dropped; an annotation macro (`annot_of`, #2077); any other, the head over its arguments,
+-- the text dropped; an annotation macro (`annot_of`, #2077) or `@ccall` (`ccall_macro_of`, #2083); any other, the head over its arguments,
 -- which no evaluator runs.
 abbrev pub macrocall_of : (Expr → Core) → Head → List Expr → Core
 macrocall_of d h args = elim (doc_target args) [ | some x ↦ cond (doc_only x) (lit l_nothing) (d x) | none ↦ annot_of d h args ]

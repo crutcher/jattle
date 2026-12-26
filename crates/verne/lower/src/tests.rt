@@ -291,7 +291,7 @@ fn sexp_step<'a>(c: &'a Core, out: &mut Text, todo: &mut Vec<Work<'a>>) {
             (*k as u64).show(out);
         }
         Core::Foreign(f) => match f {
-            // A foreign call (#2083): `foreigncall:ENTRY:CONV:NREQ`, `*` for a computed pointer.
+            // A foreign call (#2083): `foreigncall:ENTRY:CONV:NREQ`, `*` for a computed pointer, and `:gc_safe` after.
             crate::FCallee::Call(fc) => {
                 out.push(b"foreigncall:");
                 match &fc.entry {
@@ -302,6 +302,9 @@ fn sexp_step<'a>(c: &'a Core, out: &mut Text, todo: &mut Vec<Work<'a>>) {
                 out.push(&fc.conv);
                 out.push_byte(b':');
                 (fc.nreq as u64).show(out);
+                if fc.gc_safe {
+                    out.push(b":gc_safe");
+                }
             }
             crate::FCallee::Global(e) => {
                 out.push(b"foreignglobal:");
@@ -934,6 +937,34 @@ fn desugars_foreign_calls_as_julia_lowering() -> u8
         // `cglobal`, as `expand_cglobal`: the address, cast to `Ptr{T}` with a type.
         expect_that_pure!(log, core_of(b"cglobal(:jl_options)"), eq(text("(call foreignglobal:jl_options nothing)")));
         expect_that_pure!(log, core_of(b"cglobal((:x, lib), Int)"), eq(text("(call Base.bitcast (call Core.apply_type Base.Ptr Int) (call foreignglobal:x lib))")));
+        // `@ccall` (#2083), as JuliaLowering's `@ccall`: the `ccall` of its callee, its arguments' annotations as the
+        // types, `nreq` those before a `;`, and `gc_safe` its option's.
+        expect_that_pure!(log, core_of(b"@ccall f(x::Any)::Cint"),
+            eq(text("(ssa #ccrt Cint (ssa #ccty1 Core.Any (call foreigncall:f:ccall:0 nothing #ccrt #ccty1 x)))")));
+        expect_that_pure!(log, core_of(b"@ccall printf(s::Any; v::Any)::Cint"),
+            eq(text("(ssa #ccrt Cint (ssa #ccty1 Core.Any (ssa #ccty2 Core.Any (call foreigncall:printf:ccall:1 nothing #ccrt #ccty1 #ccty2 s v))))")));
+        expect_that_pure!(log, core_of(b"@ccall libc.getpid()::Cint"), eq(text("(ssa #ccrt Cint (call foreigncall:getpid:ccall:0 libc #ccrt))")));
+        expect_that_pure!(log, core_of(b"@ccall $fp()::Cint"), eq(text("(ssa #ccrt Cint (call foreigncall:*:ccall:0 fp #ccrt))")));
+        expect_that_pure!(log, core_of(b"@ccall gc_safe=true g()::Cvoid"), eq(text("(ssa #ccrt Cvoid (call foreigncall:g:ccall:0:gc_safe nothing #ccrt))")));
+        expect_that_pure!(log, core_of(b"Base.@ccall g()::Cvoid"), eq(text("(ssa #ccrt Cvoid (call foreigncall:g:ccall:0 nothing #ccrt))")));
+        // Its syntax errors, by JuliaLowering's codes and in its order: no return type (9), an argument with none
+        // (10), varargs alone (11), an option's name (12) or value (13), two options (14), an option not `x = v`
+        // (15), a callee not a name (16), `$` of a literal (17), no call (18).
+        expect_that_pure!(log, core_of(b"@ccall f(x::Cint)"), eq(text("ffierr:9")));
+        expect_that_pure!(log, core_of(b"@ccall f(x)::Cint"), eq(text("ffierr:10")));
+        expect_that_pure!(log, core_of(b"@ccall f(y; x::Cint)::Cint"), eq(text("ffierr:10")));
+        expect_that_pure!(log, core_of(b"@ccall f(; x::Cint)::Cint"), eq(text("ffierr:11")));
+        expect_that_pure!(log, core_of(b"@ccall foo=1 f()::Cint"), eq(text("ffierr:12")));
+        expect_that_pure!(log, core_of(b"@ccall gc_safe=1 f()::Cint"), eq(text("ffierr:13")));
+        expect_that_pure!(log, core_of(b"@ccall gc_safe=true gc_safe=false f()::Cint"), eq(text("ffierr:14")));
+        expect_that_pure!(log, core_of(b"@ccall 1 2 f()::Cint"), eq(text("ffierr:15")));
+        expect_that_pure!(log, core_of(b"@ccall 1 f()::Cint"), eq(text("ffierr:15")));
+        expect_that_pure!(log, core_of(b"@ccall \"f\"()::Cint"), eq(text("ffierr:16")));
+        expect_that_pure!(log, core_of(b"@ccall (1+2)()::Cint"), eq(text("ffierr:16")));
+        expect_that_pure!(log, core_of(b"@ccall $\"f\"()::Cint"), eq(text("ffierr:17")));
+        expect_that_pure!(log, core_of(b"@ccall $((:f, lib))()::Cint"), eq(text("ffierr:17")));
+        expect_that_pure!(log, core_of(b"@ccall x"), eq(text("ffierr:18")));
+        expect_that_pure!(log, core_of(b"@ccall"), eq(text("bad")));
         expect_that_pure!(log, core_of(b"cglobal(:x, Int, 1)"), eq(text("ffierr:8")));
         expect_that_pure!(log, core_of(b"cglobal()"), eq(text("ffierr:8")));
         Ok(())
