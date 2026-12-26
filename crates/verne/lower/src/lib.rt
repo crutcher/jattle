@@ -2464,17 +2464,13 @@ fn quote_of(rev: Vec<Expr>) -> Core
     Core::Bad
 }
 
-/// `const x = v` (`ds.const_of`, #1867): the value bound to `#const` (`ds.const_ssa`), then the
-/// declaration; any other `const` isn't supported yet.
-fn const_of(n: u64, rev: Vec<Expr>) -> Core
-    ensures { result ≡ ds.const_of (ds.dsg n) (reverse rev) }
+/// `const x = v` (`ds.const1`, #1867): the value bound to `#const` (`ds.const_ssa`), then the
+/// declaration; `const x::T = v` (#2351), the value `Base.convert(T, v)`.
+fn const1(n: u64, e: Expr) -> Core
+    ensures { result ≡ ds.const1 (ds.dsg n) e }
 {
-    let mut rest = rev;
-    if rest.len() != 1 {
-        return Core::Bad;
-    }
-    match rest.pop() {
-        Some(Expr::App(p)) => {
+    match e {
+        Expr::App(p) => {
             let (g, v) = *p;
             match g {
                 Expr::App(q) => {
@@ -2521,6 +2517,96 @@ fn const_of(n: u64, rev: Vec<Expr>) -> Core
             }
         }
         _ => Core::Bad,
+    }
+}
+
+/// The name a `const` declares (`ds.const_names`): `x` of `x = v` or `x::T = v`; none for any other.
+fn const_names(e: &Expr) -> Vec<Vec<u8>>
+    ensures { result ≡ ds.const_names e.now }
+{
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    match e {
+        Expr::App(p) => match &p.0 {
+            Expr::App(q) => match (&q.0, &q.1) {
+                (Expr::Head(_, _), Expr::Sym(x, _)) => {
+                    names.push(x.clone());
+                }
+                (Expr::Head(_, _), l) => {
+                    if is_typed_name(l) {
+                        names.push(typed_var(l));
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        },
+        _ => {}
+    }
+    names
+}
+
+/// `global const x = v` and `const global x = v` (`ds.global_const`, #2373): `x` declared global, then
+/// constant.
+fn global_const(n: u64, e: Expr) -> Core
+    ensures { result ≡ ds.global_const (ds.dsg n) e }
+{
+    let names = const_names(&e);
+    Core::Seq(Box::new((decl_all(true, names), const1(n, e))))
+}
+
+/// A `const` statement (`ds.const_of`): `const1`, or `const global` (`global_const`); any other
+/// `const` isn't supported yet (#2373).
+fn const_of(n: u64, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.const_of (ds.dsg n) (reverse rev) }
+{
+    let mut rest = rev;
+    if rest.len() != 1 {
+        return Core::Bad;
+    }
+    match rest.pop() {
+        Some(Expr::App(p)) => {
+            let (g, e) = *p;
+            match g {
+                Expr::Head(hd, _) => {
+                    if same_head(hd, Head::Token(TokenKind::KwGlobal)) {
+                        global_const(n, e)
+                    } else {
+                        Core::Bad
+                    }
+                }
+                other => const1(n, Expr::App(Box::new((other, e)))),
+            }
+        }
+        Some(e) => const1(n, e),
+        None => Core::Bad,
+    }
+}
+
+/// A `global` statement (`ds.global_of`): its declarations (`decls`), or `global const`
+/// (`global_const`, #2373).
+fn global_of(n: u64, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.global_of (ds.dsg n) (reverse rev) }
+{
+    let mut rest = rev;
+    if rest.len() != 1 {
+        return decls(n, true, rest);
+    }
+    match rest.pop() {
+        Some(Expr::App(p)) => {
+            let (g, e) = *p;
+            match g {
+                Expr::Head(hd, _) => {
+                    if same_head(hd, Head::Token(TokenKind::KwConst)) {
+                        global_const(n, e)
+                    } else {
+                        Core::Bad
+                    }
+                }
+                other => decl1(n, true, Expr::App(Box::new((other, e)))),
+            }
+        }
+        Some(e) => decl1(n, true, e),
+        None => Core::Bad,
     }
 }
 
@@ -3414,7 +3500,7 @@ fn by_head(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
         return decls(n, false, rev);
     }
     if same_head(hd, Head::Token(TokenKind::KwGlobal)) {
-        return decls(n, true, rev);
+        return global_of(n, rev);
     }
     if same_head(hd, Head::Token(TokenKind::KwWhile)) {
         return while_of(n, rev);
