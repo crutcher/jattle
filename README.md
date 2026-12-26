@@ -206,7 +206,7 @@ program that shows it; most say which Julia versions have it. Where Verne behave
 purpose, rather than copying the bug, [ADR 0001](adr/0001-fix-proven-julia-bugs/README.md) allows it
 and a case in [variants/](variants/README.md) says why; the same index lists the fixes in the
 maintainer's fork of Julia. Reporting them upstream is
-[#245](https://github.com/crutcher/verne/issues/245). Open now, 59:
+[#245](https://github.com/crutcher/verne/issues/245). Open now, 60:
 
 - **Subtyping (`<:`)**
   - [#540](https://github.com/crutcher/verne/issues/540): unsound on tuples of unions, accepting a
@@ -262,6 +262,9 @@ maintainer's fork of Julia. Reporting them upstream is
     keep the value from an earlier call.
   - [#1174](https://github.com/crutcher/verne/issues/1174): a redefined method keeps the old one's
     place in the method order, so calls turn ambiguous or the reverse (since 1.12).
+  - [#2393](https://github.com/crutcher/verne/issues/2393): two types can each be more specific than
+    the other, through a type variable bounded by `Union{}`
+    ([case 0009](variants/0009-bottom-bound-specificity.md)).
 - **Type definitions and globals**
   - [#971](https://github.com/crutcher/verne/issues/971): invalid definitions are accepted, such as
     `new(a; b=1)` dropping `b` (new in 1.14).

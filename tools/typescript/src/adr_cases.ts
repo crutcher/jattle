@@ -87,6 +87,13 @@ export function cases(): Case[] {
       what: "`parse(BigInt, …)` accepts a second sign and inner spaces that every other integer type rejects",
       places: ["README.md"],
     },
+    {
+      n: "0009",
+      file: "0009-bottom-bound-specificity.md",
+      issue: 2393,
+      what: "Two types can each be more specific than the other, through a variable bounded by `Union{}`",
+      places: [`${types}/src/gspecific/tests.rt`, `${types}/specs/GSpecific.antt`, "README.md"],
+    },
   ];
 }
 
