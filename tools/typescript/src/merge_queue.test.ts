@@ -4,7 +4,7 @@ import { afterAll, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { definedName, deletedButImported, strayFiles, duplicateImports, duplicateTsImports, git, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Stack } from "../lib/merge_queue.ts";
+import { definedName, deletedButImported, strayFiles, duplicateImports, duplicateTsImports, git, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Runner, type Stack } from "../lib/merge_queue.ts";
 import { otherCheckout } from "./merge_queue.ts";
 
 const run = spawnRunner;
@@ -401,4 +401,18 @@ test("the tool refuses a shell in another checkout than its own (B58)", () => {
   expect(otherCheckout(join(work, "."), work)).toBeNull();
   const other = fixture().work;
   expect(otherCheckout(other, work)).not.toBeNull();
+});
+
+test("a fetch that loses a ref race with another fetch is tried again (B58)", () => {
+  let calls = 0;
+  const racy: Runner = (cmd) => {
+    calls++;
+    return calls < 3 ? { status: 1, stdout: "", stderr: "error: fetching ref refs/remotes/origin/main failed: incorrect old value provided" } : { status: 0, stdout: "ok\n", stderr: "" };
+  };
+  expect(git(racy, ".", "fetch", "-q", "origin")).toBe("ok");
+  expect(calls).toBe(3);
+  // Any other failure, or any other command, fails at once.
+  calls = 0;
+  expect(() => git(racy, ".", "push", "origin")).toThrow(/incorrect old value/);
+  expect(calls).toBe(1);
 });

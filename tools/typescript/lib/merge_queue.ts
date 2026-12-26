@@ -22,9 +22,20 @@ export const spawnRunner: Runner = (cmd, cwd, input) => {
   return { status: r.status ?? 1, stdout: r.stdout ?? "", stderr: (r.stderr ?? "") + (r.error ? String(r.error) : "") };
 };
 
-/** A git command's output, or a thrown error naming it. */
+/**
+ * A fetch that lost a race for a ref with another fetch in a shared repository (every worktree and
+ * agent shares one `.git`): B58's land stopped halfway on "fetching ref refs/remotes/origin/main
+ * failed: incorrect old value provided" while another lane fetched.
+ */
+export const FETCH_RACE = /incorrect old value provided|cannot lock ref|unable to update local ref/;
+
+/** A git command's output, or a thrown error naming it. A fetch that lost a ref race is tried again, up to 5 times. */
 export function git(run: Runner, cwd: string, ...args: string[]): string {
-  const r = run(["git", ...args], cwd);
+  let r = run(["git", ...args], cwd);
+  for (let i = 1; r.status !== 0 && args[0] === "fetch" && FETCH_RACE.test(r.stderr) && i < 5; i++) {
+    Bun.sleepSync(500 * i);
+    r = run(["git", ...args], cwd);
+  }
   if (r.status !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr.trim()}`);
   return r.stdout.trim();
 }
