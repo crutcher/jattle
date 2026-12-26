@@ -1,0 +1,92 @@
+-- These computations use the real rows with no address space left.
+-- Full state equality checks that no base or serial was published.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌^◌
+from std.Bool use true, false
+from std.List use List, []
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+use julia.Known as K
+from julia.State use Ref, Cell, Ty, State, Place, Val, bits, inside, letters, layout, entry, nowhere, ptr, ref, typ, start, made
+from julia.Names use jl_object_id, add_int, sub_int, eq_int, ult_int
+from julia.Verbs use Do, got, give, perform, with_new, next_name, find_holder, span, TOP, ◌>>=◌
+from julia.Maps use get, get-put
+from julia.Fields use memory_of
+from julia.Lists use all_of
+from julia.Rows use bool, pointer_to, unit
+from julia.Memory use bitcast_row, address_eq, address_of
+from julia.Intrinsics use two_values
+from julia.Run use booted, LOW
+from julia.Runtime use wrapped
+from julia.LengthImage use image
+from text.TextBytes use bytes
+
+abbrev byte_ptr : Ty
+byte_ptr = pointer_to K.UInt8
+
+abbrev buffer : ℕ → State → State
+buffer n = with_new (start 0) (memory_of K.UInt8) n (all_of n (some (bits K.UInt8 0)))
+
+abbrev no_room : State
+no_room = buffer 1 (record (booted image unit []) { room = TOP })
+
+-- Compare across the base, then go out of bounds and back.
+abbrev trip : Place → Do (Val × Val × Val × Val × Val)
+trip p = do
+  u ← bitcast_row (typ K.UInt64) (ptr byte_ptr p 0)
+  z ← two_values eq_int u (bits K.UInt64 0)
+  lo ← two_values sub_int u (bits K.UInt64 8)
+  hi ← two_values add_int (bits K.UInt64 32) u
+  lt ← two_values ult_int lo hi
+  d ← two_values sub_int hi lo
+  v ← two_values add_int lo (bits K.UInt64 8)
+  q ← bitcast_row (typ byte_ptr) v
+  a ← bitcast_row (typ byte_ptr) hi
+  give (z, lt, d, q, a)
+
+abbrev WithoutDigits : Place → Type 0
+WithoutDigits p = perform (start 0) (trip p) no_room ≡
+  (got (bool false, bool true, bits K.UInt64 40, ptr byte_ptr p 0, ptr byte_ptr p 32), no_room)
+
+pub heap_trip : WithoutDigits (inside (made (start 0) 0))
+heap_trip = refl
+pub symbol_trip : WithoutDigits (letters (bytes "hello"))
+symbol_trip = refl
+pub layout_trip : WithoutDigits (layout K.UInt8 1 1)
+layout_trip = refl
+pub entry_trip : WithoutDigits (entry jl_object_id)
+entry_trip = refl
+
+-- A high offset need not be within the allocation. Its digits cannot
+-- cancel any issued base.
+pub far_from_zero : address_eq (inside (made (start 0) 0)) (2 ^ 62) nowhere 0 ≡ give false
+far_from_zero = refl
+
+-- For every state and size there is no pin at birth. Neither supply
+-- advances, even if the object could never fit into the address space.
+pub at_birth : (me : Ref) (T : Ty) (n : ℕ) (cs : List Cell) (s : State) →
+    let t = with_new me T n cs s in
+    (get (next_name me s) t.heap ≡ some (record { type = T; at = none; bytes = n; cells = cs })) ×
+    (t.room ≡ s.room) × (t.serial ≡ s.serial) × (t.numbers ≡ s.numbers) × (t.sites ≡ s.sites)
+at_birth me T n cs s = (get-put (next_name me s) (record { type = T; at = none; bytes = n; cells = cs }) s.heap, refl, refl, refl, refl)
+
+-- Ask for the second object's digits first. Its last byte and one
+-- past it are both in the range. The first object still has no base.
+abbrev two : State
+two = buffer 1 (buffer 8 (booted image unit []))
+
+abbrev first_digits : State
+first_digits = (perform (start 0) (address_of (inside (made (start 0) 1)) 0) two).1
+
+pub asked_first : (first_digits.room ≡ LOW + span 1) ×
+    (find_holder (LOW + 16) first_digits ≡ some (made (start 0) 1, 0)) ×
+    (find_holder (LOW + 17) first_digits ≡ some (made (start 0) 1, 1)) ×
+    (get (made (start 0) 0) first_digits.heap ≡ some (record { type = memory_of K.UInt8; at = none; bytes = 8; cells = all_of 8 (some (bits K.UInt8 0)) }))
+asked_first = (refl, refl, refl, refl)
+
+-- A valid window needs the offset for alignment, even when no base
+-- can be issued for the underlying memory.
+pub aligned_window :
+    (perform (start 0) (wrapped (memory_of K.UInt8) (inside (made (start 0) 0)) 0 1) no_room).0 ≡
+    got (ref (memory_of K.UInt8) (made (start 0) 1))
+aligned_window = refl

@@ -1,0 +1,126 @@
+-- Once a non-string reference has a number, every action and every move
+-- keeps it. The second question may come from a different task.
+from Prim.Native.Nat use ℕ, suc
+from std.Bool use false
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌∙◌, ◌≡◌
+use julia.Known as K
+from julia.State use Input, Ref, State, Thread, Ty, ref, Map, Maker, Obj, Text, Var, typ, var
+from julia.Lists use nth
+from julia.Maps use get, put, get-put, get-put_other
+from julia.Types use alike, var_ref
+from julia.Verbs use Do, got, perform, identity, issue
+from julia.Hash use object_id, scrambled, cut64
+from julia.Rows use Judge
+from julia.Commute use Verb, acts, beginning, publishing, invariant
+from julia.Step use Deed, does, finishes, gives_way, goes_on, move, outcome, picks, running, settled
+from julia.Moves use either
+from julia.Meaning use Log, run
+
+abbrev pub Issued : Ref → ℕ → State → Type 0
+Issued r n s = get r s.numbers ≡ some n
+
+-- An insertion is at a key that was absent. It cannot be r.
+identity_keeps : (r q : Ref) (n : ℕ) (s : State) → Issued r n s → Issued r n (issue (identity q) s).1
+identity_keeps r q n s e = go (get q s.numbers) refl
+  where
+    go : (o : Option ℕ) → get q s.numbers ≡ o → Issued r n (issue (identity q) s).1
+    go (some x) h = rw h e
+    go none h = rw h (get-put_other r q s.serial s.numbers (λ same. absurd cc) ∙ e)
+
+verb_keeps : (me r : Ref) (n : ℕ) (v : Verb) (s : State) → Issued r n s → Issued r n (acts me v s).1
+verb_keeps me r n (publishing (identity q)) s e = identity_keeps r q n s e
+verb_keeps me r n (publishing q) s e = grind (e)
+verb_keeps me r n (beginning q T) s e =
+  either (Issued r n) (get q s.tasks)
+    (λ _. either (Issued r n) (get q s.makers) (λ _. e) (λ _ _. e))
+    (λ _ _. e)
+verb_keeps me r n v s e = e
+
+-- Between questions we allow any finite mixture of actions and runs.
+-- An action can choose its next query from the answer to the last one.
+pub data Between : Type 1 where
+  done : Between
+  action : {A : Type 0} → Ref → Do A → Between → Between
+  schedule : Judge → Log → Between → Between
+
+abbrev pub during : Between → State → State
+during done s = s
+during (action me p rest) s = during rest (perform me p s).1
+during (schedule J l rest) s = during rest (run J l s)
+
+-- These four components suffice to track answers already given.
+-- Scheduling itself never edits any of them.
+abbrev pub Property : Type 1
+Property = Map Obj → Map Maker → Map ℕ → List (Text × ℕ) → Type 0
+
+abbrev pub Holds : Property → State → Type 0
+Holds P s = P s.heap s.makers s.numbers s.sites
+
+mod _ (P : Property) (kept : (me : Ref) (v : Verb) (s : State) → Holds P s → Holds P (acts me v s).1) where
+  pub action_keeps : {A : Type 0} (me : Ref) (p : Do A) (s : State) →
+      Holds P s → Holds P (perform me p s).1
+  action_keeps me = invariant me (Holds P) (kept me)
+
+  move_keeps : (J : Judge) (i : ℕ) (u : Input) (s : State) → Holds P s → Holds P (move J i u s)
+  move_keeps J i u s e =
+    either (Holds P) s.over
+      (λ _. either (Holds P) (nth s.threads i) (λ _. e)
+        (λ a _. either (Holds P) (get a.runs s.tasks) (λ _. e)
+          (λ T _. let p = does J a T T.doing u in let x = perform a.runs p s in
+                  finish a (outcome a.runs T x.0) x.1 (action_keeps a.runs p s e))))
+      (λ _ _. e)
+    where
+      finish : (a : Thread) (d : Deed) (t : State) → Holds P t → Holds P (settled i a d t)
+      finish a (gives_way r T) t h = either (Holds P) (running r t.threads) (λ _. h) (λ _ _. h)
+      finish a (goes_on T) t h = h
+      finish a (picks q T) t h = h
+      finish a (finishes x) t h = h
+
+  pub run_keeps : (J : Judge) (l : Log) (s : State) → Holds P s → Holds P (run J l s)
+  run_keeps J [] s e = e
+  run_keeps J ((i, u) ∷ l) s e = run_keeps J l (move J i u s) (move_keeps J i u s e)
+
+  pub across : (b : Between) (s : State) → Holds P s → Holds P (during b s)
+  across done s e = e
+  across (action me p rest) s e = across rest (perform me p s).1 (action_keeps me p s e)
+  across (schedule J l rest) s e = across rest (run J l s) (run_keeps J l s e)
+
+pub keeps : (r : Ref) (n : ℕ) (b : Between) (s : State) → Issued r n s → Issued r n (during b s)
+keeps r n = across (λ _ _ m _. get r m ≡ some n) (λ me. verb_keeps me r n)
+
+-- Strings answer by bytes. For other references the first question
+-- either sees an existing entry or consumes exactly one serial.
+abbrev pub number : ℕ → ℕ
+number n = scrambled (cut64 n)
+
+pub repeated : (me r : Ref) (t : Ty) (n : ℕ) (s : State) → alike K.String t ≡ false → Issued r n s
+    → perform me (object_id (ref t r)) s ≡ (got (number n), s)
+repeated me r t n s not_string h = rw (not_string, h) refl
+
+pub first : (me r : Ref) (t : Ty) (s : State) → alike K.String t ≡ false → get r s.numbers ≡ none
+    → perform me (object_id (ref t r)) s ≡
+        (got (number s.serial), record s { numbers = put r s.serial s.numbers; serial = suc s.serial })
+first me r t s not_string h = rw (not_string, h) refl
+
+pub twice : (me you r : Ref) (t : Ty) (s : State) (b : Between) → alike K.String t ≡ false
+    → (n : ℕ) × (u : State) × (perform me (object_id (ref t r)) s ≡ (got (number n), u))
+      × (perform you (object_id (ref t r)) (during b u) ≡ (got (number n), during b u))
+twice me you r t s b not_string = go (get r s.numbers) refl
+  where
+    go : (o : Option ℕ) → get r s.numbers ≡ o
+        → (n : ℕ) × (u : State) × (perform me (object_id (ref t r)) s ≡ (got (number n), u))
+          × (perform you (object_id (ref t r)) (during b u) ≡ (got (number n), during b u))
+    go (some n) h = (n, s, repeated me r t n s not_string h, repeated you r t n (during b s) not_string (keeps r n b s h))
+    go none h =
+      let u : State = record s { numbers = put r s.serial s.numbers; serial = suc s.serial } in
+      (s.serial, u, first me r t s not_string h,
+        repeated you r t s.serial (during b u) not_string (keeps r s.serial b u (get-put r s.serial s.numbers)))
+
+-- A TypeVar value uses the same side table, even if its name was
+-- introduced while working with types and has no corresponding cells.
+pub variable_twice : (me you : Ref) (v : Var) (s : State) (b : Between) →
+    (n : ℕ) × (u : State) × (perform me (object_id (typ (var v))) s ≡ (got (number n), u))
+      × (perform you (object_id (typ (var v))) (during b u) ≡ (got (number n), during b u))
+variable_twice me you v s b = twice me you (var_ref v) K.Any s b refl

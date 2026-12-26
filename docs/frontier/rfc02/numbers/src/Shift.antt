@@ -1,0 +1,210 @@
+-- Compare the actual states even when the smaller engine does not
+-- charge a name. On the right one extra allocation used slot k.
+-- The same maker can go on allocating, writing and asking questions.
+from Prim.Native.Nat use ℕ, suc, ◌≤◌, ◌-◌
+from native.Bool use leb
+from std.Bool use cond, false, ◌&&◌
+from std.List use List
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from std.Logic use ◌≢◌
+from julia.State use State, Ref, made, start, Obj, Map, Text, Cell, Ty, Place, inside, nowhere, ref
+from julia.Maps use same_ref, side_is, side_self, get, get-put, get-put_other
+from julia.Verbs use Ticket, identity, base, fixed, issue, maker, next_name, with_new, stored, Do, Got, perform, make, give, publish
+from julia.Verbs use store
+from julia.Memory use address_of, ticket
+from julia.Hash use object_id
+from julia.Types use alike
+use julia.Known as K
+
+mod _ (me : Ref) (k : ℕ) where
+  abbrev pub shift : Ref → Ref
+  shift (start i) = start i
+  shift (made r i) = cond (same_ref r me && leb k i) (made r (suc i)) (made r i)
+
+  private_slot : (r : Ref) → shift r ≢ made me k
+  private_slot (start i) e = absurd cc
+  private_slot (made r i) e = grind (e, side_is r me, side_self)
+
+  distinct : (r q : Ref) → r ≢ q → shift r ≢ shift q
+  distinct (made r i) (made q j) ne e = grind (ne, e, side_is r me, side_is q me, side_self)
+  distinct r q ne e = grind (ne, e)
+
+  abbrev pub rename : Ticket → Ticket
+  rename (identity r) = identity (shift r)
+  rename (base r) = base (shift r)
+  rename (fixed x n) = fixed x n
+
+-- These are the two parts of an object needed by a base question.
+abbrev pub info : Option Obj → Option (ℕ × Option ℕ)
+info none = none
+info (some o) = some (o.bytes, o.at)
+
+pub record Aligned (me : Ref) (k : ℕ) (s t : State) : Type 0 where
+  pub past : k ≤ (maker me s).made
+  pub count : (maker me t).made ≡ suc (maker me s).made
+  pub serial : s.serial ≡ t.serial
+  pub room : s.room ≡ t.room
+  pub sites : s.sites ≡ t.sites
+  pub nums : (r : Ref) → get r s.numbers ≡ get (shift me k r) t.numbers
+  pub objects : (r : Ref) → info (get r s.heap) ≡ info (get (shift me k r) t.heap)
+
+-- No questions have been asked about names not yet made.
+abbrev pub Fresh : Ref → State → Type 0
+Fresh me s = (n : ℕ) → (maker me s).made ≤ n →
+  (get (made me n) s.numbers ≡ none) × (get (made me n) s.heap ≡ none)
+
+mod _ (me : Ref) (s : State) (clean : Fresh me s) where
+  ahead : {A : Type 0} (m : Map A) → ((i : ℕ) → (maker me s).made ≤ i → get (made me i) m ≡ none) →
+      (r : Ref) → get r m ≡ get (shift me (maker me s).made r) m
+  ahead m h (start i) = refl
+  ahead m h (made r i) = grind (h i, h (suc i), side_is r me, side_self)
+
+  pub extra : (T : Ty) (n : ℕ) (cs : List Cell) →
+      Aligned me (maker me s).made s (with_new me T n cs s)
+  extra T n cs =
+    let k = (maker me s).made in record {
+      past = omega; count = rw (get-put me _ s.makers);
+      serial = refl; room = refl; sites = refl;
+      nums = ahead s.numbers (λ i e. (clean i e).0);
+      objects = λ r. ap info (ahead s.heap (λ i e. (clean i e).1) r ∙
+        sym (get-put_other (shift me k r) (made me k) _ s.heap (private_slot me k r)));
+    }
+
+  pub dropped : (T : Ty) (n : ℕ) (cs : List Cell) →
+      Aligned me (maker me s).made s (record (with_new me T n cs s) { heap = s.heap })
+  dropped T n cs = let a = extra T n cs in record {
+    past = a.past; count = a.count; serial = refl; room = refl; sites = refl; nums = a.nums;
+    objects = λ r. ap info (ahead s.heap (λ i e. (clean i e).1) r);
+  }
+
+mod _ (me : Ref) (k : ℕ) (s t : State) (d : Aligned me k s t) where
+  pub next : shift me k (next_name me s) ≡ next_name me t
+  next = grind (d.count, d.past, side_self)
+
+  -- The payloads can differ arbitrarily. Only the byte extents matter.
+  pub allocate : (T U : Ty) (n : ℕ) (cs ds : List Cell) →
+      Aligned me k (with_new me T n cs s) (with_new me U n ds t)
+  allocate T U n cs ds = record {
+      past = grind (get-put, d.past); count = grind (get-put, d.count);
+      serial = d.serial; room = d.room; sites = d.sites; nums = d.nums;
+      objects = λ r. grind (d.objects r, next, side_is r (next_name me s), side_self,
+        distinct me k r (next_name me s), get-put, get-put_other);
+    }
+
+  pub edit : (r : Ref) (i : ℕ) (x y : Cell) →
+      Aligned me k (stored r i x s) (stored (shift me k r) i y t)
+  edit r i x y = record {
+      past = d.past; count = d.count;
+      serial = d.serial; room = d.room; sites = d.sites; nums = d.nums;
+      objects = λ q. grind (d.objects q, d.objects r, side_is q r, side_self,
+        distinct me k q r, get-put, get-put_other);
+    }
+
+  abbrev pub Matches : Ticket → Type 0
+  Matches a = ((issue a s).0 ≡ (issue (rename me k a) t).0) ×
+    Aligned me k (issue a s).1 (issue (rename me k a) t).1
+
+  number : (r : Ref) → Matches (identity r)
+  number r = (grind (d.nums r, d.serial), record {
+      past = d.past; count = d.count; room = grind (d.room); sites = grind (d.sites);
+      serial = grind (d.serial, d.nums r);
+      nums = λ q. grind (d.nums q, d.nums r, d.serial, side_is q r, side_self,
+        distinct me k q r, get-put, get-put_other);
+      objects = λ q. grind (d.objects q);
+    })
+
+  address : (r : Ref) → Matches (base r)
+  address r = (grind (d.objects r, d.room), record {
+      past = d.past; count = d.count; room = grind (d.objects r, d.room);
+      serial = grind (d.serial); sites = grind (d.sites);
+      nums = λ q. grind (d.nums q);
+      objects = λ q. grind (d.objects r, d.room, d.objects q, side_is q r, side_self,
+        distinct me k q r, get-put, get-put_other);
+    })
+
+  site_address : (x : Text) (n : ℕ) → Matches (fixed x n)
+  site_address x n = (grind (d.sites, d.room), record {
+      past = d.past; count = d.count; room = grind (d.room, d.sites);
+      serial = grind (d.serial); sites = grind (d.sites, d.room);
+      nums = λ q. grind (d.nums q);
+      objects = λ q. grind (d.objects q);
+    })
+
+  pub same_answer : (a : Ticket) → Matches a
+  same_answer (identity r) = number r
+  same_answer (base r) = address r
+  same_answer (fixed x n) = site_address x n
+
+-- A question can decide which object to make or ask about next. Cells
+-- and field writes may contain references to objects made earlier.
+-- A client sees logical names. Only its interpreter knows the shift.
+pub data Client (A : Type 0) : Type 0 where
+  done : A → Client A
+  ask : Ticket → (Option ℕ → Client A) → Client A
+  create : Ty → ℕ → ((Ref → Ref) → List Cell) → (Ref → Client A) → Client A
+  write : Ref → ℕ → ((Ref → Ref) → Cell) → Client A → Client A
+
+abbrev pub ident : {A : Type 0} → A → A
+ident x = x
+
+abbrev pub program : {A : Type 0} → (Ref → Ref) → (Ref → Ref) → (Ticket → Ticket) → Client A → Do A
+program f g h (done a) = give a
+program f g h (ask q cont) = publish (h q) (λ x. program f g h (cont x))
+program f g h (create T n cs cont) = make T n (cs f) (λ x. program f g h (cont (g x)))
+program f g h (write r i c rest) = store (f r) i (c f) (program f g h rest)
+
+mod _ (me : Ref) (k : ℕ) where
+  abbrev pub back : Ref → Ref
+  back (start i) = start i
+  back (made r i) = cond (same_ref r me && leb (suc k) i) (made r (i - 1)) (made r i)
+
+  inverse : (r : Ref) → back (shift me k r) ≡ r
+  inverse (start i) = refl
+  inverse (made r i) = grind (side_is r me, side_self)
+
+mod _ (me : Ref) (k : ℕ) {A : Type 0} where
+  abbrev pub Agree : Got A × State → Got A × State → Type 0
+  Agree a b = (a.0 ≡ b.0) × Aligned me k a.1 b.1
+
+  pub later : (p : Client A) (s t : State) → Aligned me k s t →
+      Agree (perform me (program ident ident ident p) s)
+        (perform me (program (shift me k) (back me k) (rename me k) p) t)
+  later (done x) s t d = (refl, d)
+  later (ask q cont) s t d =
+    let (e, a) = same_answer me k s t d q in
+    rw (← e) (later (cont (issue q s).0) _ _ a)
+  later (create T n cs cont) s t d =
+    let e = sym (ap (back me k) (next me k s t d)) ∙ inverse me k (next_name me s) in
+    rw e (later (cont (next_name me s)) _ _ (allocate me k s t d T T n (cs ident) (cs (shift me k))))
+  later (write r i c rest) s t d =
+    later rest _ _ (edit me k s t d r i (c ident) (c (shift me k)))
+
+-- The object may have any size, type and contents. Restore the original
+-- heap when it dies. Only the private count remembers its allocation.
+pub skip : {A : Type 0} (me : Ref) (s : State) → Fresh me s →
+    (T : Ty) (n : ℕ) (cs : List Cell) (p : Client A) →
+    let k = (maker me s).made in
+    Agree me k (perform me (program ident ident ident p) s)
+      (perform me (program (shift me k) (back me k) (rename me k) p)
+        (record (with_new me T n cs s) { heap = s.heap }))
+skip me s clean T n cs p = later me (maker me s).made p _ _ (dropped me s clean T n cs)
+
+-- The two supplies determine the actual public replies. This comparison
+-- keeps a non-heap key fixed. It does not rename variables inside a layout.
+mod _ (me : Ref) (k : ℕ) where
+  abbrev pub place : Place → Place
+  place (inside r) = inside (shift me k r)
+  place p = p
+
+mod _ (me : Ref) (k : ℕ) (s t : State) (d : Aligned me k s t) where
+  pub same_id : (r : Ref) (T : Ty) → alike K.String T ≡ false →
+      Agree me k (perform me (object_id (ref T r)) s)
+        (perform me (object_id (ref T (shift me k r))) t)
+  same_id r T h = rw h (grind (d.nums r), (same_answer me k s t d (identity r)).1)
+
+  pub same_address : (p : Place) (o : ℕ) →
+      Agree me k (perform me (address_of p o) s) (perform me (address_of (place me k p) o) t)
+  same_address nowhere o = (refl, d)
+  same_address p o =
+    let (a, b) = same_answer me k s t d (ticket p) in (grind (a), grind (b))

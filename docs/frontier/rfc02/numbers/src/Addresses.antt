@@ -1,0 +1,107 @@
+-- A successful address publication is stable, including across other
+-- tasks' moves. For a heap object its private name must be in the past.
+from Prim.Native.Nat use ℕ, suc, ◌≤◌
+from std.Bool use true
+from std.List use [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+from julia.State use Ref, State, Obj, Maker, Map, Text, Place, made, start, nowhere
+from julia.Lists use or_else, same
+from julia.Maps use get, get-put, get-put_other, side_self, side_is
+from julia.Verbs use nobody, Ticket, perform, got, issue, base, fixed, identity, site
+from julia.Commute use Verb, acts, publishing, storing, beginning, making
+from julia.Memory use address_of, ticket
+from numbers.Stable use Issued, keeps
+from numbers.Stable use Property, Holds, Between, during, across
+
+abbrev pub Past : Ref → Map Maker → Type 0
+Past (start i) m = Unit
+Past (made owner i) m = suc i ≤ (or_else (get owner m) nobody).made
+
+abbrev at : Option Obj → Option ℕ
+at none = none
+at (some o) = o.at
+
+abbrev pub Published : Ref → ℕ → Property
+Published r a h m ns sites = Past r m × (at (get r h) ≡ some a)
+
+older : (r me : Ref) (v : Verb) (s : State) → Past r s.makers → Past r (acts me v s).1.makers
+older (start i) me v s ok = tt
+older (made owner i) me (beginning q T) s ok = grind (ok, side_is owner q, side_self, get-put, get-put_other)
+older (made owner i) me (making T n cs) s ok = grind (ok, side_is owner me, side_self, get-put, get-put_other)
+older (made owner i) me v s ok = ok
+
+same_base : (r : Ref) (a : ℕ) (me : Ref) (v : Verb) (s : State) →
+    Holds (Published r a) s → at (get r (acts me v s).1.heap) ≡ some a
+same_base r a me (publishing (base q)) s (p, e) = grind (e, side_is r q, side_self, get-put_other, get-put)
+same_base r a me (publishing q) s (p, e) = grind (e)
+same_base r a me (storing q i c) s (p, e) = grind (e, side_is r q, side_self, get-put_other, get-put)
+same_base (made owner i) a me (making T n cs) s (p, e) = grind (p, e, get-put_other)
+same_base (start i) a me (making T n cs) s (p, e) = grind (e, get-put_other)
+same_base r a me (beginning q T) s (p, e) = grind (e)
+same_base r a me v s (p, e) = e
+
+pub stable_base : (r : Ref) (a : ℕ) (b : Between) (s : State) →
+    Holds (Published r a) s → Holds (Published r a) (during b s)
+stable_base r a = across (Published r a) (λ me v s h. (older r me v s h.0, same_base r a me v s h))
+
+same_key : (x y : Text) → same x y ≡ true → x ≡ y
+same_key [] [] e = refl
+same_key (i ∷ x) (j ∷ y) e = grind (e, same_key x y)
+same_key x y e = absurd cc
+
+abbrev pub Recorded : Text → ℕ → Property
+Recorded x a h m ns sites = site x sites ≡ some a
+
+site_kept : (x : Text) (a : ℕ) (me : Ref) (v : Verb) (s : State) →
+    Holds (Recorded x a) s → Holds (Recorded x a) (acts me v s).1
+site_kept x a me (publishing (fixed y n)) s e = grind (e, same_key x y)
+site_kept x a me (publishing q) s e = grind (e)
+site_kept x a me (beginning q T) s e = grind (e)
+site_kept x a me v s e = e
+
+pub stable_site : (x : Text) (a : ℕ) (b : Between) (s : State) →
+    Holds (Recorded x a) s → Holds (Recorded x a) (during b s)
+stable_site x a = across (Recorded x a) (site_kept x a)
+
+-- This is the premise on the first question. It excludes a fabricated
+-- reference that a later allocation could overwrite.
+abbrev pub Ready : Ticket → State → Type 0
+Ready (base r) s = Past r s.makers
+Ready q s = Unit
+
+abbrev pub Kept : Ticket → ℕ → State → Type 0
+Kept (base r) a s = Holds (Published r a) s
+Kept (fixed x n) a s = Holds (Recorded x a) s
+Kept (identity r) a s = Issued r a s
+
+first : (q : Ticket) (s : State) (a : ℕ) → Ready q s → (issue q s).0 ≡ some a → Kept q a (issue q s).1
+first (base r) s a p e = (p, grind (e, get-put))
+first (fixed x n) s a p e = grind (e, same_refl x)
+  where
+    same_refl : (y : Text) → same y y ≡ true
+    same_refl [] = refl
+    same_refl (i ∷ y) = grind (same_refl y)
+first (identity r) s a p e = grind (e, get-put)
+
+again : (q : Ticket) (s : State) (a : ℕ) → Kept q a s → issue q s ≡ (some a, s)
+again (base r) s a h = grind (h.1)
+again (fixed x n) s a h = rw h
+again (identity r) s a h = rw h
+
+pub twice : (q : Ticket) (s : State) (a : ℕ) (b : Between) → Ready q s → (issue q s).0 ≡ some a →
+    let t = during b (issue q s).1 in issue q t ≡ (some a, t)
+twice q s a b p e = again q _ a (persist q _ (first q s a p e))
+  where
+    persist : (j : Ticket) (u : State) → Kept j a u → Kept j a (during b u)
+    persist (base r) = stable_base r a b
+    persist (fixed x n) = stable_site x a b
+    persist (identity r) = keeps r a b
+
+-- The offset is part of the question. Even an out-of-range one is
+-- added modulo the word size on both occasions.
+pub address_twice : (me you : Ref) (p : Place) (o : ℕ) (s t : State) (n : ℕ) (b : Between) →
+    Ready (ticket p) s → perform me (address_of p o) s ≡ (got n, t) →
+    perform you (address_of p o) (during b t) ≡ (got n, during b t)
+address_twice me you nowhere o s t n b h e = grind (e)
+address_twice me you p o s t n b h e = grind (e, λ (a : ℕ). twice (ticket p) s a b h)
