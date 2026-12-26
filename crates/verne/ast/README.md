@@ -5,7 +5,7 @@ the abstract tree Julia's `Expr` is: JuliaSyntax's `node_to_expr`, for M4's subs
 M5's control flow (#332), and every other head in one table (#296). The
 interpreter of M4 (#286) evaluates it, and M5's lowering will take it as input.
 
-`from_source(src)` is the same for a source, through the parse lowering reads (`parse_validated`).
+`from_source(src)` is the same for a source of any length, through the parse lowering reads (`try_parse_validated`: none from 2^60 bytes on, #1209).
 
 **Use it when** you need the meaning of a parse rather than its bytes: heads with their arguments in
 Julia's order, symbols, and literal values.
