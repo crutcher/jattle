@@ -80,3 +80,11 @@ image without a program, and are exported again: the definition stops in them. 1
 
 Suspected, not explained: `expr-4` (a `@generated` function at top level) stops after 94 moves, because the definition throws "TypeError: in new" where rc1 goes on. The two `muladd`
 programs of `unsupported` stop for a deliberate difference: `muladd` is fused here, so another number is printed, by methods that rc1's run didn't need.
+
+## What printing a type costs, before anybody repairs it
+
+`print(Int64)` takes 25,106 steps in rc1's own code, and `print(Vector{Int64})` 496,172: `make_typealias` in `base/show.jl` looks at each of the 7,918 names of `Base` and asks
+of each type among them whether the printed one is an instance of it. The checker takes 3 to 6.5 GB for 100,000 moves, so one printed type is some 15 to 30 GB and 5 to 10 minutes, and
+two of them come to a million moves. It also needs more than the row that is missing: `jl_module_names`, then `jl_type_intersection_with_env` and `jl_find_free_typevars`, and an image
+with all names of `Base` and what they mean, where one has some 500 now.
+So with these rows most of the programs that stop there would be "not over after a million moves", and not right. In the exporter's first pass 280 programs were just that.
