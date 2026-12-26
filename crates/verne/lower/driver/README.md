@@ -32,6 +32,9 @@ Reads lines of standard input and resolves each case's scopes with [`lower`](..)
   lower, which ends it, as an exception does. It isn't part of the difftest: it is
   [`tools/typescript/src/ir_parity.ts`](../../../../tools/typescript/src/ir_parity.ts)'s, which compares it with
   Julia's `Meta.lower` (#368).
+- `ir T base`: the same, each statement first expanded as `Base`'s own code (`lower::in_module`,
+  #2449), so Base's annotation macros resolve by their bare names. The Base inventory
+  (`docs/design/base-inventory.md`) lowers `base/`'s statements so.
 - `premises T`: the program `T` (in hex) run as `run` runs it, then the load checks of `sub_env`'s store
   premises (#1313, `types::premises`) on the store and declarations it leaves. It prints `ok`, or the
   names of the checks that fail. It isn't part of the difftest. It checks the stores that real
