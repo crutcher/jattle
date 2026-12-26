@@ -7,6 +7,7 @@ import { juliaCommand, juliaVersion, referenceJulia, ROOT } from "../lib/toolkit
 import {
   bothPasses,
   formatPassing,
+  formatRank,
   judge,
   type Outcome,
   parseFiles,
@@ -14,6 +15,9 @@ import {
   parsePassing,
   programHash,
   ratchet,
+  rank,
+  refusalCode,
+  parseRegistry,
   statusOf,
   survey,
   tally,
@@ -134,6 +138,45 @@ test("a package name in a loop's header keeps the `using` lines", () => {
   const x = byId(sample()).get("72");
   expect(x?.need).toBe("package");
   expect(body(x)).toBe(`using Random\nfor c in (pi, length(randstring(4)))\n${cmp(1, "operand_1 > operand_2", "c", "3")}\nend\n`);
+});
+
+test("a program's Base names are those of its test, setup and headers, qualified ones written so", () => {
+  const xs = byId(sample());
+  expect(xs.get("69")?.globals).toEqual(["==", "Base.isless", "Int", "min"]);
+  expect(xs.get("72")?.globals).toEqual([">", "length", "pi"]);
+});
+
+test("a refusal's code is read from Verne's status, and named by the registry", () => {
+  expect(refusalCode("[R3001]")).toBe(3001);
+  expect(refusalCode("[R1501]: foreign call `jl_getuid`")).toBe(1501);
+  expect(refusalCode("(unnamed)")).toBeNull();
+  const reg = parseRegistry("code\tname\tcrate\tfunction\tissues\twhat\n4\tbase.not_callable.ref\tbase\tvalues::not_callable\t#2086\ta call of a Ref\n");
+  expect(reg.get(4)).toEqual({ name: "base.not_callable.ref", issues: "#2086" });
+});
+
+test("blockers rank by what they alone block, and in the greedy order that frees most at each step", () => {
+  const blocked = new Map([
+    ["p1", new Set(["a"])],
+    ["p2", new Set(["a"])],
+    ["p3", new Set(["b"])],
+    ["p4", new Set(["b", "c"])],
+    ["p5", new Set(["b", "c"])],
+    ["p6", new Set(["b", "c"])],
+    ["p7", new Set(["c", "d"])],
+  ]);
+  const rows = rank(blocked, (b) => (b === "a" ? "#1" : ""));
+  const at = (b: string) => rows.find((r) => r.blocker === b);
+  expect(rows.map((r) => [r.blocker, r.step, r.frees])).toEqual([
+    ["a", 1, 2],
+    ["b", 2, 1],
+    ["c", 3, 3],
+    ["d", 4, 1],
+  ]);
+  expect([at("a")?.alone, at("b")?.alone, at("c")?.alone, at("b")?.programs, at("a")?.issues]).toEqual([2, 1, 0, 4, "#1"]);
+  expect(formatRank(rows).split("\n")[1]).toBe("a\t#1\t2\t2\t1\t2\tp1");
+  // Two blockers that only free programs together are never reached by the greedy order.
+  const stuck = rank(new Map([["p", new Set(["x", "y"])]]));
+  expect(stuck.map((r) => r.step)).toEqual([0, 0]);
 });
 
 test("every test of the file is accounted for, in line order", () => {
