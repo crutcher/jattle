@@ -6,7 +6,8 @@
 - or a definition made opaque to fix that breaks proofs downstream, which need it to compute;
 - or a crate is slow to prove although every goal passes: its `.dev` cache's records show the default
   tactic's `grind_qf` failing at its 4,000,000-step budget before `grind` proves the goal cheaply
-  (`bun tools/typescript/src/proof_steps.ts CRATE` reads them).
+  (`bun tools/typescript/src/proof_steps.ts CRATE` reads them; `--all` ranks every crate by these
+  wasted steps, and its "Budget-outs" column counts the calls that spent the whole budget).
 
 **Move:**
 1. Decide, per definition, who needs to see inside it:
@@ -38,6 +39,19 @@ stay open: the parser's contracts and invariants now name `run_shut`, an `unfold
 `default_tactic`, and `run_shut-is` in the rule sets of the two functions where it meets `run`
 (`parser-parse_all-default_tactic`). `grind_qf` now gives up at once; no answer changed, and the crate's
 proof steps halved.
+
+**Example:** #2385, the survey across crates. After #2381, 28% of the generated answers' steps in all
+crates (384 M of 1,355 M) were failed `grind_qf` calls, and two thirds of those (256 M) were just 55
+budget-outs (types 14, eval 12, lower 9, cli 4, and fewer elsewhere). They sit in a handful of functions
+whose goals' facts name a large `abbrev` spec (the `abbrev mutual` block of `sgs.ms_ua` in types'
+`gspecific`, `tx.unesc_one` in eval's `text`), the suspected cause; the follow-ups are #2384 (syntax),
+#2396 (types), #2397 (eval) and #2399 (lower). Rattle's side of it, a default tactic that tries
+`grind_qf` first with its full budget, is the Rattle note #2400.
+
+**When the budget-outs are few:** a shut copy changes every contract that names the definition. Where
+only two or three goals of one function run out, answering each one in `proofs/` with the `grind`
+call that proves it (`f-returns known = grind (…)`) is cheaper: a hand answer replaces the default
+tactic, so `grind_qf` is never tried. Check with `proof_steps.ts CRATE --fresh` that the steps went.
 
 **When it doesn't work:** the expensive definition is one the downstream proof also has to evaluate.
 Then state its cases once ([State each case once](state-each-case-once.md)) and let downstream cite
