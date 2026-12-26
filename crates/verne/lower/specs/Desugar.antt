@@ -35,13 +35,20 @@ pub data Kind : Type 0 where
 -- pushing one value: a global of Main, read (`tn_name`); a literal, `NTuple{2, Int}`'s `2` (`tn_lit`); a
 -- quoted symbol, `Val{:a}`'s (`tn_sym`); `Core.apply_type` of the last `k + 1` values, a curly's head's and
 -- its `k` parameters' (`tn_apply k`, a curly's close); a call of the last `k + 1`, the callee's and its `k`
--- arguments' (`tn_call k`, `typeof(g)`).
+-- arguments' (`tn_call k`, `typeof(g)`). A curly's anonymous bound, `Vector{<:Real}`, is three nodes: its
+-- variable made from the bound's value on top, `Core.TypeVar(:#Tk, ub)` or, lower (`>:`), `Core.TypeVar(:#Tk,
+-- lb, Core.Any)` (`tn_tvar`), before the curly's head; a copy of it as the parameter, `d` values below the
+-- top (`tn_pick d`); and after the curly's close, `Core.UnionAll` of the variable and the curly below it
+-- (`tn_unionall`).
 pub data TNode : Type 0 where
   tn_name : List ℕ → TNode
   tn_lit : Lit → TNode
   tn_sym : List ℕ → TNode
   tn_apply : ℕ → TNode
   tn_call : ℕ → TNode
+  tn_tvar : List ℕ → Bool → TNode
+  tn_pick : ℕ → TNode
+  tn_unionall : TNode
 
 pub data PType : Type 0 where
   tname : List ℕ → PType
@@ -348,10 +355,50 @@ let_of d args = bad
 unfoldable pub curly_depth : ℕ
 curly_depth = Limits.type_depth lim.cli
 
--- The nodes of a curly's parameters, each by `f`, after `acc`.
-abbrev pub curly_args : (Expr → Option (List TNode)) → List Expr → List TNode → Option (List TNode)
-curly_args f [] acc = some acc
-curly_args f (t ∷ ts) acc = elim (f t) [ | some ns ↦ curly_args f ts (acc ++ ns) | none ↦ none ]
+-- The `k`th bound's variable, as Julia names it: `#T1`, `#T2`, ….
+abbrev pub tv_name : ℕ → List ℕ
+tv_name k = bytes "#T" ++ decimal k
+
+-- Whether a curly's parameter is a bound, `<:X` or `>:X`.
+abbrev pub is_cbound : Expr → Bool
+is_cbound (e_app (e_head g sp) x) = same_head g (HeadToken Subtype) || same_head g (HeadToken Supertype)
+is_cbound other = false
+
+-- A curly's parameter that is an anonymous bound (#2088): `<:X`'s `X`, an upper bound, or `>:X`'s, a
+-- lower one (`true`).
+abbrev pub bound_of : Expr → Option (Expr × Bool)
+bound_of (e_app (e_head g sp) x) =
+  cond (same_head g (HeadToken Subtype)) (some (x, false)) (cond (same_head g (HeadToken Supertype)) (some (x, true)) none)
+bound_of other = none
+
+-- How many of a curly's parameters are bounds (`is_cbound`), after `k`.
+abbrev pub count_bounds : ℕ → List Expr → ℕ
+count_bounds k [] = k
+count_bounds k (t ∷ ts) = count_bounds (cond (is_cbound t) (min (k + 1) 18446744073709551615) k) ts
+
+abbrev pub n_bounds : List Expr → ℕ
+n_bounds ts = count_bounds 0 ts
+
+-- A curly's parameters' nodes (#2088), after `bs` and `ps`: each bound's nodes and its variable (`tn_tvar`,
+-- the `k`th's `#Tk`) after `bs`, which come before the head; each parameter's nodes after `ps`, which come
+-- after it, a bound's its variable picked from below (`tn_pick`). `left` bounds have no variable yet, and
+-- `i` parameters are on the stack above the head: so the variable is `left + i` below the top.
+abbrev pub curly_parts : (Expr → Option (List TNode)) → ℕ → ℕ → ℕ → List Expr → List TNode → List TNode
+  → Option (List TNode × List TNode)
+curly_parts f k left i [] bs ps = some (bs, ps)
+curly_parts f k left i (t ∷ ts) bs ps = elim (bound_of t) [
+  | some b ↦ elim (f b.0) [
+      | some ns ↦ curly_parts f (min (k + 1) 18446744073709551615) (left - 1) (min (i + 1) 18446744073709551615) ts
+          (bs ++ (ns ++ (tn_tvar (tv_name k) b.1 ∷ []))) (ps ++ (tn_pick (min (left + i) 18446744073709551615) ∷ []))
+      | none ↦ none
+    ]
+  | none ↦ elim (f t) [ | some ns ↦ curly_parts f k left (min (i + 1) 18446744073709551615) ts bs (ps ++ ns) | none ↦ none ]
+]
+
+-- `n` copies of `tn_unionall`.
+abbrev pub unionalls : ℕ → List TNode
+unionalls zero = []
+unionalls (suc n) = tn_unionall ∷ unionalls n
 
 -- The close of a form with `n` parameters by its head (#2088): a curly's `Core.apply_type`, a call's call;
 -- none for another head.
@@ -362,9 +409,17 @@ close_of h n = cond (same_head h Curly) (some (tn_apply n)) (cond (same_head h C
 -- first), or a call `c(x…)`'s: the name's, its parameters' nodes by `f`, then its close. Lowering reads the
 -- head and applies `Core.apply_type` or calls it as 1.14 does, so a head that takes no such parameters is
 -- the run's error, and one eval lacks (`Vector`, #2061) is refused when the method is defined.
+-- A curly's anonymous bounds (`Vector{<:Real}`, #2088) come first, each its variable, then the head and
+-- the parameters, then a `Core.UnionAll` for each, the last innermost, as 1.14 lowers them. A call takes
+-- no bound.
 abbrev pub curly_shape : (Expr → Option (List TNode)) → Expr → List Expr → Option (List TNode)
 curly_shape f (e_head h sp) (e_sym c s1 ∷ ts) = elim (close_of h (length ts)) [
-  | some k ↦ elim (curly_args f ts []) [ | some ns ↦ some (tn_name c ∷ (ns ++ (k ∷ []))) | none ↦ none ]
+  | some k ↦ cond (same_head h Curly || eqb (n_bounds ts) 0)
+      (elim (curly_parts f 1 (n_bounds ts) 0 ts [] []) [
+        | some p ↦ some (p.0 ++ (tn_name c ∷ (p.1 ++ (k ∷ unionalls (n_bounds ts)))))
+        | none ↦ none
+      ])
+      none
   | none ↦ none
 ]
 curly_shape f other args = none
@@ -937,19 +992,10 @@ wrap_where (x ∷ rest) body = wrap1 x (wrap_where rest body)
 
 -- ---- A curly's bounds, `Vector{<:Integer}` (#1235)
 
--- Whether a curly's parameter is a bound, `<:X` or `>:X`.
-abbrev pub is_cbound : Expr → Bool
-is_cbound (e_app (e_head g sp) x) = same_head g (HeadToken Subtype) || same_head g (HeadToken Supertype)
-is_cbound other = false
-
 -- A bound's `Core.TypeVar` arguments after its name: `X` for `<:X`, `X` and `Core.Any` for `>:X`.
 abbrev pub cb_args : (Expr → Core) → Expr → List Core
 cb_args d (e_app (e_head g sp) x) = cond (same_head g (HeadToken Subtype)) (d x ∷ []) (d x ∷ core_ref (bytes "Any") ∷ [])
 cb_args d other = []
-
--- The `k`th bound's variable, as Julia names it: `#T1`, `#T2`, ….
-abbrev pub tv_name : ℕ → List ℕ
-tv_name k = bytes "#T" ++ decimal k
 
 -- A curly's parameters, after `ls` and `qs`: each bound's variable and `Core.TypeVar` arguments, the `k`th
 -- next, and each parameter as `Core.apply_type` takes it, a bound's variable for a bound.
