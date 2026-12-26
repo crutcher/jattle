@@ -383,6 +383,42 @@ fn let_makes_a_hard_block_per_binding() -> u8
     }).finish()
 }
 
+/// `a[i, …] = v` (#2090, #2457): `Base.setindex!(a, v, i…)`, its value `v`'s, in JuliaLowering's order:
+/// `v` bound to `#rhs` first, then the call reads `a` and the indices; with `end` or `begin` in an index,
+/// `a` first of all, bound to `#arr`, whose `lastindex` and `firstindex` they are, by the index's place
+/// when there are several. An `x[…]` inside keeps its own.
+#[test]
+#[partial]
+fn indexed_assignment_is_setindex() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        expect_that_pure!(log, core_of(b"a[i] = v"), eq(text("(ssa #rhs v (seq (call Base.setindex! a #rhs i) #rhs))")));
+        expect_that_pure!(log, core_of(b"a[] = v"), eq(text("(ssa #rhs v (seq (call Base.setindex! a #rhs) #rhs))")));
+        expect_that_pure!(log, core_of(b"a[i, j] = f(v)"), eq(text("(ssa #rhs (call f v) (seq (call Base.setindex! a #rhs i j) #rhs))")));
+        expect_that_pure!(log, core_of(b"a[end] = v"),
+            eq(text("(ssa #arr a (ssa #rhs v (seq (call Base.setindex! #arr #rhs (call Base.lastindex #arr)) #rhs)))")));
+        expect_that_pure!(log, core_of(b"a[i, end - 1] = v"),
+            eq(text("(ssa #arr a (ssa #rhs v (seq (call Base.setindex! #arr #rhs i (call - (call Base.lastindex #arr 2) 1)) #rhs)))")));
+        expect_that_pure!(log, core_of(b"a[begin, f(end)] = v"),
+            eq(text("(ssa #arr a (ssa #rhs v (seq (call Base.setindex! #arr #rhs (call Base.firstindex #arr 1) (call f (call Base.lastindex #arr 2))) #rhs)))")));
+        // An `x[…]` inside keeps its own `end`, and `a` is still read first (`contains_identifier`).
+        expect_that_pure!(log, core_of(b"a[b[end]] = v"), eq(text("(ssa #arr a (ssa #rhs v (seq (call Base.setindex! #arr #rhs (ref b end)) #rhs)))")));
+        expect_that_pure!(log, core_of(b"a[b[end], end] = v"),
+            eq(text("(ssa #arr a (ssa #rhs v (seq (call Base.setindex! #arr #rhs (ref b end) (call Base.lastindex #arr 2)) #rhs)))")));
+        // `end` in an indexed assignment inside, outside its own indices, would be read under its `#arr`.
+        expect_that_pure!(log, core_of(b"a[1 + (b[end] = end)] = v"),
+            eq(text("(ssa #arr a (ssa #rhs v (seq (call Base.setindex! #arr #rhs (call + 1 (ssa #arr b bad))) #rhs)))")));
+        // Not yet: a splatted or keyword index, and a chain.
+        expect_that_pure!(log, core_of(b"a[i...] = v"), eq(text("bad")));
+        expect_that_pure!(log, core_of(b"a[i] = b[j] = v"), eq(text("bad")));
+            Ok(())
+    }).finish()
+}
+
 /// `where` in an expression (#1235), as Julia 1.14 lowers it: each bound a hard `let` whose local starts
 /// as `Core.TypeVar(:T, …)`, around `Core.UnionAll` of it and the body, the first bound outermost. A bound
 /// that Julia refuses ("expected type name or type bounds") isn't supported.
@@ -506,9 +542,8 @@ fn destructuring_takes_a_pattern_of_names() -> u8
         expect_that_pure!(log, core_of(b"(a, (b, c)) = t"), eq(text("(destructure (tuple a (tuple b c)) t)")));
         expect_that_pure!(log, core_of(b"a, = t"), eq(text("(destructure (tuple a) t)")));
         expect_that_pure!(log, core_of(b"global a, b = 1, 2"), eq(text("(seq (seq (global a) (global b)) (destructure (tuple a b) (tuple 1 2)))")));
-        // Anything else on the left stays a head over its arguments, as before.
+        // Anything else on the left stays a head over its arguments, as before; `t[1] = v` is `setindex!`'s (#2090).
         expect_that_pure!(log, core_of(b"t[1], b = v"), eq(text("(Eq (tuple (ref t 1) b) v)")));
-        expect_that_pure!(log, core_of(b"t[1] = v"), eq(text("(Eq (ref t 1) v)")));
             Ok(())
     }).finish()
 }
