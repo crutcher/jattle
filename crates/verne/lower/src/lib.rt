@@ -572,13 +572,13 @@ fn any_end_from(rev: &[Expr], k: usize) -> bool
     }
 }
 
-/// Whether an index is splatted or a keyword's, given the latest first (`ds.odd_index`).
-fn odd_index_from(rev: &[Expr], k: usize) -> bool
+/// Whether an index is a keyword's, given the latest first (`ds.kw_index`).
+fn kw_index_from(rev: &[Expr], k: usize) -> bool
     requires { k ≤ length rev.now }
-    ensures { result ≡ ds.odd_index (reverse (take k rev.now)) }
+    ensures { result ≡ ds.kw_index (reverse (take k rev.now)) }
 {
     if k > 0 {
-        is_splat(&rev[k - 1]) | kw_arg(&rev[k - 1]) | odd_index_from(rev, k - 1)
+        kw_arg(&rev[k - 1]) | kw_index_from(rev, k - 1)
     } else {
         false
     }
@@ -626,24 +626,70 @@ fn stray_end(c: &Core) -> bool
     }
 }
 
-/// `Base.lastindex` (`f`) of `#arr` for the `k`-th of `m` indices (`ds.end_call`).
-fn end_call(f: Vec<u8>, k: u64, m: u64) -> Core
-    ensures { result ≡ ds.end_call f k m }
+/// Whether a part is an atom (`ds.atom`): a literal, a quoted name, an SSA name.
+fn atom(c: &Core) -> bool
+    ensures { result ≡ ds.atom c.now }
 {
-    let c = app(app(Core::Head(Head::Call), Core::TopRef(f)), Core::SsaRef(b"#arr".to_vec()));
-    if m == 1 { c } else { app(c, int_lit(k)) }
+    match c {
+        Core::Lit(_) => true,
+        Core::Quoted(_) => true,
+        Core::SsaRef(_) => true,
+        _ => false,
+    }
 }
 
-/// `end` and `begin` in the `k`-th of `m` indices, replaced (`ds.at_end`, #2090).
-fn at_end(k: u64, m: u64, c: Core) -> Core
-    ensures { result ≡ ds.at_end k m c }
+/// An atom, copied; anything else `Bad` (`ds.atom_copy`).
+fn atom_copy(c: &Core) -> Core
+    ensures { result ≡ ds.atom_copy c.now }
+{
+    match c {
+        Core::Lit(l) => Core::Lit(ast::copy_lit(l)),
+        Core::Quoted(x) => Core::Quoted(closures::copy_bytes(x)),
+        Core::SsaRef(x) => Core::SsaRef(closures::copy_bytes(x)),
+        _ => Core::Bad,
+    }
+}
+
+/// `Base.length` of each splatted index's read from the `i`-th on, appended (`ds.len_calls`).
+fn len_calls_from(ss: &[Core], i: usize, out: &mut Vec<Core>)
+    requires { i ≤ length ss.now }
+    ensures { out.new ≡ out.old ++ ds.len_calls (drop i ss.now) }
+{
+    if i < ss.len() {
+        let c = app(app(Core::Head(Head::Call), Core::TopRef(b"length".to_vec())), atom_copy(&ss[i]));
+        out.push(c);
+        len_calls_from(ss, i + 1, out);
+    }
+}
+
+/// `Base.lastindex` (`f`) of `#arr` for the `k`-th of `m` indices, the splatted ones before it read as `ss`
+/// (`ds.end_call`).
+fn end_call(f: Vec<u8>, k: u64, m: u64, ss: &[Core]) -> Core
+    ensures { result ≡ ds.end_call f k m ss.now }
+{
+    let c = app(app(Core::Head(Head::Call), Core::TopRef(f)), Core::SsaRef(b"#arr".to_vec()));
+    if ss.len() == 0 {
+        if m == 1 { c } else { app(c, int_lit(k)) }
+    } else {
+        let mut lens: Vec<Core> = Vec::new();
+        len_calls_from(ss, 0, &mut lens);
+        let n = ss.len() as u64;
+        let plus = capply_all(app(app(Core::Head(Head::Call), Core::TopRef(b"+".to_vec())), int_lit(k.saturating_sub(n))), lens);
+        app(c, plus)
+    }
+}
+
+/// `end` and `begin` in the `k`-th of `m` indices, the splatted ones before it read as `ss`, replaced
+/// (`ds.at_end`, #2090).
+fn at_end(k: u64, m: u64, ss: &[Core], c: Core) -> Core
+    ensures { result ≡ ds.at_end k m ss.now c }
 {
     match c {
         Core::Ref(x) => {
             if same(&x, b"end") {
-                end_call(b"lastindex".to_vec(), k, m)
+                end_call(b"lastindex".to_vec(), k, m, ss)
             } else if same(&x, b"begin") {
-                end_call(b"firstindex".to_vec(), k, m)
+                end_call(b"firstindex".to_vec(), k, m, ss)
             } else {
                 Core::Ref(x)
             }
@@ -651,17 +697,17 @@ fn at_end(k: u64, m: u64, c: Core) -> Core
         Core::App(p) => {
             let (f, a) = *p;
             let ix = in_index(&f);
-            let f2 = at_end(k, m, f);
-            let a2 = if ix { a } else { at_end(k, m, a) };
+            let f2 = at_end(k, m, ss, f);
+            let a2 = if ix { a } else { at_end(k, m, ss, a) };
             app(f2, a2)
         }
         Core::SsaLet(x, p) => {
             let (v, b) = *p;
-            let v2 = at_end(k, m, v);
+            let v2 = at_end(k, m, ss, v);
             let b2 = if same(&x, b"#arr") {
                 if stray_end(&b) { Core::Bad } else { b }
             } else {
-                at_end(k, m, b)
+                at_end(k, m, ss, b)
             };
             Core::SsaLet(x, Box::new((v2, b2)))
         }
@@ -687,7 +733,8 @@ fn set_args(n: u64, e: bool, k: u64, m: u64, g: Core, rev: Vec<Expr>) -> Core
         None => g,
         Some(i) => {
             let c = dsg(n, i);
-            let c2 = if e { at_end(k, m, c) } else { c };
+            let none: Vec<Core> = Vec::new();
+            let c2 = if e { at_end(k, m, &none, c) } else { c };
             set_args(n, e, k.saturating_add(1), m, app(g, c2), rest)
         }
     }
@@ -718,8 +765,10 @@ fn set_of(n: u64, rev: Vec<Expr>, w: Core) -> Core
     match rest.pop() {
         None => Core::Bad,
         Some(a) => {
-            if odd_index_from(&rest, rest.len()) {
+            if kw_index_from(&rest, rest.len()) {
                 Core::Bad
+            } else if any_splat_from(&rest, rest.len()) {
+                set_splat(n, a, rest, w)
             } else {
                 set_index(n, a, rest, w)
             }
@@ -806,7 +855,8 @@ fn upd_idx(n: u64, e: bool, k: u64, m: u64, rev: Vec<Expr>, out: &mut Vec<Core>)
         None => {}
         Some(i) => {
             let c = dsg(n, i);
-            let c2 = if e { at_end(k, m, c) } else { c };
+            let none: Vec<Core> = Vec::new();
+            let c2 = if e { at_end(k, m, &none, c) } else { c };
             out.push(c2);
             upd_idx(n, e, k.saturating_add(1), m, rest, out);
         }
@@ -862,6 +912,157 @@ fn index_update(n: u64, t: Vec<u8>, a: Expr, rev: Vec<Expr>, r: Expr) -> Core
     }
 }
 
+/// What the `k`-th index reads as with a splatted index (`ds.atom_read`): an atom, copied; else its name.
+fn atom_read(k: u64, c: &Core) -> Core
+    ensures { result ≡ ds.atom_read k c.now }
+{
+    match c {
+        Core::Lit(l) => Core::Lit(ast::copy_lit(l)),
+        Core::Quoted(x) => Core::Quoted(closures::copy_bytes(x)),
+        Core::SsaRef(x) => Core::SsaRef(closures::copy_bytes(x)),
+        _ => Core::SsaRef(upd_name(k)),
+    }
+}
+
+/// The indices from the `k`-th on, of `m`, each whether it is splatted and its tree, the splatted ones
+/// before read as `ss`, appended, given the latest first (`ds.splat_idx`, #2090).
+fn splat_idx(n: u64, e: bool, k: u64, m: u64, ss: Vec<Core>, rev: Vec<Expr>, out: &mut Vec<(bool, Core)>)
+    ensures { out.new ≡ out.old ++ ds.splat_idx (ds.dsg n) e k m ss (reverse rev) }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        None => {}
+        Some(i) => {
+            let s = is_splat(&i);
+            let x = if s { splatted(i) } else { i };
+            let c0 = dsg(n, x);
+            let c = if e { at_end(k, m, &ss, c0) } else { c0 };
+            let mut ss2 = ss;
+            if s {
+                ss2.push(atom_read(k, &c));
+            }
+            out.push((s, c));
+            splat_idx(n, e, k.saturating_add(1), m, ss2, rest, out);
+        }
+    }
+}
+
+/// The indices from the `k`-th on bound around `body`, the first outermost, but the atoms (`ds.atom_binds`).
+fn atom_binds(k: u64, ps: Vec<(bool, Core)>, body: Core) -> Core
+    ensures { result ≡ ds.atom_binds k ps body }
+{
+    let mut rest = ps;
+    if rest.len() == 0 {
+        return body;
+    }
+    let (_, c) = rest.remove(0);
+    if atom(&c) {
+        atom_binds(k.saturating_add(1), rest, body)
+    } else {
+        Core::SsaLet(upd_name(k), Box::new((c, atom_binds(k.saturating_add(1), rest, body))))
+    }
+}
+
+/// What the indices from the `i`-th on read as, appended, the first of them the `k`-th (`ds.atom_reads`).
+fn atom_reads_from(ps: &[(bool, Core)], i: usize, k: u64, out: &mut Vec<(bool, Core)>)
+    requires { i ≤ length ps.now }
+    ensures { out.new ≡ out.old ++ ds.atom_reads k (drop i ps.now) }
+{
+    if i < ps.len() {
+        out.push((ps[i].0, atom_read(k, &ps[i].1)));
+        atom_reads_from(ps, i + 1, k.saturating_add(1), out);
+    }
+}
+
+/// The call so far, the run, then the arguments, each whether it is splatted (`ds.splat_cores`).
+fn splat_cores(acc: Core, run: Option<Core>, ps: Vec<(bool, Core)>) -> Core
+    ensures { result ≡ ds.splat_cores acc run ps }
+{
+    let mut rest = ps;
+    if rest.len() == 0 {
+        return close(acc, run);
+    }
+    let (s, c) = rest.remove(0);
+    if s {
+        splat_cores(app(close(acc, run), c), None, rest)
+    } else {
+        splat_cores(acc, grow(run, c), rest)
+    }
+}
+
+/// `Core._apply_iterate` of `f` (`ds.apply_iter`).
+fn apply_iter(f: Core) -> Core
+    ensures { result ≡ ds.apply_iter f }
+{
+    app(app(Core::Head(Head::Call), Core::CoreRef(b"_apply_iterate".to_vec())), f)
+}
+
+/// The indices bound, then `w` to `#rhs`, then `Base.setindex!` splatted (`ds.splat_set`).
+fn splat_set(a: Core, ps: Vec<(bool, Core)>, w: Core) -> Core
+    ensures { result ≡ ds.splat_set a ps w }
+{
+    let mut rs: Vec<(bool, Core)> = Vec::new();
+    atom_reads_from(&ps, 0, 1, &mut rs);
+    let run = grow(grow(None, a), Core::SsaRef(b"#rhs".to_vec()));
+    let call = splat_cores(apply_iter(Core::TopRef(b"setindex!".to_vec())), run, rs);
+    let body = Core::SsaLet(b"#rhs".to_vec(), Box::new((w, Core::Seq(Box::new((call, Core::SsaRef(b"#rhs".to_vec())))))));
+    atom_binds(1, ps, body)
+}
+
+/// `a[i…] = w` with a splatted index, the indices given the latest first (`ds.set_splat`, #2090).
+fn set_splat(n: u64, a: Expr, rev: Vec<Expr>, w: Core) -> Core
+    ensures { result ≡ ds.set_splat (ds.dsg n) a (reverse rev) w }
+{
+    let m = rev.len() as u64;
+    let mut ps: Vec<(bool, Core)> = Vec::new();
+    if any_end_from(&rev, rev.len()) {
+        let arr = dsg(n, a);
+        splat_idx(n, true, 1, m, Vec::new(), rev, &mut ps);
+        Core::SsaLet(b"#arr".to_vec(), Box::new((arr, splat_set(Core::SsaRef(b"#arr".to_vec()), ps, w))))
+    } else {
+        let da = dsg(n, a);
+        splat_idx(n, false, 1, m, Vec::new(), rev, &mut ps);
+        splat_set(da, ps, w)
+    }
+}
+
+/// `a[i…] op r` with a splatted index, its `getindex` splatted, bound to `#rhs`, then `Base.setindex!`
+/// splatted (`ds.upd_splat`).
+fn upd_splat(n: u64, t: Vec<u8>, a: Core, ps: &[(bool, Core)], r: Expr) -> Core
+    ensures { result ≡ ds.upd_splat t a ps.now r (ds.dsg n r) }
+{
+    let mut gs: Vec<(bool, Core)> = Vec::new();
+    atom_reads_from(ps, 0, 1, &mut gs);
+    let mut ss: Vec<(bool, Core)> = Vec::new();
+    atom_reads_from(ps, 0, 1, &mut ss);
+    let get = splat_cores(apply_iter(Core::TopRef(b"getindex".to_vec())), grow(None, upd_read(0, &a)), gs);
+    let call = op_call(n, t, get, r);
+    let run = grow(grow(None, upd_read(0, &a)), Core::SsaRef(b"#rhs".to_vec()));
+    let set = splat_cores(apply_iter(Core::TopRef(b"setindex!".to_vec())), run, ss);
+    Core::SsaLet(b"#rhs".to_vec(), Box::new((call, Core::Seq(Box::new((set, Core::SsaRef(b"#rhs".to_vec())))))))
+}
+
+/// `a[i…] op= r` with a splatted index, the indices given the latest first (`ds.splat_update`, #2090).
+fn splat_update(n: u64, t: Vec<u8>, a: Expr, rev: Vec<Expr>, r: Expr) -> Core
+    ensures { result ≡ ds.splat_update (ds.dsg n) t a (reverse rev) r }
+{
+    let m = rev.len() as u64;
+    let mut ps: Vec<(bool, Core)> = Vec::new();
+    if any_end_from(&rev, rev.len()) {
+        let arr = dsg(n, a);
+        splat_idx(n, true, 1, m, Vec::new(), rev, &mut ps);
+        let body = upd_splat(n, t, Core::SsaRef(b"#arr".to_vec()), &ps, r);
+        Core::SsaLet(b"#arr".to_vec(), Box::new((arr, atom_binds(1, ps, body))))
+    } else {
+        let da = dsg(n, a);
+        splat_idx(n, false, 1, m, Vec::new(), rev, &mut ps);
+        let body = upd_splat(n, t, upd_read(0, &da), &ps, r);
+        let mut one: Vec<Core> = Vec::new();
+        one.push(da);
+        atom_binds(1, ps, upd_binds(0, one, body))
+    }
+}
+
 /// An indexed left side's spine, given the latest first, updated by `t` with `r` (`ds.upd_of`, #2090).
 fn upd_of(n: u64, t: Vec<u8>, rev: Vec<Expr>, r: Expr) -> Core
     ensures { result ≡ ds.upd_of (ds.dsg n) t (reverse rev) r }
@@ -870,8 +1071,10 @@ fn upd_of(n: u64, t: Vec<u8>, rev: Vec<Expr>, r: Expr) -> Core
     match rest.pop() {
         None => Core::Bad,
         Some(a) => {
-            if odd_index_from(&rest, rest.len()) {
+            if kw_index_from(&rest, rest.len()) {
                 Core::Bad
+            } else if any_splat_from(&rest, rest.len()) {
+                splat_update(n, t, a, rest, r)
             } else {
                 index_update(n, t, a, rest, r)
             }

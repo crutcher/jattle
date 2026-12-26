@@ -115,7 +115,16 @@ bound to `#rhs`, and `Base.setindex!` of it, whose value it is. A name is read a
 JuliaLowering reads it. (`a[f(i)] += v` is `(ssa #u1 (call f i) (ssa #rhs (call + (ref a #u1) v) (seq (call
 Base.setindex! a #rhs #u1) #rhs)))`.)
 
-Not yet (`bad`): a splatted or keyword index, a value that is itself an assignment (a chain, which
+A splatted index (`set_splat`, `splat_update`) is JuliaLowering's `process_indices`: each index that
+isn't an `atom` (a literal, a quoted name, an SSA name; a name is none) is bound to `#uk` in order, after
+`#arr` and before `v`; an `end` or `begin` past splats is `lastindex(#arr, (k - n) + length(s₁) + …)` for
+the `n` splats before the `k`-th index (`end_call`); the call is `Core._apply_iterate` of
+`Base.setindex!` (`splat_cores`, over trees, as `splat_from` over expressions). An update binds the
+indices so, then `a` unless it `stays` (`#u0`), and its `Base.getindex` is the same splatted call.
+(`a[i, s...] = v` is `(ssa #u1 i (ssa #u2 s (ssa #rhs v (seq (call Core._apply_iterate Base.setindex!
+(call Core.tuple a #rhs #u1) #u2) #rhs))))`.)
+
+Not yet (`bad`): a keyword index, a value that is itself an assignment (a chain, which
 JuliaLowering evaluates before every left side), and an `end` that the replacement doesn't reach
 (in an assignment, a scope block, a loop or a function, or in the body of an inner indexed assignment).
 
