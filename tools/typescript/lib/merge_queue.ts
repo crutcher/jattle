@@ -403,6 +403,75 @@ export function removedButUsed(run: Runner, cwd: string, base: string): Finding[
 }
 
 /**
+ * AnTT imports the batch adds of a name its module doesn't define (B59: the #646 stack imported types'
+ * `all_by` and `any_by`, which B58 had already removed from main for facts' `every` and `some_by`; a
+ * removal already on main is not one `removedButUsed` sees). Reads each added `from Rattle.C.M use a, b`
+ * line, with its indented continuation lines, finds the module's file (`…/C/M.antt`, dots as slashes),
+ * and looks for a definition of each name in it, at any indentation. A module with no such file (a
+ * crate's generated `crate.needs`, Rattle's own `core` and `std`, a Rattle source module) is skipped.
+ */
+export function importedButUndefined(run: Runner, cwd: string, base: string): Finding[] {
+  const diff = run(["git", "diff", "-U0", base, "HEAD", "--", "*.antt"], cwd).stdout;
+  const wanted: { mod: string; name: string; where: string }[] = [];
+  let file = "", mod: string | null = null;
+  for (const line of diff.split("\n")) {
+    if (line.startsWith("+++ ")) { file = line.slice(6); mod = null; continue; }
+    if (!line.startsWith("+")) { mod = null; continue; }
+    const text = line.slice(1).replace(/--.*$/, "");
+    const m = text.match(/^\s*from\s+(\S+)\s+use\s+(.*)$/);
+    let names: string;
+    if (m) { mod = m[1]!.startsWith("Rattle.") ? m[1]! : null; names = m[2]!; }
+    else if (mod !== null && /^\s+\S/.test(text) && !/[=:→]/.test(text)) names = text;
+    else { mod = null; continue; }
+    if (mod === null) continue;
+    for (const raw of names.split(",")) {
+      const name = raw.trim().split(/\s+as\s+/)[0]!.trim();
+      if (/^[A-Za-z_][\w'\-]*$/.test(name)) wanted.push({ mod, name, where: `${file}: ${text.trim().slice(0, 120)}` });
+    }
+  }
+  if (wanted.length === 0) return [];
+  const files = run(["git", "ls-files", "*.antt"], cwd).stdout.split("\n").filter(Boolean);
+  const defs = new Map<string, Set<string> | null>();
+  const defined = (mod: string): Set<string> | null => {
+    if (defs.has(mod)) return defs.get(mod)!;
+    const tail = "/" + mod.split(".").slice(1).join("/") + ".antt";
+    const hits = files.filter(f => ("/" + f).endsWith(tail));
+    let names: Set<string> | null = null;
+    if (hits.length > 0) {
+      names = new Set();
+      for (const f of hits) {
+        const text = existsSync(join(cwd, f)) ? readFileSync(join(cwd, f), "utf8") : "";
+        let reexport = false;
+        for (const l of text.split("\n")) {
+          const d = definedName(l.trimStart(), f);
+          if (d !== null) names.add(d);
+          // A `pub from M use a, b` re-exports its names, with its indented continuation lines.
+          const pm = l.match(/^pub\s+from\s+\S+\s+use\s+(.*)$/);
+          if (pm) reexport = true;
+          else if (!(reexport && /^\s+\S/.test(l) && !/[=:→]/.test(l))) { reexport = false; continue; }
+          for (const raw of (pm ? pm[1]! : l).replace(/--.*$/, "").split(",")) {
+            const parts = raw.trim().split(/\s+as\s+/);
+            names.add((parts[1] ?? parts[0]!).trim());
+          }
+        }
+      }
+    }
+    defs.set(mod, names);
+    return names;
+  };
+  const out: Finding[] = [];
+  const seen = new Set<string>();
+  for (const w of wanted) {
+    const names = defined(w.mod);
+    const key = `${w.mod} ${w.name}`;
+    if (names === null || names.has(w.name) || seen.has(key)) continue;
+    seen.add(key);
+    out.push({ check: "imported but not defined", detail: `\`${w.name}\` from ${w.mod}: ${w.where}` });
+  }
+  return out;
+}
+
+/**
  * Imports of a module the batch deleted, in the files left at HEAD (B36: #1822's mutants.py still read
  * `from crate_size import crates` after #1792 had retired crate_size.py). A Python module is a deleted
  * `tools/python/NAME.py`, imported as `import NAME` or `from NAME import`; a TypeScript one a deleted

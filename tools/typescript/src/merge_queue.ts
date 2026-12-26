@@ -25,7 +25,9 @@
  * - **precheck**: no uncommitted change; in the files changed against `origin/main`, no conflict marker,
  *   every Python file parses, and no `.rt` or `.ts` file imports one name twice (two layers adding one import merge
  *   into two lines, which Rattle refuses), and no name whose definition the batch removed is still used
- *   (one layer removes it, another adds a use: both merge, neither builds); then `tools/shell/presubmit.sh --static`, which checks every
+ *   (one layer removes it, another adds a use: both merge, neither builds), and every name an added AnTT
+ *   `from Rattle.… use` line imports is defined by its module's file (B59: a layer imported a name main
+ *   had already removed); then `tools/shell/presubmit.sh --static`, which checks every
  *   generated file against its generator; then `tests/conformance/regenerate.sh` under the reference
  *   Julia, which runs every unsupported program and must leave `tests/conformance` unchanged. `--quick`
  *   stops before the last two.
@@ -53,7 +55,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, appendF
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { ensureBatchLabel, ghHub, git, hold, knownSubjects, land, ownCommits, patchId, pickAll, quickChecks, removedButUsed, deletedButImported, strayFiles, spawnRunner } from "../lib/merge_queue.ts";
+import { ensureBatchLabel, ghHub, git, hold, knownSubjects, land, ownCommits, patchId, pickAll, quickChecks, removedButUsed, importedButUndefined, deletedButImported, strayFiles, spawnRunner } from "../lib/merge_queue.ts";
 import { ROOT, referenceJulia } from "../lib/toolkit.ts";
 
 const REPO = "crutcher/verne";
@@ -140,6 +142,7 @@ function main(argv: string[]): number {
     const found = [
       ...quickChecks(run, ROOT, files, f => (existsSync(join(ROOT, f)) ? readFileSync(join(ROOT, f), "utf8") : null)),
       ...removedButUsed(run, ROOT, "origin/main"),
+      ...importedButUndefined(run, ROOT, "origin/main"),
       ...deletedButImported(run, ROOT, "origin/main"),
       ...strayFiles(run, ROOT, "origin/main"),
     ];

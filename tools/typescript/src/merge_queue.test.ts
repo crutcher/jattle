@@ -4,7 +4,7 @@ import { afterAll, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { definedName, deletedButImported, strayFiles, duplicateImports, duplicateTsImports, git, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Runner, type Stack } from "../lib/merge_queue.ts";
+import { definedName, deletedButImported, strayFiles, duplicateImports, duplicateTsImports, git, importedButUndefined, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Runner, type Stack } from "../lib/merge_queue.ts";
 import { otherCheckout } from "./merge_queue.ts";
 
 const run = spawnRunner;
@@ -415,4 +415,23 @@ test("a fetch that loses a ref race with another fetch is tried again (B58)", ()
   calls = 0;
   expect(() => git(racy, ".", "push", "origin")).toThrow(/incorrect old value/);
   expect(calls).toBe(1);
+});
+
+test("an import of a name its module no longer defines (B59's all_by)", () => {
+  const { work, commit } = fixture();
+  commit("crates/x/types/specs/Order.antt", "pub every : (ℕ → Bool) → List ℕ → Bool\nevery p xs = true\n", "main has every, not all_by");
+  commit("crates/x/types/specs/Ops.antt", "pub from Rattle.types.specs.Order use every as all_of\n", "a re-export");
+  git(run, work, "push", "-q", "origin", "HEAD:main");
+  git(run, work, "fetch", "-q", "origin");
+  commit("crates/x/types/lemmas/G.antt", [
+    "from Rattle.types.specs.Order use every,",
+    "    all_by",
+    "from Rattle.types.specs.Ops use all_of",
+    "from Rattle.types.crate.needs use some-goal",
+    "from std.Option use some",
+    "f : ℕ",
+  ].join("\n") + "\n", "a layer written against the old name");
+  expect(importedButUndefined(run, work, "origin/main").map(f => f.detail.split(":")[0])).toEqual(["`all_by` from Rattle.types.specs.Order"]);
+  commit("crates/x/types/lemmas/G.antt", "from Rattle.types.specs.Order use every\n", "fixed");
+  expect(importedButUndefined(run, work, "origin/main")).toEqual([]);
 });
