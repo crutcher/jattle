@@ -368,7 +368,9 @@ export function removedButUsed(run: Runner, cwd: string, base: string): Finding[
     const globs = [...kinds].map(k => `*${k}`);
     const hits = run(["git", "grep", "-n", "-P", word.source, "--", ...globs], cwd).stdout.split("\n").filter(Boolean);
     const parsed = hits.map(h => { const [f, n, ...rest] = h.split(":"); return { f: f!, n, text: rest.join(":"), h }; });
-    if (parsed.some(p => definedName(p.text, p.f) === name)) continue;
+    // Defined elsewhere, at any indentation: a constructor (`    foreign : Value` in types' `Sets`, B57's
+    // false alarm when #1928 removed eval's function `foreign`) or a definition inside a `mutual` block.
+    if (parsed.some(p => definedName(p.text.trimStart(), p.f) === name)) continue;
     // A file that binds the name itself (a local, a parameter, a closure's or a λ's argument) means its
     // own; its lines aren't uses of the removed definition.
     const binds = (f: string) => {
