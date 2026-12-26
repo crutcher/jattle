@@ -604,8 +604,16 @@ fn definitions_are_methods() -> u8
         expect_that_pure!(log, core_of(b"f(x::T{Type{Bool}, Int}) = x"), eq(text("(method f (tuple x::T{Type{Bool}, Int}) (block x))")));
         expect_that_pure!(log, core_of(b"f(x::Tuple{Vararg{Bool}}) = x"), eq(text("(method f (tuple x::Tuple{Vararg{Bool}}) (block x))")));
         expect_that_pure!(log, core_of(b"f(x::Vararg{Int}) = x"), eq(text("(method f (tuple bad) (block x))")));
-        // What isn't supported yet: a computed type (#2088's next layers), a return type, `where`.
-        expect_that_pure!(log, core_of(b"f(x::typeof(g), y::NTuple{2, Int}) = x"), eq(text("(method f (tuple bad bad) (block x))")));
+        // A call of a name, literals and quoted symbols in a computed type (#2088, layer 2), nested.
+        expect_that_pure!(log, core_of(b"f(x::typeof(g), y::NTuple{2, Int}) = x"), eq(text("(method f (tuple x::typeof(g) y::NTuple{2, Int}) (block x))")));
+        expect_that_pure!(log, core_of(b"f(x::RoundingMode{:Down}, y::Val{true}, z::Union{typeof(isequal), typeof(==)}) = x"),
+            eq(text("(method f (tuple x::RoundingMode{:Down} y::Val{true} z::Union{typeof(isequal), typeof(==)}) (block x))")));
+        expect_that_pure!(log, core_of(b"f(x::Array{Int, -1}) = x"), eq(text("(method f (tuple x::Array{Int, -1}) (block x))")));
+        // What isn't supported yet: a bound (#2088's layer 3), a splat or keyword in a type's call, a dotted
+        // name (#2081), a return type, `where`.
+        expect_that_pure!(log, core_of(b"f(x::Vector{<:Real}) = x"), eq(text("(method f (tuple bad) (block x))")));
+        expect_that_pure!(log, core_of(b"f(x::g(ys...), y::g(a; k = 1)) = x"), eq(text("(method f (tuple bad bad) (block x))")));
+        expect_that_pure!(log, core_of(b"f(x::Val{Base.T}) = x"), eq(text("(method f (tuple bad) (block x))")));
         // Defaults (#739): a method for each arity, the shorter calling the method's own function, `#self#`
         // (#745), with the rest: each but the last a `let`'s variable, the last in the call, as 1.14 has them.
         expect_that_pure!(log, core_of(b"f(x = 1) = x"), eq(text("(seq (method f (tuple) (call #self# 1)) (method f (tuple x) (block x)))")));
@@ -621,22 +629,55 @@ fn definitions_are_methods() -> u8
     }).finish()
 }
 
-/// A curly's nodes as Julia writes the type (#764): `Union{Int, Tuple{}}`. A stack of texts: a name
-/// pushes itself, and a head of `k` pops the last `k` and pushes itself over them.
-pub(crate) fn curly_text(ns: &[(Vec<u8>, Option<usize>)]) -> Vec<u8> {
+/// A literal as `sexp` writes it: an integer's digits, a `Bool`'s name, the others' kinds.
+fn lit_text(l: &Lit) -> Vec<u8> {
+    let mut out = Text::new();
+    match l {
+        Lit::Int(neg, i) => {
+            if *neg {
+                out.push_byte(b'-');
+            }
+            i.value.show(&mut out);
+        }
+        Lit::Float(_, _, _) => out.push(b"float"),
+        Lit::Bool(b) => out.push(if *b { b"true" } else { b"false" }),
+        Lit::Str(_) => out.push(b"string"),
+        Lit::Char(_) => out.push(b"char"),
+        Lit::Nothing => out.push(b"nothing"),
+    }
+    out.bytes().to_vec()
+}
+
+/// A computed type's nodes as Julia writes the type (#764, #2088): `Union{Int, Tuple{}}`, `typeof(g)`,
+/// `Val{:a}`. A stack of texts: a name, literal or symbol pushes itself, and a close of `k` pops the last
+/// `k` and the head's before them, and pushes the curly or the call.
+pub(crate) fn curly_text(ns: &[crate::TNode]) -> Vec<u8> {
     let mut st: Vec<Vec<u8>> = Vec::new();
     for i in 0..ns.len() {
-        let Some((x, k)) = ns.get(i) else { continue };
-        let Some(n) = k else {
-            st.push(x.clone());
-            continue;
+        let Some(node) = ns.get(i) else { continue };
+        let (n, open, close) = match node {
+            crate::TNode::Name(x) => {
+                st.push(x.clone());
+                continue;
+            }
+            crate::TNode::Lit(l) => {
+                st.push(lit_text(l));
+                continue;
+            }
+            crate::TNode::Sym(x) => {
+                let mut t = b":".to_vec();
+                t.extend_from_slice(x);
+                st.push(t);
+                continue;
+            }
+            crate::TNode::Apply(n) => (*n, b'{', b'}'),
+            crate::TNode::Call(n) => (*n, b'(', b')'),
         };
-        // A close: its `n` parameters are the last `n`, its head's name the one before them.
-        let keep = st.len().saturating_sub(*n);
+        // A close: its `n` parameters are the last `n`, its head's the one before them.
+        let keep = st.len().saturating_sub(n);
         let args = st.split_off(keep);
-        let _head = st.pop();
-        let mut t = x.clone();
-        t.push(b'{');
+        let mut t = st.pop().unwrap_or_default();
+        t.push(open);
         for j in 0..args.len() {
             if j > 0 {
                 t.extend_from_slice(b", ");
@@ -645,7 +686,7 @@ pub(crate) fn curly_text(ns: &[(Vec<u8>, Option<usize>)]) -> Vec<u8> {
                 t.extend_from_slice(a);
             }
         }
-        t.push(b'}');
+        t.push(close);
         st.push(t);
     }
     match st.pop() {

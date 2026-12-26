@@ -32,6 +32,7 @@ from std.Bool use not, ◌&&◌
 from Rattle.ast.specs use Lit, int as lit_int
 from Rattle.syntax.specs.Literal use IntLiteral
 from Rattle.lower.specs.Desugar use PType, tname, tcurly, tva_any, tva, tcore, tfn, is_intrinsic
+from Rattle.lower.specs.Desugar use TNode, tn_name, tn_lit, tn_sym, tn_apply, tn_call
 from Rattle.syntax.types use tree-Head as Head, Call, Block, Toplevel, Comparison, Token as HeadToken, Tuple, Ref, Parameters, Curly, StringLit
 from text.TextBytes use bytes
 from Rattle.lexer.types use AmpAmp, BarBar, KwIf, KwElseif, KwWhile, KwBreak, KwContinue, KwReturn, Dot
@@ -681,19 +682,29 @@ for_node go c later it body b =
 abbrev pub main_read : List ℕ → Build → LOperand × Build
 main_read x b = emit (l_atom (l_global main x)) b
 
--- The operands of a curly's nodes (#764), after `st`: a name pushes Main's binding of it, read
--- (`main_read`); a close of `some k` pops the last `k + 1` operands, the head's and its parameters', and
--- pushes the value of `Core.apply_type` of them. So each head is read before its parameters, and an inner
--- curly's call comes before the outer one, as 1.14 lowers it (#1925).
-abbrev pub curly_ops : List (List ℕ × Option ℕ) → List LOperand → Build → List LOperand × Build
+-- A call of the first operand with the rest (#2088), or unsupported if there is none.
+abbrev pub call_top : List LOperand → Build → LOperand × Build
+call_top [] b = unsupported b
+call_top (f ∷ xs) b = emit (l_call (f ∷ xs)) b
+
+-- The operands of a computed type's nodes (#764, #2088), after `st`: a name pushes Main's binding of it,
+-- read (`main_read`); a literal its value (`literal`), and a quoted symbol the symbol; a close of `k` pops
+-- the last `k + 1` operands, the head's and its parameters', and pushes the value of `Core.apply_type` of
+-- them (`tn_apply`), or of calling the first with the rest (`tn_call`, `call_top`). So each head is read before its
+-- parameters, and an inner curly's call comes before the outer one, as 1.14 lowers it (#1925).
+abbrev pub curly_ops : List TNode → List LOperand → Build → List LOperand × Build
 curly_ops [] st b = (st, b)
-curly_ops ((x, k) ∷ rest) st b = elim k [
-  | none ↦ let h = main_read x b in curly_ops rest (st ++ (h.0 ∷ [])) h.1
-  | some n ↦
-      let keep = length st - (n + 1) in
-      let r = emit (l_call (l_global core (bytes "apply_type") ∷ drop keep st)) b in
-      curly_ops rest (take keep st ++ (r.0 ∷ [])) r.1
-]
+curly_ops (tn_name x ∷ rest) st b = let h = main_read x b in curly_ops rest (st ++ (h.0 ∷ [])) h.1
+curly_ops (tn_lit l ∷ rest) st b = let h = literal l b in curly_ops rest (st ++ (h.0 ∷ [])) h.1
+curly_ops (tn_sym x ∷ rest) st b = curly_ops rest (st ++ (l_literal (symbol x) ∷ [])) b
+curly_ops (tn_apply n ∷ rest) st b =
+  let keep = length st - (n + 1) in
+  let r = emit (l_call (l_global core (bytes "apply_type") ∷ drop keep st)) b in
+  curly_ops rest (take keep st ++ (r.0 ∷ [])) r.1
+curly_ops (tn_call n ∷ rest) st b =
+  let keep = length st - (n + 1) in
+  let r = call_top (drop keep st) b in
+  curly_ops rest (take keep st ++ (r.0 ∷ [])) r.1
 
 -- The last operand, or `Core.Any` if there is none.
 abbrev pub top_op : List LOperand → LOperand
@@ -836,9 +847,13 @@ self_name t = bytes "#" ++ t
 abbrev pub ren : List ℕ → List ℕ → List ℕ
 ren t x = cond (same x t) (self_name t) x
 
-abbrev pub ren_curly : List ℕ → List (List ℕ × Option ℕ) → List (List ℕ × Option ℕ)
+abbrev pub ren_node : List ℕ → TNode → TNode
+ren_node t (tn_name x) = tn_name (ren t x)
+ren_node t other = other
+
+abbrev pub ren_curly : List ℕ → List TNode → List TNode
 ren_curly t [] = []
-ren_curly t ((x, k) ∷ r) = (ren t x, k) ∷ ren_curly t r
+ren_curly t (n ∷ r) = ren_node t n ∷ ren_curly t r
 
 abbrev pub ren_type : List ℕ → Option PType → Option PType
 ren_type t (some (tname x)) = some (tname (ren t x))
@@ -851,9 +866,13 @@ ren_types t [] = []
 ren_types t (x ∷ xs) = ren_type t x ∷ ren_types t xs
 
 -- Whether a field's type names the struct `t`.
-abbrev pub in_curly : List ℕ → List (List ℕ × Option ℕ) → Bool
+abbrev pub in_node : List ℕ → TNode → Bool
+in_node t (tn_name x) = same x t
+in_node t other = false
+
+abbrev pub in_curly : List ℕ → List TNode → Bool
 in_curly t [] = false
-in_curly t ((x, k) ∷ r) = same x t || in_curly t r
+in_curly t (n ∷ r) = in_node t n || in_curly t r
 
 abbrev pub names_it : List ℕ → Option PType → Bool
 names_it t (some (tname x)) = same x t

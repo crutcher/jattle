@@ -40,13 +40,38 @@ impl Model for Kind {
     ghost Neutral = { ds.neutral };
 }
 
-/// A parameter's type (`ds.PType`): a name, or a curly, `Type{T}` (#655), `Union{…}` or `Tuple{…}`
-/// (#739), nested (#764): its nodes head first (#1925), each a name, or a head's close and how many
-/// nodes' types it applies the head's to.
+/// A node of a computed signature type (`ds.TNode`, #2088), in the order 1.14 evaluates them, each pushing
+/// one value.
+#[derive(Drop)]
+pub enum TNode {
+    /// A global of Main, read.
+    Name(Vec<u8>),
+    /// A literal: `NTuple{2, Int}`'s `2`.
+    Lit(Lit),
+    /// A quoted symbol: `Val{:a}`'s.
+    Sym(Vec<u8>),
+    /// `Core.apply_type` of the last `k + 1` values: a curly's head's and its `k` parameters'.
+    Apply(usize),
+    /// A call of the last `k + 1` values: the callee's and its `k` arguments' (`typeof(g)`).
+    Call(usize),
+}
+
+impl Model for TNode {
+    ghost Value = { ds.TNode };
+    ghost Name = { ds.tn_name };
+    ghost Lit = { ds.tn_lit };
+    ghost Sym = { ds.tn_sym };
+    ghost Apply = { ds.tn_apply };
+    ghost Call = { ds.tn_call };
+}
+
+/// A parameter's type (`ds.PType`): a name, or a computed type (#2088): a curly with any name as its head,
+/// `Type{T}` (#655), `Union{…}` and `Tuple{…}` (#739) first, nested (#764), or a call of a name,
+/// `typeof(g)`, as its nodes head first (#1925).
 #[derive(Drop)]
 pub enum PType {
     Name(Vec<u8>),
-    Curly(Vec<(Vec<u8>, Option<usize>)>),
+    Curly(Vec<TNode>),
     /// The last parameter takes the rest of a call's arguments (#739): `ys...`, `Vararg{Any}`.
     VaAny,
     /// `ys::T...`, `Vararg{T}`, with `T` a name.
@@ -67,15 +92,34 @@ impl Model for PType {
     ghost Fn = { ds.tfn };
 }
 
-/// A curly's nodes, copied.
-fn copy_nodes(ns: &[(Vec<u8>, Option<usize>)]) -> Vec<(Vec<u8>, Option<usize>)>
+/// A type's node, copied.
+fn copy_node(n: &TNode) -> TNode
+    ensures { result ≡ n.now }
+{
+    match n {
+        TNode::Name(x) => {
+            let mut c: Vec<u8> = Vec::new();
+            base::print::append(&mut c, x);
+            TNode::Name(c)
+        }
+        TNode::Lit(l) => TNode::Lit(ast::copy_lit(l)),
+        TNode::Sym(x) => {
+            let mut c: Vec<u8> = Vec::new();
+            base::print::append(&mut c, x);
+            TNode::Sym(c)
+        }
+        TNode::Apply(k) => TNode::Apply(*k),
+        TNode::Call(k) => TNode::Call(*k),
+    }
+}
+
+/// A type's nodes, copied.
+fn copy_nodes(ns: &[TNode]) -> Vec<TNode>
     ensures { result ≡ ns.now }
 {
-    let mut out: Vec<(Vec<u8>, Option<usize>)> = Vec::new();
-    for (x, k) in ns {
-        let mut c: Vec<u8> = Vec::new();
-        base::print::append(&mut c, x);
-        out.push((c, *k));
+    let mut out: Vec<TNode> = Vec::new();
+    for x in ns {
+        out.push(copy_node(x));
     }
     out
 }
@@ -1177,9 +1221,23 @@ fn splat_typed(sp: Span, rev: Vec<Expr>) -> Core
 }
 
 
-/// A type's nodes head first (`ds.curly_nodes`, #1925), `depth` levels deep at most: a name is one node,
-/// a curly its head's, its parameters', then its close.
-fn curly_nodes(depth: usize, e: Expr) -> Option<Vec<(Vec<u8>, Option<usize>)>>
+/// The close of a form with `n` parameters by its head (`ds.close_of`, #2088): a curly's
+/// `Core.apply_type`, a call's call; none for another head.
+fn close_of(h: Head, n: usize) -> Option<TNode>
+    ensures { result ≡ ds.close_of h n }
+{
+    if same_head(h, Head::Curly) {
+        Some(TNode::Apply(n))
+    } else if same_head(h, Head::Call) {
+        Some(TNode::Call(n))
+    } else {
+        None
+    }
+}
+
+/// A type's nodes head first (`ds.curly_nodes`, #1925), `depth` levels deep at most: a name, a literal or
+/// a quoted symbol is one node (#2088), a curly or a call its head's, its parameters', then its close.
+fn curly_nodes(depth: usize, e: Expr) -> Option<Vec<TNode>>
     ensures { result ≡ ds.curly_nodes depth e }
 {
     if depth == 0 {
@@ -1187,10 +1245,23 @@ fn curly_nodes(depth: usize, e: Expr) -> Option<Vec<(Vec<u8>, Option<usize>)>>
     }
     match e {
         Expr::Sym(t, _) => {
-            let mut out: Vec<(Vec<u8>, Option<usize>)> = Vec::new();
-            out.push((t, None));
+            let mut out: Vec<TNode> = Vec::new();
+            out.push(TNode::Name(t));
             Some(out)
         }
+        Expr::Lit(l, _) => {
+            let mut out: Vec<TNode> = Vec::new();
+            out.push(TNode::Lit(l));
+            Some(out)
+        }
+        Expr::Quoted(q) => match *q {
+            Expr::Sym(x, _) => {
+                let mut out: Vec<TNode> = Vec::new();
+                out.push(TNode::Sym(x));
+                Some(out)
+            }
+            _ => None,
+        },
         other => {
             let (h, rev) = spine(other);
             curly_shape(depth - 1, h, rev)
@@ -1198,28 +1269,27 @@ fn curly_nodes(depth: usize, e: Expr) -> Option<Vec<(Vec<u8>, Option<usize>)>>
     }
 }
 
-/// A curly `c{T…}`'s nodes (`ds.curly_shape`), its head `h` and arguments given the latest first: its
-/// head's name, any name (#2088), its parameters' nodes, each `depth` levels deep at most, then its close.
-fn curly_shape(depth: usize, h: Expr, rev: Vec<Expr>) -> Option<Vec<(Vec<u8>, Option<usize>)>>
+/// A curly `c{T…}`'s or a call `c(x…)`'s nodes (`ds.curly_shape`), its head `h` and arguments given the
+/// latest first: its head's name, any name (#2088), its parameters' nodes, each `depth` levels deep at
+/// most, then its close.
+fn curly_shape(depth: usize, h: Expr, rev: Vec<Expr>) -> Option<Vec<TNode>>
     ensures { result ≡ ds.curly_shape (ds.curly_nodes depth) h (reverse rev) }
 {
     let mut rest = rev;
     let Expr::Head(hd, _) = h else { return None };
     let Some(Expr::Sym(c, _)) = rest.pop() else { return None };
     let n = rest.len();
-    if !same_head(hd, Head::Curly) {
-        return None;
-    }
-    let mut acc: Vec<(Vec<u8>, Option<usize>)> = Vec::new();
+    let Some(k) = close_of(hd, n) else { return None };
+    let mut acc: Vec<TNode> = Vec::new();
     while rest.len() > 0 {
         let Some(t) = rest.pop() else { return None };
         let Some(mut ns) = curly_nodes(depth, t) else { return None };
         acc.append(&mut ns);
     }
-    let mut out: Vec<(Vec<u8>, Option<usize>)> = Vec::new();
-    out.push((c.clone(), None));
+    let mut out: Vec<TNode> = Vec::new();
+    out.push(TNode::Name(c));
     out.append(&mut acc);
-    out.push((c, Some(n)));
+    out.push(k);
     Some(out)
 }
 
@@ -1268,12 +1338,12 @@ fn core_type_expr(e: &Expr) -> Option<Vec<u8>>
 
 /// Whether a type's nodes are a `Vararg{…}` as a whole (`ds.va_curly`, #2088): lowering decides `isva` by a
 /// parameter's form, so such a type is refused.
-fn va_curly(ns: &[(Vec<u8>, Option<usize>)]) -> bool
+fn va_curly(ns: &[TNode]) -> bool
     ensures { result ≡ ds.va_curly ns.now }
 {
     match ns.split_first() {
-        Some(((x, _), _)) => same(x, b"Vararg"),
-        None => false,
+        Some((TNode::Name(x), _)) => same(x, b"Vararg"),
+        _ => false,
     }
 }
 

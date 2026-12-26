@@ -25,7 +25,12 @@ from Rattle.ir.specs use Operand, main, base, core, is_arg
 from Rattle.ir.specs.Lemmas.WellFormed use all_is_arg
 from Rattle.ir.specs.Linear use LOperand, l_slot, l_temp, l_global, l_literal, l_call, operand, operands
 from Rattle.lower.specs.Desugar use PType, tname, tcurly, tva_any, tva, tcore, tfn
+from Rattle.lower.specs.Desugar use TNode, tn_name, tn_lit, tn_sym, tn_apply, tn_call
 from Rattle.lower.specs.Lower use Build, emit, sat_add, main_read, curly_ops, top_op, type_op, type_ops, sup_operand, new_fields
+from Rattle.lower.specs.Lower use literal, unsupported, call_top
+from Rattle.ast.specs use Lit
+from Rattle.base.specs use ok, thrown, symbol
+use Rattle.eval.specs.Eval as e
 from Rattle.facts.specs.Lemmas.Cases use and-both, and-l, and-r
 
 -- An operand that can stand as an argument, before renumbering: any but a global of `Main`.
@@ -89,17 +94,43 @@ top_op-arg st h = top-of (get_elem? st (length st - 1)) (args-get st (length st 
 pub main_read-arg : (x : List ℕ) (b : Build) → l_arg (main_read x b).0 ≡ true
 main_read-arg x b = refl
 
--- A curly's operands, its globals each read (#1925).
-pub curly_ops-args : (ns : List (List ℕ × Option ℕ)) (st : List LOperand) (b : Build) → all_args st ≡ true →
+-- A literal's operand: its value, or `nothing` where it is unsupported.
+abbrev op_of : LOperand × Build → LOperand
+op_of r = r.0
+
+pub literal-arg : (l : Lit) (b : Build) → l_arg (literal l b).0 ≡ true
+literal-arg l b =
+  elim (e.lit_value l) as (λ o. l_arg (op_of (elim o [ | ok v ↦ (l_literal v, b) | thrown x ↦ unsupported b ])) ≡ true) [
+    | ok v ↦ refl
+    | thrown x ↦ refl
+  ]
+
+-- A call's operand: a new temporary, or `nothing` where it is unsupported.
+pub call_top-arg : (xs : List LOperand) (b : Build) → l_arg (call_top xs b).0 ≡ true
+call_top-arg [] b = refl
+call_top-arg (f ∷ xs) b = refl
+
+-- A computed type's operands, its globals each read (#1925, #2088).
+pub curly_ops-args : (ns : List TNode) (st : List LOperand) (b : Build) → all_args st ≡ true →
     all_args (curly_ops ns st b).0 ≡ true
 curly_ops-args [] st b h = h
-curly_ops-args ((x, none) ∷ rest) st b h =
+curly_ops-args (tn_name x ∷ rest) st b h =
     let r = main_read x b in
     curly_ops-args rest (st ++ (r.0 ∷ [])) r.1 (args-append st (r.0 ∷ []) h refl)
-curly_ops-args ((x, some n) ∷ rest) st b h =
+curly_ops-args (tn_lit l ∷ rest) st b h =
+    let r = literal l b in
+    curly_ops-args rest (st ++ (r.0 ∷ [])) r.1 (args-append st (r.0 ∷ []) h (and-both (l_arg r.0) true (literal-arg l b) refl))
+curly_ops-args (tn_sym x ∷ rest) st b h =
+    curly_ops-args rest (st ++ (l_literal (symbol x) ∷ [])) b (args-append st (l_literal (symbol x) ∷ []) h refl)
+curly_ops-args (tn_apply n ∷ rest) st b h =
     let keep = length st - (n + 1) in
     let r = emit (l_call (l_global core (bytes "apply_type") ∷ drop keep st)) b in
     curly_ops-args rest (take keep st ++ (r.0 ∷ [])) r.1 (args-append (take keep st) (r.0 ∷ []) (args-take keep st h) refl)
+curly_ops-args (tn_call n ∷ rest) st b h =
+    let keep = length st - (n + 1) in
+    let r = call_top (drop keep st) b in
+    curly_ops-args rest (take keep st ++ (r.0 ∷ [])) r.1
+      (args-append (take keep st) (r.0 ∷ []) (args-take keep st h) (and-both (l_arg r.0) true (call_top-arg (drop keep st) b) refl))
 
 pub type_op-arg : (t : Option PType) (b : Build) → l_arg (type_op t b).0 ≡ true
 type_op-arg (some (tname t)) b = refl
