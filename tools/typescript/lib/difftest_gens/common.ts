@@ -47,6 +47,30 @@ export type Generator = (c: Choices) => bigint;
 /** A generator of several operands drawn together, where one depends on another (`x^n`'s, #793). */
 export type OperandsGenerator = (c: Choices) => bigint[];
 
+/**
+ * A program's bytes as an operand (Python's `Program(bytes)`, #1657), written two hex digits to a byte
+ * (`line`), so that a leading zero byte stays: the `types` driver and oracle read it with `hex_bytes`,
+ * where a number's hex would drop it. Each byte must be 0 to 255, or it throws, as Python's `bytes` raises.
+ */
+export class Program {
+  readonly bytes: readonly number[];
+  constructor(bytes: readonly number[]) {
+    for (const b of bytes) if (!Number.isInteger(b) || b < 0 || b > 255) throw new Error(`ValueError: bytes must be in range(0, 256), not ${b}`);
+    this.bytes = bytes;
+  }
+
+  /** Two hex digits a byte: Python's `bytes.hex()`. */
+  hex(): string {
+    return this.bytes.map((b) => b.toString(16).padStart(2, "0")).join("");
+  }
+}
+
+/** A generator of a program (`types`'s). */
+export type ProgramGenerator = (c: Choices) => Program;
+
+/** An operand: a number, written in hex, or a program, written byte by byte. */
+export type Operand = bigint | Program;
+
 export const W = 1n << 64n;
 
 /** Whether a sequence goes on. A 0 ends it, so a sequence shrinks by deleting elements. */
