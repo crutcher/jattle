@@ -39,6 +39,8 @@ export const OUT_DRIVER = `${EVAL}/driver/src/names.rt`;
 export const OUTPUTS = [OUT_CODE, OUT_SPEC, OUT_SOUND, OUT_DRIVER];
 
 export const INTRINSIC_BASE = 1000;
+/** How many names each part of `op_of`'s code looks up (#2352). */
+const LOOKUP_PART = 80;
 export const INTRINSIC_PREFIX = "Core.Intrinsics.";
 const FLAGS = new Set(["core", "proc", "nofn", "fuzz"]);
 const HEADER = "key\tname\tkind\tprints\tnothrow\tmin\tmax\tflags";
@@ -252,8 +254,22 @@ export function code(rows: Row[]): string {
     `    ensures { result ≡ spec.op_of n.now }`,
     `{`,
   );
-  for (const l of lookupRows(rows)) o.push(`    if same(n, b"${rattleBytes(l.name)}") {`, `        return ${l.row.op};`, `    }`);
-  o.push(`    0`, `}`, ``);
+  // In parts of `LOOKUP_PART` names (#2352): each goal of one function knows every name before it isn't
+  // the one asked, so one function over all of them meets the tactic's limit at its last names.
+  const names = lookupRows(rows);
+  const parts: (typeof names)[] = [];
+  for (let i = 0; i < names.length; i += LOOKUP_PART) parts.push(names.slice(i, i + LOOKUP_PART));
+  parts.forEach((part, p) => {
+    if (p > 0)
+      o.push(
+        `/// The names from the ${p * LOOKUP_PART}th on (\`spec.lookup_from\`).`,
+        `fn op_of_from_${p * LOOKUP_PART}(n: &[u8]) -> u64`,
+        `    ensures { result ≡ spec.lookup_from ${p * LOOKUP_PART} n.now }`,
+        `{`,
+      );
+    for (const l of part) o.push(`    if same(n, b"${rattleBytes(l.name)}") {`, `        return ${l.row.op};`, `    }`);
+    o.push(p + 1 < parts.length ? `    op_of_from_${(p + 1) * LOOKUP_PART}(n)` : `    0`, `}`, ``);
+  });
   o.push(
     `/// Whether \`x\` names one of \`${INTRINSIC_PREFIX}\`' functions that eval runs, by the name a program`,
     `/// writes (\`spec.is_intrinsic_name\`; lowering's \`is_intrinsic\`, #1595).`,
@@ -301,7 +317,7 @@ export function spec(rows: Row[]): string {
     `from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌`,
     `from std.List use List, [], ◌∷◌`,
     `from std.Option use Option, some, none`,
-    `from native.List use get_elem?`,
+    `from native.List use get_elem?, drop`,
     `from text.TextBytes use bytes`,
     `from Rattle.lexer.specs.Lex use same`,
     ``,
@@ -342,6 +358,10 @@ export function spec(rows: Row[]): string {
     `-- A builtin's operation, by its name: 0 for a name that isn't one.`,
     `abbrev pub op_of : List ℕ → ℕ`,
     `op_of n = lookup n table`,
+    ``,
+    `-- The operation of a name among the table's from the \`k\`th on (#2352): the code looks names up in parts.`,
+    `abbrev pub lookup_from : ℕ → List ℕ → ℕ`,
+    `lookup_from k n = lookup n (drop k table)`,
     ``,
     `-- How many operations have a function value: the intrinsics after them (${INTRINSIC_BASE} to ${last}) have none.`,
     `abbrev pub OPS : ℕ`,

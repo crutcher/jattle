@@ -1,0 +1,237 @@
+-- Modules as values (#2352): the names a program reads through Main, Base and Core, and the builtins
+-- that reflect on a module (`getproperty`, `getglobal`, `isdefined`, `isdefinedglobal`, `isconst`,
+-- `parentmodule`, `nameof` and `fullname`), on Main's bindings as a process or the tree evaluator holds
+-- them. Below `Reflect.antt`, whose `run_builtin_at` runs them; `Eval.antt` and `EvalIr.antt` pass on
+-- the readers they used to hold (`base_name`, `core_name`).
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb
+from std.Bool use Bool, cond, true, false, ◌||◌, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from text.TextBytes use bytes
+from Rattle.lexer.specs.Lex use same
+from Rattle.base.specs use Value, Outcome, ok, thrown, unsupported, undef_var_error, main_scope, typ, ty_a, float, nothing,
+    main_module, base_module, core_module, module_v, symbol, bool, tuple, of_list, type_error_in
+from RattleIeee.Float use binary64
+from RattleIeee.Bits use of_bits
+from Rattle.types.specs.Typeof use type_value
+from Rattle.eval.specs.BaseNames use is_base_export
+from Rattle.eval.specs.Process use Global, BindingKind, constant, imported, find, held, is_imported, unbound_error
+use Rattle.eval.specs.Builtins as b
+use Rattle.eval.specs.Ops as ops
+
+-- ---- Names (from `Eval.antt` and `EvalIr.antt`, which pass them on)
+
+-- The modules reached by name from Main, Base and Core (#2352): `Core`, `Base` and `Main`. Each is a
+-- constant of Main (1.14 binds them in C, `toplevel.c:66-73`; `Process.module_globals`, tested in the
+-- same order), and Base and Core reach the same ones (`Base.Main === Main`, `Core.Core === Core`).
+abbrev pub named_module : List ℕ → Option Value
+named_module n = cond (same (bytes "Core") n) (some core_module)
+  (cond (same (bytes "Base") n) (some base_module) (cond (same (bytes "Main") n) (some main_module) none))
+
+-- A name that Main has no global for, as Base gives it, other than a module's (`base_name`): `nothing`, `Inf` and `NaN` (0x7ff0… and
+-- 0x7ff8…); a type the program can name, as a value (#655, `Typeof.type_value`); a builtin, as a
+-- value, isn't supported, nor any other name Base or Core exports (#513:
+-- Julia finds it, so calling it undefined would be a wrong answer); any other is `UndefVarError`.
+abbrev pub base_value : List ℕ → Outcome
+base_value n =
+  cond (same n (bytes "nothing")) (ok nothing)
+    (cond (same n (bytes "Inf")) (ok (float (of_bits binary64 9218868437227405312)))
+    (cond (same n (bytes "NaN")) (ok (float (of_bits binary64 9221120237041090560)))
+    (elim (type_value n) [
+      | some t ↦ ok (typ (ty_a t.0) t.1)
+      | none ↦ cond (eqb (b.op_of n) 0) (cond (is_base_export n) (thrown unsupported) (thrown (undef_var_error n main_scope)))
+          (elim (b.fn_of_op (b.op_of n)) [ | some f ↦ ok f | none ↦ thrown unsupported ])
+    ])))
+
+-- A name that Main has no global for, as Base gives it: a module (`named_module`, #2352), else `base_value`.
+abbrev pub base_name : List ℕ → Outcome
+base_name n = elim (named_module n) [ | some m ↦ ok m | none ↦ base_value n ]
+
+-- A global of Core's value, if it has one here: a type it names (lowering's `Core.Any`, #655), a type only
+-- its path names (`Core.Builtin`, #1650), or an intrinsic's value (#1607, for `Core.Intrinsics.add_float`
+-- and `Base.add_float`, which lowering reads as `add_float`, #1595).
+abbrev pub core_value : List ℕ → Option Value
+core_value n = elim (type_value n) [
+  | some t ↦ some (typ (ty_a t.0) t.1)
+  | none ↦ elim (b.core_type_of n) [ | some v ↦ some v | none ↦ elim (b.intrinsic_of n) [ | some v ↦ some v | none ↦ b.core_fn_of n ] ]
+]
+
+-- A global of Core read: its value (`core_value`); its other names aren't supported.
+abbrev pub core_name : List ℕ → Outcome
+core_name n = elim (core_value n) [ | some v ↦ ok v | none ↦ thrown unsupported ]
+
+-- A global of Main, Main's bindings being `gs`: its binding's value, `UndefVarError` if it holds none,
+-- and Base's names as Main sees them where it has no binding (`base_name`). `EvalIr.read_global` is it
+-- on a process's bindings.
+abbrev pub main_read : List ℕ → List Global → Outcome
+main_read n gs = elim (find n gs) [
+  | some k ↦ elim (held k) [ | some v ↦ ok v | none ↦ cond (is_imported k) (base_name n) (thrown (unbound_error n k)) ]
+  | none ↦ base_name n
+]
+
+-- ---- A module's globals (#2352)
+
+-- Base's and Core's names that Verne holds a value for are bound there; any other is refused, not
+-- called undefined, since Verne doesn't hold all their names (`names(Base; all = true)`).
+abbrev pub known : Outcome → Outcome
+known (ok v) = ok v
+known (thrown e) = thrown unsupported
+
+-- Core's global `n`: `Core.Core` and `Core.Main`, its modules, or `core_name`. `Core.Base` is Julia's
+-- `UndefVarError` with a hint (Core binds no `Base`), refused.
+abbrev pub core_get : List ℕ → Outcome
+core_get n = cond (same n (bytes "Base")) (thrown unsupported) (elim (named_module n) [ | some m ↦ ok m | none ↦ core_name n ])
+
+-- Module `k`'s global `n` (`getglobal(M, :n)`, and `M.n`), Main's bindings being `gs`: Main's by
+-- `main_read`, Base's by `base_name` (`known`), Core's by `core_get`. No other module is made yet.
+abbrev pub module_get : ℕ → List ℕ → List Global → Outcome
+module_get k n gs = cond (eqb k 0) (main_read n gs) (cond (eqb k 1) (known (base_name n)) (cond (eqb k 2) (core_get n) (thrown unsupported)))
+
+-- Whether a read of Main's name found a value: an `UndefVarError` is none; a refusal stays one.
+abbrev pub defined_of : Outcome → Outcome
+defined_of (ok v) = ok (bool true)
+defined_of (thrown (undef_var_error n s)) = ok (bool false)
+defined_of (thrown other) = thrown unsupported
+
+-- `true` for a value found; a refusal for any other outcome (`known`).
+abbrev pub sure : Outcome → Outcome
+sure (ok v) = ok (bool true)
+sure (thrown e) = thrown unsupported
+
+-- `isdefined(Main, :n)`: whether its binding holds a value (a global only declared, typed or not,
+-- holds none), else whether Main sees one of Base's (`base_name`).
+abbrev pub main_defined : List ℕ → List Global → Outcome
+main_defined n gs = elim (find n gs) [
+  | some k ↦ elim (held k) [ | some v ↦ ok (bool true) | none ↦ cond (is_imported k) (defined_of (base_name n)) (ok (bool false)) ]
+  | none ↦ defined_of (base_name n)
+]
+
+-- `isdefined(M, :n)` for module `k`: Main's by `main_defined`; Base's and Core's names Verne holds are
+-- defined, and the rest refused.
+abbrev pub module_defined : ℕ → List ℕ → List Global → Outcome
+module_defined k n gs = cond (eqb k 0) (main_defined n gs) (sure (module_get k n gs))
+
+-- `isconst` of a binding of Main: a constant is, an assigned, declared or typed global isn't, and an
+-- imported one is Base's binding, which is a constant for every name Verne holds of Base's
+-- (`base_value`'s, and the modules).
+abbrev pub kind_const : List ℕ → BindingKind → Outcome
+kind_const n (constant v) = ok (bool true)
+kind_const n imported = sure (base_name n)
+kind_const n other = ok (bool false)
+
+-- `isconst(Main, :n)`: its binding's (`kind_const`), or, where it has none, whether Main sees a
+-- constant of Base's: every name Verne holds of Base's is one, so it is `defined_of`'s answer (1.14:
+-- `isconst(Main, :sin)` is true, `isconst(Main, :zz)` false).
+abbrev pub main_const : List ℕ → List Global → Outcome
+main_const n gs = elim (find n gs) [ | some k ↦ kind_const n k | none ↦ defined_of (base_name n) ]
+
+-- `isconst(M, :n)` for module `k`: Main's by `main_const`; Base's and Core's names Verne holds are all
+-- constants, and the rest refused.
+abbrev pub module_const : ℕ → List ℕ → List Global → Outcome
+module_const k n gs = cond (eqb k 0) (main_const n gs) (sure (module_get k n gs))
+
+-- ---- The builtins
+
+-- Whether `k` is one of the operations on modules alone.
+abbrev pub module_op : ℕ → Bool
+module_op k = ops.is_getglobal k || ops.is_isdefined k || ops.is_isdefinedglobal k || ops.is_isconst k
+  || ops.is_parentmodule k || ops.is_nameof k || ops.is_fullname k
+
+-- Whether the arguments start with a module.
+abbrev pub module_first : List Value → Bool
+module_first (module_v k n ∷ vs) = true
+module_first other = false
+
+-- Whether a call of operation `k` on `vs` is a module's (`module_call`): one of `module_op`'s, or
+-- `getproperty` of a module.
+abbrev pub is_module_call : ℕ → List Value → Bool
+is_module_call k vs = module_op k || (ops.is_getproperty k && module_first vs)
+
+-- `TypeError: in NM, expected E, got a value of type T`, for `v` given to `nm`.
+abbrev pub type_error_out : List ℕ → List ℕ → Value → Outcome
+type_error_out nm e v = thrown (type_error_in nm [] e v)
+
+-- Module `m`'s global `x`, read by `f` (its index and the name), for the builtin `nm`: Julia's `TypeError`
+-- when `m` isn't a module, then when `x` isn't a `Symbol`.
+abbrev pub global_at : List ℕ → (ℕ → List ℕ → Outcome) → Value → Value → Outcome
+global_at nm f (module_v k n) (symbol x) = f k x
+global_at nm f (module_v k n) w = type_error_out nm (bytes "Symbol") w
+global_at nm f v w = type_error_out nm (bytes "Module") v
+
+-- A module's global `x`, read by `f`, as `isdefined` and `isconst` (a generic function, whose other
+-- methods Verne doesn't have) take it: anything but a module and a `Symbol` is refused.
+abbrev pub on_module : (ℕ → List ℕ → Outcome) → Value → Value → Outcome
+on_module f (module_v k n) (symbol x) = f k x
+on_module f v w = thrown unsupported
+
+-- `getproperty(M, :x)`, which `M.x` lowers to: module `M`'s global; anything else is refused (Julia's
+-- `MethodError` for a name that isn't a `Symbol`, whose candidates name Base's methods).
+abbrev pub getproperty_m : List Value → List Global → Outcome
+getproperty_m (m ∷ x ∷ []) gs = on_module (λ k n. module_get k n gs) m x
+getproperty_m vs gs = thrown unsupported
+
+-- `getglobal(M, :x)`: module `M`'s global, with Julia's `TypeError`s (`global_at`) and its `ArgumentError`
+-- for fewer than two arguments or more than three. An order (a third) isn't supported.
+abbrev pub getglobal_m : List Value → List Global → Outcome
+getglobal_m [] gs = b.arity_thrown (bytes "getglobal") true 2
+getglobal_m (m ∷ []) gs = b.arity_thrown (bytes "getglobal") true 2
+getglobal_m (m ∷ x ∷ []) gs = global_at (bytes "getglobal") (λ k n. module_get k n gs) m x
+getglobal_m (m ∷ x ∷ o ∷ []) gs = thrown unsupported
+getglobal_m (m ∷ x ∷ o ∷ y ∷ vs) gs = b.arity_thrown (bytes "getglobal") false 3
+
+-- `isdefined(M, :x)` (`module_defined`): Julia's `TypeError` for a name that isn't a `Symbol`, and its
+-- `ArgumentError` for fewer than two arguments or more than three. `isdefined` of any other value is
+-- whether it has a field, which isn't supported yet, nor is an order (a third).
+abbrev pub isdefined_m : List Value → List Global → Outcome
+isdefined_m [] gs = b.arity_thrown (bytes "isdefined") true 2
+isdefined_m (m ∷ []) gs = b.arity_thrown (bytes "isdefined") true 2
+isdefined_m (module_v k n ∷ x ∷ []) gs = global_at (bytes "isdefined") (λ j y. module_defined j y gs) (module_v k n) x
+isdefined_m (m ∷ x ∷ []) gs = thrown unsupported
+isdefined_m (m ∷ x ∷ o ∷ []) gs = thrown unsupported
+isdefined_m (m ∷ x ∷ o ∷ y ∷ vs) gs = b.arity_thrown (bytes "isdefined") false 3
+
+-- `isdefinedglobal(M, :x)`: as `isdefined` of a module, its errors under `isdefined`'s name, as Julia
+-- names them; a value that isn't a module is a `TypeError`. Whether to look through imports and an
+-- order (a third and a fourth) aren't supported; past four, Julia's `ArgumentError`.
+abbrev pub isdefinedglobal_m : List Value → List Global → Outcome
+isdefinedglobal_m [] gs = b.arity_thrown (bytes "isdefined") true 2
+isdefinedglobal_m (m ∷ []) gs = b.arity_thrown (bytes "isdefined") true 2
+isdefinedglobal_m (m ∷ x ∷ []) gs = global_at (bytes "isdefined") (λ j y. module_defined j y gs) m x
+isdefinedglobal_m (m ∷ x ∷ a ∷ []) gs = thrown unsupported
+isdefinedglobal_m (m ∷ x ∷ a ∷ o ∷ []) gs = thrown unsupported
+isdefinedglobal_m (m ∷ x ∷ a ∷ o ∷ y ∷ vs) gs = b.arity_thrown (bytes "isdefined") false 4
+
+-- `isconst(M, :x)` (`module_const`); its other methods aren't supported.
+abbrev pub isconst_m : List Value → List Global → Outcome
+isconst_m (m ∷ x ∷ []) gs = on_module (λ k n. module_const k n gs) m x
+isconst_m vs gs = thrown unsupported
+
+-- Whether `k` is a module Verne makes: Main, Base or Core.
+abbrev pub made : ℕ → Bool
+made k = eqb k 0 || eqb k 1 || eqb k 2
+
+-- What `which` asks of module `k` named `n`: 0, `parentmodule(M)` (Main's and Base's is Main, Core's
+-- Core, in 1.14); 1, `nameof(M)`, its name as a `Symbol`; 2, `fullname(M)`, the names from the root,
+-- `(:Main,)` for Main, Base and Core being roots too.
+abbrev pub about_m : ℕ → ℕ → List ℕ → Outcome
+about_m w k n = cond (eqb w 0) (ok (cond (eqb k 2) core_module main_module))
+  (cond (eqb w 1) (ok (symbol n)) (ok (tuple (of_list (symbol n ∷ [])))))
+
+-- `parentmodule`, `nameof` and `fullname` of a module Verne makes (`about_m`); their other methods
+-- aren't supported.
+abbrev pub about : ℕ → List Value → Outcome
+about w (module_v k n ∷ []) = cond (made k) (about_m w k n) (thrown unsupported)
+about w vs = thrown unsupported
+
+-- A call of operation `k` on `vs` that `is_module_call`, Main's bindings being `gs`.
+abbrev pub module_call : ℕ → List Value → List Global → Outcome
+module_call k vs gs =
+  cond (ops.is_getproperty k) (getproperty_m vs gs)
+    (cond (ops.is_getglobal k) (getglobal_m vs gs)
+    (cond (ops.is_isdefined k) (isdefined_m vs gs)
+    (cond (ops.is_isdefinedglobal k) (isdefinedglobal_m vs gs)
+    (cond (ops.is_isconst k) (isconst_m vs gs)
+    (cond (ops.is_parentmodule k) (about 0 vs)
+    (cond (ops.is_nameof k) (about 1 vs)
+    (cond (ops.is_fullname k) (about 2 vs) (thrown unsupported))))))))
