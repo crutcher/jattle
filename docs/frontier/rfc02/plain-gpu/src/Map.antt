@@ -1,0 +1,82 @@
+-- An array of length n is observed at offsets k < n only.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌%◌, ◌/◌, ◌<◌, ◌^◌
+from std.List use [], ◌∷◌
+from std.Option use some
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+from julia.State use Frame
+from unknown.Common use fn, i
+from unknown.Flat use Back
+from unknown.Local use Rest, calls
+use unknown.Gcds as G
+use unknown.Power as P
+use unknown.Pairs as Q
+from gpu.Scalar use Lane, Positive, Steps, bounded
+from gpu.Loops use PairsSteps, PowerSteps, pairs, power
+
+abbrev pub offset : ℕ → ℕ → ℕ
+offset block thread = block * 256 + thread
+
+-- The physical boundary. Input tuples stand for parallel arrays. Keep
+-- upload, execution and download distinct and say nothing about padding.
+pub record Launch (A : Type 0) (n : ℕ) (xs : ℕ → A) (ys : ℕ → ℕ) (lane : A → ℕ) : Type 0 where
+  pub device_in : ℕ → A
+  pub device_out : ℕ → ℕ
+  pub upload : (k : ℕ) → k < n → device_in k ≡ xs k
+  pub execute : (block thread : ℕ) → block < (n + 255) / 256 → thread < 256 →
+    offset block thread < n → device_out (offset block thread) ≡ lane (device_in (offset block thread))
+  pub download : (k : ℕ) → k < n → ys k ≡ device_out k
+
+-- No two threads with valid local numbers target the same offset.
+pub unique : (b t c u : ℕ) → t < 256 → u < 256 → offset b t ≡ offset c u → (b ≡ c) × (t ≡ u)
+unique b t c u ht hu eq = (omega, omega)
+
+-- Every live offset has a thread, even in a partial last block.
+pub point : (A : Type 0) (n : ℕ) (xs : ℕ → A) (ys : ℕ → ℕ) (lane : A → ℕ) →
+  Launch A n xs ys lane → (k : ℕ) → k < n → ys k ≡ lane (xs k)
+point A n xs ys lane run k hk =
+  let e : offset (k / 256) (k % 256) ≡ k = omega in
+  run.download k hk ∙
+  subst (λ j. run.device_out j ≡ lane (run.device_in j)) e
+    (run.execute (k / 256) (k % 256) omega omega omega) ∙
+  ap lane (run.upload k hk)
+
+abbrev pub Pair : Type 0
+Pair = ℕ × ℕ
+
+abbrev pub both : Lane → Pair → ℕ
+both lane p = lane p.0 p.1
+
+pub gcds_map : (n : ℕ) (xs : ℕ → Pair) (ys : ℕ → ℕ) (lane : Lane) →
+  Launch Pair n xs ys (both lane) → Steps lane →
+  ((j : ℕ) → j < n → Positive (xs j).0 × Positive (xs j).1) →
+  (k : ℕ) → k < n → (w : Rest) (g : Frame) →
+  Back w g (i (ys k)) (calls w g (fn 189) [ i (xs k).0, i (xs k).1 ])
+gcds_map n xs ys lane run laws valid k hk w g =
+  let a = (xs k).0 in
+  let b = (xs k).1 in
+  let h = valid k hk in
+  let t = bounded (a + b) a b a b h.0 h.1 omega omega in
+  let e = point Pair n xs ys (both lane) run k hk ∙ t.2 lane laws in
+  G.computed (a + b) w g a b (i (ys k)) (t.1 ∙ ap (λ v. some (i v)) (sym e))
+
+pub power_map : (n : ℕ) (xs : ℕ → Pair) (ys : ℕ → ℕ) (lane : Lane) →
+  Launch Pair n xs ys (both lane) →
+  PowerSteps lane →
+  ((j : ℕ) → j < n → ((xs j).0 < 2 ^ 64) × ((xs j).1 < 2 ^ 64)) →
+  (k : ℕ) → k < n → (w : Rest) (g : Frame) →
+  Back w g (i (ys k)) (calls w g (fn 193) [ i (xs k).0, i (xs k).1 ])
+power_map n xs ys lane run laws valid k hk w g =
+  let h = valid k hk in
+  let t = power lane laws (xs k).0 (xs k).1 h.0 h.1 in
+  let e = point Pair n xs ys (both lane) run k hk in
+  P.computed t.0 w g (xs k).0 (xs k).1 (i (ys k)) (t.1 ∙ ap (λ v. some (i v)) (sym e))
+
+pub pairs_map : (n : ℕ) (xs ys lane : ℕ → ℕ) → Launch ℕ n xs ys lane →
+  PairsSteps lane →
+  ((j : ℕ) → j < n → xs j < 2 ^ 64) →
+  (k : ℕ) → k < n → (w : Rest) (g : Frame) →
+  Back w g (i (ys k)) (calls w g (fn 195) [ i (xs k) ])
+pairs_map n xs ys lane run laws valid k hk w g =
+  let t = pairs lane laws (xs k) (valid k hk) in
+  let e = point ℕ n xs ys lane run k hk in
+  Q.computed t.0 w g (xs k) (i (ys k)) (t.1 ∙ ap (λ v. some (i v)) (sym e))

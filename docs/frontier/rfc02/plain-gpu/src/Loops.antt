@@ -1,0 +1,90 @@
+-- Reduce scalar simulation to local equations, including the nested loop.
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use eqb
+from native.Decide use dec_lt
+from std.Bool use cond, false, true
+from std.Option use some
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+from unknown.Common use add, i, less
+use unknown.Power as P
+use unknown.Pairs as Q
+from gpu.Scalar use Lane
+
+abbrev pub mul : ℕ → ℕ → ℕ
+mul x y = (x * y) % (2 ^ 64)
+
+pub record PowerSteps (lane : Lane) : Type 0 where
+  pub head : ℕ → ℕ → ℕ → ℕ
+  pub start : (b e : ℕ) → b < 2 ^ 64 → e < 2 ^ 64 → lane b e ≡ head 1 b e
+  pub stop : (r b e : ℕ) → r < 2 ^ 64 → b < 2 ^ 64 → e < 2 ^ 64 → less 0 e ≡ false → head r b e ≡ r
+  pub step : (r b e : ℕ) → r < 2 ^ 64 → b < 2 ^ 64 → e < 2 ^ 64 → less 0 e ≡ true →
+    head r b e ≡ head (cond (eqb (bit_and e 1) 1) (mul r b) r) (mul b b) (e / 2)
+
+-- Only the positive branch shifts. The bound is deliberately loose.
+power_loop : (lane : Lane) (s : PowerSteps lane) (f x y r b e : ℕ) →
+  r < 2 ^ 64 → b < 2 ^ 64 → e < 2 ^ 64 → e < f → P.from4 f x y r b e ≡ some (i (s.head r b e))
+power_loop lane s zero x y r b e hr hb word bound = absurd omega
+power_loop lane s (suc f) x y r b e hr hb word bound =
+  elim (dec_lt 0 e) [
+    no le ↦ grind_qf (s.stop r b e hr hb word grind_qf)
+  | yes pos ↦ elim (dec_lt e (2 ^ 63)) [
+      no neg ↦ grind_qf (s.stop r b e hr hb word grind_qf)
+    | yes small ↦
+      let t = power_loop lane s f x y (cond (eqb (bit_and e 1) 1) (mul r b) r) (mul b b) (e / 2) grind_qf grind_qf omega omega in
+      grind_qf (t, s.step r b e hr hb word grind_qf)
+    ]
+  ]
+
+pub power : (lane : Lane) → PowerSteps lane → (x y : ℕ) → x < 2 ^ 64 → y < 2 ^ 64 →
+  (f : ℕ) × (P.plain f x y ≡ some (i (lane x y)))
+power lane s x y hx hy =
+  (suc y, power_loop lane s (suc y) x y 1 x y omega hx hy omega ∙ ap (λ v. some (i v)) (sym (s.start x y hx hy)))
+
+pub record PairsSteps (lane : ℕ → ℕ) : Type 0 where
+  pub outer : ℕ → ℕ → ℕ → ℕ
+  pub inner : ℕ → ℕ → ℕ → ℕ → ℕ
+  pub start : (n : ℕ) → n < 2 ^ 64 → lane n ≡ outer n 0 0
+  pub stop : (n k r : ℕ) → n < 2 ^ 64 → k < 2 ^ 63 → r < 2 ^ 64 → less k n ≡ false → outer n k r ≡ r
+  pub enter : (n k r : ℕ) → n < 2 ^ 64 → k < 2 ^ 63 → r < 2 ^ 64 → less k n ≡ true → outer n k r ≡ inner n k r 0
+  pub step : (n k r j : ℕ) → n < 2 ^ 63 → k < n → r < 2 ^ 64 → j ≤ k → less j k ≡ true → inner n k r j ≡ inner n k (add r j) (add j 1)
+  pub leave : (n k r j : ℕ) → n < 2 ^ 63 → k < n → r < 2 ^ 64 → j ≤ k → less j k ≡ false → inner n k r j ≡ outer n (add k 1) r
+
+-- Supply the continuation for every accumulator at the next outer head.
+inner_loop : (lane : ℕ → ℕ) (s : PairsSteps lane) (n k : ℕ) → n < 2 ^ 63 → k < n →
+  ((v : ℕ) → v < 2 ^ 64 → (f : ℕ) × (Q.from3 f n (suc k) v ≡ some (i (s.outer n (suc k) v)))) →
+  (d j r : ℕ) → r < 2 ^ 64 → j ≤ k → k ≤ j + d →
+  (f : ℕ) × (Q.from8 f n k r j ≡ some (i (s.inner n k r j)))
+inner_loop lane s n k small hk next zero j r hr hj bound =
+  let t = next r hr in
+  (suc t.0, grind_qf (t.1, s.leave n k r j small hk hr hj grind_qf))
+inner_loop lane s n k small hk next (suc d) j r hr hj bound =
+  elim (dec_lt j k) [
+    yes lt ↦
+      let t = inner_loop lane s n k small hk next d (suc j) (add r j) grind_qf omega omega in
+      (suc t.0, grind_qf (t.1, s.step n k r j small hk hr hj grind_qf))
+  | no ge ↦
+      let t = next r hr in
+      (suc t.0, grind_qf (t.1, s.leave n k r j small hk hr hj grind_qf))
+  ]
+
+outer_loop : (lane : ℕ → ℕ) (s : PairsSteps lane) (n : ℕ) → n < 2 ^ 63 →
+  (d k r : ℕ) → r < 2 ^ 64 → k ≤ n → n ≤ k + d →
+  (f : ℕ) × (Q.from3 f n k r ≡ some (i (s.outer n k r)))
+outer_loop lane s n small zero k r hr hk bound = (1, grind_qf (s.stop n k r omega omega hr grind_qf))
+outer_loop lane s n small (suc d) k r hr hk bound =
+  elim (dec_lt k n) [
+    yes lt ↦
+      let t = inner_loop lane s n k small lt (λ v hv. outer_loop lane s n small d (suc k) v hv omega omega) k 0 r hr omega omega in
+      (suc t.0, grind_qf (t.1, s.enter n k r omega omega hr grind_qf))
+  | no ge ↦ (1, grind_qf (s.stop n k r omega omega hr grind_qf))
+  ]
+
+pub pairs : (lane : ℕ → ℕ) → PairsSteps lane → (n : ℕ) → n < 2 ^ 64 →
+  (f : ℕ) × (Q.plain f n ≡ some (i (lane n)))
+pairs lane s n word =
+  elim (dec_lt n (2 ^ 63)) [
+    yes small ↦
+      let t = outer_loop lane s n small n 0 0 omega omega omega in
+      (t.0, t.1 ∙ ap (λ v. some (i v)) (sym (s.start n word)))
+  | no neg ↦ (1, grind_qf (s.start n word, s.stop n 0 0 word omega omega grind_qf))
+  ]
