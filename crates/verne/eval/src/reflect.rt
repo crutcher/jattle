@@ -97,6 +97,36 @@ fn isa_of(v: &Value, t: &Value, ds: &mut Defs) -> Outcome
     }
 }
 
+/// `typeassert(v, T)` (`rf.typeassert_of`, #2080): `v` if it is a `T`, else Julia's `TypeError`.
+fn typeassert_of(v: &Value, t: &Value, ds: &mut Defs) -> Outcome
+    ensures { result ≡ (rf.typeassert_of v.now t.now ds.old).0 }
+    ensures defs { ds.new ≡ (rf.typeassert_of v.now t.now ds.old).1 }
+{
+    let (h, n) = match t {
+        Value::Type(TyRef::TyA(h), n) => (*h, n),
+        Value::Type(TyRef::TyG(_), _) => return Outcome::Thrown(Exception::Unsupported),
+        _ => return not_type(b"typeassert", t),
+    };
+    let before = ds.store.len();
+    let found = lookup_type(&mut ds.store, v);
+    if ds.store.len() != before {
+        ds.cache = new_cache();
+    }
+    match found {
+        Some(k) => {
+            if k >= 4294967296 {
+                return Outcome::Thrown(Exception::Unsupported);
+            }
+            if is_subtype(&ds.store, &ds.decls, k as u32, h) {
+                Outcome::Ok(v.clone())
+            } else {
+                Outcome::Thrown(Exception::TypeErrorIn(Box::new(copy_bytes(b"typeassert")), Box::new(Vec::new()), Box::new(copy_bytes(n)), Box::new(v.clone())))
+            }
+        }
+        None => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
 /// `S <: T` (`rf.sub_of`).
 fn sub_of(a: &Value, c: &Value, ds: &Defs) -> Outcome
     ensures { result ≡ (rf.sub_of a.now c.now ds.now).0 }
@@ -721,8 +751,8 @@ pub(crate) fn convert_of(t: &Value, v: &Value, ds: &mut Defs) -> Outcome
     }
 }
 
-/// A process operation on the definitions `ds` (`rf.call_defs`): `typeof`, `isa`, `<:`, `fieldtype` or
-/// `convert`; another number of arguments is Julia's `ArgumentError` (`rf.arity2`, #2341).
+/// A process operation on the definitions `ds` (`rf.call_defs`): `typeof`, `isa`, `<:`, `fieldtype`,
+/// `convert` or `typeassert`; another number of arguments is Julia's `ArgumentError` (`rf.arity2`, #2341).
 fn call_defs(n: &[u8], vs: &[Value], ds: &mut Defs) -> Outcome
     ensures { result ≡ (rf.call_defs n.now vs.now ds.old).0 }
     ensures defs { ds.new ≡ (rf.call_defs n.now vs.now ds.old).1 }
@@ -760,6 +790,12 @@ fn call_defs(n: &[u8], vs: &[Value], ds: &mut Defs) -> Outcome
             return convert_of(&vs[0], &vs[1], ds);
         }
         return Outcome::Thrown(Exception::Unsupported);
+    }
+    if ops::is_typeassert(o) {
+        if vs.len() == 2 {
+            return typeassert_of(&vs[0], &vs[1], ds);
+        }
+        return builtins::arity_thrown(b"typeassert", vs.len() < 2, 2);
     }
     Outcome::Thrown(Exception::Unsupported)
 }

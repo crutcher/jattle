@@ -35,9 +35,9 @@ def gen_type_run_program(c):
     `fieldtype` of tuples and unions (#836).
     `convert(T, v)` among Int64, Float64 and Bool, to abstract types, whether or not `v` is in them, and to
     `Union{Nothing, T}` (#836; an inexact one
-    is an `InexactError`). A quarter of them also print mutable structs whose fields hold one another, bare, in
-    tuples and in structs (`cyclic_prints`, #836). Now and then a type is called (#1052). Now and then it ends with a `TypeError` (`isa` or `<:` given a value that isn't
-    a type) or a `FieldError`."""
+    is an `InexactError`). Type assertions that hold, `v::T` and `typeassert(v, T)` (#2080). A quarter of them also print mutable structs whose fields hold one another, bare, in
+    tuples and in structs (`cyclic_prints`, #836). Now and then a type is called (#1052). Now and then it ends with a `TypeError` (`isa`, `<:` or a type assertion given a value that
+    isn't a type, or a type assertion that fails) or a `FieldError`."""
     abstract = [b"Any", b"Real", b"Number", b"Integer", b"Signed", b"AbstractFloat"]
     types = abstract + [b"Int", b"Int64", b"Bool", b"Float64", b"Nothing", b"Function", b"Unsigned",
              b"Union{Int, Bool}", b"Union{Nothing, Float64}", b"Tuple{}", b"Tuple{Int, Bool}", b"Tuple{Integer, Any}",
@@ -65,7 +65,7 @@ def gen_type_run_program(c):
                   b"Union{Nothing, Integer}", b"Union{Signed, Nothing}", b"Union{Nothing, AbstractFloat}"]
     conv_values = [b"1", b"0", b"-7", b"2.5", b"2.0", b"0.0", b"-0.0", b"1.0", b"true", b"false", b"9007199254740993"]
     for _ in range(1 + c.draw(5)):
-        k = c.draw(7)
+        k = c.draw(8)
         if k == 0:
             stmts.append(b"println(typeof(" + (val() if c.draw(2) else ty()) + b"))")
         elif k == 1:
@@ -89,6 +89,13 @@ def gen_type_run_program(c):
                   b"Union{Nothing, Tuple{Union{Int, Bool}, Float64}}", b"Union{Type{Int}, Tuple{Bool, Int}}",
                   b"Union{Tuple, Type{Bool}, Type{Int}}"][c.draw(6)]
             stmts.append(b"println(fieldtype(" + of + [b", 1))", b", 2))"][c.draw(1)])
+        elif k == 8:
+            # A type assertion that holds (#2080): against the value's own type, a union with it, or `Any`; its
+            # value's type printed (Julia can't print an instance of a struct under a number type).
+            v = val()
+            stmts.append([b"println(typeof((" + v + b")::typeof(" + v + b")))",
+                          b"println(typeof(typeassert(" + v + b", Union{typeof(" + v + b"), " + ty() + b"})))",
+                          b"println(typeof((" + v + b")::Any))"][c.draw(2)])
         else:
             stmts.append(b"println(" + ty() + b" <: " + ty() + b" <: " + ty() + b")")
     if c.draw(4) == 0:
@@ -111,7 +118,7 @@ def gen_type_run_program(c):
                       b"fieldtype(Union{Int, Tuple{Bool}}, :x)", b"fieldtype(Real, 1)", b"fieldtype(Tuple, -1)",
                       b"fieldtype(Tuple{}, 1.5)", b"fieldtype(Union{Type{Int}, Type{Bool}}, :x)",
                       b"fieldtype(Union{Type{Int}, Tuple{Bool}}, 2)", b"fieldtype(Union{Type{Int}, Bool}, 1.0)",
-                      b"fieldtype(Union{Type{Int}, Bool}, :x)"][c.draw(19)])
+                      b"fieldtype(Union{Type{Int}, Bool}, :x)", b"(" + val() + b")::Union{}", b"(" + val() + b")::Tuple{}", b"1::2", b"typeassert(nothing, 1.5)"][c.draw(23)])
     return int.from_bytes(b"\n".join(stmts), "big")
 
 

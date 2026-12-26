@@ -150,7 +150,7 @@ gives the call's value, and with a negative one another (`2^-1` is `0.5`). Only 
 of Core's `literal_pow` (`power_of`, and `op_call` for an update), with `^` as the scope reads it, `x` and the
 literal: eval's builtin, which is Base's for Base's `^`. A `^` of Main's own isn't called yet (the builtin throws
 `Unsupported`). `x^-(1)`, whose exponent is no literal, calls `^` by value. Front's M4 proof covers the call
-(`corr-power`), and the M4 type checker refuses it (`res-power`): it doesn't model `literal_pow`'s types. `a <: b`, a head of its own in the syntax, desugars to a call of `<:` (#740). `body where T<:U`
+(`corr-power`), and the M4 type checker refuses it (`res-power`): it doesn't model `literal_pow`'s types. `a <: b`, a head of its own in the syntax, desugars to a call of `<:` (#740). `x::T` in an expression desugars to `Core.typeassert(x, T)` (`typeassert_of`, #2080), the value first, as Julia 1.14 lowers it; JuliaLowering makes a bare `x::T` statement in a body an assertion too, not a declaration, so reading a local no assignment has reached is `UndefVarError`. Eval's builtin gives the value, or Julia's `TypeError: in typeassert`. A parameter's type and a typed declaration are read before it; a method's return type isn't supported yet, and keeps its `=` over the sides desugared. `body where T<:U`
 in an expression (#1235, M9) desugars as Julia 1.14 lowers it (`where_of`): each bound a hard `let_in` whose
 own local `T` starts as `Core.TypeVar(:T, …)`, evaluated outside it, around `Core.UnionAll(T, body)`; the
 first of `where {T, S<:T}` outermost. A bound is `T`, `T<:U`, `T>:L` (`Core.TypeVar(:T, L, Core.Any)`),
