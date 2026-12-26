@@ -657,3 +657,25 @@ test("a lane's last fresh presubmit, and whether one is due (#2253)", () => {
   expect(freshNote("", "2", now, false)).toBe("lane 2: no fresh pass in 24 h (none recorded): run this batch's presubmit with PRESUBMIT_FRESH=1 (#2253; META_CYCLE.md)");
   expect(freshNote(ledger, "2", now, true)).toContain("lane 2: a fresh run (PRESUBMIT_FRESH=1)");
 });
+
+test("a module deleted from a package is matched through its package, not by its stem (L2-B21's difftest_gens/types.py)", () => {
+  const { work, commit } = fixture();
+  commit("tools/python/difftest_gens/types.py", "def gen(): pass\n", "types gens");
+  commit("tools/python/difftest_gens/eval.py", "def gen(): pass\n", "eval gens");
+  commit("tools/python/difftest_gens/common.py", "x = 1\n", "common");
+  commit("tools/python/mutants_test.py", "import types\nimport eval_tools\n", "stdlib types");
+  git(run, work, "push", "-q", "origin", "HEAD:main");
+  git(run, work, "fetch", "-q", "origin");
+  git(run, work, "rm", "-q", "tools/python/difftest_gens/types.py", "tools/python/difftest_gens/eval.py");
+  git(run, work, "commit", "-qm", "retire the gens");
+  // Python's own `types` and an unrelated module aren't the package's.
+  expect(deletedButImported(run, work, "origin/main")).toEqual([]);
+  // Each way to reach the package's module is found.
+  commit("tools/python/difftest.py", "from difftest_gens import common, types\nimport difftest_gens.eval\n", "importers");
+  commit("tools/python/difftest_gens/common.py", "from .types import gen\n", "relative importer");
+  expect(deletedButImported(run, work, "origin/main").map(f => f.detail)).toEqual([
+    "tools/python/difftest_gens/eval.py: tools/python/difftest.py:2:import difftest_gens.eval",
+    "tools/python/difftest_gens/types.py: tools/python/difftest.py:1:from difftest_gens import common, types",
+    "tools/python/difftest_gens/types.py: tools/python/difftest_gens/common.py:1:from .types import gen",
+  ]);
+});
