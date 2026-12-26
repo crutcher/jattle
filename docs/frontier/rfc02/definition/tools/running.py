@@ -102,9 +102,22 @@ same_string s (ref t r) (ref u q) = same_ty t u && (same_ref r q || (alike Strin
   ]))
 same_string s v w = same_val v w
 
+-- A type that the program makes as it runs is a new declaration, while what's expected names the image's, which was made when rc1 ran the program.
+-- They are the same if they have the same name in the same module.
+abbrev same_decl : State → ℕ → ℕ → Bool
+same_decl s n m = leb (len image.defs.types) n && elim (nth s.defs.types n) [
+    some a ↦ elim (nth s.defs.types m) [ some b ↦ same a.name b.name && eqb a.home b.home | none ↦ false ]
+  | none ↦ false
+  ]
+
+abbrev same_type : State → Ty → Ty → Bool
+same_type s (named n empty) (named m empty) = eqb n m || same_decl s n m
+same_type s t u = same_ty t u
+
 abbrev mutual
   as_expected : State → Val → Val → Bool
-  as_expected s (struct t vs) (struct u ws) = same_ty t u && all_expected s vs ws
+  as_expected s (struct t vs) (struct u ws) = same_type s t u && all_expected s vs ws
+  as_expected s (typ t) (typ u) = same_type s t u
   as_expected s v w = same_string s v w
 
   all_expected : State → Vals → Vals → Bool

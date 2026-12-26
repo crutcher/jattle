@@ -614,6 +614,19 @@ haskey(ENV, "UNTIL_UNWRITTEN") && for line in eachline(joinpath(@__DIR__, "..", 
     row[2] == "foreign" && row[11] == "-" && push!(K.STOPS_AT, row[1])
 end
 
+"""
+Small things of `Base` and of the prelude that the definition may call where the toy did not: a hash table's keys collide there and not here, since the
+numbers of objects differ, and rc1's `GlobalRef` has its binding at hand. So every image has their methods.
+"""
+detours() = (K.P.longest_probe(16); Int32(true); nothing)
+function look_at_detours!(t::Trace)
+    lent = copy(K.LOANS)
+    K.run(detours, Any[], WORLD[]) do st
+        st.frames[end].code.method === only(methods(detours)) || look(st, t)
+    end
+    empty!(K.LOANS); merge!(K.LOANS, lent)
+end
+
 "Runs a program on the toy. Gives how it ended."
 function toy!(p::Program)
     empty!(K.LOANS); empty!(K.QUESTIONS); empty!(K.ASKED); empty!(K.GENERATED)
@@ -629,6 +642,7 @@ function toy!(p::Program)
             steps, false, e
         end
     end
+    look_at_detours!(p.trace)
     union!(p.trace.lent, keys(K.LOANS)); union!(p.trace.calls, K.QUESTIONS); union!(p.trace.asked, K.ASKED)
     foreach(m -> note_method(p.trace, m), K.GENERATED)
     (threw, value), wrote
@@ -892,7 +906,10 @@ end
 "What the names mean, and which have no place."
 function meanings(names)
     known, left_out = Tuple{App,String}[], String[]
-    names, todo = NAMES(), collect(names)
+    # what the program's own modules get by a `using` that they ran themselves: only now is it known which modules they use
+    late = unique((k, n) for (m, n) in names if of_programs(m) && giver(m, n) === nothing && !has_value(m, n)
+        for k in ccall(:jl_module_usings, Any, (Any,), m) if Base.invokelatest(Base.isexported, k, n) && has_value(k, n))
+    names, todo = NAMES(), [collect(names); late]
     while !isempty(todo)
         x = pop!(todo)
         x in names && continue
@@ -901,6 +918,9 @@ function meanings(names)
         from === nothing || push!(todo, (from[1], from[2]))
     end
     given = Dict((m, n) => giver(m, n) for (m, n) in names if giver(m, n) !== nothing)
+    for (k, n) in sort!(late; by = p -> (home(p[1]), String(p[2])))
+        any(p -> p.second === k && p.first[2] === n, given) || push!(known, (app("exports", home(k), text(n)), string(plainly(k), " exports ", n)))
+    end
     for (m, k) in sort!(unique((m, k) for ((m, _), k) in given); by = p -> map(home, p))
         push!(known, (app("uses", home(m), home(k)), string(plainly(m), " uses ", plainly(k))))
     end

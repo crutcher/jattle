@@ -106,8 +106,24 @@ def rc1(name="rc1"):
 
 # ---- Images
 
-def export():
+def runner_of(i, s):         # the module that runs the program of this image, and which of the image's three lists it's in
     from running import RUNNER, listed
+    as_term, terms = lambda t: "(" + " ∷ ".join(map(str, t.encode())) + " ∷ [])", []
+    now = int.from_bytes(__import__("struct").pack(">d", 1.8e9), "big")
+    runner = RUNNER % dict(name=i, moves=MOVES, now=now, time=as_term("time"), missing=as_term("this image has no method for the call, and rc1 may have one"))
+    for part, f in (("calls", "right"), ("throws", "thrown"), ("leavers", "left")):
+        if listed(s, part)[0]: terms.append(part); runner += f"\nabbrev pub answer : Report\nanswer = report {f} (nth {part} 0)\n"
+    assert len(terms) == 1, (i, terms)
+    # an answer shows what was written also if it's right, so that `table` can compare it with the untouched run
+    runner = runner.replace("(1, n, none, [], [])", "(1, n, some x, all_said o [], all_said e [])")
+    return runner, terms[0]
+
+def rerun():            # writes the runners anew, after a change of running.py, and puts the answers aside
+    for i in ids("said", ".json"):
+        (W / "project/src" / f"Run{i}.antt").write_text(runner_of(i, (W / "project/src" / f"{i}Image.antt").read_text())[0])
+        (W / "said-before").mkdir(exist_ok=True); (W / "said" / f"{i}.json").rename(W / "said-before" / f"{i}.json")
+
+def export():
     src = W / "project" / "src"; src.mkdir(parents=True, exist_ok=True)
     copy = W / "project" / "julia" / "src"
     if not copy.exists():            # the definition that is measured, fixed when the first image is made
@@ -118,8 +134,6 @@ def export():
             if l.startswith("pub mod "): shutil.copy(D / "src" / f"{l.split()[2]}.antt", copy)
         (src / "Lib.antt").write_text("")
     for f in ("lowered", "logs"): (W / f).mkdir(exist_ok=True)
-    as_term = lambda t: "(" + " ∷ ".join(map(str, t.encode())) + " ∷ [])"
-    now = int.from_bytes(__import__("struct").pack(">d", 1.8e9), "big")
     def one(i):
         log = W / "logs" / f"{i}.export"
         if log.exists(): return
@@ -136,15 +150,9 @@ def export():
         if code != 0 or left or not image.exists():
             image.unlink(missing_ok=True)
             log.write_text("CANT " + (left[0] if left else f"the exporter ended with {code}: {(err.strip().splitlines() or [''])[0][:300]}") + "\n" + out + err); return
-        s, terms = image.read_text(), []
-        runner = RUNNER % dict(name=i, moves=MOVES, now=now, time=as_term("time"), missing=as_term("this image has no method for the call, and rc1 may have one"))
-        for part, f in (("calls", "right"), ("throws", "thrown"), ("leavers", "left")):
-            if listed(s, part)[0]: terms.append(part); runner += f"\nabbrev pub answer : Report\nanswer = report {f} (nth {part} 0)\n"
-        assert len(terms) == 1, (i, terms)
-        # an answer shows what was written also if it's right, so that `table` can compare it with the untouched run
-        runner = runner.replace("(1, n, none, [], [])", "(1, n, some x, all_said o [], all_said e [])")
+        runner, term = runner_of(i, image.read_text())
         (src / f"Run{i}.antt").write_text(runner)
-        log.write_text(f"OK {took:.0f} s {terms[0]}\n{out}{err}")
+        log.write_text(f"OK {took:.0f} s {term}\n{out}{err}")
     each(one, ids("in", ".in")[::-1 if "FROM_THE_END" in os.environ else 1])       # two machines can meet in the middle
     logs = [(W / "logs" / f"{i}.export").read_text().split("\n")[0] for i in ids("logs", ".export")]
     print(len(logs), "tried,", sum(l.startswith("OK") for l in logs), "exported")
@@ -196,7 +204,7 @@ def judge():
         now_left = [i for i in left if not (said / f"{i}.json").exists()]
         print(f"{room} GB, {limit} s: {len(left)} to run, {len(now_left)} without an answer, {time.time() - t:.0f} s", flush=True)
 
-GB_PER_MOVE = 5.0e-5       # measured: 3.5 to 5.5 GB for 100,000 moves
+GB_PER_MOVE = 6.2e-5       # measured: 3.5 to 6.5 GB for 100,000 moves
 def expected(i):        # gigabytes, by the steps that the exporter counted
     m = re.search(r"  -- \d+ .*?(\d+) steps", (W / "project/src" / f"{i}Image.antt").read_text())
     return 1 + GB_PER_MOVE * int(m.group(1)) if m else 20.0
@@ -373,6 +381,40 @@ abbrev pub notes : List ℕ
 notes = followed ({text[text.rindex("(nth ") + 1:].strip().rstrip(")")})
 """
 
+def where():            # where each stood when it was over: the innermost frames, and what the first was called with
+    antt, src = os.environ["ANTT"], W / "project/src"
+    images = [i for i in ids_all("project/src", ".antt") if i != "Lib" and not i.startswith(("Reach", "Where"))]
+    todo = ids("said", ".json")
+    (src / "Lib.antt").write_text("".join(f"pub mod {i}\n" for i in images + [f"Where{i}" for i in todo]))
+    def one(i):
+        text = (src / f"Run{i}.antt").read_text().replace("from julia.State use\n", QUALIFIED + "\nfrom julia.State use\n", 1)
+        term = text[text.rindex("(nth ") + 1:].strip().rstrip(")")
+        (src / f"Where{i}.antt").write_text(text + f"""
+abbrev frames : ℕ → List S.Frame → List (Text × Text × ℕ)
+frames zero fs = []
+frames (suc n) [] = []
+frames (suc n) (fr ∷ fs) = let p = M.spot_of fr in (p.name, p.file, p.line) ∷ frames n fs
+
+abbrev Place : Type 0
+Place = S.Doing × List Ty × Option (Option S.Stmt) × List (Text × Text × ℕ)
+
+abbrev stands : S.Doing → List S.Frame → Place
+stands d [] = (d, [], none, [])
+stands d (fr ∷ fs) = (d, fr.called, some (L.at1 fr.body.code fr.pc), frames 8 (fr ∷ fs))
+
+abbrev at_end : {{A : Type 0}} → Option (Val × A × List ℕ × List ℕ) → Place
+at_end none = (S.statement, [], none, [])
+at_end (some (f, v, out, err)) = let (n, o, e, s) = play {MOVES} 0 [] [] (booted image f []) in elim (L.nth s.threads 0) [
+    none ↦ (S.statement, [], none, []) | some th ↦ elim (P.get th.runs s.tasks) [ none ↦ (S.statement, [], none, []) | some t ↦ stands t.doing t.stack ] ]
+
+abbrev pub place : Place
+place = at_end ({term})
+""")
+        code, o, err, _ = run([antt, "nf", "--whole", "--memory-limit", "8GiB", "--step-limit", "200000000000", f"src/Where{i}.antt", "place"], W / "project", 300, {"ANTT_CACHE_DIR": str(W / "cache")})
+        o = re.sub(r"(?:\d+\s+∷\s+)+\[\]", lambda k: bytes(int(n) for n in re.findall(r"\d+", k.group(0))).decode(errors="replace"), o.decode())
+        print(i, re.sub(r"\s+", " ", o or err.decode()[-400:])[:900], flush=True)
+    with ThreadPoolExecutor(NPROC) as pool: list(pool.map(one, todo))
+
 def needs():            # what each program took, so that the next count starts each with enough room
     names, rows = json.loads((W / "names.json").read_text()), []
     for i in names:
@@ -479,4 +521,4 @@ def table():
         print(f"| {part} | {sum(c.values())} | " + " | ".join(str(c[k]) for k in kinds) + f" | right of ended or stopped: {100 * c['right'] / max(1, ended):.1f}%")
 
 if __name__ == "__main__":
-    {"collect": collect, "rc1": lambda: rc1(*sys.argv[3:4]), "export": export, "judge": judge, "patient": patient, "reach": reach, "reached": reached, "needs": needs, "table": table}[stage]()
+    {"collect": collect, "rc1": lambda: rc1(*sys.argv[3:4]), "export": export, "judge": judge, "patient": patient, "rerun": rerun, "where": where, "reach": reach, "reached": reached, "needs": needs, "table": table}[stage]()
