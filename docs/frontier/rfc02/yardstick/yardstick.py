@@ -5,6 +5,7 @@
     yardstick.py rc1 WORK [NAME]         runs each as it stands in rc1, twice: WORK/rc1/ID.json (NAME: another folder, for another machine)
     yardstick.py export WORK [IDS]       lowers and exports each, with what `Base` it reaches: WORK/project/src/ID.antt and RunID.antt
     yardstick.py judge WORK [IDS]        lets the checker run them, the cheap ones first: WORK/said/ID.json
+    yardstick.py patient WORK [IDS]      the same for the few that need most: no limit of time, and only as many at once as will fit (MOST, GUARD, AT_ONCE)
     yardstick.py table WORK              sorts them, and writes WORK/table.tsv
     yardstick.py reach WORK [IDS]        runs those that have an answer once more, and notes each move; `reached` sums it up
     yardstick.py needs WORK              writes needs.tsv, here: the moves, seconds and memory of each program. `judge` starts none with less than it says
@@ -194,6 +195,59 @@ def judge():
         with ThreadPoolExecutor(at_once) as pool: list(pool.map(one, left))
         now_left = [i for i in left if not (said / f"{i}.json").exists()]
         print(f"{room} GB, {limit} s: {len(left)} to run, {len(now_left)} without an answer, {time.time() - t:.0f} s", flush=True)
+
+GB_PER_MOVE = 5.0e-5       # measured: 3.5 to 5.5 GB for 100,000 moves
+def expected(i):        # gigabytes, by the steps that the exporter counted
+    m = re.search(r"  -- \d+ .*?(\d+) steps", (W / "project/src" / f"{i}Image.antt").read_text())
+    return 1 + GB_PER_MOVE * int(m.group(1)) if m else 20.0
+
+def swapped():          # gigabytes that this machine has written to its swap so far
+    page = os.sysconf("SC_PAGE_SIZE") / 2**30
+    if sys.platform == "linux": return page * int(re.search(r"pswpout (\d+)", pathlib.Path("/proc/vmstat").read_text()).group(1))
+    return page * int(re.search(r"Swapouts:\s+(\d+)", subprocess.run(["vm_stat"], capture_output=True, text=True).stdout).group(1))
+
+def patient():          # the few big ones: no limit of time, and as many at once as fit by what each is expected to need
+    antt, said = os.environ["ANTT"], W / "said"
+    most, guard, at_once = (float(os.environ[x]) for x in ("MOST", "GUARD", "AT_ONCE"))        # gigabytes for one; to keep free; how many
+    need = {i[3:]: expected(i[3:]) for i in ids_all("project/src", ".antt") if i.startswith("Run") and wanted(i[3:]) and not (said / f"{i[3:]}.json").exists()}
+    queue = sorted((i for i in need if need[i] <= most), key=need.get, reverse="SMALL_FIRST" not in os.environ)
+    running, last, looked = {}, swapped(), time.time()
+    say = lambda *x: print(time.strftime("%H:%M:%S"), *x, flush=True)
+    say(len(queue), "to run:", " ".join(f"{i}:{need[i]:.0f}" for i in queue))
+    def held():
+        r = subprocess.run(["ps", "-o", "pid=,rss=", "-p", ",".join(str(p.pid) for p, *_ in running.values())], capture_output=True, text=True).stdout
+        by = {int(a): int(b) / 2**20 for a, b in (l.split() for l in r.splitlines())}
+        return {i: by.get(p.pid, 0) for i, (p, *_) in running.items()}
+    while queue or running:
+        for i, (p, out, err, t) in list(running.items()):
+            pid, status, used = os.wait4(p.pid, os.WNOHANG)
+            if not pid: continue
+            p.returncode = os.WEXITSTATUS(status) if os.WIFEXITED(status) else -os.WTERMSIG(status)
+            del running[i]; out.seek(0); err.seek(0)
+            o, e, took, gb = out.read(), err.read(), round(time.time() - t, 1), round(used.ru_maxrss / (2**30 if sys.platform == "darwin" else 2**20), 2)
+            good = p.returncode == 0 and o.strip()
+            (said / f"{i}.{'json' if good else 'not'}").write_text(json.dumps(dict(out=o.decode(), took=took, room=most, gb=gb, on=sys.platform) if good else
+                dict(code=p.returncode, err=e.decode(errors="replace")[-600:], room=most, limit=10**6, took=took, gb=gb, on=sys.platform)))
+            say(i, "answered" if good else f"ended with {p.returncode}", f"after {took:.0f} s, {gb} GB; {len(queue)} wait, {len(running)} run")
+        now = swapped()
+        if running and (free() < guard or now - last > 0.08 * max(1, time.time() - looked)):
+            i = max(running, key=lambda i: running[i][3]); p, out, err, t = running.pop(i)
+            p.kill(); os.wait4(p.pid, 0); p.returncode = -9
+            need[i] = min(most, need[i] * 1.3)
+            if running: queue.append(i)
+            say("memory is short:", i, "ended", "and waits" if running else "for good: it was alone"); time.sleep(5); now = swapped()
+        last, looked = now, time.time()
+        queue = [i for i in queue if not (said / f"{i}.json").exists()]        # another machine may have found it
+        if queue and len(running) < at_once:
+            to_come = sum(max(0, need[i] - h) for i, h in held().items()) if running else 0
+            fits = [i for i in queue if free() - to_come - need[i] > guard] or ([] if running else queue[-1:])
+            if fits:
+                i = fits[0]; queue.remove(i); out, err = tempfile.TemporaryFile(), tempfile.TemporaryFile()
+                p = subprocess.Popen(["nice", "-n", "19", antt, "nf", "--whole", "--memory-limit", f"{most:.0f}GiB", "--step-limit", "2000000000000", f"src/Run{i}.antt", "answer"],
+                    cwd=W / "project", stdin=subprocess.DEVNULL, stdout=out, stderr=err, env=dict(os.environ, ANTT_CACHE_DIR=str(W / "cache")))
+                running[i] = (p, out, err, time.time()); say("begins", i, f"{need[i]:.0f} GB expected")
+        time.sleep(1)
+    say("done")
 
 def wanted(i): return len(sys.argv) < 4 or any(re.fullmatch(p, i) for p in sys.argv[3].split(","))
 def ids_all(folder, end): return sorted(p.name[:-len(end)] for p in (W / folder).glob("*" + end))
@@ -425,4 +479,4 @@ def table():
         print(f"| {part} | {sum(c.values())} | " + " | ".join(str(c[k]) for k in kinds) + f" | right of ended or stopped: {100 * c['right'] / max(1, ended):.1f}%")
 
 if __name__ == "__main__":
-    {"collect": collect, "rc1": lambda: rc1(*sys.argv[3:4]), "export": export, "judge": judge, "reach": reach, "reached": reached, "needs": needs, "table": table}[stage]()
+    {"collect": collect, "rc1": lambda: rc1(*sys.argv[3:4]), "export": export, "judge": judge, "patient": patient, "reach": reach, "reached": reached, "needs": needs, "table": table}[stage]()
