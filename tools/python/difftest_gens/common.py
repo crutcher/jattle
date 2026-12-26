@@ -812,7 +812,8 @@ def gen_gen_program(c):
 
 # The sorts of `gen_def_run_program`'s expressions, each with its simplest values: `Type` is a type as
 # a value, `IntType` only `Int` (what `::Type{Int}` takes), `Pair` a `Tuple{Int, Bool}`, and `TypeInt` a type
-# and an `Int` in a tuple, a `Tuple{DataType, Int64}`: a type inside a tuple has its kind (#1004).
+# and an `Int` in a tuple, a `Tuple{DataType, Int64}`: a type inside a tuple has its kind (#1004). `Println`
+# and `Isa` are those functions, which `::typeof(println)` tells apart (#2088).
 DEF_VALUES = {
     "Int": ["0", "1", "2", "3", "7", "9", "-2"],
     "Bool": ["true", "false"],
@@ -821,6 +822,9 @@ DEF_VALUES = {
     "Pair": ["(tuple-p 1 true)"],
     "Tuple": ["(tuple-p)", "(tuple-p 1 true)"],
     "TypeInt": ["(tuple-p Int 1)", "(tuple-p Bool 1)"],
+    # Functions as values, each a sort of its own, for `::typeof(f)` (#2088).
+    "Println": ["println"],
+    "Isa": ["isa"],
 }
 # A value of the first sort is one of the second.
 DEF_WIDER = {("IntType", "Type"), ("Pair", "Tuple")}
@@ -839,7 +843,10 @@ DEF_ANNOTATIONS = [
     # A curly whose head is a global holding a type (#2088, #1855): `TT = Tuple` and `UU = Union`, which
     # the program defines first when an annotation names them (`DEF_ALIASES`).
     ("(::-i ?p (curly TT Int Bool))", ["Pair"]), ("(::-i ?p (curly UU Bool (curly TT Int Bool)))", ["Bool", "Pair"]),
-    ("(::-i ?p (curly Tuple (curly UU Bool Int) Bool))", ["Pair"])]
+    ("(::-i ?p (curly Tuple (curly UU Bool Int) Bool))", ["Pair"]),
+    # A call in a type (#2088): a function's own type, alone and in a union.
+    ("(::-i ?p (call typeof println))", ["Println"]),
+    ("(::-i ?p (curly Union Bool (call typeof isa) (call typeof println)))", ["Bool", "Isa", "Println"])]
 # The globals that hold a type, for the annotations above that name them.
 DEF_ALIASES = {"TT": "Tuple", "UU": "Union"}
 # The operators that a local may hold (#745), as functions: what each takes and gives.
@@ -897,7 +904,8 @@ def gen_def_run_program(c):
     `Tuple{…}` annotations, with the tuples `(1, true)` and `()` (#739), and curlies inside them
     (#764), `Type{Int}` among them, with `(Int, 1)` and `(Bool, 1)`: a type inside a tuple has its kind,
     so `Tuple{Type{Int}, Int}` takes neither (#1004). Curlies whose head is a global holding `Tuple` or `Union`
-    (`TT{Int, Bool}`, #2088), which the program defines first. Now and then a default for the last parameter, or both, and calls that leave them out
+    (`TT{Int, Bool}`, #2088), which the program defines first, and `typeof(println)` (#2088), alone and in a
+    union, with the functions `println` and `isa` as values. Now and then a default for the last parameter, or both, and calls that leave them out
     (#739): a parameter then sometimes has the function's own name, or the name of a function or a
     global that its default reads, and a default may assign an earlier parameter (#745). Or a Vararg
     last parameter (`b...`, `b::Int...`), called with one argument fewer or more (#739). A body or a

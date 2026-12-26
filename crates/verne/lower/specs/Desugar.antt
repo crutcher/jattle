@@ -31,15 +31,26 @@ pub data Kind : Type 0 where
   hard : Kind
   neutral : Kind
 
+-- A node of a computed signature type (#764, #1925, #2088), in the order 1.14 evaluates them, each
+-- pushing one value: a global of Main, read (`tn_name`); a literal, `NTuple{2, Int}`'s `2` (`tn_lit`); a
+-- quoted symbol, `Val{:a}`'s (`tn_sym`); `Core.apply_type` of the last `k + 1` values, a curly's head's and
+-- its `k` parameters' (`tn_apply k`, a curly's close); a call of the last `k + 1`, the callee's and its `k`
+-- arguments' (`tn_call k`, `typeof(g)`).
+pub data TNode : Type 0 where
+  tn_name : List ℕ → TNode
+  tn_lit : Lit → TNode
+  tn_sym : List ℕ → TNode
+  tn_apply : ℕ → TNode
+  tn_call : ℕ → TNode
+
 pub data PType : Type 0 where
   tname : List ℕ → PType
-  -- A curly type, `Type{T}` (#655), `Union{…}` or `Tuple{…}` (#739), nested (#764), any name its head
-  -- (#2088): its nodes in the
-  -- order 1.14 reads them (#1925), each a name (`none`), or a head's close (`some k`), which applies the
-  -- type `k + 1` nodes back, the head's name, to the last `k`. A curly is its head's name, its
-  -- parameters' nodes, then its close: `Union{Int, Tuple{}}` is `Union`, `Int`, `Tuple`, `Tuple` of 0,
-  -- `Union` of 2.
-  tcurly : List (List ℕ × Option ℕ) → PType
+  -- A computed type (#2088): a curly with any name as its head, `Type{T}` (#655), `Union{…}` and
+  -- `Tuple{…}` (#739) first, nested (#764); a call of a name, `typeof(g)`; literals and quoted symbols
+  -- among their parameters. Its nodes in the order 1.14 reads them (#1925): a curly is its head's name,
+  -- its parameters' nodes, then its close, so `Union{Int, Tuple{}}` is `Union`, `Int`, `Tuple`, apply 0,
+  -- apply 2; a call the same, its close a call.
+  tcurly : List TNode → PType
   -- The last parameter takes the rest of a call's arguments (#739): `ys...`, of type `Vararg{Any}`, and
   -- `ys::T...` with `T` a name, `Vararg{T}`.
   tva_any : PType
@@ -338,26 +349,33 @@ unfoldable pub curly_depth : ℕ
 curly_depth = Limits.type_depth lim.cli
 
 -- The nodes of a curly's parameters, each by `f`, after `acc`.
-abbrev pub curly_args : (Expr → Option (List (List ℕ × Option ℕ))) → List Expr → List (List ℕ × Option ℕ) → Option (List (List ℕ × Option ℕ))
+abbrev pub curly_args : (Expr → Option (List TNode)) → List Expr → List TNode → Option (List TNode)
 curly_args f [] acc = some acc
 curly_args f (t ∷ ts) acc = elim (f t) [ | some ns ↦ curly_args f ts (acc ++ ns) | none ↦ none ]
 
+-- The close of a form with `n` parameters by its head (#2088): a curly's `Core.apply_type`, a call's call;
+-- none for another head.
+abbrev pub close_of : Head → ℕ → Option TNode
+close_of h n = cond (same_head h Curly) (some (tn_apply n)) (cond (same_head h Call) (some (tn_call n)) none)
+
 -- A curly `c{T…}`'s nodes, its head any name (#2088; `Type{T}` #655, `Union{…}` and `Tuple{…}` #739 came
--- first): its head's name, its parameters' nodes by `f`, then its close. Lowering reads the head and applies
--- `Core.apply_type` as 1.14 does, so a head that takes no such parameters is the run's error, and one eval
--- lacks (`Vector`, #2061) is refused when the method is defined.
-abbrev pub curly_shape : (Expr → Option (List (List ℕ × Option ℕ))) → Expr → List Expr → Option (List (List ℕ × Option ℕ))
-curly_shape f (e_head h sp) (e_sym c s1 ∷ ts) =
-  cond (same_head h Curly)
-    (elim (curly_args f ts []) [ | some ns ↦ some ((c, none) ∷ (ns ++ ((c, some (length ts)) ∷ []))) | none ↦ none ])
-    none
+-- first), or a call `c(x…)`'s: the name's, its parameters' nodes by `f`, then its close. Lowering reads the
+-- head and applies `Core.apply_type` or calls it as 1.14 does, so a head that takes no such parameters is
+-- the run's error, and one eval lacks (`Vector`, #2061) is refused when the method is defined.
+abbrev pub curly_shape : (Expr → Option (List TNode)) → Expr → List Expr → Option (List TNode)
+curly_shape f (e_head h sp) (e_sym c s1 ∷ ts) = elim (close_of h (length ts)) [
+  | some k ↦ elim (curly_args f ts []) [ | some ns ↦ some (tn_name c ∷ (ns ++ (k ∷ []))) | none ↦ none ]
+  | none ↦ none
+]
 curly_shape f other args = none
 
--- A type's nodes, head first (#1925), `d` levels deep at most: a name is one node, a curly its head's,
--- its parameters', then its close.
-abbrev pub curly_nodes : ℕ → Expr → Option (List (List ℕ × Option ℕ))
+-- A type's nodes, head first (#1925), `d` levels deep at most: a name, a literal or a quoted symbol is
+-- one node, a curly or a call its head's, its parameters', then its close.
+abbrev pub curly_nodes : ℕ → Expr → Option (List TNode)
 curly_nodes zero e = none
-curly_nodes (suc d) (e_sym t sp) = some ((t, none) ∷ [])
+curly_nodes (suc d) (e_sym t sp) = some (tn_name t ∷ [])
+curly_nodes (suc d) (e_lit l sp) = some (tn_lit l ∷ [])
+curly_nodes (suc d) (e_quoted (e_sym x sp)) = some (tn_sym x ∷ [])
 curly_nodes (suc d) other = let (h, args) = spine other in curly_shape (curly_nodes d) h args
 
 -- The types a program names by a `Core.` path alone (#1650), as Core doesn't export them:
@@ -374,12 +392,13 @@ core_type_expr other = none
 -- Whether a type's nodes are a `Vararg{…}` as a whole (#2088): lowering decides a method's `isva` by its
 -- parameters' forms (`ys...`, `ys::T...`), so a `Vararg` curly as the whole type is refused, not read as
 -- one argument's type. Inside another curly (`Tuple{Vararg{Int}}`) it is a type like any other.
-abbrev pub va_curly : List (List ℕ × Option ℕ) → Bool
-va_curly [] = false
-va_curly ((x, k) ∷ rest) = same x (bytes "Vararg")
+abbrev pub va_curly : List TNode → Bool
+va_curly (tn_name x ∷ rest) = same x (bytes "Vararg")
+va_curly other = false
 
--- A parameter's type: a name, a type only Core's path names (`Core.Builtin`, #1650), or a curly with
--- a name as its head, nested up to `curly_depth` (#2088), but not a `Vararg{…}` as a whole.
+-- A parameter's type: a name, a type only Core's path names (`Core.Builtin`, #1650), or a computed type
+-- (#2088): a curly with a name as its head or a call of a name, nested up to `curly_depth`, but not a
+-- `Vararg{…}` as a whole.
 abbrev pub ptype_of : Expr → Option PType
 ptype_of (e_sym t sp) = some (tname t)
 ptype_of other = elim (core_type_expr other) [
