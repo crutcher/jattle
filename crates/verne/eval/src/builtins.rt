@@ -939,7 +939,7 @@ fn text_refusing(name: &[u8], vs: &[Value]) -> bool
 {
     let o = op_of(name);
     let reads = (o == 15) | (o == 16) | (o == 21) | (o == 22) | (o == 25) | (o == 26) | (o == 31) | (o == 50) | (o == 51) | (o == 57)
-        | ((28 <= o) & (o <= 30)) | ((58 <= o) & (o <= 68)) | (o == 83) | (o == 84);
+        | ((28 <= o) & (o <= 30)) | ((58 <= o) & (o <= 68)) | (o == 83) | (o == 84) | ((85 <= o) & (o <= 89));
     !(reads | concat_call(o, vs) | text_shape(o, vs) | text_no_method(o, vs)) & texts_in(vs)
 }
 
@@ -3143,6 +3143,92 @@ fn string_ctor(vs: &[Value]) -> Outcome
     Outcome::Thrown(Exception::Unsupported)
 }
 
+/// `SubString(s, i, j)` of a `String` or a `SubString` (`b.sub_cut`, #2199).
+fn sub_cut(v: &Value, i: u64, j: u64) -> Outcome
+    ensures { result ≡ b.sub_cut v.now i j }
+{
+    match v {
+        Value::Str(bs) => sub_new(bs, i, j),
+        Value::Sub(bs, o, n) => sub_of(bs, *o, *n, i, j),
+        _ => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+/// `SubString(s)` (`b.whole`): a `String` whole, a `SubString` itself.
+fn whole(v: &Value) -> Outcome
+    ensures { result ≡ b.whole v.now }
+{
+    match v {
+        Value::Str(bs) => Outcome::Ok(Value::Sub(Box::new(bs.as_ref().clone()), 0, bs.len() as u64)),
+        Value::Sub(bs, o, n) => Outcome::Ok(Value::Sub(Box::new(bs.as_ref().clone()), *o, *n)),
+        _ => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+/// `raw_substring(s, 1, k)` (`b.raw_prefix`): the first `k` code units, at the view's own offset.
+fn raw_prefix(v: &Value, k: u64) -> Outcome
+    ensures { result ≡ b.raw_prefix v.now k }
+{
+    match v {
+        Value::Str(bs) => Outcome::Ok(Value::Sub(Box::new(bs.as_ref().clone()), 0, k)),
+        Value::Sub(bs, o, _) => Outcome::Ok(Value::Sub(Box::new(bs.as_ref().clone()), *o, k)),
+        _ => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+/// `prevind(t, k)` of `k ≥ 1` (`b.prev_start`).
+fn prev_start(t: &[u8], k: u64) -> u64
+    ensures { result ≡ b.prev_start t.now k }
+{
+    if k <= 1 {
+        return 0;
+    }
+    text::thisind_in(t, k - 1)
+}
+
+/// `strip`, `lstrip`, `rstrip`, `chop` or `chomp` (85 to 89) of `v`, whose text is `t` (`b.trim`).
+fn trim(o: u64, v: &Value, t: &[u8]) -> Outcome
+    ensures { result ≡ b.trim o v.now t.now }
+{
+    if o == 85 {
+        return sub_cut(v, text::first_kept(t), text::last_kept(t));
+    }
+    if o == 86 {
+        return sub_cut(v, text::first_kept(t), text::last_index(t));
+    }
+    if o == 87 {
+        return sub_cut(v, 1, text::last_kept(t));
+    }
+    if o == 88 {
+        if t.len() == 0 {
+            return whole(v);
+        }
+        return sub_cut(v, 1, prev_start(t, text::last_index(t)));
+    }
+    raw_prefix(v, text::chomp_len(t))
+}
+
+/// `strip`, `lstrip`, `rstrip`, `chop` and `chomp` (`b.strip_op`).
+fn strip_op(o: u64) -> bool
+    ensures { result ≡ b.strip_op o }
+{
+    (85 <= o) & (o <= 89)
+}
+
+/// Operations 85 to 89 of one `String` or `SubString` (`b.strip_call`); any other call is refused.
+fn strip_call(o: u64, vs: &[Value]) -> Outcome
+    ensures { result ≡ b.strip_call o vs.now }
+{
+    if vs.len() == 1 {
+        return match &vs[0] {
+            Value::Str(bs) => trim(o, &vs[0], bs),
+            Value::Sub(bs, p, n) => trim(o, &vs[0], values::sub_bytes(bs, *p, *n)),
+            _ => Outcome::Thrown(Exception::Unsupported),
+        };
+    }
+    Outcome::Thrown(Exception::Unsupported)
+}
+
 /// A call of a builtin by name (`b.call_full`), appending what it prints (`b.printed`) to `out`: its
 /// `SubString` arguments read as their text where only that counts (`b.viewed`, #2199).
 pub fn call(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
@@ -3524,6 +3610,9 @@ fn call_inner(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
     }
     if o == 84 {
         return string_ctor(vs);
+    }
+    if strip_op(o) {
+        return strip_call(o, vs);
     }
     if ((52 <= o) & (o <= 56)) | ((69 <= o) & (o <= 82)) {
         return Outcome::Thrown(Exception::Unsupported);
