@@ -13,8 +13,14 @@
 //! modes (`worlds`, `gensyms`, `addresses`, #1571) are applied to Verne's text, as compare.ts's
 //! `renameWorlds`, `renameGensyms` and `renameAddresses` apply them (Julia's expectation was renamed
 //! when it was recorded); their cases are `tests/conformance/rename_cases.txt`, which both sides' tests
-//! run. `paths`, `frames` and `merged` already hold in-process (Verne names the file `FILE`, writes no
-//! stack trace, and `merged` is the binary's).
+//! run. `paths` and `merged` already hold in-process (Verne names the file `FILE`, and `merged` is the
+//! binary's).
+//!
+//! `frames` (#1544): an expectation records the user's frames of Julia's stack trace. Verne writes
+//! no trace yet (#1699), so every program with one is also `untraced`, and for those the
+//! expectation's trace is cut here as compare.ts's `agree` cuts it (`without_trace`). A `frames`
+//! program that isn't `untraced` is compared with its frames, byte for byte: Verne has no Base
+//! frames to drop.
 //!
 //! The float relation is compare.ts's `floatsAgree`: each float that `show` writes is compared by
 //! value, two Float64s agreeing when their bit patterns differ by at most `FLOAT_ULPS`, any NaN
@@ -160,17 +166,54 @@ pub fn mode_list(path: &[u8], source: &[u8]) -> Vec<u8> {
     }
 }
 
+/// Whether a program is `untraced` (#1544): Verne writes no stack trace for it yet, and its
+/// expectation's trace is cut before the two are compared.
+pub fn is_untraced(path: &[u8], source: &[u8]) -> bool {
+    names_mode(&mode_list(path, source), b"untraced")
+}
+
+/// `expected` without its stack traces, as compare.ts's `cutFrames`: each line `Stacktrace:` and the
+/// lines after it are cut, up to the line before the next that starts `in expression starting at `,
+/// or to the end.
+pub fn without_trace(expected: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut cutting = false;
+    let mut first = true;
+    let mut start = 0;
+    let mut k = 0;
+    while k <= expected.len() {
+        if k == expected.len() || expected[k] == 10 {
+            let line = &expected[start..k];
+            if !cutting && line == b"Stacktrace:" {
+                cutting = true;
+            }
+            if cutting && has_at(line, 0, b"in expression starting at ") {
+                cutting = false;
+            }
+            if !cutting {
+                if !first {
+                    out.push(10);
+                }
+                out.extend_from_slice(line);
+                first = false;
+            }
+            start = k + 1;
+        }
+        k += 1;
+    }
+    out
+}
+
+/// Whether `text` has a line that is `Stacktrace:`.
+pub fn has_trace(text: &[u8]) -> bool {
+    without_trace(text).len() != text.len()
+}
+
 /// How `run_check` compares a program, by its path and source (its header's modes, else its folder's
 /// default, else `exact`): whether by the float relation (`float`), and whether it names a mode that
 /// renames (`worlds`, `gensyms`, `addresses`, #1571).
 pub fn modes_of(path: &[u8], source: &[u8]) -> (bool, bool) {
-    let list = match header(source) {
-        Some(h) => h,
-        None => match folder_modes(COMPARE_DEFAULTS_TXT, &folder_of(path)) {
-            Some(d) => d,
-            None => b"exact".to_vec(),
-        },
-    };
+    let list = mode_list(path, source);
     let float = names_mode(&list, b"float");
     let renames = names_mode(&list, b"worlds") | names_mode(&list, b"gensyms") | names_mode(&list, b"addresses");
     (float, renames)
@@ -561,7 +604,14 @@ pub fn agrees_with_julia(path: &[u8], source: &[u8], expected: &[u8], ours: &[u8
     let list = mode_list(path, source);
     let float = names_mode(&list, b"float");
     let renamed = renamed_by(&list, ours);
-    let want = with_profile(PROFILE_DIFFERENCES_TXT, path, expected);
+    let mut want = with_profile(PROFILE_DIFFERENCES_TXT, path, expected);
+    if is_untraced(path, source) {
+        if has_trace(ours) {
+            why.push(b"the program is `untraced`, and verne writes a stack trace: compare it `frames` without `untraced`\n");
+            return false;
+        }
+        want = without_trace(&want);
+    }
     if float {
         floats_agree(&want, &renamed, why)
     } else {
