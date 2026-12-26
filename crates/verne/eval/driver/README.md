@@ -2,7 +2,9 @@
 
 Runs M4 programs, and calls [`eval`](..)'s builtins, on lines of standard input, for the differential test against Julia
 ([`tools/typescript/src/difftest.ts`](../../../../tools/typescript/src/difftest.ts) `eval`). The interpreter is proved; this driver is
-unproved because it only reads and writes.
+unproved because it only reads and writes. The cases come from
+[`tools/typescript/lib/difftest_gens/eval.ts`](../../../../tools/typescript/lib/difftest_gens/eval.ts) and, for `run`'s M4
+programs, `common.ts`'s `genM4Program` (#1989).
 
 ## Running it
 
@@ -36,7 +38,7 @@ printf 'call 2 2 1 1 1 1 0 0\ncall 20 2 0 ffffffffffffffba 1 0 0 0\n' | bazel-bi
     (the driver's `str_name`), on the first `n` arguments. An argument's first hex digit is its kind and
     the rest its payload: `1` an `Int64` (16 digits), `2` a `String` (its bytes as hex pairs, so zero
     bytes survive), `3` a `Char` (Julia's word, 8 digits), `4` a `UnitRange{Int64}` (its first and last, 16 digits each). The outcome, then the printed bytes.
-    `difftest.py` lets a refusal (`Unsupported`) agree with any answer here, and `--tally` counts them
+    `difftest.ts` lets a refusal (`Unsupported`) agree with any answer here, and `--tally` counts them
     by Julia's answer: the string functions still missing.
   - `intr k a b c`, each word in hex (#1539): float intrinsic `k`, its index in `eval.jl`'s `INTRINSICS`
     (the driver's `intrinsic_name`: `bitcast` twice, to `Int64` and to `Float64`), called by its

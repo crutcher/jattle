@@ -362,6 +362,85 @@ def assigns(tree):
     return isinstance(tree, Node) and tree.head == "="
 
 
+def gen_m4_program(c):
+    """Programs for M4's evaluator (#286): statements, as `;` or line breaks, of Int64, Bool and
+    `nothing` expressions over the builtins `eval` has, globals `x` and `y` (and `z`, never set),
+    comparison chains, `&&`, `||`, `begin` blocks, and `print` and `println`; half of them with
+    floats, `/` and the conversions. No wide literals or other functions: those are Unsupported, by
+    design (#293)."""
+    ops = OPERATORS["m4prog"]
+    # Not `&(..)`: Julia reads it as the old `ccall` address syntax, an error.
+    calls = ["div", "rem", "mod", "fld", "cld", "xor", "println", "print", "+", "*", "|"]
+
+    # Half the programs have floats, `/` and the conversions.
+    with_floats = c.draw(1) == 1
+    if with_floats:
+        ops = ops + ["/"]
+        calls = calls + ["Float64", "Int64", "Bool"]
+
+    def literal():
+        k = c.draw(11 if with_floats else 8)
+        if k >= 9:
+            return pick(c, ["1.5", "0.1", "5.0e-5", "1.0e300", "-0.0", "3.0"])
+        if k < 7:
+            return str(c.draw(20))
+        return ["9223372036854775807", "-9223372036854775808", "4611686018427387904"][k - 7]
+
+    def expr(depth):
+        k = c.draw(10) if depth > 0 else c.draw(2)
+        make = lambda _: expr(depth - 1)
+        if k == 0:
+            return atom(literal())
+        if k == 1:
+            return atom(pick(c, ["x", "y", "x", "y", "x", "y", "true", "z"]))
+        if k == 2:
+            return atom(pick(c, ["true", "false", "nothing"]))
+        if k in (3, 4, 5):
+            return infix(c, pick(c, ops), lambda: expr(depth - 1), name=lambda: atom("x"))
+        if k == 6:
+            return template("(call-pre ?op ?a:expr)").fill(make, op=pick(c, ["-", "!", "~", "+"]))
+        if k == 7:
+            return template(pick(c, ["?a:expr", "(block-p ?a:expr)", "(block-p ?a:expr ?b:expr)"])).fill(make)
+        if k == 8:
+            return call(pick(c, calls), arguments(depth - 1))
+        if k == 9:
+            return comparison(c, [expr(depth - 1), "<", expr(depth - 1), "<=", expr(depth - 1)])
+        return template("(= ?x ?a:expr)").fill(make, x=pick(c, ["x", "y"]))
+
+    def arguments(depth):
+        """Up to three arguments, now and then a keyword one (#307), which no builtin takes. Each name
+        once in a call, since a repeated one is an error in Julia's lowering: an assignment that would
+        repeat one is in a block."""
+        names, args = ["x", "y"], []
+        for _ in range(c.draw(3)):
+            a = expr(depth)
+            if assigns(a):
+                if a.children[0].text in names:
+                    names.remove(a.children[0].text)
+                else:
+                    a = template("(block-p ?a)").fill(a=a)
+            elif names and c.draw(9) == 0:
+                a = template("(= ?x ?a)").fill(x=names.pop(), a=a)
+            args.append(a)
+        return args
+
+    def statement():
+        k = c.draw(5)
+        if k < 2:
+            return template("(= ?x ?a)").fill(x=pick(c, ["x", "y"]), a=expr(c.draw(3)))
+        if k == 2:
+            return call("println", arguments(c.draw(2)))
+        if k == 3:
+            return template("(block ?body...)").fill(body=[statement() for _ in range(1 + c.draw(1))])
+        return expr(c.draw(3))
+
+    # Most programs set `x` and `y` first, so that fewer stop at an UndefVarError.
+    first = [] if c.draw(3) == 0 else [
+        template("(= x ?a)").fill(a=literal()),
+        template("(= y ?a)").fill(a=pick(c, ["true", "false", literal()]))]
+    return program(c, first + [statement() for _ in range(1 + c.draw(4))])
+
+
 def m4_expr(c, depth):
     """One of M4's expressions, nested `depth` deep."""
     expr = lambda d: m4_expr(c, d)
@@ -1377,8 +1456,8 @@ GENERATORS = {
     "exponent": gen_exponent,
     "base": gen_base,
     "f64any": gen_f64_any,
-    # eval.py's generators use these too; registered here since base.py went (#1981), so the case
-    # server's `gen` check keeps them equal to common.ts's.
+    # eval's generators used these (eval.py went, #1989; they are common.ts's); registered here since
+    # base.py went (#1981), so the case server's `gen` check keeps them equal to common.ts's.
     "f64bits": gen_f64_bits,
     "intnear": gen_int_near,
     "f64print": gen_f64_print,
@@ -1390,6 +1469,9 @@ GENERATORS = {
     "esctext": gen_escape_text,
     "charlit": gen_char_literal,
     "chartext": gen_char_text,
+    # check_coverage.py and difftest_test.py's ProgramsTest use M4's programs too; here since eval.py went
+    # (#1989), so the case server's `gen` check keeps them equal to common.ts's.
+    "m4prog": gen_m4_program,
     "m4expr": gen_m4_expr,
     "m5prog": gen_m5_program,
     "defprog": gen_def_program,
