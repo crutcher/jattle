@@ -1,0 +1,60 @@
+//! An Int64 shift by one takes 228 moves through unsigned and reinterpret.
+//! Save its operands in place and account for one move at each tick.
+use crate::data::{Frame, Mode, Op, Rhs, Word};
+use crate::execute::{fetch, read};
+use crate::stack::{put, ready};
+ghost { use basis.Shift as Q };
+ghost { use julia.State as S };
+ghost { from std.List use reverse };
+
+/// An arithmetic right shift by one on the bits of a Julia Int64.
+pub fn half(x: u64) -> u64
+    ensures { result ≡ Q.half x }
+{
+    if x < 9223372036854775808 { return x / 2; }
+    9223372036854775808 + x / 2
+}
+
+fn operand(f: &Frame) -> Option<u64>
+    ensures { (x : ℕ) → result ≡ Some x → Q.Shift f.now x }
+{
+    if !ready(false, f.method) { return None; }
+    let Some(Op::Assign(_, Rhs::Two(a, b, c))) = fetch(f) else { return None; };
+    let Some(Word::Shift) = read(f, a) else { return None; };
+    let Some(Word::Int(x)) = read(f, b) else { return None; };
+    let Some(Word::Int(1)) = read(f, c) else { return None; };
+    Some(x)
+}
+
+fn advance(f: &mut Frame, mode: &mut Mode, n: usize) -> bool
+    requires { mode.old ≡ (S.statement, n) }
+    ensures {
+        (fs : _) → specs.Move (Q.resume false mode.old (f.old ∷ fs) None)
+                              (Q.resume false mode.new (f.new ∷ fs) None) result
+    }
+{
+    if n >= 228 { return false; }
+    let Some(x) = operand(f) else { return false; };
+    if n < 227 {
+        *mode = Mode::Shifting(n + 1);
+        return true;
+    }
+    if put(f, Word::Int(half(x))) {
+        *mode = Mode::Going;
+        return true;
+    }
+    false
+}
+
+pub fn attempt(xs: &mut Vec<Frame>, mode: &mut Mode, n: usize) -> bool
+    requires { mode.old ≡ (S.statement, n) }
+    ensures {
+        specs.Move (Q.resume false mode.old (reverse xs.old) None)
+                   (Q.resume false mode.new (reverse xs.new) None) result
+    }
+{
+    let Some(mut f) = xs.pop() else { return false; };
+    let moved = advance(&mut f, mode, n);
+    xs.push(f);
+    moved
+}

@@ -1,0 +1,62 @@
+#![targets("x86_64-linux")]
+#![total]
+#![never_panics]
+
+//! A borrowed vector in the programs image. The same driver can use
+//! either the single-move reader alone or that reader plus a compiled row.
+use reader::Machine;
+use stackless::{Input, Reason};
+use jump::Engine;
+mod row;
+ghost { use Rattle.jump.specs.Rule as R };
+ghost { use basis.Prefix as P };
+ghost { from basis.ProgramsImage use image };
+
+#[derive(Drop)]
+struct Read {
+    fast: bool,
+}
+
+impl Engine<Machine> for Read {
+    ghost state = { λ s. s };
+
+    fn block(&self, s: &mut Machine, left: usize) -> usize {
+        if !self.fast { return 0; }
+        jump(s, left)
+    }
+
+    fn tick(&self, s: &mut Machine, log: &[(usize, Input)], n: usize, b: usize) -> Option<Reason> {
+        if s.over.is_some() { return Some(Reason::Over); }
+        if stackless::quiet(log, n) && reader::tick(s) { return None; }
+        Some(Reason::NotCovered)
+    }
+
+    fn done(&self, s: &Machine) -> bool {
+        s.over.is_some()
+    }
+}
+
+pub fn jump(s: &mut Machine, left: usize) -> usize
+    ensures { R.Block s.old left s.new result }
+{
+    pick(row::WORLD, s, left)
+}
+
+pub fn pick(world: usize, s: &mut Machine, left: usize) -> usize
+    ensures { R.Pick image.defs.events world s.old left s.new result }
+{
+    if world != row::WORLD { return 0; }
+    if s.cursor != 0 || s.over.is_some() { return 0; }
+    row::enter(s.pc, &mut s.slots, &mut s.vals, &s.xs, left)
+}
+
+/// The machine starts just after dispatch. A budget here counts moves
+/// from that state, as it does at every subsequent pause.
+pub fn run(s: &mut Machine, log: &[(usize, Input)], budget: usize, fast: bool) -> (usize, Reason)
+    ensures { P.Report s.old log.now budget s.new result }
+{
+    jump::drive(&Read { fast }, s, log, budget)
+}
+
+#[cfg(test)]
+mod tests;

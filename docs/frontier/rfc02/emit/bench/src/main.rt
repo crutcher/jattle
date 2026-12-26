@@ -1,0 +1,90 @@
+//! One sample per function. With no arguments run the generated code.
+//! An extra argument selects the ordinary interpreter.
+#![targets("x86_64-linux")]
+
+use core::hint::black_box;
+use stackless::{first, pair, Reason};
+use stackless::data::{Machine, Word};
+use std::{env, time::Instant};
+ghost { use basis.Prefix as P };
+
+#[total]
+fn perform(s: &mut Machine, fast: bool, budget: usize) -> (usize, Reason)
+    ensures { P.Report s.old [] budget s.new result }
+{
+    if fast {
+        emit::run(s, &[], budget)
+    } else {
+        stackless::run(s, &[], budget)
+    }
+}
+
+// Each call includes boot, dispatch, return and dropping the machine.
+// A zero count marks an incomplete call or a result of the wrong type.
+#[derive(Clone, Copy)]
+enum Call { Scalar(Word), Total, Gcd }
+
+fn once(fast: bool, fun: Call, x: u64, y: Option<u64>) -> (usize, u64) {
+    if let Call::Gcd = fun {
+        let Some(b) = y else { return (0, 0); };
+        let mut s = base_jump::start(black_box(x), black_box(b));
+        let (n, why) = base_jump::run(&mut s, &[], 1_000_000, fast);
+        if let Reason::Over = why {
+            if let Some(bits) = base_jump::value(&s) { return (n, bits); }
+        }
+        return (0, 0);
+    }
+    let Call::Scalar(fun) = fun else {
+        let mut s = reader::start(vec![black_box(x); 1024]);
+        let (n, why) = vector_jump::run(&mut s, &[], 999_999, fast);
+        if let Reason::Over = why {
+            if let Some(reader::Word::Int(bits)) = s.over {
+                return (n + 1, bits);
+            }
+        }
+        return (0, 0);
+    };
+    let a = Word::Int(black_box(x));
+    let mut s = match y {
+        Some(b) => pair(false, fun, a, Word::Int(black_box(b))),
+        None => first(false, fun, a),
+    };
+    let (moves, why) = perform(&mut s, fast, 1_000_000);
+    if let Reason::Over = why {
+        if let Some(Word::Int(bits)) = s.over {
+            return (moves, bits);
+        }
+    }
+    (0, 0)
+}
+
+#[unconfined]
+fn sample(fast: bool, name: &str, fun: Call, x: u64, y: Option<u64>) {
+    let (moves, bits) = once(fast, fun, x, y);
+    let calls = if fast { 128u64 } else { 1u64 };
+    let start = Instant::now();
+    for _ in 0u64..calls {
+        let (n, v) = black_box(once(fast, fun, x, y));
+        if n == 0 || n != moves || v != bits {
+            println!("incomplete or inconsistent run of {}", name);
+            return;
+        }
+    }
+    let ns = start.elapsed().as_nanos();
+    let engine = if fast { "emit" } else { "interpreted" };
+    println!("{}\t{}\t{}\t{}\t{}\t{}", engine, name, calls, ns, moves, bits);
+}
+
+#[unconfined]
+fn main() {
+    let mut args = env::args();
+    args.next_bytes();
+    let fast = args.next_bytes().is_none();
+    sample(fast, "s", Call::Scalar(Word::Sum), 4096, None);
+    sample(fast, "gcds", Call::Scalar(Word::Gcds), 8193, Some(8191));
+    sample(fast, "power", Call::Scalar(Word::Power), 3, Some(6148914691236517205));
+    sample(fast, "pairs", Call::Scalar(Word::Pairs), 91, None);
+    sample(fast, "twice", Call::Scalar(Word::Twice), 2048, None);
+    sample(fast, "total", Call::Total, 1, None);
+    sample(fast, "Base.gcd", Call::Gcd, 4611686018427387903, Some(1));
+}

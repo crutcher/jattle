@@ -1,0 +1,118 @@
+//! Compare checkpoint bytes, including dead SSA cells, after every move.
+use super::{jump as enter, pick, run, rows};
+use stackless::{first, pair, Input, Reason};
+use stackless::data::{Frame, Machine, Method, Mode, Word};
+use checkpoint::snapshot;
+use testkit::{Env, Failure, Log, Rng};
+
+fn same(a: &Machine, b: &Machine) -> bool {
+    let Some(x) = snapshot(a) else { return false; };
+    let Some(y) = snapshot(b) else { return false; };
+    show::bytes::same(&x, &y)
+}
+
+fn compare(mut a: Machine, mut b: Machine, limit: usize) -> bool {
+    let (n, p) = run(&mut a, &[], limit);
+    let (k, q) = stackless::run(&mut b, &[], limit);
+    let ends = matches!((p, q), (Reason::Budget, Reason::Budget) | (Reason::Over, Reason::Over));
+    n == k && ends && same(&a, &b)
+}
+
+fn unary(w: Word, n: u64) -> Machine {
+    first(false, w, Word::Int(n))
+}
+
+fn binary(w: Word, x: u64, y: u64) -> Machine {
+    pair(false, w, Word::Int(x), Word::Int(y))
+}
+
+#[test]
+#[partial]
+fn every_budget_pure() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        for n in 0usize..512 {
+            log.expect(compare(unary(Word::Sum, 20), unary(Word::Sum, 20), n), b"sum");
+            log.expect(compare(unary(Word::Pairs, 5), unary(Word::Pairs, 5), n), b"nested loops");
+            log.expect(compare(unary(Word::Twice, 4), unary(Word::Twice, 4), n), b"nested calls");
+            if n > 0 {
+                log.expect(compare(binary(Word::Gcds, 89, 55), binary(Word::Gcds, 89, 55), n), b"both arms");
+                log.expect(compare(binary(Word::Gcds, 0, 5), binary(Word::Gcds, 0, 5), n), b"no progress in Julia");
+            }
+        }
+        for n in 1usize..812 {
+            log.expect(compare(binary(Word::Power, 3, 5), binary(Word::Power, 3, 5), n), b"odd and even");
+        }
+        // Initial binary calls have no checkpoint tag.
+        let mut z = binary(Word::Power, 3, 5);
+        log.expect(matches!(run(&mut z, &[], 0), (0, Reason::Budget)), b"no move");
+        log.expect(!z.deep && z.over.is_none() && z.stack.is_empty() &&
+            matches!(&z.mode, Mode::Pair(false, Word::Power, Word::Int(3), Word::Int(5))), b"still at dispatch");
+        log.expect(compare(unary(Word::Sum, u64::MAX), unary(Word::Sum, u64::MAX), 16), b"negative");
+        let max = (1u64 << 63) - 1;
+        log.expect(compare(unary(Word::Sum, max), unary(Word::Sum, max), 87), b"wrap");
+        log.expect(compare(binary(Word::Gcds, u64::MAX, 3), binary(Word::Gcds, u64::MAX, 3), 155), b"signed");
+        Ok(())
+    }).finish()
+}
+
+// A driver which always declined would also pass the comparisons above.
+fn jumps(mut a: Machine, mut b: Machine, start: usize, left: usize, expected: usize) -> bool {
+    if !matches!(stackless::run(&mut a, &[], start), (_, Reason::Budget)) { return false; }
+    let n = enter(&mut a, left);
+    if n != expected { return false; }
+    stackless::run(&mut b, &[], start);
+    stackless::run(&mut b, &[], n);
+    same(&a, &b)
+}
+
+#[test]
+#[partial]
+fn paths_pure() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        log.expect(jumps(unary(Word::Sum, 20), unary(Word::Sum, 20), 51, 247, 240), b"resume on a back edge");
+        log.expect(jumps(binary(Word::Gcds, 89, 55), binary(Word::Gcds, 89, 55), 3, 338, 338), b"both arms and exit");
+        log.expect(jumps(binary(Word::Gcds, 12, 18), binary(Word::Gcds, 12, 18), 3, 35, 0), b"reserve longer arm");
+        log.expect(jumps(binary(Word::Power, 3, 5), binary(Word::Power, 3, 5), 4, 806, 806), b"shift and exit");
+        log.expect(jumps(unary(Word::Pairs, 4), unary(Word::Pairs, 4), 3, 233, 233), b"two heads and exit");
+        log.expect(jumps(unary(Word::Twice, 4), unary(Word::Twice, 4), 1, 231, 2), b"stop at call");
+        log.expect(jumps(unary(Word::Twice, 4), unary(Word::Twice, 4), 6, 231, 96), b"callee with caller");
+        log.expect(jumps(unary(Word::Twice, 4), unary(Word::Twice, 4), 226, 5, 5), b"add and return");
+        Ok(())
+    }).finish()
+}
+
+#[test]
+#[partial]
+fn guards_pure() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut a = unary(Word::Sum, 10);
+        let inputs = [(0, Input::Quiet), (0, Input::Quiet), (0, Input::Quiet), (0, Input::Event(1))];
+        log.expect(matches!(run(&mut a, &inputs, 300), (3, Reason::NotCovered)), b"explicit event at head");
+        let Some(mut f) = a.stack.pop() else { return Err(Failure::message(b"missing head")); };
+        log.expect(matches!(pick(rows::WORLD + 1, &mut f, 50), (0, None)), b"new definition");
+        log.expect(matches!(pick(rows::WORLD, &mut f, 50), (24, None)), b"current image");
+        let mut bad = Frame {
+            method: Method::Twice, pc: 6, slots: vec![Some(Word::Twice), Some(Word::Int(5))],
+            vals: vec![Some(Word::Minus), None, Some(Word::Int(4)), None, Some(Word::Int(1)), None, None],
+        };
+        log.expect(matches!(pick(rows::WORLD, &mut bad, 50), (0, None)), b"SSA holds another function");
+        let mut wrong = Frame {
+            method: Method::Twice, pc: 1, slots: vec![Some(Word::Twice), Some(Word::Bool(false))],
+            vals: vec![None, None, None, None, None, None, None],
+        };
+        log.expect(matches!(pick(rows::WORLD, &mut wrong, 50), (0, None)), b"wrong argument type");
+        Ok(())
+    }).finish()
+}

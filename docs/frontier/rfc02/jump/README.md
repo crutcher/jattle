@@ -68,6 +68,17 @@ waiting and refusal. It does not guarantee coverage, identical stopping
 counts or a particular checkpoint encoding. Lowering, image export and
 the Rattle compiler remain outside these proofs.
 
+## Installing another table
+
+[Table](src/lib.rt) requires an `Action` for every frame and allowance.
+Use `run_with` or `jump_with` with a table that meets this contract. The
+original `run` and `jump` select the two hand-written examples.
+
+The general driver `drive` takes an `Engine`. Its state projection must
+work for both a bounded block and a single tick. One prefix proof then
+serves the frame table and other representations, including the
+read-only heap adapter in [emit](../emit).
+
 ## Entering and leaving
 
 Both methods reach pc 3 after dispatch and two assignments.

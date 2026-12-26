@@ -1,0 +1,152 @@
+#![targets("x86_64-linux")]
+#![total]
+#![never_panics]
+
+//! A compact stack for the nonzero arm of Base.gcd in BaseImage.
+//! The old operands at a loop head recover the dead slots and SSA cells.
+use core::marker::Model;
+use jump::Engine;
+use stackless::{Input, Reason};
+mod row;
+ghost { use Rattle.base_jump.specs.Paths as G };
+ghost { use Rattle.base_jump.specs.Cursor as C };
+ghost { use Rattle.jump.specs.Rule as R };
+ghost { use Rattle.stackless.specs as I };
+ghost { use basis.Prefix as P };
+ghost { use julia.State as S };
+ghost { use unknown.BaseCalls as B };
+ghost { from unknown.BaseImage use image };
+ghost { from julia.Rows use int };
+
+#[derive(Clone, Copy)]
+enum Point {
+    Start(u64, u64),
+    Head(u64, u64, u64, u64, u64, u64, Option<(u64, u64, u64)>),
+    Ready(u64, u64, u64),
+    Done(u64, u64, u64),
+}
+
+impl Model for Point {
+    ghost Value = { G.Point };
+    ghost Start = { G.start };
+    ghost Head = { G.head };
+    ghost Ready = { G.ready };
+    ghost Done = { G.done };
+}
+
+#[derive(Drop)]
+pub struct Machine {
+    point: Point,
+    cursor: usize,
+}
+
+impl Model for Machine {
+    ghost Value = { S.State };
+    ghost Machine = { λ point cursor. specs.state point cursor };
+}
+
+pub fn start(x: u64, y: u64) -> Machine
+    ensures { result ≡ G.entry B.main x y }
+{
+    Machine { point: Point::Start(x, y), cursor: 0 }
+}
+
+pub fn value(s: &Machine) -> Option<u64>
+    ensures { (r : ℕ) → result ≡ Some r → s.now.over ≡ Some (S.returned (int r)) }
+{
+    if let Point::Done(_, _, r) = s.point { return Some(r); }
+    None
+}
+
+/// Execute one whole path under its exact move price.
+pub fn jump(s: &mut Machine, left: usize) -> usize
+    ensures { R.Block s.old left s.new result }
+{
+    pick(row::WORLD, s, left)
+}
+
+pub fn pick(world: usize, s: &mut Machine, left: usize) -> usize
+    ensures { R.Pick image.defs.events world s.old left s.new result }
+{
+    if world != row::WORLD { return 0; }
+    if s.cursor != 0 { return 0; }
+    let Some((k, to)) = row::decode(s.point) else { return 0; };
+    if k > left { return 0; }
+    s.point = to;
+    k
+}
+
+// The count of moves before we need the next frame. An unsupported
+// arm gets no delay and goes straight to the checked decoder.
+fn delay(p: Point) -> usize
+    ensures { C.Wait p result }
+{
+    match p {
+        Point::Start(x, y) => {
+            if x == 0 || y == 0 || x == 1 << 63 || y >= 1 << 63 { return 0; }
+            if word::zeros(y) >= 64 { return 0; }
+            return 325;
+        }
+        Point::Head(_, _, k, a, _, za, _) => {
+            if a == 0 {
+                if k >= 64 { return 0; }
+                return 250;
+            }
+            if a >= 1 << 63 || za >= 64 { return 0; }
+            return 327;
+        }
+        _ => 0,
+    }
+}
+
+/// A tick consumes just one definition move. Keep the inputs until the
+/// last move installs the next frame.
+fn step(s: &mut Machine) -> bool
+    ensures { I.Move s.old s.new result }
+{
+    if let Point::Done(_, _, _) = s.point { return false; }
+    let delay = delay(s.point);
+    if s.cursor < delay {
+        s.cursor += 1;
+        return true;
+    }
+    let Some((k, to)) = row::decode(s.point) else { return false; };
+    if s.cursor >= k { return false; }
+    s.cursor += 1;
+    if s.cursor < k { return true; }
+    s.cursor = 0;
+    s.point = to;
+    true
+}
+
+#[derive(Drop)]
+struct Binary {
+    fast: bool,
+}
+
+impl Engine<Machine> for Binary {
+    ghost state = { λ s. s };
+
+    fn block(&self, s: &mut Machine, left: usize) -> usize {
+        if self.fast { jump(s, left) } else { 0 }
+    }
+
+    fn tick(&self, s: &mut Machine, log: &[(usize, Input)], n: usize, b: usize) -> Option<Reason> {
+        if let Point::Done(_, _, _) = s.point { return Some(Reason::Over); }
+        if stackless::quiet(log, n) && step(s) { return None; }
+        Some(Reason::NotCovered)
+    }
+
+    fn done(&self, s: &Machine) -> bool {
+        matches!(s.point, Point::Done(_, _, _))
+    }
+}
+
+pub fn run(s: &mut Machine, log: &[(usize, Input)], budget: usize, fast: bool) -> (usize, Reason)
+    ensures { P.Report s.old log.now budget s.new result }
+{
+    jump::drive(&Binary { fast }, s, log, budget)
+}
+
+#[cfg(test)]
+mod tests;

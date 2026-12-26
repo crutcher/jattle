@@ -1,0 +1,92 @@
+-- A compressed stack for the long, deterministic Int64 shift by one.
+from Prim.Native.Nat use ℕ, zero, suc, ◌^◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Bool use Bool, false, cond
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from julia.State use Arg, Doing, Ending, Frame, State, Val, assign, call, quiet, statement
+from julia.Rows use int
+from julia.Bits use negative
+from julia.Lists use at1
+from julia.Step use move, put_value
+from julia.Choice use ours
+from basis.Effect use Calls, Read, active, push, two, whole
+from basis.Frames use fn, frame, state, template, world, finished
+
+abbrev pub half : ℕ → ℕ
+half x = cond (negative 64 x) (2 ^ 64 - (2 ^ 64 - x + 2 - 1) / 2) (x / 2)
+
+abbrev step : State → State
+step = move ours 0 quiet
+
+abbrev steps : ℕ → State → State
+steps zero s = s
+steps (suc n) s = steps n (step s)
+
+abbrev entry : ℕ → Frame
+entry x = template false 267 [ fn 149, int x, int 1 ] []
+
+call_shift : (x : ℕ) → Calls false (fn 149) [ int x, int 1 ] (push (entry x))
+call_shift x k f stack fs = refl
+
+-- The first move dispatches. Reduction checks the other 227, including
+-- the return into an arbitrary suspended assignment.
+body : (x : ℕ) (f : Frame) (fs : List Frame) →
+    steps 227 (active false (entry x ∷ f ∷ fs)) ≡ active false (put_value (int (half x)) f ∷ fs)
+body x f fs = refl
+
+abbrev pub Shift : Frame → ℕ → Type 0
+Shift f x = (fs : List Frame) →
+    steps 228 (active false (f ∷ fs)) ≡ active false (put_value (int (half x)) f ∷ fs)
+
+pub checked : (f : Frame) (i x : ℕ) (a b c : Arg) →
+    f.world ≡ world false → f.afterwards ≡ none →
+    at1 f.body.code f.pc ≡ some (assign i (call [ a, b, c ])) →
+    Read f a (fn 149) → Read f b (int x) → Read f c (int 1) → Shift f x
+checked f i x a b c w h op r t u fs =
+  let d = push (entry x) in
+  ap (steps 227) (whole false f fs (assign i (call [ a, b, c ])) d op h
+    (two false f a b c (fn 149) (int x) (int 1) d w r t u (call_shift x))) ∙ body x f fs
+
+-- A nonzero cursor stands for the entire stack inside the call. Keeping
+-- the explicit ending field also gives a meaning to malformed checkpoints.
+abbrev pub resume : Bool → Doing × ℕ → List Frame → Option Val → State
+resume d k fs o = record (steps k.1 (state d k.0 fs o)) { over = finished o }
+
+next : (n : ℕ) (s : State) → steps (suc n) s ≡ step (steps n s)
+next zero s = refl
+next (suc n) s = next n (step s)
+
+-- Once over, a state stays over. A call that returns into its caller has
+-- therefore had no earlier ending to lose at a pause inside the call.
+stays : (n : ℕ) (s : State) (e : Ending) → s.over ≡ some e → steps n s ≡ s
+stays zero s e h = refl
+stays (suc n) s e h =
+  let last : step s ≡ s = rw h refl in ap (steps n) last ∙ stays n s e h
+
+live : (n k : ℕ) (s : State) → k ≤ n → (steps n s).over ≡ none → (steps k s).over ≡ none
+live n zero s h e = start s.over refl
+  where
+    start : (o : Option Ending) → s.over ≡ o → s.over ≡ none
+    start none q = q
+    start (some t) q = sym (ap (λ u. u.over) (stays n s t q)) ∙ e
+live zero (suc k) s h e = absurd omega
+live (suc n) (suc k) s h e = live n k (step s) (omega) e
+
+current : (f : Frame) (x n : ℕ) (fs : List Frame) → Shift f x → n ≤ 228 →
+    resume false (statement, n) (f ∷ fs) none ≡ steps n (active false (f ∷ fs))
+current f x n fs p h =
+  let s = active false (f ∷ fs) in
+  let q = live 228 n s h (ap (λ u. u.over) (p fs)) in
+  ap (λ o. record (steps n s) { over = o }) (sym q)
+
+pub pause : (f : Frame) (x n : ℕ) → Shift f x → n < 227 → (fs : List Frame) →
+    resume false (statement, n + 1) (f ∷ fs) none ≡ step (resume false (statement, n) (f ∷ fs) none)
+pause f x n p h fs =
+  let eq : n + 1 ≡ suc n = omega in
+  rw eq (current f x (suc n) fs p (omega) ∙ next n (active false (f ∷ fs)) ∙
+    ap step (sym (current f x n fs p (omega))))
+
+pub finish : (f : Frame) (x : ℕ) → Shift f x → (fs : List Frame) →
+    active false (put_value (int (half x)) f ∷ fs) ≡ step (resume false (statement, 227) (f ∷ fs) none)
+finish f x p fs = sym (p fs) ∙ next 227 (active false (f ∷ fs)) ∙ ap step (sym (current f x 227 fs p (omega)))
