@@ -164,6 +164,22 @@ none a layer that was broken when handed off:
 An agent's own checks can't find these. The batch presubmit does, so the cost is the time a batch
 waits for the repair, and it grows with the number of layers in flight in one crate.
 
+**The mutant sample failed batches that weren't at fault** (later on 12-25, #2014). B30 and B31
+failed at the last stage, 20 and 27 minutes in, on survivors in `bigint`, and nothing merged for
+over an hour. The sample took a batch's crates from its diff since the merge base with `main`, and
+squash merges leave that base behind: every layer `main` had landed since counted as the batch's,
+31 crates where B31 changed 5. The merge queue's workaround was to refuse a batch not rebased onto
+today's `main`. Since #2014:
+- the sample, and `--smoke`'s list of what changed, take the head's own files: those that differ
+  from `main`'s tree and also changed since the merge base (`mutants.py`'s `changed_paths`). A replay
+  of B31's head against its base picks no `bigint`. B30 did change `bigint`'s directory (#1715 moved
+  its laws into `bigint_testing`, a nested library with no record yet, so it counts as `bigint`);
+- a survivor that `main` has too, in a file the batch leaves as it is, with no spec, record, BUILD
+  file or test of the crate changed, is reported for the merge coordinator to file or record, and
+  doesn't fail the batch;
+- the sample runs first of the Bazel stages, before the build: on B30's and B31's logs, about 8 and
+  11 minutes sooner.
+
 **Merge conflicts are mostly in files where every layer adds a row.** About 150 conflicted files
 came up across rebases and batches, in 77 distinct files. The most frequent:
 
