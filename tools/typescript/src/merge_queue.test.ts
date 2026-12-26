@@ -4,7 +4,7 @@ import { afterAll, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { definedName, deletedButImported, strayFiles, duplicateImports, duplicateTsImports, git, importedButUndefined, liftedWarnings, moduleFiles, unbalancedAntt, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Runner, type Stack } from "../lib/merge_queue.ts";
+import { commitKey, definedName, deletedButImported, stalePorts, strayFiles, duplicateImports, duplicateTsImports, git, importedButUndefined, liftedWarnings, moduleFiles, unbalancedAntt, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Runner, type Stack } from "../lib/merge_queue.ts";
 import { otherCheckout } from "./merge_queue.ts";
 
 const run = spawnRunner;
@@ -496,4 +496,104 @@ test("presubmit wait lifts the mutant sample's warnings, and no other line (#236
     "warning: mutant sample: eval: skipped, since the budget is spent",
     "warning: mutant sample: cli: none of its 2 mutant(s) built, since the budget is spent",
   ]);
+});
+
+// ---- Stale ports (#2015), from 12-25's three cases. Each batch commit is made with `commit -C ORIGINAL`, as a
+// hand-resolved pick is: the original's author time and subject, the resolution's tree.
+
+/** `range --record`'s origins for these PR commits. */
+const originsOf = (work: string, shas: string[]) => new Map(shas.map(o => [commitKey(run, work, o), o]));
+
+function gitRm(work: string, msg: string, ...files: string[]): string {
+  git(run, work, "rm", "-q", ...files);
+  git(run, work, "commit", "-qm", msg);
+  return git(run, work, "rev-parse", "HEAD");
+}
+
+test("a port that drops a change main made after the layer's base (#1907's binary_check.py)", () => {
+  const { work, commit } = fixture();
+  commit("tools/python/binary_check.py", "def check(): pass\n", "binary_check");
+  git(run, work, "push", "-q", "origin", "HEAD:main");
+  git(run, work, "checkout", "-q", "-b", "port");
+  writeFileSync(join(work, "binary_check.ts"), "export function check() {}\n");
+  git(run, work, "add", "binary_check.ts");
+  const port = gitRm(work, "binary_check: port to TypeScript", "tools/python/binary_check.py");
+  git(run, work, "checkout", "-q", "main");
+  const endless = commit("tools/python/binary_check.py", "def check(): pass\nENDLESS = 1\n", "binary_check: the streaming ENDLESS check");
+  git(run, work, "push", "-q", "origin", "HEAD:main");
+  git(run, work, "fetch", "-q", "origin");
+  // The pick stops on the deletion (modify/delete), and the hand repair takes the layer's side.
+  git(run, work, "checkout", "-q", "-b", "batch", "origin/main");
+  expect(run(["git", "cherry-pick", port], work).status).not.toBe(0);
+  git(run, work, "rm", "-q", "tools/python/binary_check.py");
+  git(run, work, "commit", "-q", "-C", port);
+  const found = stalePorts(run, work, "origin/main", originsOf(work, [port]));
+  expect(found.map(f => f.check)).toEqual(["stale port"]);
+  expect(found[0]!.detail).toContain("(binary_check: port to TypeScript) deletes tools/python/binary_check.py, which changed after the layer's base");
+  expect(found[0]!.detail).toContain(`drops ${endless.slice(0, 7)}`);
+  expect(found[0]!.detail).toContain("the streaming ENDLESS check");
+  // A batch commit says the repair is made.
+  commit("binary_check.ts", "export function check() {}\nexport const ENDLESS = 1;\n", "binary_check.ts: ENDLESS\n\nRepaired: tools/python/binary_check.py");
+  expect(stalePorts(run, work, "origin/main", originsOf(work, [port]))).toEqual([]);
+});
+
+test("an edit to a file an earlier layer deleted or moved (#1931's crate_size_test.py)", () => {
+  const { work, commit } = fixture();
+  commit("tools/python/crate_size_test.py", "def test(): pass\n", "crate_size_test");
+  commit("tools/python/old_name.py", "x = 1\n", "old_name");
+  git(run, work, "push", "-q", "origin", "HEAD:main");
+  git(run, work, "checkout", "-q", "-b", "a");
+  writeFileSync(join(work, "tools/python/crate_dirs_test.py"), "def test_dirs(): pass\n");
+  git(run, work, "add", "tools/python/crate_dirs_test.py");
+  const retire = gitRm(work, "crate_dirs_test replaces crate_size_test", "tools/python/crate_size_test.py");
+  git(run, work, "mv", "tools/python/old_name.py", "tools/python/new_name.py");
+  git(run, work, "commit", "-qm", "rename old_name");
+  const rename = git(run, work, "rev-parse", "HEAD");
+  git(run, work, "checkout", "-q", "-b", "b", "main");
+  const edit = commit("tools/python/crate_size_test.py", "def test(): assert True\n", "crate_size_test: a sharper test");
+  const edit2 = commit("tools/python/old_name.py", "x = 2\n", "old_name: x is 2");
+  git(run, work, "checkout", "-q", "-b", "batch", "main");
+  for (const o of [retire, rename]) expect(run(["git", "cherry-pick", o], work).status).toBe(0);
+  // Each pick of b's stops; the repairs leave the edits out.
+  for (const o of [edit, edit2]) git(run, work, "commit", "-q", "--allow-empty", "-C", o);
+  const found = stalePorts(run, work, "origin/main", originsOf(work, [retire, rename, edit, edit2]));
+  expect(found.map(f => f.check)).toEqual(["edit to a moved or deleted file", "edit to a moved or deleted file"]);
+  expect(found[0]!.detail).toMatch(/\(crate_size_test: a sharper test\) edits tools\/python\/crate_size_test\.py, which was deleted by \w+ \(crate_dirs_test replaces crate_size_test\): port the edit there$/);
+  expect(found[1]!.detail).toMatch(/\(old_name: x is 2\) edits tools\/python\/old_name\.py, which was moved to tools\/python\/new_name\.py by \w+ \(rename old_name\)/);
+});
+
+test("a file two layers move or delete differently (#1895's convert_unsigned.jl)", () => {
+  const { work, commit } = fixture();
+  commit("tests/unsupported/convert_unsigned.jl", "println(UInt8(1))\n", "convert_unsigned");
+  git(run, work, "push", "-q", "origin", "HEAD:main");
+  git(run, work, "checkout", "-q", "-b", "x");
+  mkdirSync(join(work, "tests/run"));
+  git(run, work, "mv", "tests/unsupported/convert_unsigned.jl", "tests/run/convert_unsigned.jl");
+  git(run, work, "commit", "-qm", "convert_unsigned runs now");
+  const move = git(run, work, "rev-parse", "HEAD");
+  git(run, work, "checkout", "-q", "-b", "y", "main");
+  const drop = gitRm(work, "drop convert_unsigned", "tests/unsupported/convert_unsigned.jl");
+  git(run, work, "checkout", "-q", "-b", "batch", "main");
+  expect(run(["git", "cherry-pick", move], work).status).toBe(0);
+  git(run, work, "commit", "-q", "--allow-empty", "-C", drop);
+  const found = stalePorts(run, work, "origin/main", originsOf(work, [move, drop]));
+  expect(found.map(f => f.check)).toEqual(["moved two ways"]);
+  expect(found[0]!.detail).toMatch(/^tests\/unsupported\/convert_unsigned\.jl: \w+ \(convert_unsigned runs now\) moves it to tests\/run\/convert_unsigned\.jl; \w+ \(drop convert_unsigned\) deletes it$/);
+});
+
+test("a move that took an earlier layer's edit with it is no stale port", () => {
+  const { work, commit } = fixture();
+  commit("a/f.jl", "1\n2\n3\n", "f");
+  git(run, work, "push", "-q", "origin", "HEAD:main");
+  git(run, work, "checkout", "-q", "-b", "e");
+  const edit = commit("a/f.jl", "1\n2\n3\n4\n", "f gains 4");
+  git(run, work, "checkout", "-q", "-b", "m", "main");
+  mkdirSync(join(work, "b"));
+  git(run, work, "mv", "a/f.jl", "b/f.jl");
+  git(run, work, "commit", "-qm", "move f");
+  const move = git(run, work, "rev-parse", "HEAD");
+  git(run, work, "checkout", "-q", "-b", "batch", "main");
+  for (const o of [edit, move]) expect(run(["git", "cherry-pick", o], work).status).toBe(0);
+  expect(readFileSync(join(work, "b/f.jl"), "utf8")).toBe("1\n2\n3\n4\n");
+  expect(stalePorts(run, work, "origin/main", originsOf(work, [edit, move]))).toEqual([]);
 });

@@ -159,7 +159,12 @@ with `tools/shell/ship.sh` instead; a batch is for others' handed-off layers, or
 2. **Precheck**, minutes: `merge_queue.ts precheck` catches the clashes no single layer has, such as
    two layers importing one name, a name or module one layer removed that another still uses, a
    generated file one layer's change made stale, or an unsupported program that another layer's
-   change made run.
+   change made run. It also finds stale ports (#2015), which git merges silently or a hand repair
+   resolves the wrong way: a layer that deletes, moves or ports a file that `main` or an earlier layer
+   changed after the layer's base (it names the commits the deletion would drop); a layer that edits
+   a file `main` or an earlier layer deleted or moved (it names where it went); and two layers that
+   move or delete one file differently. Port the change by hand, then add a line `Repaired: PATH` to
+   that fixup commit's message, and precheck passes the file.
 3. **Presubmit**, the full one, on the batch head: `merge_queue.ts presubmit start HEAD NAME`, then
    `presubmit wait NAME`. The batch must sit on today's origin/main: after a landing, rebase a batch
    built on the old head onto the new one, whose tree is the same; `start` refuses otherwise, since
