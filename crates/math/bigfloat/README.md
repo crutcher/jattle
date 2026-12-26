@@ -25,6 +25,7 @@ the mode: `specs.round_exact`. It is built on [`Nat`](../nat)'s `round_to`.
 | `log(p, mode, fuel)` | `Some` of log x rounded to `p` bits (`specs.LogValue`), or `None`, never a wrong digit (#1449). MPFR's special values: NaN for NaN, -∞ and anything below zero; -∞ for ±0; +∞ for +∞; exactly +0 for 1. Any other x goes by Ziv's strategy. A fixed-point `ex·log 2 + 2·atanh((m'-1)/(m'+1))` (`atanh_fixed`, unproved) proposes an interval of `p + 1` bits. The round answers when the spec's brackets of e^(ends) (`exp_at`) put x strictly inside it (`lt_scaled`); otherwise the working precision doubles. At 384 bits it takes about 50 ms (`bench`, #2152), and about 3.4 s at 1024. |
 | `const_log2(p, mode, fuel)` | log 2, as MPFR's `mpfr_const_log2`: `log` of 2 (#1449). |
 | `const_pi(p, mode, fuel)` | `Some` of π rounded to `p` bits (`specs.PiValue`), as MPFR's `mpfr_const_pi`, or `None`, never a wrong digit (#1449). Ziv's strategy on Machin's formula, `π = 16·atan(1/5) - 4·atan(1/239)`. The code sums both series exactly at the spec's levels (`atan_series`, `pi_brackets`), bounds π/4 at the working precision from the denominator's top bits (`ratio_bounds`), and answers when the bounds put π strictly inside one interval `(n, n+1)·2^E` with `n` of `p + 1` bits (`exp_decide`). Otherwise the working precision doubles, for `fuel` rounds. 4096 bits take about 30 ms, and 16384 about 1.5 s. |
+| `atan(p, mode, fuel)` | `Some` of atan x rounded to `p` bits (`specs.AtanValue`), as MPFR's `mpfr_atan`, or `None`, never a wrong digit (#1449). MPFR's special values: NaN, ±0 for ±0, and ±π/2 for ±∞ (π's bounds, `pi_bounds`, an exponent lower). A finite `x = ±a/d` goes by Ziv's strategy on the spec's bracket of `atan(a/d)` (`atan_brackets`): the series at `z ≤ 1/2`, `atan(1/2) + atan(w)` up to 1, `π/2 - atan(1/2) - atan(w')` up to 2, and `π/2 - atan(d/a)` beyond. The bracket's bounds are scaled so that the upper one is between 1/4 and 1, bounded from the denominator's top bits (`ratio_bounds`), and the round answers when they put atan of x's magnitude strictly inside one interval `(n, n+1)·2^E` with `n` of `p + 1` bits (`exp_decide`). It gives `None` for now for an x of MPFR exponent past ±2^14. At 4096 bits it takes about 0.2 s. |
 | `pow10_bounds(e, w)` | `(lo, hi, k)` with `lo·2^k ≤ 10^e ≤ hi·2^k` and `hi < 2^(w+1)`, by squaring with each bound rounded outward to `w` bits (#253). How close they are isn't claimed: a caller checks that they decide what it needs. |
 | `mul(other, p, mode)` | `specs.mul_value`, MPFR's `mpfr_mul`: NaN with a NaN or for `0 × ∞`; infinities and zeros take the signs' exclusive or; otherwise the exact product `m1·m2 × 2^(e1 - p1 + e2 - p2)` rounded. The result has the given precision, not the operands'. |
 | `add(other, p, mode)`, `sub(other, p, mode)` | `specs.add_value`, MPFR's `mpfr_add` (`sub` adds `neg_big` of `other`): NaN with a NaN or for `∞ - ∞`; an infinity with an infinity; a zero's partner rounded to `p`; zeros of one sign keep it. Otherwise `specs.sum_value`: both operands at the lower exponent, added or subtracted by sign, and rounded; an exact zero is `-0` under `Down` and `+0` otherwise. |
@@ -79,7 +80,7 @@ Every operation in #97's list is done. Text is [`numtext`](../../util/numtext)'s
   - `lemmas/Exp.antt` proves the cut consistent: every lower bracket is at most every upper one
     (`exp-cut`), so a certified interval of one width is the only one (`exp-in-unique`).
 
-- **The arctangent and π** (#1449): `const_pi`. For a rational `z = a/b` in `[0, 1]`, the spec states
+- **The arctangent and π** (#1449): `const_pi` and `atan`. For a rational `z = a/b` in `[0, 1]`, the spec states
   that the alternating series of `atan z` brackets it: a partial sum that ends on a subtracted term is
   at most `atan z`, and one that ends on an added term at least it. Level `n` sums the terms up to
   `z^(4n+3)` as `(atan_pos - atan_neg)/atan_den`; adding back the last term (`atan_last`) gives the upper
@@ -92,6 +93,13 @@ Every operation in #97's list is done. Text is [`numtext`](../../util/numtext)'s
     and the upper ones shrink, so every lower bracket is at most every upper one
     (`atan-low-le-high`). Hence nothing is shown both below π and above it (`pi-cut`), and a certified
     interval of one width is the only one (`pi-in-unique`).
+  - A bracket (`Br`) is a pair of differences over one denominator, with sums (`br_add`), negation
+    (`br_neg`) and halves (`br_half`). The arctangent of any `a/d > 0` is one made from the series'
+    brackets (`atan_any_br`): the series itself up to 1/2, the addition formula `atan(1/2) + atan(w)` up
+    to 1, and `π/2 - atan(1/z)` beyond, so that every series runs at `z ≤ 1/2`. `AtanAbove` and
+    `AtanBelow` say that it shows `atan(a/d)` above or below a ratio, and `AtanValue` rounds as
+    `PiValue` does, with x's sign. The bracket operations keep the order (`br-add-le`, `br-neg-le`,
+    `br-half-le`), so `atan-cut` and `atan-in-unique` hold.
 
 ## Representation
 

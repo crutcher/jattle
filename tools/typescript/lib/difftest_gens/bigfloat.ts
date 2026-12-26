@@ -198,6 +198,7 @@ export const CRATE: Crate = {
     log: ["int", "precision", "logscale", "precision", "bfmode"],
     log2: ["precision", "bfmode", "logfuel"],
     pi: ["precision", "bfmode", "logfuel"],
+    atan: ["int", "precision", "logscale", "precision", "bfmode"],
     fromf64: ["f64", "precision", "bfmode"],
     dec: ["int", "decexp", "precision", "bfmode"],
     decz: ["int", "bigdecexp", "precision", "bfmode"],

@@ -27,6 +27,7 @@ printf 'frombig 3 2 0\nsqrt -4 35 0 35 0\n' | bazel-bin/tests/drivers/bigfloat/b
   - `log a pa ka p mode` (#1449): `domain` below zero, where Julia throws (MPFR gives NaN).
   - `log2 p mode fuel` (#1449): log 2, as `mpfr_const_log2`, with `fuel` rounds.
   - `pi p mode fuel` (#1449): π, as `mpfr_const_pi`, with `fuel` rounds.
+  - `atan a pa ka p mode` (#1449): atan x, as `mpfr_atan`, with 12 rounds; `none` for an x of exponent past ±2^14, for now.
   - `add`, `sub`, `div`: `a pa ka b pb kb p mode`
 - **Output:** one line for each operation: `nan`, `inf`, `-inf`, `0`, `-0`, or `[-]M:E` for
   `± 0.M × 2^E`, with `M` in hex and `E` in decimal. `error` for a precision of 0 or of 2^62 and past
