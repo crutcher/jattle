@@ -604,10 +604,39 @@ mutable struct Program
     defines::Bool       # it defines something, so it ends otherwise when it runs again
     wrote::Any          # what rc1 wrote to the streams 1 and 2
     note::String        # the toy ends it otherwise than rc1, or ""
+    stops_at::String    # the C function that the definition doesn't have, or "": only with UNTIL_UNWRITTEN
 end
-Program(@nospecialize(f), given = () -> Any[]) = Program(f, given, Trace(), nothing, 0, "", false, (UInt8[], UInt8[]), "")
+Program(@nospecialize(f), given = () -> Any[]) = Program(f, given, Trace(), nothing, 0, "", false, (UInt8[], UInt8[]), "", "")
 
 const PATIENCE = parse(Int, get(ENV, "PATIENCE", "1000000"))      # steps of the toy, for one program
+
+# UNTIL_UNWRITTEN: a program's run ends where the definition has to stop, at the first call of a C function that table.tsv gives no row. Its image has
+# what it needs up to there, and what rc1 does afterwards doesn't matter. The checker still has to say that it stops there.
+haskey(ENV, "UNTIL_UNWRITTEN") && for line in eachline(joinpath(@__DIR__, "..", "table.tsv"))
+    row = split(line, '\t')
+    row[2] == "foreign" && row[11] == "-" && push!(K.STOPS_AT, row[1])
+end
+
+"""
+Small things of `Base` and of the prelude that the definition may call where the toy did not: a hash table's keys collide there and not here, since the
+numbers of objects differ, and rc1's `GlobalRef` has its binding at hand. So every image has their methods.
+"""
+function detours()
+    t = Memory{Any}(undef, 32)      # a table without a free place
+    for i in 1:32
+        t[i] = i
+    end
+    K.P.table_find(t, :absent)
+    Int32(true)
+    nothing
+end
+function look_at_detours!(t::Trace)
+    lent = copy(K.LOANS)
+    K.run(detours, Any[], WORLD[]) do st
+        st.frames[end].code.method === only(methods(detours)) || look(st, t)
+    end
+    empty!(K.LOANS); merge!(K.LOANS, lent)
+end
 
 "Runs a program on the toy. Gives how it ended."
 function toy!(p::Program)
@@ -620,10 +649,11 @@ function toy!(p::Program)
                 look(st, p.trace)
             end
         catch e
-            e isa K.Left || rethrow()
+            e isa Union{K.Left,K.Unwritten} || rethrow()
             steps, false, e
         end
     end
+    look_at_detours!(p.trace)
     union!(p.trace.lent, keys(K.LOANS)); union!(p.trace.calls, K.QUESTIONS); union!(p.trace.asked, K.ASKED)
     foreach(m -> note_method(p.trace, m), K.GENERATED)
     (threw, value), wrote
@@ -699,13 +729,14 @@ function try_out!(p::Program)
         ran(which(p.f, Tuple{map(Core.Typeof, p.given())...}))      # first, since a run may change the literals in its code
         ended, wrote = toy!(p)
         p.defines = any(((_, w),) -> (w isa Symbol ? w : nameof(w)) in DEFINERS, p.trace.lent)
+        ended[2] isa K.Unwritten && ((p.stops_at, p.defines, ended) = (ended[2].name, true, (false, nothing)))     # `defines`: it runs once
         p.ended, p.wrote = p.defines ? (ended, wrote) : natively(p)       # `alone` asks rc1 about the others
         foreach(ran, p.trace.methods)
         for (m, n) in union(p.trace.read, p.trace.asked)
             has_value(m, n) && !writable(value_of(m, n)) && no_place(m, ".", n)
         end
         # The toy only finds out what a program needs. If it ends otherwise than rc1, rc1's end still counts, and the program stays
-        p.note = !same_end(p.ended, ended) ? string("the toy ", says(ended), ", and rc1 ", says(p.ended)) : p.wrote != wrote ? "the toy writes otherwise" : ""
+        p.note = p.stops_at != "" ? string("the definition stops at ", p.stops_at) : !same_end(p.ended, ended) ? string("the toy ", says(ended), ", and rc1 ", says(p.ended)) : p.wrote != wrote ? "the toy writes otherwise" : ""
         ""
     catch e
         e isa Union{NoPlace,K.Stop} || rethrow()
@@ -886,7 +917,10 @@ end
 "What the names mean, and which have no place."
 function meanings(names)
     known, left_out = Tuple{App,String}[], String[]
-    names, todo = NAMES(), collect(names)
+    # what the program's own modules get by a `using` that they ran themselves: only now is it known which modules they use
+    late = unique((k, n) for (m, n) in names if of_programs(m) && giver(m, n) === nothing && !has_value(m, n)
+        for k in ccall(:jl_module_usings, Any, (Any,), m) if Base.invokelatest(Base.isexported, k, n) && has_value(k, n))
+    names, todo = NAMES(), [collect(names); late]
     while !isempty(todo)
         x = pop!(todo)
         x in names && continue
@@ -895,6 +929,9 @@ function meanings(names)
         from === nothing || push!(todo, (from[1], from[2]))
     end
     given = Dict((m, n) => giver(m, n) for (m, n) in names if giver(m, n) !== nothing)
+    for (k, n) in sort!(late; by = p -> (home(p[1]), String(p[2])))
+        any(p -> p.second === k && p.first[2] === n, given) || push!(known, (app("exports", home(k), text(n)), string(plainly(k), " exports ", n)))
+    end
     for (m, k) in sort!(unique((m, k) for ((m, _), k) in given); by = p -> map(home, p))
         push!(known, (app("uses", home(m), home(k)), string(plainly(m), " uses ", plainly(k))))
     end
@@ -945,9 +982,15 @@ function starts(xs)
     found
 end
 
+"In the order of how they are written, which is asked once for each: `sort!(xs; by = string)` asks at each comparison, and that was most of an export."
+function by_text(types)
+    xs = collect(Any, types)
+    xs[sortperm(String[string(x) for x in xs])]
+end
+
 "Every type that turned up in the run, and then all that the declarations themselves mention. So this comes last."
 function declarations(seen; with_fields = true)
-    foreach(ty, sort!(collect(Any, seen); by = string))
+    foreach(ty, by_text(seen))
     ds = Declaration[]
     while length(ds) < length(DECLARED)
         push!(ds, declare(DECLARED[length(ds)+1]; with_fields))
@@ -962,7 +1005,7 @@ which it has none.
 function matching(calls, ran_ones)
     named, without = IdDict{Method,Ran}(), Any[]
     of_callee = IdDict{Any,Vector{Method}}()        # `_methods_by_ftype` leaves out what a better method covers, so it's asked for all calls at once
-    for tt in sort!(collect(Any, calls); by = string)
+    for tt in by_text(calls)
         is_new(tt) && continue
         tt isa DataType && !isempty(tt.parameters) || continue
         all_methods = get!(of_callee, tt.parameters[1]) do
@@ -1004,6 +1047,9 @@ end
 
 record(pairs...) = string("record { ", join((string(k, " = ", whole(v)) for (k, v) in pairs), "; "), " }")
 
+"AnTT takes no other white space than a blank and the end of a line, not even in a comment."
+in_comment(x) = map(c -> c == ' ' || isvalid(c) && isprint(c) && !isspace(c) ? c : '␣', x)
+
 "A list, each member on a line of its own with a comment."
 function a_list(io, name, type, members)
     println(io, "\nabbrev ", name, " : List ", type)
@@ -1011,7 +1057,7 @@ function a_list(io, name, type, members)
     isempty(members) && return println(io, name, " = []")
     println(io, name, " = [")
     for (i, (term, note)) in enumerate(members)
-        println(io, "  ", term, i < length(members) ? "," : "", "  -- ", note)
+        println(io, "  ", term, i < length(members) ? "," : "", "  -- ", in_comment(note))
     end
     println(io, "]")
 end
@@ -1079,7 +1125,7 @@ end
 function write_names(io)
     for texts in (true, false), x in NAMED
         stands(x) && (x.type == "Text") == texts || continue
-        println(io, texts ? "" : "\n", "abbrev ", x.name, " : ", x.type, x.note == "" ? "" : "  -- " * x.note, "\n", x.name, " = ", whole(x.term))
+        println(io, texts ? "" : "\n", "abbrev ", x.name, " : ", x.type, x.note == "" ? "" : "  -- " * in_comment(x.note), "\n", x.name, " = ", whole(x.term))
     end
 end
 
@@ -1197,7 +1243,10 @@ function batch(file, outdir)
         endings = alone(file)
         for p in programs
             said = get(endings, string(nameof(p.f)), "doesn't end")
-            p.defines && p.why == "" && said != ending(p.ended, p.wrote) && (p.why = string("not judged: the toy ", ending(p.ended, p.wrote), ", and rc1 ", said))
+            p.defines && p.stops_at == "" && p.why == "" && said != ending(p.ended, p.wrote) && begin
+                note = string("the toy ", ending(p.ended, p.wrote), ", and rc1 ", said)
+                haskey(ENV, "JUDGE_ANYWAY") ? (p.note = note) : (p.why = "not judged: " * note)      # for a caller that has rc1's own answer
+            end
         end
     end
     settle!(programs)
