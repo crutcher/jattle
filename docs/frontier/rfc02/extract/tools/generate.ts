@@ -14,7 +14,7 @@ const blocks:string[]=[]
 const generated=new Map<string,string>()
 const problems=new Map<string,string>()
 blocks.push(enumeration("Floats","Size"),enumeration("Prim.Native.Nat","Ordering",["lt","eq","gt"]))
-blocks.push(record("Layout","Layout"),record("State","Maker"))
+blocks.push(record("Layout","Layout"))
 for(const n of ["before","here","after"]) constructors.set(n,{type:"Side",code:"Side::"+n[0].toUpperCase()+n.slice(1)})
 constructors.set("bottom",{type:"Ty",code:"Ty::Bottom"})
 extensions.push((x,env,want)=>{
@@ -61,7 +61,7 @@ for(const [mod,list] of Object.entries({
   TypeRows:"all_are of_tuple module_text", Intrinsics:"as_bits",
   Rows:"int bool unit svec undefined_behavior", Known:"eqtable_pop Int32", Memory:"FIRST",
   Choice:"among",Bytes:"shifted",Layout:"up_to aligned natural_align all_plain widest any_pointers placed",
-  Verbs:"LEAST STRETCH TOP span fits share stretched", Runtime:"how_many", Outside:"same_datum same_data same_request",
+  Runtime:"how_many", Outside:"same_datum same_data same_request",
   "RattleIeee.Arithmetic":"root_below","native.Compare":"is_eq",
 })) for(const fn of list.split(" ").filter(Boolean))pure(mod,fn)
 

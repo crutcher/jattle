@@ -31,7 +31,7 @@ printer handles the test fixture and flags other shapes.
 ## Call one operation
 
 Use `extract::rows::{Job, run, Answer}`. First check that both operands
-have the same primitive type, as in [two_values](../definition/src/Intrinsics.antt#L103).
+have the same primitive type, as in [two_values](../definition/src/Intrinsics.antt#L135).
 For two bit values of that type,
 pass `run(Job::on_add_int(t, a, b), &state)` a transcribed type and two
 `Nat` payloads. This calls the typed integer operation. For the arithmetic
@@ -55,7 +55,8 @@ inputs, moves vectors and emits recursion measures. [The dispatcher](tools/dispa
 applies the selected worker's equation. Edit the scripts and
 `tools/invariants.in` to change `src/rows.rt`, `proofs/Dispatch.antt` and
 `proofs/Invariants.antt`. Other library files are shared support and three
-hand trials. [lot.tsv](lot.tsv) tracks a fixed sample from an older quotation.
+hand trials. [lot.tsv](lot.tsv) tracks a fixed sample from an older quotation,
+less `Verbs.share` and `Verbs.stretched`, which the definition no longer has.
 The first generator prelisted the initial successes as helpers.
 
 The reader assumes the spelling and layout of these modules. Review the

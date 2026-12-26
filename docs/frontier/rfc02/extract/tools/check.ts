@@ -186,12 +186,12 @@ me = jstate.start 0
 abbrev pub s : jstate.State
 s = record { heap = (jstate.start 7, record { type = jstate.bottom; at = None; bytes = 32;
       cells = Some (jstate.bits jstate.bottom 1) ∷ None ∷ Some (jstate.bits jstate.bottom 23) ∷ Some (jstate.bits jstate.bottom 61) ∷ [] }) ∷ [];
-    makers = []; room = 0; tasks = []; threads = []; over = None;
+    makers = []; numbers = []; serial = 0; sites = []; room = 0; tasks = []; threads = []; over = None;
     defs = record { types = record { name = []; home = 0; params = []; super = None; fields = []; types = []; consts = []; atomics = [];
         kind = jstate.primitive 8; builtin = None } ∷ []; modules = (bytes "Core", 9) ∷ []; events = [] } }
 abbrev pub h : jcalls.Here
 h = record { judge = judge; me = me; thread = 0; world = w; answer = None; chosen = None;
-    task = record { stack = []; doing = jstate.statement; caught = []; scope = jrows.unit } }
+    task = record { stack = []; doing = jstate.statement; caught = [] } }
 `
 writeFileSync(work+"/antt-project.json",project("oracle",{julia:definition}))
 writeFileSync(work+"/src/Lib.antt","pub mod Cases\n")

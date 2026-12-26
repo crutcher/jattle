@@ -91,7 +91,7 @@ export function install(){
 export type Input={type:string,byValue:boolean}
 export type Worker={row:Primitive,origin?:string,inputs:Input[],result:string,goal:string,reads?:boolean}
 export const workers:Worker[]=[]
-const here:Record<string,string>={"h.me":"Ref","h.world":"Nat","h.thread":"Nat","h.task.scope":"Val","h.chosen":"Option<Ref>"}
+const here:Record<string,string>={"h.me":"Ref","h.world":"Nat","h.thread":"Nat","h.chosen":"Option<Ref>"}
 export function effect(r:Primitive) {
   // Intrinsic argument specialisation uses only the first pattern.
   // Its equation must reduce with no assumptions about the later ones.
@@ -127,7 +127,7 @@ export function effect(r:Primitive) {
       for(const [key,t] of Object.entries(here)){
         if(!r.rhs.includes(key))continue
         const m=input(key,t)
-        fields.push(key==="h.task.scope"?"task = record h.task { scope = "+m+" }":key.slice(2)+" = "+m)
+        fields.push(key.slice(2)+" = "+m)
       }
       app+=fields.length?" (record h { "+fields.join("; ")+" })":" h"
       output="Next"

@@ -67,7 +67,6 @@ export function reference(job:string,types:string[],args:string[]):string{
     call="jintrinsics.intrinsic "+key+" judge"
   }else{
     const fields:string[]=[]
-    if(name==="current_scope")fields.push("task = record h.task { scope = "+take("Val")+" }")
     if(types[i]==="Ref")fields.push("me = "+take("Ref"))
     if(types[i]==="Option<Ref>")fields.push("chosen = "+take("Option<Ref>"))
     if(types[i]==="Nat")fields.push((name==="jl_threadid"?"thread":"world")+" = "+take("Nat"))

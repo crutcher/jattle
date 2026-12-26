@@ -24,7 +24,6 @@ export const ty=(t:Term):string=>{
     case "×":return "("+ty(a)+", "+ty(b)+")"
     case "Option":return "Option<"+ty(a)+">"
     case "Do":return "Got<"+ty(a)+">"
-    case "Maker":return "WideMaker"
     case "→":throw Error("higher-order parameter "+print(t))
     default:if(!t.args.length)return t.op
   }
@@ -246,6 +245,7 @@ type Clause={ps:Term[],body:Term,env:Env}
 const ctors:Record<string,[string,...string[]]>={
   union:["Ty::Union","Box<Ty>","Box<Ty>"],var:["Ty::Var","Box<Var>"],vararg:["Ty::Vararg","Box<Ty>"],
   item:["Val::Item","Ty","Ref","u64"],ptr:["Val::Ptr","Ty","Place","u64"],
+  placed:["Val::Placed","Ty","Place","u64"],
   def:["Val::Def","Ty","u64"],struct:["Val::Struct","Ty","Vec<Cell>"],
   named:["Ty::Named","u64","Vec<Cell>"],every:["Ty::Every","Box<Var>","Box<Ty>"],
   type:["Ty::Type","Box<Val>"],only:["Ty::Only","Box<Val>"],
