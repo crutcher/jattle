@@ -1302,8 +1302,10 @@ def gen_m5_run_program(c):
         "(= x 1)", "(= y 2)", "(= i 0)", "(= zz true)", "(= tt (tuple-p 1 2.5 nothing))")]
     stmts = first + [s for _ in range(1 + c.draw(3)) for s in stmt(3, False)]
     if c.draw(7) == 0:
-        # A value called (#1801): a number, a `Bool`, `nothing` or a tuple isn't callable.
-        stmts.append(T(pick(c, ["(call ?f:name ?a:arg)", "(call tt ?a:arg)", "(call ?f:name)"])).fill(make(1)))
+        # A value called (#1801): a number, a `Bool`, `nothing` or a tuple isn't callable; now and then
+        # with a keyword argument, through `Core.kwcall` (#1847).
+        stmts.append(T(pick(c, ["(call ?f:name ?a:arg)", "(call tt ?a:arg)", "(call ?f:name)", "(call ?f:name (= k ?a:arg))",
+                                "(call tt ?a:arg (parameters (= k ?b:arg)))"])).fill(make(1)))
     return program(c, stmts)
 
 
