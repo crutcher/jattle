@@ -28,7 +28,7 @@ from std.Logic use inl, inr, ◌⊎◌
 from std.Option use Option, some, none
 from text.TextBytes use bytes
 from Rattle.facts.specs.Lemmas.State use Step
-from native.List use take, length
+from native.List use take, drop, length
 from Rattle.base.types use values-ANYTYPE
 from Rattle.base.types use values-ExceptionKind as ExceptionKind, DivideError, InexactError, MethodError, UndefVarError, TypeError, StackOverflowError, Unsupported, BoundsError, Exhausted, ErrorException, FieldError, DomainError, StringIndexError, InvalidCharError, CodePointError
 -- An outcome's constructors are facts' `Step`'s, under the evaluators' names (#864): `ok` is `done`, `thrown` is `stop`.
@@ -135,6 +135,10 @@ mutual
     -- An integer of a fixed width other than `Int64` (#1645): its kind, and its word, below
     -- `2 ^ kind_bits k` (`0xff` is `fixed u8k 255`, `Int8(-1)` is `fixed i8k 255`).
     fixed : IntKind → ℕ → Value
+    -- A `SubString{String}` (#2199): its parent string's bytes, its offset and its `ncodeunits`, Julia's
+    -- three fields (`strip(" a ")` is `substr (32 ∷ 97 ∷ 32 ∷ []) 1 1`). Its text is the parent's bytes
+    -- from `offset + 1`, `ncodeunits` of them.
+    substr : List ℕ → ℕ → ℕ → Value
   pub data Values : Type 0 where
     vnil : Values
     vcons : Value → Values → Values
@@ -166,6 +170,11 @@ str_of other = none
 abbrev pub signed : ℕ → ℤ
 signed w = int_signed 64 w
 
+-- A `SubString`'s text (#2199): its parent's bytes from `offset + 1`, `ncodeunits` of them, cut at the
+-- parent's end.
+abbrev pub sub_text : List ℕ → ℕ → ℕ → List ℕ
+sub_text b o n = take n (drop o b)
+
 -- Whether two values are the same as Julia's `===` sees them: the same type, and the same word, the
 -- same bits for floats (so a NaN is itself, and `0.0` isn't `-0.0`), the same `Bool`, or tuples of
 -- as many elements, each the same.
@@ -185,6 +194,8 @@ abbrev mutual
   identical (str a) (str b) = same_bytes a b
   identical (chr a) (chr b) = eqb a b
   identical (fixed k a) (fixed l b) = eqb (kind_code k) (kind_code l) && eqb a b
+  -- A `SubString` is an immutable struct: by its fields, the parent by its bytes (#2199).
+  identical (substr a o n) (substr b p m) = same_bytes a b && (eqb o p && eqb n m)
   identical a b = false
   pub identical_all : Values → Values → Bool
   identical_all vnil vnil = true
@@ -320,6 +331,7 @@ abbrev mutual
   type_of (str b) = bytes "String"
   type_of (chr c) = bytes "Char"
   type_of (fixed k w) = kind_name k
+  type_of (substr b o n) = bytes "SubString{String}"
   pub types_of : Values → List ℕ
   types_of vnil = []
   types_of (vcons x vnil) = type_of x
@@ -409,7 +421,7 @@ typed other = none
 -- ---- The fields of each, for derived `PartialEq` (tests compare values with `expect`'s `eq`)
 
 abbrev pub values-Value-fields : Value →
-    (ℕ × Unit {0}) ⊎ ((Float × Unit {0}) ⊎ ((Bool × Unit {0}) ⊎ (Unit {0} ⊎ ((List Value × Unit {0}) ⊎ ((ℕ × ℕ × Unit {0}) ⊎ ((ℕ × List ℕ × Unit {0}) ⊎ ((TyRef × List ℕ × Unit {0}) ⊎ ((ℕ × List ℕ × Value × Unit {0}) ⊎ ((List ℕ × Unit {0}) ⊎ ((ℕ × ℕ × List ℕ × Unit {0}) ⊎ ((List ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × ℕ × Unit {0}) ⊎ ((ℕ × ℕ × Unit {0}) ⊎ ⊥)))))))))))))))))))))
+    (ℕ × Unit {0}) ⊎ ((Float × Unit {0}) ⊎ ((Bool × Unit {0}) ⊎ (Unit {0} ⊎ ((List Value × Unit {0}) ⊎ ((ℕ × ℕ × Unit {0}) ⊎ ((ℕ × List ℕ × Unit {0}) ⊎ ((TyRef × List ℕ × Unit {0}) ⊎ ((ℕ × List ℕ × Value × Unit {0}) ⊎ ((List ℕ × Unit {0}) ⊎ ((ℕ × ℕ × List ℕ × Unit {0}) ⊎ ((List ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ((ℕ × ℕ × Unit {0}) ⊎ ((ℕ × ℕ × Unit {0}) ⊎ ((List ℕ × ℕ × ℕ × Unit {0}) ⊎ ⊥))))))))))))))))))))))
 values-Value-fields (int n) = inl (n, tt)
 values-Value-fields (float x) = inr (inl (x, tt))
 values-Value-fields (bool b) = inr (inr (inl (b, tt)))
@@ -432,6 +444,7 @@ values-Value-fields (fixed i32k w) = inr (inr (inr (inr (inr (inr (inr (inr (inr
 values-Value-fields (fixed u64k w) = inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (w, tt))))))))))))))))))))
 values-Value-fields (fixed i128k w) = inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (w / 2 ^ 64, w % 2 ^ 64, tt)))))))))))))))))))))
 values-Value-fields (fixed u128k w) = inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (w / 2 ^ 64, w % 2 ^ 64, tt))))))))))))))))))))))
+values-Value-fields (substr b o n) = inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inr (inl (b, o, n, tt)))))))))))))))))))))))
 
 abbrev pub values-TyRef-fields : TyRef → (ℕ × Unit {0}) ⊎ ((ℕ × Unit {0}) ⊎ ⊥)
 values-TyRef-fields (ty_a h) = inl (h, tt)

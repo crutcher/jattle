@@ -183,7 +183,7 @@ def gen_call_vword(c):
 
 # The string builtins (#2120): their count in tools/julia/difftest/eval.jl's STR_NAMES, and the driver's
 # `str_name`. To be ported to TypeScript with the other eval generators (#1989).
-STR_NAMES = 34
+STR_NAMES = 36
 
 
 def gen_str_name(c):
@@ -218,8 +218,14 @@ def gen_str_arg(c):
     """A string call's argument, as the driver's `str_arg` reads it: a kind digit, then its payload. A
     `String` most often; an `Int64` index near a string's bounds (-1 to 12, or an edge); a `Char`, one of
     `STR_PIECES` in Julia's word (the bytes left-aligned), as iterating a string can give it; a
-    `UnitRange{Int64}` near a string's bounds, empty sometimes."""
-    k = [2, 2, 2, 1, 1, 3, 4][c.draw(6)]
+    `UnitRange{Int64}` near a string's bounds, empty sometimes; a `SubString{String}` of a string, from `i` to
+    `j` near its bounds (#2199)."""
+    k = [2, 2, 2, 1, 1, 3, 4, 5, 5][c.draw(8)]
+    if k == 5:
+        bs = gen_str_bytes(c)
+        i = c.draw(len(bs)) + 1
+        j = i - 1 + c.draw(len(bs) + 1 - i) if c.draw(5) else i - 2
+        return int("5" + format(i % 2**64, "016x") + format(j % 2**64, "016x") + bs.hex(), 16)
     if k == 2:
         return int("2" + gen_str_bytes(c).hex(), 16)
     if k == 1:

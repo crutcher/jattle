@@ -174,11 +174,13 @@ intr(k, a, b, c) = show_value(INTRINSICS[k + 1](a, b, c))
 const STR_NAMES = ["length", "ncodeunits", "codeunit", "getindex", "iterate", "thisind", "nextind", "lastindex",
     "firstindex", "*", "==", "isless", "<", "isequal", "string", "repr", "print", "println",
     "prevind", "isvalid", "cmp", "startswith", "endswith", "occursin", "^",
-    "findfirst", "findnext", "getindex", "reverse", "Symbol", "lpad", "rpad", "escape_string", "unescape_string"]
+    "findfirst", "findnext", "getindex", "reverse", "Symbol", "lpad", "rpad", "escape_string", "unescape_string",
+    "SubString", "String"]
 
 # A string call's argument, as the driver's `str_arg` reads it: the first hex digit is its kind, and the rest
 # its payload: `1` an `Int64` (16 digits), `2` a `String` (hex pairs), `3` a `Char` (Julia's word, 8 digits),
-# `4` a `UnitRange{Int64}` (its first and last, 16 digits each).
+# `4` a `UnitRange{Int64}` (its first and last, 16 digits each), `5` a `SubString{String}` (#2199: `i` and `j`,
+# 16 digits each, then the parent's bytes; `SubString(s, i, j)`, or the empty view where that throws).
 function str_arg(a)
     h = string(a, base = 16)
     t, p = h[1], h[2:end]
@@ -186,6 +188,13 @@ function str_arg(a)
     t == '2' && return String(hex2bytes(isodd(length(p)) ? p[1:end-1] : p))
     t == '3' && return reinterpret(Char, parse(UInt32, p, base = 16))
     t == '4' && return reinterpret(Int64, parse(UInt64, p[1:16], base = 16)):reinterpret(Int64, parse(UInt64, p[17:32], base = 16))
+    if t == '5'
+        i = reinterpret(Int64, parse(UInt64, p[1:16], base = 16))
+        j = reinterpret(Int64, parse(UInt64, p[17:32], base = 16))
+        q = p[33:end]
+        s = String(hex2bytes(isodd(length(q)) ? q[1:end-1] : q))
+        return try SubString(s, i, j) catch; SubString(s, 1, 0) end
+    end
     nothing
 end
 
