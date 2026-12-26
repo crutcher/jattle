@@ -201,6 +201,8 @@ step "The tools' own tests pass"
 python3 -m unittest discover -s tools/python -p '*_test.py' > $TMP/py_tools.$$ 2>&1 || { tail -40 $TMP/py_tools.$$; rm -f $TMP/py_tools.$$; fail "a test of tools/ fails"; }
 tail -3 $TMP/py_tools.$$
 rm -f $TMP/py_tools.$$
+tools/shell/guard_git_sleep_test.sh > $TMP/guard_git_sleep_test.$$ 2>&1 || { cat $TMP/guard_git_sleep_test.$$; rm -f $TMP/guard_git_sleep_test.$$; fail "tools/shell/guard_git_sleep_test.sh fails"; }
+rm -f $TMP/guard_git_sleep_test.$$
 tools/shell/handoff_test.sh > $TMP/handoff_test.$$ 2>&1 || { cat $TMP/handoff_test.$$; rm -f $TMP/handoff_test.$$; fail "tools/shell/handoff_test.sh fails"; }
 rm -f $TMP/handoff_test.$$
 tools/shell/guard_restore_test.sh > $TMP/guard_restore_test.$$ 2>&1 || { cat $TMP/guard_restore_test.$$; rm -f $TMP/guard_restore_test.$$; fail "tools/shell/guard_restore_test.sh fails"; }
