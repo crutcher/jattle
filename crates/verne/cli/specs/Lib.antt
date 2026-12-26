@@ -491,8 +491,8 @@ render_uncaught (construct_error n vs) = no_method_line n vs
 -- A call of an instance with no method (#1661): `no method matching (::T)(…)`, as Julia's
 -- `show_signature_function` writes a callee that isn't a function's singleton; or, for a type with no
 -- methods that isn't a `Function`, that its objects aren't callable.
-render_uncaught (method_instance t vs [] []) = bytes "MethodError: objects of type " ++ t ++ bytes " are not callable."
-render_uncaught (method_instance t vs cs f) = bytes "MethodError: no method matching (::" ++ t ++ bytes ")(" ++ arg_types vs ++ bytes ")"
+render_uncaught (method_instance t vs [] [] h) = bytes "MethodError: objects of type " ++ t ++ bytes " are not callable."
+render_uncaught (method_instance t vs cs f h) = bytes "MethodError: no method matching (::" ++ t ++ bytes ")(" ++ arg_types vs ++ bytes ")"
 -- A type with no methods at all, called (#740): Julia says no constructor exists (its next line, #775).
 render_uncaught (method_candidates n vs [] true) = bytes "MethodError: no constructors have been defined for " ++ n
 render_uncaught (method_candidates n vs cs k) = bytes "MethodError: no method matching " ++ function_name n ++ bytes "(" ++ arg_types vs ++ bytes ")"
@@ -579,6 +579,37 @@ object_line t = bytes "The object of type `" ++ t
   ++ bytes "` exists, but no method is defined for this combination of argument types when trying to treat it as a callable object."
   ++ (10 ∷ [])
 
+-- What rc1 says of a closure, named `f`, that no method lets be called with these arguments: `anonymous`
+-- when its name starts with `#` (Julia's `isgensym`).
+abbrev pub is_gensym : List ℕ → Bool
+is_gensym [] = false
+is_gensym (c ∷ cs) = eqb c 35
+
+abbrev pub function_line : List ℕ → List ℕ
+function_line f = bytes "The " ++ cond (is_gensym f) (bytes "anonymous ") [] ++ bytes "function `" ++ f
+  ++ bytes "` exists, but no method is defined for this combination of argument types." ++ (10 ∷ [])
+
+-- rc1's second line for an object whose type has no methods and isn't a `Function`.
+abbrev pub not_callable_line : List ℕ → List ℕ
+not_callable_line t = bytes "In case you did not try calling it explicitly, check if a " ++ t
+  ++ bytes " has been passed as an argument to a method that expects a callable instead." ++ (10 ∷ [])
+
+-- The hints rc1 adds (#1801): an array's (1, errorshow.jl's `ft <: AbstractArray`), before the object's
+-- line; a number's (2, `noncallable_number_hint_handler`), after it.
+abbrev pub index_hint : ℕ → List ℕ
+index_hint h = cond (eqb h 1) (bytes "In case you're trying to index into the array, use square brackets [] instead of parentheses ()." ++ (10 ∷ [])) []
+
+abbrev pub number_hint : ℕ → List ℕ
+number_hint h = cond (eqb h 2) (bytes "Maybe you forgot to use an operator such as *, ^, %, / etc. ?" ++ (10 ∷ [])) []
+
+-- An object's `MethodError` after its first line, as rc1's `showerror` (#1661, #1801): that its objects
+-- aren't callable, when its type has no methods and it isn't a closure; an array's hint; a closure's line
+-- naming it, or the object's; a number's hint; then the closest candidates.
+abbrev pub instance_body : List ℕ → List ℕ → List ℕ → List (List ℕ × ℕ) → List ℕ → ℕ → List ℕ
+instance_body path src t cs f h =
+  cond (eqb (length cs) 0 && eqb (length f) 0) (not_callable_line t) [] ++ index_hint h
+    ++ cond (eqb (length f) 0) (object_line t) (function_line f) ++ number_hint h ++ closest_block path src cs
+
 abbrev pub uncaught_body : List ℕ → List ℕ → Exception → List ℕ
 uncaught_body path src (method_ambiguity n vs cs t) =
   (10 ∷ []) ++ bytes "Candidates:" ++ (10 ∷ []) ++ candidate_lines (bytes "    @ Main ") path src cs ++ t ++ (10 ∷ [])
@@ -592,17 +623,8 @@ uncaught_body path src (method_candidates n vs cs k) =
     (bytes "The function `" ++ n ++ bytes "` exists, but no method is defined for this combination of argument types." ++ (10 ∷ []))
     ++ closest_block path src cs
 uncaught_body path src (construct_error n vs) = construct_body n vs
--- An instance's (#1661), as rc1's `showerror` for a `MethodError`: a closure's line names
--- it; any other instance's says the object can't be called with these.
-uncaught_body path src (method_instance t vs [] []) =
-  bytes "In case you did not try calling it explicitly, check if a " ++ t
-    ++ bytes " has been passed as an argument to a method that expects a callable instead." ++ (10 ∷ [])
-    ++ object_line t
-uncaught_body path src (method_instance t vs cs []) = object_line t ++ closest_block path src cs
-uncaught_body path src (method_instance t vs cs (c ∷ f)) =
-  bytes "The " ++ cond (eqb c 35) (bytes "anonymous ") [] ++ bytes "function `" ++ (c ∷ f)
-    ++ bytes "` exists, but no method is defined for this combination of argument types." ++ (10 ∷ [])
-    ++ closest_block path src cs
+-- An object's (#1661, #1801): `instance_body`.
+uncaught_body path src (method_instance t vs cs f h) = instance_body path src t cs f h
 uncaught_body path src other = []
 
 abbrev pub report_body : List ℕ → List ℕ → Ending → List ℕ

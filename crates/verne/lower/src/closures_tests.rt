@@ -69,10 +69,15 @@ fn text(t: &str) -> String {
     s
 }
 
-/// The `MethodError` of an instance called (#1661): its type's text, the arguments, the closest
-/// candidates, and its name if it is an anonymous function's.
+/// The `MethodError` of an object called (#1661): its type's text, the arguments, the closest
+/// candidates, and its name if it is a closure's.
 fn not_callable_as(t: &[u8], vs: Vec<Value>, cs: Vec<(Vec<u8>, usize)>, f: &[u8]) -> Exception {
-    Exception::MethodInstance(t.to_vec(), vs, Box::new((cs, f.to_vec())))
+    hinted(t, vs, cs, f, 0)
+}
+
+/// The same, with rc1's hint (#1801): 1 an array's, 2 a number's.
+fn hinted(t: &[u8], vs: Vec<Value>, cs: Vec<(Vec<u8>, usize)>, f: &[u8], h: u8) -> Exception {
+    Exception::MethodInstance(t.to_vec(), vs, Box::new((cs, f.to_vec(), h)))
 }
 
 fn printed(t: &[u8]) -> Option<(Run, Vec<u8>)> {
@@ -135,8 +140,16 @@ fn calls_an_expression() -> u8
             eq(printed(b"-1\n1\n100\n")));
         // A closure where the callee stands is named first, as rc1 names it: `#1#2`, then the argument's `#3#4`.
         expect_that_pure!(log, ended(b"h = (x -> x)(y -> y)\nprintln(typeof(h))\n"), eq(printed(b"var\"#3#4\"\n")));
-        // A value that isn't callable: Julia's `MethodError`, not shown yet (#1661).
+        // A value that isn't callable (#1801): its objects aren't callable, a number's and a range's with
+        // rc1's hints; the arguments are evaluated first. Dispatch needs the program's method bodies, so
+        // a program with no definition still refuses it.
         expect_that_pure!(log, ended(b"(:x)(1)\n"), eq(Some((Run::threw(Exception::Unsupported), Vec::new()))));
+        expect_that_pure!(log, ended(b"f() = 0\n(:x)(1)\n"), eq(Some((Run::threw(not_callable_as(b"Symbol", [Value::Int(1)].to_vec(), Vec::new(), b"")), Vec::new()))));
+        expect_that_pure!(log, ended(b"f() = 0\nx = 2\nx(println(7))\n"), eq(Some((Run::threw(hinted(b"Int64", [Value::Nothing].to_vec(), Vec::new(), b"", 2)), b"7\n".to_vec()))));
+        expect_that_pure!(log, ended(b"f() = 0\n(1:3)(2)\n"), eq(Some((Run::threw(hinted(b"UnitRange{Int64}", [Value::Int(2)].to_vec(), Vec::new(), b"", 1)), Vec::new()))));
+        expect_that_pure!(log, ended(b"f() = 0\n(1, 2.5)(3)\n"), eq(Some((Run::threw(not_callable_as(b"Tuple{Int64, Float64}", [Value::Int(3)].to_vec(), Vec::new(), b"")), Vec::new()))));
+        expect_that_pure!(log, ended(b"struct N <: Number end\nN()()\n"), eq(Some((Run::threw(hinted(b"N", Vec::new(), Vec::new(), b"", 2)), Vec::new()))));
+        expect_that_pure!(log, ended(b"g(v) = v(1)\ng(nothing)\n"), eq(Some((Run::threw(not_callable_as(b"Nothing", [Value::Int(1)].to_vec(), Vec::new(), b"")), Vec::new()))));
         let progs: [&[u8]; 3] = [
             b"println((x -> x - 1)(1))\n",
             b"k(a) = b -> b + 10\nprintln(k(1)(5))\n",
