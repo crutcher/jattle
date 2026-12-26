@@ -1682,10 +1682,77 @@ abbrev pub call_plain : List ℕ → List Value → Outcome
 call_plain name vs = cond (refusing name vs) (thrown unsupported)
   (fill (op_of name) vs (cond (no_scalar (op_of name) vs) (thrown (method_error name [])) (call name vs)))
 
+-- ---- Indexing a `SubString` (#2199, layer 3)
+
+-- The operations whose answers are in a string's indices: `getindex`, `iterate`, `thisind`, `nextind`,
+-- `codeunit`, `prevind` and `findnext`. Of a `SubString`, their answers are in its own indices, as of its
+-- text, and their errors name the `SubString` (`checkbounds(s, i)`); but `s[i]`'s `StringIndexError`
+-- names the parent at `offset + i`, for `getindex(s::SubString, i)` indexes the parent (substring.jl).
+abbrev pub index_op : ℕ → Bool
+index_op o = eqb o 33 || eqb o 39 || eqb o 53 || eqb o 54 || eqb o 58 || eqb o 69 || eqb o 76
+
+-- `codeunit(s, i)`'s shape, which `widths_call` answers, outside `text_shape`.
+abbrev pub unit_shape : ℕ → List Value → Bool
+unit_shape o (str b ∷ int k ∷ []) = eqb o 58
+unit_shape o other = false
+
+-- Whether a call is such an operation of a `SubString`: of a shape the operation answers for strings.
+abbrev pub indexing : ℕ → List Value → Bool
+indexing o vs = index_op o && subs_in vs && (text_shape o (flats vs) || unit_shape o (flats vs))
+
+-- `checkbounds(s, k)` of a `SubString` failed: its `BoundsError`.
+abbrev pub sub_bounds : List ℕ → ℕ → ℕ → ℕ → Outcome
+sub_bounds b p n k = thrown (bounds_error (substr b p n) (int k ∷ []))
+
+-- `s[k]`: `checkbounds(s, k)`, then the parent's character at `offset + k`.
+abbrev pub sub_getindex : List ℕ → ℕ → ℕ → ℕ → Outcome
+sub_getindex b p n k = cond (unit_index n k) (str_index b (i.add p k)) (sub_bounds b p n k)
+
+-- `iterate(s, k)`: `nothing` at `ncodeunits(s) + 1`; else `checkbounds(s, k)`, then the parent's
+-- `iterate` at `offset + k`, its next index less the offset.
+abbrev pub sub_iterate : List ℕ → ℕ → ℕ → ℕ → Outcome
+sub_iterate b p n k = cond (eqb k (i.add n 1)) (ok nothing) (cond (not (unit_index n k)) (sub_bounds b p n k)
+  (cond (not (tx.inbounds b (i.add p k))) (ok nothing)
+    (ok (tuple (of_list (chr (tx.iterate_in b (i.add p k)).0 ∷ int (i.sub (tx.iterate_in b (i.add p k)).1 p) ∷ []))))))
+
+-- An error of the operation of a `SubString`'s text, which names that text, names the `SubString`.
+unfoldable pub relabel : List ℕ → ℕ → ℕ → Outcome → Outcome
+relabel b p n (thrown (bounds_error c ks)) = thrown (bounds_error (substr b p n) ks)
+relabel b p n (thrown (string_index_error c k)) = thrown (string_index_error (substr b p n) k)
+relabel b p n r = r
+
+-- `s[k]` and `iterate(s, k)`, and the rest of `(s, k)`; `s[r]`.
+abbrev pub sub_two : List ℕ → Value → Value → Outcome
+sub_two name (substr b p n) (int k) = cond (eqb (op_of name) 33) (sub_getindex b p n k)
+  (cond (eqb (op_of name) 39) (sub_iterate b p n k) (relabel b p n (call_plain name (str (sub_text b p n) ∷ int k ∷ []))))
+sub_two name (substr b p n) (range q r) = sub_of b p n q r
+sub_two name x y = thrown unsupported
+
+-- `findnext(t, s, k)`, by the string searched `s`, then `k`, then the pattern `t`: of a `SubString` `s`,
+-- its errors name it; of a `SubString` pattern alone, its text is searched for.
+abbrev pub sub_three : List ℕ → Value → Value → Value → Outcome
+sub_three name (substr b p n) (int k) t = relabel b p n (call_plain name (flat t ∷ str (sub_text b p n) ∷ int k ∷ []))
+sub_three name (str h) (int k) (substr b p n) = call_plain name (str (sub_text b p n) ∷ str h ∷ int k ∷ [])
+sub_three name s z t = thrown unsupported
+
+-- `iterate(s)`.
+abbrev pub sub_one : List ℕ → Value → Outcome
+sub_one name (substr b p n) = call_plain name (str (sub_text b p n) ∷ [])
+sub_one name x = thrown unsupported
+
+-- An index operation of a `SubString` (`indexing`): `s[k]` and `iterate(s, k)` as the view's own methods,
+-- `s[r]` a view (`SubString(s, r)`), and the rest the operation of its text, the errors of the string
+-- indexed (`findnext`'s second) naming the view. `indexing` admits only these shapes; any other is refused.
+abbrev pub sub_index : List ℕ → List Value → Outcome
+sub_index name (x ∷ y ∷ z ∷ []) = sub_three name y z x
+sub_index name (x ∷ y ∷ []) = sub_two name x y
+sub_index name (x ∷ []) = sub_one name x
+sub_index name other = thrown unsupported
+
 -- A call, its `SubString` arguments read as strings of their text where the operation's answer is its
--- arguments' text alone (`viewed`, #2199).
+-- arguments' text alone (`viewed`, #2199), an index operation of one as `sub_index` answers.
 abbrev pub call_full : List ℕ → List Value → Outcome
-call_full name vs = call_plain name (viewed (op_of name) vs)
+call_full name vs = cond (indexing (op_of name) vs) (sub_index name vs) (call_plain name (viewed (op_of name) vs))
 
 -- And the bytes it prints.
 unfoldable pub printed_raw : List ℕ → List Value → List ℕ
@@ -1696,4 +1763,4 @@ abbrev pub printed_plain : List ℕ → List Value → List ℕ
 printed_plain name vs = cond (refusing name vs) [] (printed_raw name vs)
 
 abbrev pub printed : List ℕ → List Value → List ℕ
-printed name vs = printed_plain name (viewed (op_of name) vs)
+printed name vs = cond (indexing (op_of name) vs) [] (printed_plain name (viewed (op_of name) vs))

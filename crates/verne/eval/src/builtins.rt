@@ -3150,6 +3150,12 @@ pub fn call(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
     ensures printed { out.new ≡ out.old ++ b.printed name.now vs.now }
 {
     let o = op_of(name);
+    if index_op(o) && subs_in(vs) {
+        let ws = flats(vs);
+        if text_shape(o, &ws) || unit_shape(o, &ws) {
+            return sub_index(name, vs);
+        }
+    }
     if view_op(o) && subs_in(vs) {
         let ws = flats(vs);
         if text_shape(o, &ws) {
@@ -3157,6 +3163,153 @@ pub fn call(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
         }
     }
     call_plain(name, vs, out)
+}
+
+/// The operations whose answers are in a string's indices (`b.index_op`, #2199).
+fn index_op(o: u64) -> bool
+    ensures { result ≡ b.index_op o }
+{
+    (o == 33) | (o == 39) | (o == 53) | (o == 54) | (o == 58) | (o == 69) | (o == 76)
+}
+
+/// `codeunit(s, i)`'s shape (`b.unit_shape`).
+fn unit_shape(o: u64, vs: &[Value]) -> bool
+    ensures { result ≡ b.unit_shape o vs.now }
+{
+    if vs.len() == 2 {
+        if let Value::Str(_) = &vs[0] {
+            if let Value::Int(_) = &vs[1] {
+                return o == 58;
+            }
+        }
+    }
+    false
+}
+
+/// `checkbounds(s, k)` of a `SubString` failed (`b.sub_bounds`).
+fn sub_bounds(bs: &[u8], p: u64, n: u64, k: u64) -> Outcome
+    ensures { result ≡ b.sub_bounds bs.now p n k }
+{
+    Outcome::Thrown(Exception::BoundsError(Value::Sub(Box::new(bs.to_vec()), p, n), one_word(k)))
+}
+
+/// `s[k]` of a `SubString` (`b.sub_getindex`): the parent's character at `offset + k`.
+fn sub_getindex(bs: &[u8], p: u64, n: u64, k: u64) -> Outcome
+    ensures { result ≡ b.sub_getindex bs.now p n k }
+{
+    if unit_index(n, k) {
+        return str_index(bs, int64::add(p, k));
+    }
+    sub_bounds(bs, p, n, k)
+}
+
+/// `iterate(s, k)` of a `SubString` (`b.sub_iterate`): the parent's, its next index less the offset.
+fn sub_iterate(bs: &[u8], p: u64, n: u64, k: u64) -> Outcome
+    ensures { result ≡ b.sub_iterate bs.now p n k }
+{
+    if k == int64::add(n, 1) {
+        return Outcome::Ok(Value::Nothing);
+    }
+    if !unit_index(n, k) {
+        return sub_bounds(bs, p, n, k);
+    }
+    let q = int64::add(p, k);
+    if !text::inbounds(bs, q) {
+        return Outcome::Ok(Value::Nothing);
+    }
+    let (u, next) = text::iterate_in(bs, q);
+    let mut pair: Vec<Value> = Vec::new();
+    pair.push(Value::Char(u));
+    pair.push(Value::Int(int64::sub(next, p)));
+    Outcome::Ok(Value::Tuple(pair))
+}
+
+/// An error that names a `SubString`'s text names the `SubString` (`b.relabel`).
+fn relabel(bs: &[u8], p: u64, n: u64, r: Outcome) -> Outcome
+    ensures { result ≡ b.relabel bs.now p n r }
+{
+    match r {
+        Outcome::Thrown(Exception::BoundsError(_, ks)) => Outcome::Thrown(Exception::BoundsError(Value::Sub(Box::new(bs.to_vec()), p, n), ks)),
+        Outcome::Thrown(Exception::StringIndexError(_, k)) => Outcome::Thrown(Exception::StringIndexError(Value::Sub(Box::new(bs.to_vec()), p, n), k)),
+        other => other,
+    }
+}
+
+/// `findnext(t, s, k)` of a `SubString` (`b.sub_three`), by `s`, then `k`, then `t`.
+fn sub_three(name: &[u8], s: &Value, z: &Value, t: &Value) -> Outcome
+    ensures { result ≡ b.sub_three name.now s.now z.now t.now }
+{
+    let mut scratch: Vec<u8> = Vec::new();
+    match s {
+        Value::Sub(bs, p, n) => match z {
+            Value::Int(k) => {
+                let mut ws: Vec<Value> = Vec::new();
+                ws.push(flat(t));
+                ws.push(string(values::sub_bytes(bs, *p, *n).to_vec()));
+                ws.push(Value::Int(*k));
+                relabel(bs, *p, *n, call_plain(name, &ws, &mut scratch))
+            }
+            _ => Outcome::Thrown(Exception::Unsupported),
+        },
+        Value::Str(h) => match z {
+            Value::Int(k) => match t {
+                Value::Sub(bs, p, n) => {
+                    let mut ws: Vec<Value> = Vec::new();
+                    ws.push(string(values::sub_bytes(bs, *p, *n).to_vec()));
+                    ws.push(string(h.as_ref().clone()));
+                    ws.push(Value::Int(*k));
+                    call_plain(name, &ws, &mut scratch)
+                }
+                _ => Outcome::Thrown(Exception::Unsupported),
+            },
+            _ => Outcome::Thrown(Exception::Unsupported),
+        },
+        _ => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+/// An index operation of a `SubString` (`b.sub_index`): `s[k]` and `iterate(s, k)` as the view's own
+/// methods, `s[r]` a view, and the rest the operation of its text, its errors naming the view.
+fn sub_index(name: &[u8], vs: &[Value]) -> Outcome
+    ensures { result ≡ b.sub_index name.now vs.now }
+{
+    let mut scratch: Vec<u8> = Vec::new();
+    if vs.len() == 1 {
+        return match &vs[0] {
+            Value::Sub(bs, p, n) => {
+                let mut ws: Vec<Value> = Vec::new();
+                ws.push(string(values::sub_bytes(bs, *p, *n).to_vec()));
+                call_plain(name, &ws, &mut scratch)
+            }
+            _ => Outcome::Thrown(Exception::Unsupported),
+        };
+    }
+    if vs.len() == 2 {
+        return match &vs[0] {
+            Value::Sub(bs, p, n) => match &vs[1] {
+                Value::Int(k) => {
+                    let o = op_of(name);
+                    if o == 33 {
+                        sub_getindex(bs, *p, *n, *k)
+                    } else if o == 39 {
+                        sub_iterate(bs, *p, *n, *k)
+                    } else {
+                        let mut ws: Vec<Value> = Vec::new();
+                        ws.push(string(values::sub_bytes(bs, *p, *n).to_vec()));
+                        ws.push(Value::Int(*k));
+                        relabel(bs, *p, *n, call_plain(name, &ws, &mut scratch))
+                    }
+                }
+                Value::Range(q, r) => sub_of(bs, *p, *n, *q, *r),
+                _ => Outcome::Thrown(Exception::Unsupported),
+            },
+            _ => Outcome::Thrown(Exception::Unsupported),
+        };
+    }
+    if vs.len() == 3 {
+        return sub_three(name, &vs[1], &vs[2], &vs[0]);
+    }
+    Outcome::Thrown(Exception::Unsupported)
 }
 
 /// A call of a builtin by name (`b.call_plain`), appending what it prints (`b.printed_plain`) to `out`.
