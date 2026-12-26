@@ -1,0 +1,237 @@
+-- A correspondence into a bigger store (#646, option (a), item 3, layer 3m; `specs/GSpecific.antt`).
+--
+-- Item 3 is framed as monotonicity, (M) (#646's decision of 2026-12-26): asked of a store and of a
+-- bigger one that it maps into, `ms_g` keeps a decided answer, and only `none` can become `some`. The
+-- open subtyping search takes candidates from the whole closed store, so equal answers on two copies of
+-- different sizes don't hold in general (#646's R1 addendum), but refinement does.
+--
+-- "Maps into" is `Into`: a correspondence of interned copies (`CorrI`, layer 2) that relates every
+-- handle of the smaller copy (`Total`), so a candidate taken there has its image in the bigger one.
+-- `Into` is kept by putting matching nodes into both copies (`into-intern`, `into-intern_g`, from layer
+-- 2's `intern-corr` and `intern_g-corr`), and a store maps into any interned extension of itself by
+-- the identity on its handles (`into-id`), given that it is well formed and the open store's closed
+-- parts are closed handles (`ClosedIn`). The u32 guards on handles (`fit`, `od_l`, `param_side`) go
+-- the wrong way for (M), since a bigger store may stop where a smaller one doesn't; `Small` is the
+-- premise that rules this out: every handle of both stores fits a `u32` (`small-fit`).
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌+◌
+from native.Bool use ltb
+from native.List use length, get_elem?, get_elem?-eq-none, length-append
+from std.Bool use Bool, true, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some, none
+from std.Path use ◌≡◌, refl, sym, subst, ap, ◌∙◌
+from RattleGenerated.Prelude use ⊤
+from Rattle.core.specs.Lemmas.Unsafe.Elements use has_some
+from Rattle.facts.specs.Lemmas.Interning use Distinct, Prefix, prefix-at, intern_by
+from Rattle.facts.specs.Lemmas.Lists use every
+from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, TypeEgal, gstore-GNode, gstore-GArg, GTy,
+    GInt, GBool, GSym, Closed, App, BVar, Free, All, GUnion, GTuple, GVararg, GTypeOf
+from Rattle.types.specs use same_node
+from Rattle.types.specs.Sets use all_below, parts_below, WellFormed
+from Rattle.types.specs.GStore use same_gnode, intern_g
+from Rattle.types.specs.Lemmas.Store use same_node-eq
+from Rattle.types.specs.Lemmas.GStore use same_gnode-eq
+from Rattle.facts.specs.Lemmas.Cases use and-l, and-r
+from Rattle.types.specs.Lemmas.Decision use some-lt
+from Rattle.types.specs.Lemmas.GSpecificRel use HRel, ListRel, node_rel, arg_rel, ArgsRel, gnode_rel, at_rel, gat_rel, Func,
+    Inj, Corr
+from Rattle.types.specs.Lemmas.GSpecificIntern use Sub, Ext, CorrI, intern_by-cases, intern-corr, intern_g-corr
+from Rattle.types.specs.Lemmas.GSpecificUnwrap use garg_below, gparts_below, GWellFormed, gsome-lt
+
+-- ---- Mapping into a bigger store
+
+-- `R` relates every handle below `n`.
+abbrev pub Total : HRel → ℕ → Type 0
+Total R n = (a : ℕ) → a < n → (b : ℕ) × R a b
+
+-- `(st1, g1)` maps into `(st2, g2)`: a correspondence of interned copies that relates every handle of
+-- the first.
+abbrev pub Into : List Node → List gstore-GNode → List Node → List gstore-GNode → HRel → HRel → Type 0
+Into st1 g1 st2 g2 RA RG = CorrI st1 g1 st2 g2 RA RG × Total RA (length st1) × Total RG (length g1)
+
+pub total-sub : (R S : HRel) (n : ℕ) → Sub R S → Total R n → Total S n
+total-sub R S n rs tot a lt = let w = tot a lt in (w.0, rs a w.0 w.1)
+
+-- A related handle is a handle of the bigger copy.
+pub into-lt-a : (st1 : List Node) (g1 : List gstore-GNode) (st2 : List Node) (g2 : List gstore-GNode) (RA RG : HRel)
+    → Corr st1 g1 st2 g2 RA RG → (a b : ℕ) → RA a b → b < length st2
+into-lt-a st1 g1 st2 g2 RA RG co a b r = go (get_elem? st1 a) (get_elem? st2 b) refl (co.0 a b r)
+  where
+    go : (o p : Option Node) → get_elem? st2 b ≡ p → at_rel RA o p → b < length st2
+    go (some m) (some n) e ar = some-lt st2 b n e
+    go (some m) none e ar = absurd ar
+    go none p e ar = absurd ar
+
+pub into-lt-g : (st1 : List Node) (g1 : List gstore-GNode) (st2 : List Node) (g2 : List gstore-GNode) (RA RG : HRel)
+    → Corr st1 g1 st2 g2 RA RG → (a b : ℕ) → RG a b → b < length g2
+into-lt-g st1 g1 st2 g2 RA RG co a b r = go (get_elem? g1 a) (get_elem? g2 b) refl (co.1 a b r)
+  where
+    go : (o p : Option gstore-GNode) → get_elem? g2 b ≡ p → gat_rel RA RG o p → b < length g2
+    go (some m) (some n) e ar = gsome-lt g2 b n e
+    go (some m) none e ar = absurd ar
+    go none p e ar = absurd ar
+
+-- ---- Putting matching nodes into both copies
+
+-- Interning `x` relates its handle to `h2`: every handle of the grown store is still related.
+pub total-ext : {A : Type 0} (eq : A → A → Bool) → ((a b : A) → eq a b ≡ true → a ≡ b) → (R : HRel) (x : A) (s : List A) (h2 : ℕ)
+    → Total R (length s) → Total (Ext R (intern_by eq x s).0 h2) (length (intern_by eq x s).1)
+total-ext eq sound R x s h2 tot a lt = elim (intern_by-cases eq sound x s) [
+  | inl c ↦
+    let lt0 : a < length s = omega (lt, ap length c.1) in
+    let w = tot a lt0 in
+    (w.0, inl w.1)
+  | inr c ↦
+    let len : length (intern_by eq x s).1 ≡ length s + 1 = ap length c.2 ∙ length-append s (x ∷ []) in
+    let cases : (a < length s) ⊎ (a ≡ length s) = omega (lt, len) in
+    elim cases [
+      | inl lt0 ↦ let w = tot a lt0 in (w.0, inl w.1)
+      | inr eqa ↦ (h2, inr (eqa ∙ sym c.1, refl))
+    ]
+]
+
+-- Interning matching nodes in the closed copies keeps `Into`, extended by their handles.
+pub into-intern : (st1 : List Node) (g1 : List gstore-GNode) (st2 : List Node) (g2 : List gstore-GNode) (RA RG : HRel) (n1 n2 : Node)
+    → Into st1 g1 st2 g2 RA RG → node_rel RA n1 n2
+    → Into (intern_by same_node n1 st1).1 g1 (intern_by same_node n2 st2).1 g2
+        (Ext RA (intern_by same_node n1 st1).0 (intern_by same_node n2 st2).0) RG
+into-intern st1 g1 st2 g2 RA RG n1 n2 it nr =
+  (intern-corr st1 g1 st2 g2 RA RG n1 n2 it.0 nr,
+   total-ext same_node same_node-eq RA n1 st1 (intern_by same_node n2 st2).0 it.1,
+   it.2)
+
+-- Interning matching nodes in the open copies keeps `Into`, extended by their handles.
+pub into-intern_g : (st1 : List Node) (g1 : List gstore-GNode) (st2 : List Node) (g2 : List gstore-GNode) (RA RG : HRel)
+    (m1 m2 : gstore-GNode) → Into st1 g1 st2 g2 RA RG → gnode_rel RA RG m1 m2
+    → Into st1 (intern_g m1 g1).1 st2 (intern_g m2 g2).1 RA (Ext RG (intern_g m1 g1).0 (intern_g m2 g2).0)
+into-intern_g st1 g1 st2 g2 RA RG m1 m2 it nr =
+  (intern_g-corr st1 g1 st2 g2 RA RG m1 m2 it.0 nr,
+   it.1,
+   total-ext same_gnode same_gnode-eq RG m1 g1 (intern_g m2 g2).0 it.2)
+
+-- ---- The identity, into an extension
+
+-- The identity on the handles below `n`.
+abbrev pub IdBelow : ℕ → HRel
+IdBelow n a b = (a ≡ b) × (a < n)
+
+pub id-func : (n : ℕ) → Func (IdBelow n)
+id-func n a b b2 r1 r2 = sym r1.0 ∙ r2.0
+
+pub id-inj : (n : ℕ) → Inj (IdBelow n)
+id-inj n a a2 b r1 r2 = r1.0 ∙ sym r2.0
+
+pub id-total : (n : ℕ) → Total (IdBelow n) n
+id-total n a lt = (a, (refl, lt))
+
+pub listrel-id : (xs : List ℕ) (h k : ℕ) → all_below xs h ≡ true → h ≤ k → ListRel (IdBelow k) xs xs
+listrel-id [] h k b le = tt
+listrel-id (x ∷ xs) h k b le =
+  let hd : ltb x h ≡ true = and-l (ltb x h) (all_below xs h) b in
+  ((refl, grind (hd, le)), listrel-id xs h k (and-r (ltb x h) (all_below xs h) b) le)
+
+-- A node whose parts are below `h ≤ k` matches itself under the identity below `k`.
+pub node_rel-id : (n : Node) (h k : ℕ) → parts_below n h ≡ true → h ≤ k → node_rel (IdBelow k) n n
+node_rel-id Any h k b le = tt
+node_rel-id Bottom h k b le = tt
+node_rel-id (Nominal e) h k b le = refl
+node_rel-id (Union xs) h k b le = listrel-id xs h k b le
+node_rel-id (Tuple xs) h k b le = listrel-id xs h k b le
+node_rel-id (Vararg xs r) h k b le =
+  let rl : ltb r h ≡ true = and-r (all_below xs h) (ltb r h) b in
+  (listrel-id xs h k (and-l (all_below xs h) (ltb r h) b) le, (refl, grind (rl, le)))
+node_rel-id (TypeOf t) h k b le = (refl, grind (b, le))
+node_rel-id (TypeEgal j t) h k b le = (refl, (refl, grind (b, le)))
+
+pub argsrel-id : (xs : List gstore-GArg) (h k : ℕ) → every (λ a. garg_below a h) xs ≡ true → h ≤ k
+    → ArgsRel (IdBelow k) xs xs
+argsrel-id [] h k b le = tt
+argsrel-id (GTy t ∷ xs) h k b le =
+  let hd : ltb t h ≡ true = and-l (ltb t h) (every (λ a. garg_below a h) xs) b in
+  ((refl, grind (hd, le)), argsrel-id xs h k (and-r (ltb t h) (every (λ a. garg_below a h) xs) b) le)
+argsrel-id (GInt n ∷ xs) h k b le = (refl, argsrel-id xs h k (and-r true (every (λ a. garg_below a h) xs) b) le)
+argsrel-id (GBool v ∷ xs) h k b le = (refl, argsrel-id xs h k (and-r true (every (λ a. garg_below a h) xs) b) le)
+argsrel-id (GSym v ∷ xs) h k b le = (refl, argsrel-id xs h k (and-r true (every (λ a. garg_below a h) xs) b) le)
+
+-- An open node's closed part is a handle below `n`.
+abbrev pub closed_ok : gstore-GNode → ℕ → Type 0
+closed_ok (Closed c) n = c < n
+closed_ok m n = ⊤
+
+-- Every closed part of the open store is a handle of the closed one.
+abbrev pub ClosedIn : List Node → List gstore-GNode → Type 0
+ClosedIn st g = (h : ℕ) (m : gstore-GNode) → get_elem? g h ≡ some m → closed_ok m (length st)
+
+-- An open node whose open parts are below `h ≤ j`, and whose closed part is below `k`, matches itself.
+pub gnode_rel-id : (m : gstore-GNode) (k h j : ℕ) → closed_ok m k → gparts_below m h ≡ true → h ≤ j
+    → gnode_rel (IdBelow k) (IdBelow j) m m
+gnode_rel-id (Closed c) k h j ok b le = (refl, ok)
+gnode_rel-id (App w xs) k h j ok b le = (refl, argsrel-id xs h j b le)
+gnode_rel-id (BVar i) k h j ok b le = refl
+gnode_rel-id (Free i) k h j ok b le = refl
+gnode_rel-id (All x l u bd) k h j ok b le =
+  let bl : ltb l h ≡ true = and-l (ltb l h) (ltb u h && ltb bd h) b in
+  let rest : (ltb u h && ltb bd h) ≡ true = and-r (ltb l h) (ltb u h && ltb bd h) b in
+  let bu : ltb u h ≡ true = and-l (ltb u h) (ltb bd h) rest in
+  let bb : ltb bd h ≡ true = and-r (ltb u h) (ltb bd h) rest in
+  (refl, (refl, grind (bl, le)), (refl, grind (bu, le)), (refl, grind (bb, le)))
+gnode_rel-id (GUnion xs) k h j ok b le = listrel-id xs h j b le
+gnode_rel-id (GTuple xs) k h j ok b le = listrel-id xs h j b le
+gnode_rel-id (GVararg xs r) k h j ok b le =
+  let rl : ltb r h ≡ true = and-r (all_below xs h) (ltb r h) b in
+  (listrel-id xs h j (and-l (all_below xs h) (ltb r h) b) le, (refl, grind (rl, le)))
+gnode_rel-id (GTypeOf a) k h j ok b le = (refl, grind (b, le))
+
+-- A handle that holds a node is below the length.
+pub at-lt : {A : Type 0} (l : List A) (k : ℕ) (x : A) → get_elem? l k ≡ some x → k < length l
+at-lt l k x e1 =
+  let cases : (k < length l) ⊎ (length l ≤ k) = omega in
+  elim cases [ | inl lt ↦ lt | inr ge ↦ absurd (grind (e1, get_elem?-eq-none l ge)) ]
+
+-- A prefix of a distinct store is distinct.
+pub distinct-prefix : {A : Type 0} (eq : A → A → Bool) (s t : List A) → Prefix s t → Distinct eq t → Distinct eq s
+distinct-prefix eq s t pf d i j a b ai bj e =
+  let li : i < length s = at-lt s i a ai in
+  let lj : j < length s = at-lt s j b bj in
+  d i j a b (prefix-at s t pf i li ∙ ai) (prefix-at s t pf j lj ∙ bj) e
+
+pub at-id : (st st2 : List Node) → Prefix st st2 → WellFormed st → (c : ℕ) → c < length st
+    → at_rel (IdBelow (length st)) (get_elem? st c) (get_elem? st2 c)
+at-id st st2 pf wf c lt =
+  let w = has_some st c lt in
+  let e1 : get_elem? st2 c ≡ some w.0 = prefix-at st st2 pf c lt ∙ w.1 in
+  let nr : node_rel (IdBelow (length st)) w.0 w.0 = node_rel-id w.0 c (length st) (wf c w.0 w.1) (omega (lt)) in
+  subst (λ o. at_rel (IdBelow (length st)) o (get_elem? st2 c)) (sym w.1)
+    (subst (λ o. at_rel (IdBelow (length st)) (some w.0) o) (sym e1) nr)
+
+pub gat-id : (st : List Node) (g g2 : List gstore-GNode) → Prefix g g2 → GWellFormed g → ClosedIn st g → (h : ℕ) → h < length g
+    → gat_rel (IdBelow (length st)) (IdBelow (length g)) (get_elem? g h) (get_elem? g2 h)
+gat-id st g g2 pf wf ci h lt =
+  let w = has_some g h lt in
+  let e1 : get_elem? g2 h ≡ some w.0 = prefix-at g g2 pf h lt ∙ w.1 in
+  let nr : gnode_rel (IdBelow (length st)) (IdBelow (length g)) w.0 w.0 =
+    gnode_rel-id w.0 (length st) h (length g) (ci h w.0 w.1) (wf h w.0 w.1) (omega (lt)) in
+  subst (λ o. gat_rel (IdBelow (length st)) (IdBelow (length g)) o (get_elem? g2 h)) (sym w.1)
+    (subst (λ o. gat_rel (IdBelow (length st)) (IdBelow (length g)) (some w.0) o) (sym e1) nr)
+
+-- A well-formed pair of stores maps into any interned extension of itself, by the identity on its
+-- handles.
+pub into-id : (st st2 : List Node) (g g2 : List gstore-GNode) → Prefix st st2 → Prefix g g2 → Distinct same_node st2
+    → Distinct same_gnode g2 → WellFormed st → GWellFormed g → ClosedIn st g
+    → Into st g st2 g2 (IdBelow (length st)) (IdBelow (length g))
+into-id st st2 g g2 pa pg da dg wf gwf ci =
+  ((((λ c1 c2 r. subst (λ c. at_rel (IdBelow (length st)) (get_elem? st c1) (get_elem? st2 c)) r.0 (at-id st st2 pa wf c1 r.1)),
+     (λ h1 h2 r. subst (λ h. gat_rel (IdBelow (length st)) (IdBelow (length g)) (get_elem? g h1) (get_elem? g2 h)) r.0
+        (gat-id st g g2 pg gwf ci h1 r.1)),
+     id-func (length st), id-inj (length st), id-func (length g), id-inj (length g)),
+    distinct-prefix same_node st st2 pa da, da, distinct-prefix same_gnode g g2 pg dg, dg),
+   id-total (length st), id-total (length g))
+
+-- ---- Every handle fits a `u32`
+
+abbrev pub Small : List Node → List gstore-GNode → Type 0
+Small st g = (length st ≤ 4294967296) × (length g ≤ 4294967296)
+
+pub small-fit : (n h : ℕ) → n ≤ 4294967296 → h < n → ltb h 4294967296 ≡ true
+small-fit n h le lt = grind (le, lt)
