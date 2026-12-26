@@ -3,16 +3,16 @@
 -- of the open store), and `Core.apply_type` of such a wrapper (`Structs.instantiate_struct`).
 --
 -- Each function is the code's, step by step.
-from Prim.Native.Nat use ℕ, suc, zero, ◌^◌
+from Prim.Native.Nat use ℕ, suc, zero, ◌^◌, ◌-◌
 from RattleGenerated.Prelude use ⊤
 from native.Bool use eqb, ltb
-from native.List use get_elem?, length
-from std.Bool use Bool, cond, true, false, ◌||◌
+from native.List use get_elem?, length, take
+from std.Bool use Bool, cond, true, false, ◌||◌, ◌&&◌
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from text.TextBytes use bytes
 from Rattle.lexer.specs.Lex use same
-from Rattle.base.specs use Value, Outcome, ok, thrown, unsupported, typ, ty_a, ty_g, symbol, type_error_in, Exception
+from Rattle.base.specs use TyRef, Value, Outcome, ok, thrown, unsupported, typ, ty_a, ty_g, symbol, type_error_in, Exception
 from Rattle.types.types use Node, Decl, Bottom, Nominal, Param, Ty, gstore-GNode, Closed, Free, All, structs-TypeName, templates-Instance, Found, Misfit,
     Unmade, builtins-COUNT, builtins-UNIONALL, builtins-UNION, builtins-ANYTYPE, builtins-DATATYPE, gsettle-Settle,
     GUnion, GTuple, GVararg, App, GTypeOf
@@ -27,6 +27,7 @@ use Rattle.types.specs.GUnion as gu
 use Rattle.types.specs.Structs as st
 from Rattle.facts.specs.Lemmas.State use Step, step_value, done, stop
 from Rattle.eval.specs.Process use Defs, BindingKind, declared
+from Rattle.dispatch.types use Entry
 use Rattle.eval.specs.Define as d
 
 abbrev pub FUEL : ℕ
@@ -177,6 +178,55 @@ apply_open t args ds =
   cond (eqb t builtins-UNION || eqb t (suc builtins-COUNT) || eqb t builtins-ANYTYPE)
     (apply_xs t (g_handles args [] (Defs.g ds)) ds)
     (thrown unsupported, ds)
+
+-- ---- A method over open argument types (#1236, layer 2)
+
+-- Whether a signature is in the open store.
+abbrev pub is_open : TyRef → Bool
+is_open (ty_g _) = true
+is_open _ = false
+
+-- Whether the method table holds a method over open types: messages that list candidates leave it out.
+abbrev pub has_open : List Entry → Bool
+has_open [] = false
+has_open (e ∷ es) = is_open (Entry.sig e) || has_open es
+
+-- A signature's reference: a closed one's Stage A handle, else its open store handle.
+abbrev pub sig_ref : List gstore-GNode → ℕ → TyRef
+sig_ref g h = elim (gn.closed_id g h) [ | some a ↦ ty_a a | none ↦ ty_g h ]
+
+-- The signature made, and the stores after it: its entry, live from the next world.
+abbrev pub def_entry : Step gsettle-Settle ℕ × (List Node × List Decl × List gstore-GNode) → ℕ → Defs → Defs × Bool
+def_entry (r, (s, dls, g)) b ds =
+  let ds1 : Defs = record { store = s; decls = dls; table = Defs.table ds; world = Defs.world ds; g = g; tvars = Defs.tvars ds;
+    names = Defs.names ds; wrappers = Defs.wrappers ds } in
+  elim (step_value r) [
+    | some h ↦ cond (ltb b (2 ^ 32) && ltb (suc (Defs.world ds)) (2 ^ 64))
+        (record { store = s; decls = dls;
+            table = Defs.table ds ++ (record { sig = sig_ref g h; method = b; min = suc (Defs.world ds); max = none } ∷ []);
+            world = suc (Defs.world ds); g = g; tvars = Defs.tvars ds; names = Defs.names ds; wrappers = Defs.wrappers ds }, true)
+        (ds1, false)
+    | none ↦ (ds1, false) ]
+
+-- The arguments' handles: the signature `Tuple{typeof(f), ts…}`, its last a `Vararg` rest with `va`.
+abbrev pub def_args : Step ⊤ (List ℕ) × List gstore-GNode → ℕ → ℕ → Bool → Defs → Defs × Bool
+def_args (r, g) fh b va ds = elim (step_value r) [
+  | some xs ↦ def_entry (sgs.apply_tuple_g FUEL [] (Defs.tvars ds) (fh ∷ take (cond va (length xs - 1) (length xs)) xs)
+      (cond (va && ltb 0 (length xs)) (get_elem? xs (length xs - 1)) none) (Defs.store ds, Defs.decls ds, g)) b (with_g g ds)
+  | none ↦ (with_g g ds, false) ]
+
+abbrev pub def_fh : Step ⊤ ℕ × List gstore-GNode → List Value → ℕ → Bool → Defs → Defs × Bool
+def_fh (r, g) vs b va ds = elim (step_value r) [
+  | some fh ↦ def_args (g_handles vs [] g) fh b va (with_g g ds)
+  | none ↦ (with_g g ds, false) ]
+
+-- A method of the function whose type is `c`, its argument types `vs`, one of them open.
+abbrev pub define_open : Defs → Node → List Value → ℕ → Bool → Defs × Bool
+define_open ds c vs b va =
+  let ds1 = with_open (intern (Defs.store ds) c).0 (Defs.g ds) (Defs.tvars ds) (Defs.names ds) (Defs.wrappers ds) ds in
+  cond (ltb (intern (Defs.store ds) c).1 (2 ^ 32))
+    (def_fh (put_g (Closed (intern (Defs.store ds) c).1) (Defs.g ds1)) vs b va ds1)
+    (ds1, false)
 
 -- ---- A struct with parameters
 

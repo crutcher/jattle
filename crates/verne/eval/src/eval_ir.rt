@@ -554,11 +554,11 @@ fn dispatch_through(defs: &mut Defs, w: u64, ct: u32) -> Option<Dispatched>
     requires { length (prs.Defs.store defs.old) ≤ 2 ^ 32 }
     ensures {
         result ≡ cond (wf_from (prs.Defs.store defs.old) 0)
-          (some (dps.dispatch (prs.Defs.store defs.old) (prs.Defs.decls defs.old) [] (prs.Defs.table defs.old) w ct)) none
+          (some (dps.dispatch (prs.Defs.store defs.old) (prs.Defs.decls defs.old) (prs.Defs.g defs.old) (prs.Defs.table defs.old) w ct)) none
     }
     ensures kept { defs.new ≡ defs.old }
 {
-    dispatch_cached(&defs.store, &defs.decls, &[], &defs.table, w, ct, &mut defs.cache)
+    dispatch_cached(&defs.store, &defs.decls, &defs.g, &defs.table, w, ct, &mut defs.cache)
 }
 
 /// A call's arguments as `body` takes them (`spec.args_for`, #739): those past its fixed ones packed
@@ -799,7 +799,19 @@ fn define_stmt(ci: &CodeInfo, f: &[u8], ts: &[Operand], b: usize, va: bool, m: &
         Values::Done(vs) => vs,
         Values::Fail(e) => return Stepped::Fail(e),
     };
-    let Some(hs) = define::type_handles(&vs) else {
+    define_vals(c, &vs, b, va, m)
+}
+
+/// A method of the function `c` on the argument types `vs` (`spec.define_vals`): closed ones by
+/// `define::define`; with a variable in one (#1236), its signature made in the open store.
+fn define_vals(c: Node, vs: &[Value], b: usize, va: bool, m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.define_vals c vs.now b va m.old).0 }
+    ensures { m.new ≡ (spec.define_vals c vs.now b va m.old).1 }
+{
+    let Some(hs) = define::type_handles(vs) else {
+        if crate::params::define_open(&mut m.process.defs, c, vs, b, va) {
+            return Stepped::Done(Control::Next);
+        }
         return Stepped::Fail(Exception::Unsupported)
     };
     if define::define(&mut m.process.defs, c, hs, b, va) {
@@ -934,14 +946,7 @@ fn define_typed(vs: &[Value], b: usize, va: bool, m: &mut Machine) -> Stepped
         }
         _ => return Stepped::Fail(Exception::Unsupported),
     };
-    let Some(hs) = define::type_handles(rest) else {
-        return Stepped::Fail(Exception::Unsupported)
-    };
-    if define::define(&mut m.process.defs, c, hs, b, va) {
-        Stepped::Done(Control::Next)
-    } else {
-        Stepped::Fail(Exception::Unsupported)
-    }
+    define_vals(c, rest, b, va, m)
 }
 
 /// A name's first byte, 0 for none (`get_or t 0 0`).
@@ -1524,6 +1529,10 @@ fn s_apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<V
             }
         }
         Dispatched::NoMethod => {
+            // The candidates leave a method over open types out (#1236): refused, not a shorter list.
+            if crate::params::has_open(&m.process.defs.table) {
+                return SValued::Fail(Exception::Unsupported);
+            }
             let none: Vec<CodeInfo> = Vec::new();
             let bs: &[CodeInfo] = match bodies {
                 Some(b) => b,
@@ -1544,7 +1553,7 @@ fn s_apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<V
             SValued::Fail(Exception::MethodCandidates(name, vs.to_vec(), Box::new((cs, is_typ(fv)))))
         }
         Dispatched::Ambiguous(app) => {
-            if is_inst(fv) {
+            if is_inst(fv) | crate::params::has_open(&m.process.defs.table) {
                 return SValued::Fail(Exception::Unsupported);
             }
             let name = fn_name(fv);
@@ -1584,6 +1593,9 @@ pub fn bare_ctor(fv: &Value, vs: &[Value], defs: &mut Defs) -> Outcome
     };
     match d {
         Dispatched::NoMethod => {
+            if crate::params::has_open(&defs.table) {
+                return Outcome::Thrown(Exception::Unsupported);
+            }
             let none: Vec<CodeInfo> = Vec::new();
             let cs = closest(&defs.store, &defs.decls, &defs.table, &none, &name, w, ct as u32);
             if lacks_ctors(&defs.store, &defs.decls, h, cs.len() == 0) {

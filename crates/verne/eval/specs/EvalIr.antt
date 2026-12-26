@@ -283,7 +283,9 @@ ctor_convert fv other m = (stop unsupported, m)
 -- The method a call runs, by dispatch in the frame's world on `Tuple{typeof(f), typeof(x)…}`: its body to
 -- enter, with its first frame; `MethodError` if no method applies, with the closest candidates, or the
 -- call is ambiguous (#642). A type that Julia may have constructors for and Verne lacks is refused there
--- (`lacks_ctors`), but one under `Number` with one argument is `convert(T, x)` (`ctor_convert`, #1104). The store must be well formed and addressable, as `dispatch` needs. A method
+-- (`lacks_ctors`), but one under `Number` with one argument is `convert(T, x)` (`ctor_convert`, #1104). With
+-- a method over open types in the table (#1236), both messages are refused: their candidates leave such a
+-- method out. The store must be well formed and addressable, as `dispatch` needs. A method
 -- that is `isva` (#739) takes the arguments past its fixed ones as one tuple (`args_for`).
 abbrev pub s_apply : Option (List CodeInfo) → ℕ → Value → List Value → MS Machine Called
 s_apply bs dl fv vs m =
@@ -294,7 +296,7 @@ s_apply bs dl fv vs m =
   elim ty.1 [
     | none ↦ (stop unsupported, m2)
     | some ct ↦ cond (ltb ct (2 ^ 32) && leb (length ty.0) (2 ^ 32) && ss.wf_from ty.0 0)
-        (elim (dp.dispatch ty.0 (pr.Defs.decls defs) [] (pr.Defs.table defs) (Machine.world m) ct) [
+        (elim (dp.dispatch ty.0 (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) (Machine.world m) ct) [
           | Runs k ↦ elim (get_elem? (pr.Defs.table defs) k) [
               | some e ↦ elim (get_elem? (prog_bodies bs) (Entry.method e)) [
                   | some body ↦ elim (args_for body vs) [
@@ -305,13 +307,13 @@ s_apply bs dl fv vs m =
                 ]
               | none ↦ (stop unsupported, m2)
             ]
-          | NoMethod ↦ cond (is_inst fv)
+          | NoMethod ↦ cond (pm.has_open (pr.Defs.table defs)) (stop unsupported, m2) (cond (is_inst fv)
               (stop (inst_error ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (Machine.world m) ct fv vs), m2)
               (let cs = cl.closest ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (fn_name fv) (Machine.world m) ct in
                cond (is_typ fv && lacks_ctors ty.0 (pr.Defs.decls defs) dl (eqb (length cs) 0))
                  (cond (num_ctor ty.0 (pr.Defs.decls defs) dl) (ctor_convert fv vs m2) (stop unsupported, m2))
-                 (stop (method_candidates (fn_name fv) vs cs (is_typ fv)), m2))
-          | Ambiguous a ↦ cond (is_inst fv) (stop unsupported, m2)
+                 (stop (method_candidates (fn_name fv) vs cs (is_typ fv)), m2)))
+          | Ambiguous a ↦ cond (is_inst fv || pm.has_open (pr.Defs.table defs)) (stop unsupported, m2)
               (let r = am.ambiguity ty.0 (pr.Defs.decls defs) (pr.Defs.table defs) (prog_bodies bs) (fn_name fv) a in
                (stop (method_ambiguity (fn_name fv) vs r.1 r.2), with_process (pr.set_defs (d.with_store r.0 defs) p) m))
           | GaveUp ↦ (stop unsupported, m2)
@@ -425,7 +427,7 @@ probe fv xs m =
   elim ty.1 [
     | none ↦ (none, m2)
     | some ct ↦ (cond (ltb ct (2 ^ 32) && leb (length ty.0) (2 ^ 32) && ss.wf_from ty.0 0)
-        (some (dp.dispatch ty.0 (pr.Defs.decls defs) [] (pr.Defs.table defs) (Machine.world m) ct)) none, m2)
+        (some (dp.dispatch ty.0 (pr.Defs.decls defs) (pr.Defs.g defs) (pr.Defs.table defs) (Machine.world m) ct)) none, m2)
   ]
 
 -- A builtin's `MethodError` for Base's `g` on `xs` (#2064): it stands where no method of the program's
@@ -632,13 +634,15 @@ declare_m f m = zoom machine_process (λ p.
     ])
     (stop unsupported, p)) m
 
--- A method of the function whose type is `dl`, its arguments' types the values `vs` (#655).
+-- A method of the function whose type is `dl`, its arguments' types the values `vs` (#655): with a variable
+-- in one (#1236), its signature made in the open store (`define_open`).
 abbrev pub define_vals : Node → List Value → ℕ → Bool → MS Machine Control
 define_vals dl vs b va m = zoom machine_process (λ p.
   elim (d.type_handles vs []) [
     | some hs ↦ (cond (d.define_defs (Process.defs p) dl hs b va).1 (done next) (stop unsupported),
         pr.set_defs (d.define_defs (Process.defs p) dl hs b va).0 p)
-    | none ↦ (stop unsupported, p)
+    | none ↦ (cond (pm.define_open (Process.defs p) dl vs b va).1 (done next) (stop unsupported),
+        pr.set_defs (pm.define_open (Process.defs p) dl vs b va).0 p)
   ]) m
 
 -- Whether body `b` of a program's takes the rest of a call's arguments as a tuple (#739).
