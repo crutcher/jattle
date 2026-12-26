@@ -54,6 +54,13 @@ pub enum TNode {
     Apply(usize),
     /// A call of the last `k + 1` values: the callee's and its `k` arguments' (`typeof(g)`).
     Call(usize),
+    /// An anonymous bound's variable, from the bound on top: `Core.TypeVar(:name, ub)`, or for a lower
+    /// bound (`>:`) `Core.TypeVar(:name, lb, Core.Any)`.
+    TVar(Vec<u8>, bool),
+    /// A copy of the value `d` below the top: a bound's variable as its curly's parameter.
+    Pick(usize),
+    /// `Core.UnionAll` of the variable below the top and the top.
+    UnionAll,
 }
 
 impl Model for TNode {
@@ -63,6 +70,9 @@ impl Model for TNode {
     ghost Sym = { ds.tn_sym };
     ghost Apply = { ds.tn_apply };
     ghost Call = { ds.tn_call };
+    ghost TVar = { ds.tn_tvar };
+    ghost Pick = { ds.tn_pick };
+    ghost UnionAll = { ds.tn_unionall };
 }
 
 /// A parameter's type (`ds.PType`): a name, or a computed type (#2088): a curly with any name as its head,
@@ -110,6 +120,13 @@ fn copy_node(n: &TNode) -> TNode
         }
         TNode::Apply(k) => TNode::Apply(*k),
         TNode::Call(k) => TNode::Call(*k),
+        TNode::TVar(x, lo) => {
+            let mut c: Vec<u8> = Vec::new();
+            base::print::append(&mut c, x);
+            TNode::TVar(c, *lo)
+        }
+        TNode::Pick(d) => TNode::Pick(*d),
+        TNode::UnionAll => TNode::UnionAll,
     }
 }
 
@@ -1269,9 +1286,73 @@ fn curly_nodes(depth: usize, e: Expr) -> Option<Vec<TNode>>
     }
 }
 
+/// A curly's parameter that is an anonymous bound (`ds.bound_of`, #2088): `<:X`'s `X`, upper, or `>:X`'s,
+/// lower (`true`).
+fn bound_of(e: &Expr) -> Option<(Expr, bool)>
+    ensures { result ≡ ds.bound_of e.now }
+{
+    match e {
+        Expr::App(p) => match &p.0 {
+            Expr::Head(g, _) => {
+                if same_head(*g, Head::Token(TokenKind::Subtype)) {
+                    Some((ast::copy_expr(&p.1), false))
+                } else if same_head(*g, Head::Token(TokenKind::Supertype)) {
+                    Some((ast::copy_expr(&p.1), true))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// How many of a curly's parameters are bounds (`ds.n_bounds`).
+fn n_bounds(ts: &[Expr]) -> usize
+    ensures { result ≡ ds.n_bounds ts.now }
+{
+    let mut k: usize = 0;
+    for t in ts {
+        if is_cbound(t) {
+            k = k.saturating_add(1);
+        }
+    }
+    k
+}
+
+/// `m` copies of `UnionAll` (`ds.unionalls`).
+fn unionalls(m: usize) -> Vec<TNode>
+    ensures { result ≡ ds.unionalls m }
+{
+    let mut out: Vec<TNode> = Vec::new();
+    let mut j = m;
+    while j > 0 {
+        out.push(TNode::UnionAll);
+        j -= 1;
+    }
+    out
+}
+
+/// The arguments given the latest first, in order.
+fn in_order(rev: Vec<Expr>) -> Vec<Expr>
+    ensures { result ≡ reverse rev }
+{
+    let mut rest = rev;
+    let mut out: Vec<Expr> = Vec::new();
+    while rest.len() > 0 {
+        match rest.pop() {
+            Some(a) => out.push(a),
+            None => {}
+        }
+    }
+    out
+}
+
 /// A curly `c{T…}`'s or a call `c(x…)`'s nodes (`ds.curly_shape`), its head `h` and arguments given the
-/// latest first: its head's name, any name (#2088), its parameters' nodes, each `depth` levels deep at
-/// most, then its close.
+/// latest first: its anonymous bounds' nodes and variables (#2088), its head's name, any name, its
+/// parameters' nodes, each `depth` levels deep at most, a bound's its variable picked, then its close, and a
+/// `Core.UnionAll` for each bound (`ds.curly_parts`). A call takes no bound.
 fn curly_shape(depth: usize, h: Expr, rev: Vec<Expr>) -> Option<Vec<TNode>>
     ensures { result ≡ ds.curly_shape (ds.curly_nodes depth) h (reverse rev) }
 {
@@ -1280,16 +1361,40 @@ fn curly_shape(depth: usize, h: Expr, rev: Vec<Expr>) -> Option<Vec<TNode>>
     let Some(Expr::Sym(c, _)) = rest.pop() else { return None };
     let n = rest.len();
     let Some(k) = close_of(hd, n) else { return None };
-    let mut acc: Vec<TNode> = Vec::new();
-    while rest.len() > 0 {
-        let Some(t) = rest.pop() else { return None };
-        let Some(mut ns) = curly_nodes(depth, t) else { return None };
-        acc.append(&mut ns);
+    let ts = in_order(rest);
+    let m = n_bounds(&ts);
+    if !(same_head(hd, Head::Curly) | (m == 0)) {
+        return None;
     }
-    let mut out: Vec<TNode> = Vec::new();
+    let mut bs: Vec<TNode> = Vec::new();
+    let mut ps: Vec<TNode> = Vec::new();
+    let mut kk: u64 = 1;
+    let mut left = m;
+    let mut i: usize = 0;
+    for t in ts {
+        match bound_of(&t) {
+            Some((b, lo)) => {
+                let Some(mut ns) = curly_nodes(depth, b) else { return None };
+                bs.append(&mut ns);
+                bs.push(TNode::TVar(tv_name(kk), lo));
+                ps.push(TNode::Pick(left.saturating_add(i)));
+                kk = kk.saturating_add(1);
+                left = left.saturating_sub(1);
+                i = i.saturating_add(1);
+            }
+            None => {
+                let Some(mut ns) = curly_nodes(depth, t) else { return None };
+                ps.append(&mut ns);
+                i = i.saturating_add(1);
+            }
+        }
+    }
+    let mut out = bs;
     out.push(TNode::Name(c));
-    out.append(&mut acc);
+    out.append(&mut ps);
     out.push(k);
+    let mut us = unionalls(m);
+    out.append(&mut us);
     Some(out)
 }
 

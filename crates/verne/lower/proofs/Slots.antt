@@ -38,7 +38,7 @@ from Rattle.lexer.types use AmpAmp, BarBar, KwIf, KwElseif, KwWhile, KwBreak, Kw
 from Rattle.syntax.specs.Classes use same_head
 from Rattle.lexer.specs.Lex use same
 from Rattle.lower.specs.Desugar use PType, tname, tcurly, tva_any, tva, tcore, tfn, const_ssa, gtype_ssa
-from Rattle.lower.specs.Desugar use TNode, tn_name, tn_lit, tn_sym, tn_apply, tn_call
+from Rattle.lower.specs.Desugar use TNode, tn_name, tn_lit, tn_sym, tn_apply, tn_call, tn_tvar, tn_pick, tn_unionall
 from Rattle.lower.specs.Scopes use Res
 from Rattle.eval.specs.EvalIr use core_value
 use Rattle.eval.specs.Eval as e
@@ -1179,6 +1179,18 @@ pub call_top-ok : (S : ℕ) (xs : List LOperand) (b : lw.Build) → lw.Build.ext
 call_top-ok S [] b e h = unsupported-ok S b e
 call_top-ok S (f ∷ xs) b e h = emit-ok S (l_call (f ∷ xs)) b e (ns-lops (S + lw.Build.extra b) (f ∷ xs) h)
 
+pub top-of : (g : Option LOperand) → opt_ns g ≡ true → not_slot (elim g [ | some o ↦ o | none ↦ l_global core (bytes "Any") ]) ≡ true
+top-of (some o) h = h
+top-of none h = refl
+
+-- A copy of a value on the stack, and a bound's `Core.TypeVar` arguments after its value (#2088).
+pub pick_op-ns : (st : List LOperand) (d : ℕ) → all_not_slot st ≡ true → not_slot (lw.pick_op st d) ≡ true
+pick_op-ns st d h = top-of (get_elem? st (length st - lw.sat_add d 1)) (ns-get_elem st (length st - lw.sat_add d 1) h)
+
+pub tvar_tail-ns : (lo : Bool) → all_not_slot (lw.tvar_tail lo) ≡ true
+tvar_tail-ns true = refl
+tvar_tail-ns false = refl
+
 pub curly_ops-ok : (S : ℕ) (ns : List TNode) (st : List LOperand) (b : lw.Build) → lw.Build.extra b ≤ lw.top
     → all_not_slot st ≡ true → Oks S b (lw.curly_ops ns st b)
 curly_ops-ok S [] st b e h = (h, fine-refl S b e)
@@ -1210,10 +1222,25 @@ curly_ops-ok S (tn_apply n ∷ rest) st b e h =
   let k = curly_ops-ok S rest (take keep st ++ (r.0 ∷ [])) r.1 e (ns-append (take keep st) (r.0 ∷ []) (ns-take keep st h) refl) in
   let R : lw.Build = (lw.curly_ops rest (take keep st ++ (r.0 ∷ [])) r.1).1 in
   (k.0, fine-then S b r.1 R hr.1 k.1)
-
-pub top-of : (g : Option LOperand) → opt_ns g ≡ true → not_slot (elim g [ | some o ↦ o | none ↦ l_global core (bytes "Any") ]) ≡ true
-top-of (some o) h = h
-top-of none h = refl
+curly_ops-ok S (tn_tvar x lo ∷ rest) st b e h =
+  let keep = length st - 1 in
+  let r = lw.emit (l_call (l_global core (bytes "TypeVar") ∷ l_literal (symbol x) ∷ (drop keep st ++ lw.tvar_tail lo))) b in
+  let hr = emit-ok S (l_call (l_global core (bytes "TypeVar") ∷ l_literal (symbol x) ∷ (drop keep st ++ lw.tvar_tail lo))) b e
+    (ns-lops (S + lw.Build.extra b) (l_global core (bytes "TypeVar") ∷ l_literal (symbol x) ∷ (drop keep st ++ lw.tvar_tail lo))
+      (ns-append (drop keep st) (lw.tvar_tail lo) (ns-drop keep st h) (tvar_tail-ns lo))) in
+  let k = curly_ops-ok S rest (take keep st ++ (r.0 ∷ [])) r.1 e (ns-append (take keep st) (r.0 ∷ []) (ns-take keep st h) refl) in
+  let R : lw.Build = (lw.curly_ops rest (take keep st ++ (r.0 ∷ [])) r.1).1 in
+  (k.0, fine-then S b r.1 R hr.1 k.1)
+curly_ops-ok S (tn_pick d ∷ rest) st b e h =
+  curly_ops-ok S rest (st ++ (lw.pick_op st d ∷ [])) b e
+    (ns-append st (lw.pick_op st d ∷ []) h (and-both (not_slot (lw.pick_op st d)) true (pick_op-ns st d h) refl))
+curly_ops-ok S (tn_unionall ∷ rest) st b e h =
+  let keep = length st - 2 in
+  let r = lw.emit (l_call (l_global core (bytes "UnionAll") ∷ drop keep st)) b in
+  let hr = emit-ok S (l_call (l_global core (bytes "UnionAll") ∷ drop keep st)) b e (ns-lops (S + lw.Build.extra b) (l_global core (bytes "UnionAll") ∷ drop keep st) (ns-drop keep st h)) in
+  let k = curly_ops-ok S rest (take keep st ++ (r.0 ∷ [])) r.1 e (ns-append (take keep st) (r.0 ∷ []) (ns-take keep st h) refl) in
+  let R : lw.Build = (lw.curly_ops rest (take keep st ++ (r.0 ∷ [])) r.1).1 in
+  (k.0, fine-then S b r.1 R hr.1 k.1)
 
 pub type_op-ok : (S : ℕ) (t : Option PType) → Code S (lw.type_op t)
 type_op-ok S (some (tname t)) b e = main_read-ok S t b e

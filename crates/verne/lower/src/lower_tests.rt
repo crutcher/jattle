@@ -715,6 +715,29 @@ fn type_reads(src: &[u8]) -> Vec<u8> {
                     t.push(b'}');
                     t
                 }
+                // A bound's variable (#2088), `TypeVar(<:B)` or `TypeVar(>:B)`, and `UnionAll(v, body)`.
+                Some(ir::Operand::Global(ir::Module::Core, f)) if f.as_slice() == b"TypeVar" => {
+                    let mut t = b"TypeVar(".to_vec();
+                    t.extend_from_slice(if xs.len() > 3 { b">:" } else { b"<:" });
+                    if let Some(a) = xs.get(2) {
+                        t.extend_from_slice(&named(&made, a));
+                    }
+                    t.push(b')');
+                    t
+                }
+                Some(ir::Operand::Global(ir::Module::Core, f)) if f.as_slice() == b"UnionAll" => {
+                    let mut t = b"UnionAll(".to_vec();
+                    for k in 1..xs.len() {
+                        if k > 1 {
+                            t.extend_from_slice(b", ");
+                        }
+                        if let Some(a) = xs.get(k) {
+                            t.extend_from_slice(&named(&made, a));
+                        }
+                    }
+                    t.push(b')');
+                    t
+                }
                 // A call of an earlier value (#2088): the callee's type, then its arguments'.
                 Some(f @ ir::Operand::Ssa(_)) => {
                     let mut t = named(&made, f);
@@ -767,6 +790,15 @@ fn curly_heads_are_read_first() -> u8
         // A call's callee read before its arguments, and called after them (#2088): `typeof(g)` as
         // `Main.typeof`, `Main.g`, then the call, inside a curly too.
         expect_that_pure!(log, type_reads(b"k(x::Union{typeof(g), Int}) = x"), eq(b"Union; typeof; g; typeof(g); Int; Union{typeof(g), Int}; k".to_vec()));
+        // A curly's anonymous bounds (#2088, layer 3): each bound read and its variable made before the
+        // head, the variables its parameters, and a `UnionAll` for each after it, the first outermost; a
+        // nested curly's after the outer head.
+        expect_that_pure!(log, type_reads(b"k(x::Vector{<:Real}) = x"),
+            eq(b"Real; TypeVar(<:Real); Vector; Vector{TypeVar(<:Real)}; UnionAll(TypeVar(<:Real), Vector{TypeVar(<:Real)}); k".to_vec()));
+        expect_that_pure!(log, type_reads(b"k(x::Pair{<:A, Int, >:B}) = x"),
+            eq(b"A; TypeVar(<:A); B; TypeVar(>:B); Pair; Int; Pair{TypeVar(<:A), Int, TypeVar(>:B)}; UnionAll(TypeVar(>:B), Pair{TypeVar(<:A), Int, TypeVar(>:B)}); UnionAll(TypeVar(<:A), UnionAll(TypeVar(>:B), Pair{TypeVar(<:A), Int, TypeVar(>:B)})); k".to_vec()));
+        expect_that_pure!(log, type_reads(b"k(x::Pair{Vector{<:Real}, Int}) = x"),
+            eq(b"Pair; Real; TypeVar(<:Real); Vector; Vector{TypeVar(<:Real)}; UnionAll(TypeVar(<:Real), Vector{TypeVar(<:Real)}); Int; Pair{UnionAll(TypeVar(<:Real), Vector{TypeVar(<:Real)}), Int}; k".to_vec()));
         Ok(())
     }).finish()
 }
