@@ -1,0 +1,143 @@
+-- A single top-level call with a vector in the programs image.
+from Prim.Native.Nat use ℕ, zero, suc, ◌<◌, ◌+◌, ◌-◌
+from native.List use length, get_elem?
+from native.Bool use ltb
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Bool use true, false
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from julia.State use Frame, Cell, Val, Obj, Map, State, Ending, start, quiet, calling
+from julia.Rows use int
+from julia.Choice use ours
+from julia.Step use move
+from julia.Lists use len, at1, set1, each, join
+from julia.Maps use get, put
+from julia.Meaning use over_stays
+from basis.Effect use active
+from basis.Frames use finished, state, world, template, frame, fn
+from unknown.Vector use vector_at, vector_of
+from unknown.Memories use element_at, memory_of
+from unknown.Arrays use Vec, Has, get_word, point, fetch
+from unknown.Common use moved, quiets, more_moves, sub
+from unknown.Reads use after_test, after_value
+
+abbrev pub vector : Vec
+vector = record {
+  front = record { p = start 217; at = none; bytes = 0 };
+  mem = record { p = start 218; at = none; bytes = 0 };
+  spare = []; apart = λ e. absurd cc }
+
+abbrev pub obj : Val
+obj = vector_at vector.front.p
+
+pub fresh : (get vector.front.p (active false []).heap ≡ none) × (get vector.mem.p (active false []).heap ≡ none)
+fresh = (refl, refl)
+
+abbrev pub heap : List ℕ → Map Obj
+heap xs =
+  let front = vector_of none 0 vector.mem.p (len xs) in
+  let mem = memory_of none 0 (join (each (λ x. some (int x)) xs) []) in
+  put vector.front.p front (put vector.mem.p mem (active false []).heap)
+
+pub has : (xs : List ℕ) → Has vector xs (heap xs)
+has xs = (refl, refl)
+
+pub len_eq : (xs : List ℕ) → length xs ≡ len xs
+len_eq [] = refl
+len_eq (x ∷ xs) = ap suc (len_eq xs)
+
+pub word_eq : (xs : List ℕ) (k v : ℕ) → get_elem? xs k ≡ some v → k < len xs → get_word xs k ≡ v
+word_eq [] k v e h = absurd omega
+word_eq (x ∷ xs) zero v e h = cc
+word_eq (x ∷ xs) (suc k) v e h = word_eq xs k v e (omega)
+
+abbrev pub fun_total : Frame
+fun_total = template false 317 [ fn 187, obj ] []
+
+abbrev pub initial : List ℕ → State
+initial xs = record (state false (calling (fn 187) [ obj ] (world false)) [] none) { heap = heap xs }
+
+abbrev pub at : ℕ → List Cell → List Cell → List ℕ → State
+at pc sl vs xs = record (active false [ frame fun_total pc sl vs ]) { heap = heap xs }
+
+abbrev pub current : ℕ → List Cell → List Cell → ℕ → Option Val → List ℕ → State
+current pc sl vs n o xs = record (moved n (at pc sl vs xs)) { over = finished o }
+
+-- Each decoded instruction has a cost and one effect. Intermediate
+-- states are represented by the cursor into that instruction.
+pub data Action : Type 0 where
+  write : ℕ → ℕ → Val → Action
+  save : ℕ → ℕ → Val → Action
+  jump : ℕ → Action
+  done : Val → Action
+
+abbrev pub after : ℕ → List Cell → List Cell → List ℕ → Action → State
+after pc sl vs xs (write j n v) = at j (set1 sl n (some v)) vs xs
+after pc sl vs xs (save j n v) = at j sl (set1 vs n (some v)) xs
+after pc sl vs xs (jump j) = at j sl vs xs
+after pc sl vs xs (done v) = current pc sl vs 0 (some v) xs
+
+abbrev pub Path : ℕ → List Cell → List Cell → List ℕ → ℕ → Action → Type 0
+Path pc sl vs xs k a =
+  (moved k (at pc sl vs xs) ≡ after pc sl vs xs a) ×
+  ((k ≡ 1) ⊎ ((after pc sl vs xs a).over ≡ none))
+
+abbrev pub Decoded : ℕ → List Cell → List Cell → List ℕ → Option (ℕ × Action) → Type 0
+Decoded pc sl vs xs none = Unit {0}
+Decoded pc sl vs xs (some (k, a)) = Path pc sl vs xs k a
+
+-- The index is checked twice, here and by the original Julia code.
+pub index : (sl vs : List Cell) (xs : List ℕ) (j : ℕ) →
+    at1 sl 2 ≡ some (some obj) → at1 vs 11 ≡ some (some (int j)) →
+    ltb (sub j 1) (len xs) ≡ true →
+    Path 12 sl vs xs 42 (save 13 12 (int (get_word xs (sub j 1))))
+index sl vs xs j av aj lt =
+  let s = at 12 sl vs xs in
+  let g = template false 319 [ fn 166, obj, int j ] [] in
+  let z = record (active false [ g, frame fun_total 12 sl vs ]) { heap = heap xs } in
+  let a : moved 1 s ≡ z = rw (av, aj) refl in
+  let t = after_test (moved 28 z) true in
+  let u = moved 9 t in
+  let p = after_value u (element_at vector.mem.p (sub j 1)) in
+  let b : moved 29 z ≡ t = ap (after_test (moved 28 z)) lt in
+  let c : moved 1 u ≡ p = point vector xs u (has xs) j lt in
+  let d = fetch vector xs p (has xs) (sub j 1) lt in
+  (ap (moved 41) a ∙ ap (moved 12) b ∙ ap (moved 2) c ∙ ap (moved 1) d, inr refl)
+
+abbrev pub Element : List ℕ → ℕ → Option ℕ → Type 0
+Element xs j none = Unit {0}
+Element xs j (some x) = (ltb (sub j 1) (len xs) ≡ true) × (x ≡ get_word xs (sub j 1))
+
+-- A subcall is still live at every strict prefix. A one-move return
+-- may end the whole run, but has no internal pause.
+mod _ (pc : ℕ) (sl vs : List Cell) (xs : List ℕ) (k : ℕ) (a : Action) (h : Path pc sl vs xs k a) where
+  abbrev s : State
+  s = at pc sl vs xs
+  live : (n : ℕ) → n < k → (moved n s).over ≡ none
+  live n lt = elim h.1 [
+      inl one ↦ let z : n ≡ 0 = omega in rw z refl
+    | inr end ↦ reason n lt end (moved n s).over refl ]
+    where
+      reason : (u : ℕ) → u < k → (after pc sl vs xs a).over ≡ none →
+          (o : Option Ending) → (moved u s).over ≡ o → (moved u s).over ≡ none
+      reason u t q none e = e
+      reason u t q (some r) e =
+        let eq : u + (k - u) ≡ k = omega in
+        let stop = over_stays ours (quiets (k - u)) (moved u s) r e in
+        let same = rw eq at (more_moves u (k - u) s ∙ stop) in
+        ap (λ z. z.over) (sym same ∙ h.0) ∙ q
+
+  partial : (n : ℕ) → n < k → current pc sl vs n none xs ≡ moved n s
+  partial n lt = ap (λ o. record (moved n s) { over = o }) (sym (live n lt))
+
+  next : (n : ℕ) → n < k → moved (n + 1) s ≡ move ours 0 quiet (current pc sl vs n none xs)
+  next n lt = more_moves n 1 s ∙ ap (moved 1) (sym (partial n lt))
+
+  pub pause : (n : ℕ) → n + 1 < k →
+      current pc sl vs (n + 1) none xs ≡ move ours 0 quiet (current pc sl vs n none xs)
+  pause n lt = partial (n + 1) lt ∙ next n (omega)
+
+  pub finish : (n : ℕ) → n + 1 ≡ k →
+      after pc sl vs xs a ≡ move ours 0 quiet (current pc sl vs n none xs)
+  finish n eq = sym h.0 ∙ ap (λ j. moved j s) (sym eq) ∙ next n (omega)

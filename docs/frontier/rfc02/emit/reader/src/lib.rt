@@ -1,0 +1,194 @@
+#![targets("x86_64-linux")]
+#![total]
+#![never_panics]
+use core::marker::Model;
+use transcribe::bits::slt64;
+ghost { use julia.State as S };
+ghost { use basis.Frames as B };
+ghost { use julia.Rows as R };
+ghost { use julia.Lists as L };
+ghost { use Rattle.stackless.specs as P };
+ghost { from unknown.Common use at_most };
+ghost { from julia.Step use move };
+ghost { from julia.Choice use ours };
+
+#[derive(Clone, Copy)]
+pub enum Word { Int(u64), Bool(bool), Func(usize), Vector }
+
+impl Model for Word {
+    ghost Value = { S.Val };
+    ghost Int = { R.int };
+    ghost Bool = { R.bool };
+    ghost Func = { B.fn };
+    ghost Vector = { specs.obj };
+}
+
+#[derive(Drop)]
+pub struct Machine {
+    pub pc: usize,
+    pub slots: Vec<Option<Word>>,
+    pub vals: Vec<Option<Word>>,
+    pub cursor: usize,
+    pub over: Option<Word>,
+    pub xs: Vec<u64>,
+}
+
+impl Model for Machine {
+    ghost Value = { S.State };
+    ghost Machine = { λ pc slots vals cursor over xs. specs.current pc slots vals cursor over xs };
+}
+
+/// Enter directly after the first quiet move, the dispatch of total.
+pub fn start(xs: Vec<u64>) -> Machine
+    ensures { result ≡ move ours 0 S.quiet (specs.initial xs) }
+{
+    Machine {
+        pc: 1, cursor: 0, over: None, xs,
+        slots: vec![Some(Word::Func(187)), Some(Word::Vector), None, None],
+        vals: vec![None, None, None, None, None, None, None, None, None, None,
+                   None, None, None, None, None, None, None, None, None],
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Action {
+    Write(usize, usize, Word),
+    Save(usize, usize, Word),
+    Jump(usize),
+    Done(Word),
+}
+
+impl Model for Action {
+    ghost Value = { specs.Action };
+    ghost Write = { specs.write };
+    ghost Save = { specs.save };
+    ghost Jump = { specs.jump };
+    ghost Done = { specs.done };
+}
+
+fn read(cs: &[Option<Word>], n: usize) -> Option<Word>
+    ensures { (v : _) → result ≡ Some v → L.at1 cs.now n ≡ Some (Some v) }
+{
+    if n == 0 || n > cs.len() { return None; }
+    cs[n - 1]
+}
+
+fn func(cs: &[Option<Word>], n: usize, f: usize) -> bool
+    ensures { result ≡ true → L.at1 cs.now n ≡ Some (Some (B.fn f)) }
+{
+    let Some(Word::Func(v)) = read(cs, n) else { return false; };
+    v == f
+}
+
+fn integer(cs: &[Option<Word>], n: usize) -> Option<u64>
+    ensures { (x : ℕ) → result ≡ Some x → L.at1 cs.now n ≡ Some (Some (R.int x)) }
+{
+    let Some(Word::Int(x)) = read(cs, n) else { return None; };
+    Some(x)
+}
+
+fn vector(sl: &[Option<Word>]) -> bool
+    ensures { result ≡ true → L.at1 sl.now 2 ≡ Some (Some specs.obj) }
+{
+    matches!(read(sl, 2), Some(Word::Vector))
+}
+
+fn element(xs: &[u64], j: u64) -> Option<u64>
+    ensures { specs.Element xs.now j result }
+{
+    if j == 0 || j > xs.len() as u64 { return None; }
+    Some(xs[(j - 1) as usize])
+}
+
+fn le(x: u64, y: u64) -> bool
+    ensures { result ≡ at_most x y }
+{
+    !slt64(y, x)
+}
+
+/// Read one statement and check its operands even when resuming mid-call.
+/// The cost counts dispatch into any callee and its return.
+fn decode(pc: usize, sl: &[Option<Word>], vs: &[Option<Word>], xs: &[u64]) -> Option<(usize, Action)>
+    ensures { specs.Decoded pc sl.now vs.now xs.now result }
+{
+    use Action::{Done, Jump, Save, Write};
+    use Word::{Bool, Func, Int};
+    if pc == 1 { return Some((1, Write(2, 4, Int(0)))); }
+    if pc == 2 { return Some((1, Write(3, 3, Int(1)))); }
+    if pc == 3 { return Some((1, Save(4, 3, Func(124)))); }
+    if pc == 4 { return Some((1, Save(5, 4, read(sl, 3)?))); }
+    if pc == 5 { return Some((1, Save(6, 5, Func(137)))); }
+    if pc == 6 {
+        if !func(vs, 5, 137) || !vector(sl) { return None; }
+        return Some((6, Save(7, 6, Int(xs.len() as u64))));
+    }
+    if pc == 7 {
+        if !func(vs, 3, 124) { return None; }
+        return Some((4, Save(8, 7, Bool(le(integer(vs, 4)?, integer(vs, 6)?)))));
+    }
+    if pc == 8 {
+        let Bool(b) = read(vs, 7)? else { return None; };
+        return Some((1, Jump(if b { 9 } else { 18 })));
+    }
+    if pc == 9 { return Some((1, Save(10, 9, Func(116)))); }
+    if pc == 10 { return Some((1, Save(11, 10, read(sl, 4)?))); }
+    if pc == 11 { return Some((1, Save(12, 11, read(sl, 3)?))); }
+    if pc == 12 {
+        if !vector(sl) { return None; }
+        return Some((42, Save(13, 12, Int(element(xs, integer(vs, 11)?)?))));
+    }
+    if pc == 13 {
+        if !func(vs, 9, 116) { return None; }
+        return Some((4, Write(14, 4, Int(integer(vs, 10)?.wrapping_add(integer(vs, 12)?)))));
+    }
+    if pc == 14 { return Some((1, Save(15, 14, Func(116)))); }
+    if pc == 15 { return Some((1, Save(16, 15, read(sl, 3)?))); }
+    if pc == 16 {
+        if !func(vs, 14, 116) { return None; }
+        return Some((4, Write(17, 3, Int(integer(vs, 15)?.wrapping_add(1)))));
+    }
+    if pc == 17 { return Some((1, Jump(3))); }
+    if pc == 18 { return Some((1, Save(19, 18, read(sl, 4)?))); }
+    if pc == 19 { return Some((1, Done(read(vs, 18)?))); }
+    None
+}
+
+fn write(cs: &mut [Option<Word>], n: usize, v: Word)
+    ensures { cs.new ≡ L.set1 cs.old n (Some v) }
+{
+    if n == 0 { return; }
+    if n <= cs.len() { cs[n - 1] = Some(v); }
+}
+
+fn apply(pc: &mut usize, sl: &mut [Option<Word>], vs: &mut [Option<Word>], over: &mut Option<Word>, a: Action)
+    requires { over.old ≡ None }
+    ensures {
+        (xs : _) → specs.current pc.new sl.new vs.new 0 over.new xs ≡ specs.after pc.old sl.old vs.old xs a
+    }
+{
+    match a {
+        Action::Write(j, i, v) => { *pc = j; write(sl, i, v); }
+        Action::Save(j, i, v) => { *pc = j; write(vs, i, v); }
+        Action::Jump(j) => *pc = j,
+        Action::Done(v) => *over = Some(v),
+    }
+}
+
+/// Advance one quiet move. Refuse a malformed or finished frame.
+pub fn tick(s: &mut Machine) -> bool
+    ensures { P.Move s.old s.new result }
+{
+    if s.over.is_some() { return false; }
+    let Some((cost, a)) = decode(s.pc, &s.slots, &s.vals, &s.xs) else { return false; };
+    if s.cursor >= cost { return false; }
+    if s.cursor + 1 < cost {
+        s.cursor += 1;
+        return true;
+    }
+    s.cursor = 0;
+    apply(&mut s.pc, &mut s.slots, &mut s.vals, &mut s.over, a);
+    true
+}
+
+#[cfg(test)]
+mod tests;

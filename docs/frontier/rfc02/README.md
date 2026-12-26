@@ -11,6 +11,7 @@ The research of RFC 02 (crutcher/verne#921), with RFC 01 and 12. This branch, `r
 | [stackless](stackless) | An interpreter in Rattle with every call as data, under one contract that stays as it learns more | proved; covers very little so far |
 | [extract](extract) | A script that writes the interpreter's primitives and their proofs from the definition | proved code for 121 of 310, for selected arguments; none changes the heap yet |
 | [jump](jump) | The stackless interpreter goes into compiled loops and comes back with whole frames, under the same contract | proved, for two loops by hand; the rule for all others is ten lines |
+| [emit](emit) | A script that writes compiled code for a Julia function, with the proof that the interpreter may jump into it | proved for seven functions; two of them without a line by hand |
 | [same-state](same-state) | A program never misses an object that nothing leads to: one proof for the whole definition, written by a script | proved, for objects without an address |
 | [reopen](reopen) | Open the failure of a Julia program on another machine, and walk back to the write that caused it | works on small programs; the states are the definition's, the debugger isn't proved |
 | [needs](needs) | The seven things that RFC 02 wants from frames as data, each with a program, beside `main` and Julia; and five new uses tried small | runs with one command; several are theorems |

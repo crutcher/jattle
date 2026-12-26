@@ -1,0 +1,92 @@
+-- The interpreter can stop at any move within a proved path. The cursor
+-- represents a bounded part of that path, never a replay of the whole run.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌≤◌, ◌<◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Option use Option, some, none
+from std.Path use ap, sym, refl, ◌≡◌, ◌∙◌
+from julia.State use State, Ending, returned, quiet
+from julia.Choice use ours
+from julia.Step use move
+from unknown.BaseCalls use main
+from unknown.Common use i, moved, more_moves
+from Rattle.base_jump.specs.Paths use Point, start, head, ready, done, Path, view, end
+
+abbrev pub finished : Point → Option Ending
+finished (done x y r) = some (returned (i r))
+finished _ = none
+
+over : (p : Point) → (view main p).over ≡ finished p
+over (start x y) = refl
+over (head x y k a b z none) = refl
+over (head x y k a b z (some old)) = refl
+over (ready x y r) = refl
+over (done x y r) = end main x y r
+
+abbrev pub state : Point → ℕ → State
+state p n = record (moved n (view main p)) { over = finished p }
+
+pub begin : (p : Point) → state p 0 ≡ view main p
+begin p = ap (λ o. record (view main p) { over = o }) (sym (over p))
+
+abbrev pub Valid : Point → ℕ → Point → Type 0
+Valid f k g = Path f k g × ((k ≡ 1) ⊎ (finished g ≡ none)) × (finished f ≡ none)
+
+abbrev pub Plan : Point → Option (ℕ × Point) → Type 0
+Plan f none = Unit {0}
+Plan f (some (n, g)) = Valid f n g
+
+stays : (k : ℕ) (s : State) (e : Ending) → s.over ≡ some e → moved k s ≡ s
+stays zero s e h = refl
+stays (suc n) s e h =
+  let last : move ours 0 quiet s ≡ s = rw h refl in
+  ap (moved n) last ∙ stays n s e h
+
+live : (n k : ℕ) (s : State) → k ≤ n → (moved n s).over ≡ none → (moved k s).over ≡ none
+live n zero s h e = go s.over refl
+  where
+    go : (o : Option Ending) → s.over ≡ o → s.over ≡ none
+    go none q = q
+    go (some t) q = sym (ap (λ u. u.over) (stays n s t q)) ∙ e
+live zero (suc k) s h e = absurd omega
+live (suc n) (suc k) s h e = live n k (move ours 0 quiet s) (omega) e
+
+pub whole : (f g : Point) (k : ℕ) → Valid f k g → state g 0 ≡ moved k (state f 0)
+whole f g k ok = begin g ∙ sym (ok.0 main) ∙ ap (moved k) (sym (begin f))
+
+mod _ (f g : Point) (n k : ℕ) (ok : Valid f k g) where
+  same : (j : ℕ) → j ≤ k → ((j ≡ 0) ⊎ (finished g ≡ none)) →
+    state f j ≡ moved j (view main f)
+  same j le (inl zero_eq) = rw zero_eq (begin f)
+  same j le (inr p) =
+    let e = ap (λ s. s.over) (ok.0 main) ∙ over g ∙ p in
+    let q = live k j (view main f) le e in
+    ap (λ o. record (moved j (view main f)) { over = o }) (ok.2 ∙ sym q)
+
+  one : n < k → move ours 0 quiet (state f n) ≡ moved (n + 1) (view main f)
+  one lt =
+    let z : ((n ≡ 0) ⊎ (finished g ≡ none)) = elim ok.1 [ inl p ↦ inl omega | inr p ↦ inr p ] in
+    ap (moved 1) (same n (omega) z) ∙ sym (more_moves n 1 (view main f))
+
+  pub tick : n + 1 < k → state f (n + 1) ≡ move ours 0 quiet (state f n)
+  tick lt =
+    let p : finished g ≡ none = elim ok.1 [ inl e ↦ absurd omega | inr e ↦ e ] in
+    same (n + 1) (omega) (inr p) ∙ sym (one omega)
+
+  pub finish : n + 1 ≡ k → state g 0 ≡ move ours 0 quiet (state f n)
+  finish eq = begin g ∙ sym (ok.0 main) ∙ sym (ap (λ m. moved m (view main f)) eq) ∙ sym (one omega)
+
+-- Substitute the concrete word calculations only after checking them as
+-- equalities of points. This keeps the large Julia state out of rewrites.
+pub represent : (a b : Point) (n : ℕ) (f g : Point) → a ≡ f → b ≡ g →
+  Valid f n g → Plan a (some (n, b))
+represent a b n f g p q h = rw (p, q) h
+
+-- The interpreter only needs the next frame at the final tick.
+abbrev pub Wait : Point → ℕ → Type 0
+Wait f n = (j : ℕ) → j < n → state f (j + 1) ≡ move ours 0 quiet (state f j)
+
+pub delay : (a f g : Point) (n : ℕ) → a ≡ f → Valid f (n + 1) g → Wait a n
+delay a f g n e ok = rw e (λ j h. tick f g j (n + 1) ok omega)
+
+pub skip : (a : Point) → Wait a 0
+skip a j h = absurd omega

@@ -11,16 +11,70 @@ ghost { use basis.Frames as B };
 ghost { use julia.State as S };
 ghost { use basis.Prefix as P };
 ghost { use basis.Effect as E };
+ghost { use Rattle.stackless.specs as I };
 ghost { from std.List use reverse };
+
+/// Every row must return a complete local path and a justified return plan.
+pub trait Table {
+    fn compiled(&self, f: &mut Frame, left: usize) -> (usize, Option<Word>)
+        ensures { specs.Action f.old left f.new result };
+}
+
+#[derive(Drop)]
+struct Examples;
 
 pub fn run(s: &mut Machine, log: &[(usize, Input)], budget: usize) -> (usize, Reason)
     ensures { P.Report s.old log.now budget s.new result }
 {
+    run_with(&Examples, s, log, budget)
+}
+
+/// The same prefix proof serves every implementation of Table.
+pub fn run_with<T: Table>(rows: &T, s: &mut Machine, log: &[(usize, Input)], budget: usize) -> (usize, Reason)
+    ensures { P.Report s.old log.now budget s.new result }
+{
+    drive(rows, s, log, budget)
+}
+
+/// One prefix theorem for different representations of the same Julia
+/// state. The table and the one-move fallback must agree on that state.
+pub trait Engine<M> {
+    ghost state: { M → S.State };
+
+    fn block(&self, s: &mut M, left: usize) -> usize
+        ensures { specs.Block (state s.old) left (state s.new) result };
+
+    fn tick(&self, s: &mut M, log: &[(usize, Input)], n: usize, b: usize) -> Option<Reason>
+        ensures { I.Tick (state s.old) log.now n b (state s.new) result };
+
+    fn done(&self, s: &M) -> bool
+        ensures { result ≡ true → (e : _) × ((state s.now).over ≡ Some e) };
+}
+
+impl<T: Table> Engine<Machine> for T {
+    ghost state = { λ s. s };
+
+    fn block(&self, s: &mut Machine, left: usize) -> usize {
+        jump_with(self, s, left)
+    }
+
+    fn tick(&self, s: &mut Machine, log: &[(usize, Input)], n: usize, b: usize) -> Option<Reason> {
+        tick(s, log, n, b)
+    }
+
+    fn done(&self, s: &Machine) -> bool {
+        s.over.is_some()
+    }
+}
+
+pub fn drive<M, T: Engine<M>>(rows: &T, s: &mut M, log: &[(usize, Input)], budget: usize) -> (usize, Reason)
+    ensures { P.Report (T-Engine.state s.old) log.now budget (T-Engine.state s.new) result }
+{
     let mut n = 0;
     while n < budget {
-        let k = dispatch(s, log, n, budget - n);
+        let k = dispatch(rows, s, log, n, budget - n);
         if k == 0 {
-            if let Some(reason) = tick(s, log, n, budget) {
+            if let Some(reason) = rows.tick(s, log, n, budget) {
                 return (n, reason);
             }
             n += 1;
@@ -28,31 +82,37 @@ pub fn run(s: &mut Machine, log: &[(usize, Input)], budget: usize) -> (usize, Re
             n += k;
         }
     }
-    if s.over.is_some() { return (n, Reason::Over); }
+    if rows.done(s) { return (n, Reason::Over); }
     (n, Reason::Budget)
 }
 
 // Replace this adapter to install a compiler that can also consume
 // explicit input. Segment is the only contract used by the run loop.
-fn dispatch(s: &mut Machine, log: &[(usize, Input)], n: usize, left: usize) -> usize
-    ensures { specs.Segment s.old log.now n left s.new result }
+fn dispatch<M, T: Engine<M>>(rows: &T, s: &mut M, log: &[(usize, Input)], n: usize, left: usize) -> usize
+    ensures { specs.Segment (T-Engine.state s.old) log.now n left (T-Engine.state s.new) result }
 {
     if n < log.len() { return 0; }
-    jump(s, left)
+    rows.block(s, left)
 }
 
 /// Try one compiled block with quiet input on thread zero.
 pub fn jump(s: &mut Machine, left: usize) -> usize
     ensures { specs.Block s.old left s.new result }
 {
+    jump_with(&Examples, s, left)
+}
+
+pub fn jump_with<T: Table>(rows: &T, s: &mut Machine, left: usize) -> usize
+    ensures { specs.Block s.old left s.new result }
+{
     if s.deep || s.over.is_some() { return 0; }
     if let Mode::Going = &s.mode {
-        return top(&mut s.stack, &mut s.over, left);
+        return top(rows, &mut s.stack, &mut s.over, left);
     }
     0
 }
 
-fn top(xs: &mut Vec<Frame>, over: &mut Option<Word>, left: usize) -> usize
+fn top<T: Table>(rows: &T, xs: &mut Vec<Frame>, over: &mut Option<Word>, left: usize) -> usize
     requires { over.old ≡ None }
     ensures {
         specs.Block (E.active false (reverse xs.old)) left
@@ -60,7 +120,7 @@ fn top(xs: &mut Vec<Frame>, over: &mut Option<Word>, left: usize) -> usize
     }
 {
     let Some(mut f) = xs.pop() else { return 0; };
-    let (k, back) = compiled(&mut f, left);
+    let (k, back) = rows.compiled(&mut f, left);
     if let Some(value) = back {
         if stackless::apply(false, xs, f, Change::Back(value), over) {
             return k + 1;
@@ -71,14 +131,15 @@ fn top(xs: &mut Vec<Frame>, over: &mut Option<Word>, left: usize) -> usize
     k
 }
 
-fn compiled(f: &mut Frame, left: usize) -> (usize, Option<Word>)
-    ensures { specs.Action f.old left f.new result }
-{
-    if f.pc != 3 { return (0, None); }
-    match f.method {
-        Method::Sum => (sum::enter(&mut f.slots, &mut f.vals, left), None),
-        Method::Gcds => gcds::enter(&mut f.slots, &mut f.vals, &mut f.pc, left),
-        _ => (0, None),
+impl Table for Examples {
+    fn compiled(&self, f: &mut Frame, left: usize) -> (usize, Option<Word>)
+    {
+        if f.pc != 3 { return (0, None); }
+        match f.method {
+            Method::Sum => (sum::enter(&mut f.slots, &mut f.vals, left), None),
+            Method::Gcds => gcds::enter(&mut f.slots, &mut f.vals, &mut f.pc, left),
+            _ => (0, None),
+        }
     }
 }
 

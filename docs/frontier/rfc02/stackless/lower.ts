@@ -2,14 +2,17 @@
 // notation. Rattle checks the resulting code vectors against the image itself.
 const image = await Bun.file("basis/src/ProgramsImage.antt").text();
 const entries: Record<string, number> = {
-    F: 233, G: 294, Sum: 296, Gcds: 321,
+    F: 233, G: 294, Sum: 296, Gcds: 321, Pairs: 327, Twice: 329, Power: 325,
+    And: 273, Times: 285,
     Greater: 234, Less: 235, Plus: 236, Minus: 264, Equal: 257, Different: 322, Negate: 323,
 };
 const globals: Record<string, string> = {
-    ">": "Greater", "<": "Less", "+": "Plus", "-": "Minus", "==": "Equal",
-    "!=": "Different", "!": "Negate", g: "G", "===": "Egal",
-    add_int: "AddInt", sub_int: "SubInt", slt_int: "SltInt", not_int: "NotInt",
-    down: "Down", minus: "DownMinus", lt: "Lt",
+    "1 <": "Less", "1 ==": "Equal", "1 !": "Negate", "1 ===": "Egal",
+    "1 add_int": "AddInt", "1 sub_int": "SubInt", "1 slt_int": "SltInt", "1 not_int": "NotInt",
+    "1 mul_int": "MulInt", "1 and_int": "AndInt",
+    "2 ==": "MainEqual", "2 *": "Times", "2 &": "And", "2 >>": "Shift",
+    "2 >": "Greater", "2 <": "MainLess", "2 +": "Plus", "2 -": "Minus", "2 !=": "Different",
+    "2 g": "G", "2 s": "Sum", "2 down": "Down", "2 minus": "DownMinus", "2 lt": "Lt",
 };
 function operand(s: string): string {
     const source = /^(ssa|slot) (\d+)$/.exec(s);
@@ -19,8 +22,12 @@ function operand(s: string): string {
     throw Error("Unknown operand " + s);
 }
 function rhs(s: string): string {
-    const g = /^arg \(global \d+ '(.+)'\)$/.exec(s);
-    if (g && globals[g[1]]) return "Global(Name::" + globals[g[1]] + ")";
+    const g = /^arg \(global (\d+) '(.+)'\)$/.exec(s);
+    if (g) {
+        const name = globals[g[1] + " " + g[2]];
+        if (!name) throw Error("Unknown global " + s);
+        return "Global(Name::" + name + ")";
+    }
     if (s.startsWith("arg (")) return "Read(" + operand(s.slice(5,-1)) + ")";
     if (!s.startsWith("call [ ")) throw Error("Unknown expression " + s);
     const args = s.slice(7,-2).split(", ").map(operand);
@@ -39,7 +46,7 @@ function instruction(s: string): string {
     }
 }
 function body(event: number): string[] {
-    const name = new RegExp("^  adds (\\S+), +-- " + event + "$", "m").exec(image)?.[1];
+    const name = new RegExp("^  adds ([^ ,]+),? +-- " + event + "$", "m").exec(image)?.[1];
     const text = image.split("\n" + name + " = record {")[1]?.split("    code = [\n")[1]?.split("\n    ];")[0];
     if (!text) throw Error("Missing method #" + event);
     return text.split("\n").map(line => instruction(line.trim().replace(/,? +-- \d+$/, "")));

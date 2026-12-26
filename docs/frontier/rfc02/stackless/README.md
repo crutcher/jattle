@@ -1,6 +1,6 @@
 # A stackless interpreter for Julia code, proved against the definition
 
-It runs code that Julia itself lowered. Every call is a frame in a vector and none is on the native stack, so a run can be stopped after any move, stored, and
+It runs code that Julia itself lowered. A vector of frames and a mode describe the call stack. No Julia call stays on the native stack, so a run can be stopped after any move, stored, and
 finished in another process. It's written in Rattle and proved against the [definition](../definition): the contract of `run` in `src/lib.rt` says
 
 > it made `n` moves, at most the budget; the state is what the definition gives after `n` moves; and it says why it stopped: *over*, *budget*, *waiting for an answer*, or
@@ -8,9 +8,28 @@ finished in another process. It's written in Rattle and proved against the [defi
 
 The contract names no case that's covered (`basis/src/Prefix.antt`, `Report`). It held when the interpreter refused everything, and doesn't change when it learns more.
 
-**What it covers is very little so far:** the functions `f`, `s` and `gcds` of [unknown-inputs](../unknown-inputs) and a recursive countdown (`depth.jl`), with the eleven small
-methods they call, from two images that are built in. No objects in memory, no input, one thread. The first image is a copy, since the numbers of its methods are in the code
-(`bun lower.ts` makes that code again).
+The first image covers `f`, `s`, `gcds`, `pairs`, `twice` and `power` of [unknown-inputs](../unknown-inputs) on Int64 arguments, plus the small methods they call.
+The second image has a recursive countdown (`depth.jl`). Both have one thread and a fixed heap. The first image is a copy, since its method numbers are in the code.
+Run `bun lower.ts` in this directory to regenerate the instruction vectors. A build checks them against that copy.
+
+For nested loops and calls, start with `first(false, Word::Pairs, Word::Int(4))` or `first(false, Word::Twice, Word::Int(4))`.
+The [checkpoint tests](checkpoint/src/tests.rt) save before dispatch and after 100 moves, restore and check the remaining count and result.
+For `power`, use `pair(false, Word::Power, Word::Int(3), Word::Int(5))`.
+The initial two-argument call has no checkpoint tag. Save after at least one move.
+Use the same build to save and restore. Earlier builds do not know the extra tags for these functions.
+
+The interpreter specializes one call used by `power`. An assignment of `x >> 1` on Int64 takes 228 moves,
+including type reflection in `reinterpret`. [The shift handler](src/shift.rt) keeps the suspended caller intact.
+It checks the operator, operands and world and consumes one quiet move per tick. During the call,
+`Mode::Shifting(n)` encodes all the inner frames as the state after `n` moves from this assignment.
+The [proof](basis/src/Shift.antt) checks the whole path and shows that it stays live through every pause.
+On move 228 the handler writes the shifted word and resumes ordinary execution.
+The checkpoint includes the count. The test pauses inside the shift and checks an event and the final return.
+This is specialized support for this shift, with no general interpreter for the reflection code.
+The demo can resume a checkpoint from inside a shift. If the next pause also lands inside a shift,
+it declines a text summary because its physical frame count omits the compressed frames.
+
+The original measurements cover the earlier set of functions.
 
 | | |
 |---|---|
