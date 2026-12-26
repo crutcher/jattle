@@ -13,7 +13,7 @@ from Rattle.ast.specs use Expr, Lit, spine, apply
 from Rattle.ast.specs use bool as lit_bool, str as l_str, nothing as l_nothing, global_ref as e_global
 from Rattle.ast.specs use Span, literal_power, negative, apply, int as l_int
 from Rattle.ast.specs use lit as e_lit, sym as e_sym, head as e_head, kw as e_kw, named as e_named, quoted as e_quoted, app as e_app
-from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Block, Call, Tuple, Juxtapose, Parameters, Curly, Splat
+from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Block, Call, Tuple, Juxtapose, Parameters, Curly, Splat, Ref
 from Rattle.syntax.types use Comparison, Macrocall
 from Rattle.lexer.specs.Lex use same
 from text.TextBytes use bytes
@@ -763,8 +763,6 @@ function_of d at (e_sym f _ ∷ []) = fn_decl f
 function_of d at (sig ∷ body ∷ []) = def_any d at sig (d body)
 function_of d at args = bad
 
--- `x = v`; `f(x) = v`, a definition; a pattern of names is destructured; with any other left side,
--- `=` stays a head over its arguments.
 -- Whether a desugared tree is `getproperty(a, :x)`, as `a.x` desugars (`dot_of`, #740).
 abbrev pub is_getter : Core → Bool
 is_getter (app (app (head h) a) (quoted x)) = same_head h (HeadToken Dot)
@@ -775,14 +773,6 @@ is_getter other = false
 abbrev pub setter : Core → Core → Core
 setter (app (app (head h) a) (quoted x)) v = capply (head h) (a ∷ quoted x ∷ v ∷ [])
 setter other v = bad
-
-abbrev pub eq_of : (Expr → Core) → Head → Span → List Expr → Core
-eq_of d h sp (e_sym x _ ∷ v ∷ []) = assign x sp (d v)
-eq_of d h sp (l ∷ v ∷ []) = cond (is_typed_name l) (typed_assign d sp l (d v)) (cond (is_call l) (def_of d (Span.start sp) l (d v))
-  (cond (is_where l) (def_where d (Span.start sp) l (d v))
-  (cond (is_getter (d l)) (setter (d l) (d v))
-    (cond (pat (d l)) (destructure (d l) sp (d v)) (generic d h (l ∷ v ∷ []))))))
-eq_of d h sp args = generic d h args
 
 -- ---- Keyword names (#397)
 
@@ -1788,6 +1778,118 @@ abbrev pub const_of : (Expr → Core) → List Expr → Core
 const_of d (e_app (e_head g sp) e ∷ []) = cond (same_head g (HeadToken KwGlobal)) (global_const d e) bad
 const_of d (e ∷ []) = const1 d e
 const_of d other = bad
+
+-- ---- Indexed assignment (#2090, #2457)
+--
+-- `a[i, …] = v` is JuliaLowering's `expand_setindex`: `Base.setindex!(a, v, i…)` (a `top_ref`, which no
+-- program rebinds), and its value is `v`'s, not the call's. Its parts are read in JuliaLowering's order,
+-- which rc1 runs (`run/setindex_order.jl`):
+-- - when an index names `end` or `begin` anywhere (`contains_identifier`), `a` first, bound to `set_arr`;
+--   each such name is then `Base.lastindex(#arr)` or `Base.firstindex(#arr)`, with the index's position
+--   when there are several (`replace_beginend`), except in the indices of an `x[…]` inside, whose own
+--   they are;
+-- - then `v`, bound to `set_rhs`;
+-- - then the call: `a`, unless it is bound, and the indices, as its arguments.
+-- Not yet (`bad`): a splatted or keyword index, a value that is itself an assignment (a chain, which
+-- JuliaLowering evaluates first of all), and `a[i] op= v`.
+
+abbrev pub set_arr : List ℕ
+set_arr = bytes "#arr"
+
+abbrev pub set_rhs : List ℕ
+set_rhs = bytes "#rhs"
+
+-- Whether a name is `end` or `begin`.
+abbrev pub end_name : List ℕ → Bool
+end_name x = same x (bytes "end") || same x (bytes "begin")
+
+-- Whether an expression names `end` or `begin`.
+abbrev pub names_end : Expr → Bool
+names_end (e_sym x _) = end_name x
+names_end (e_app f a) = names_end f || names_end a
+names_end other = false
+
+abbrev pub any_end : List Expr → Bool
+any_end [] = false
+any_end (x ∷ xs) = names_end x || any_end xs
+
+-- Whether a tree is the spine of an `x[…]`, a `ref` head applied to arguments.
+abbrev pub ref_spine : Core → Bool
+ref_spine (head h) = same_head h Ref
+ref_spine (app f a) = ref_spine f
+ref_spine other = false
+
+-- Whether the argument a node `app f a` takes is an index of an `x[…]`: `f` is its spine past `x`.
+abbrev pub in_index : Core → Bool
+in_index (app f a) = ref_spine f
+in_index other = false
+
+-- Whether `end` or `begin` stands in a tree outside the indices of every `x[…]` in it.
+abbrev pub stray_end : Core → Bool
+stray_end (ref x) = end_name x
+stray_end (app f a) = stray_end f || cond (in_index f) false (stray_end a)
+stray_end (assign x sp v) = stray_end v
+stray_end (typed_decl x t) = stray_end t
+stray_end (seq a b) = stray_end a || stray_end b
+stray_end (scope k b) = stray_end b
+stray_end (let_in k x v b) = stray_end v || stray_end b
+stray_end (ssa_let x v b) = stray_end v || stray_end b
+stray_end (loop_for l it b) = stray_end it || stray_end b
+stray_end (destructure p sp v) = stray_end p || stray_end v
+stray_end (method f at ps b) = stray_end ps || stray_end b
+stray_end (lambda self at ps b) = stray_end ps || stray_end b
+stray_end other = false
+
+-- `Base.lastindex` (`f`) of `#arr` for the `k`-th of `m` indices: of `#arr` alone when there is one.
+abbrev pub end_call : List ℕ → ℕ → ℕ → Core
+end_call f k m = capply (head Call) (top_ref f ∷ ssa_ref set_arr ∷ cond (eqb m 1) [] (int_lit k ∷ []))
+
+-- `end` and `begin` in the `k`-th of `m` indices, replaced (`replace_beginend`): through any spine, but in
+-- an `x[…]` inside only in `x`, and through the values a desugared call binds (`#callee`). In any other form
+-- one isn't replaced, and the form is `bad`; in the body of an `x[…] = w` inside, whose `#arr` is `x`, too.
+abbrev pub at_end : ℕ → ℕ → Core → Core
+at_end k m (ref x) = cond (same x (bytes "end")) (end_call (bytes "lastindex") k m)
+  (cond (same x (bytes "begin")) (end_call (bytes "firstindex") k m) (ref x))
+at_end k m (app f a) = app (at_end k m f) (cond (in_index f) a (at_end k m a))
+at_end k m (ssa_let x v b) = ssa_let x (at_end k m v) (cond (same x set_arr) (cond (stray_end b) bad b) (at_end k m b))
+at_end k m other = cond (stray_end other) bad other
+
+-- `Base.setindex!(a, #rhs)`, to take the indices.
+abbrev pub set_head : Core → Core
+set_head a = capply (head Call) (top_ref (bytes "setindex!") ∷ a ∷ ssa_ref set_rhs ∷ [])
+
+-- The call `g` applied to the indices from the `k`-th on, of `m`, desugared, with `end` and `begin`
+-- replaced when `e`.
+abbrev pub set_args : (Expr → Core) → Bool → ℕ → ℕ → Core → List Expr → Core
+set_args d e k m g [] = g
+set_args d e k m g (i ∷ is) = set_args d e (min (k + 1) 18446744073709551615) m (app g (cond e (at_end k m (d i)) (d i))) is
+
+-- `a[is…] = w`, `w` the value's tree: the call, then `#rhs`, its value.
+abbrev pub set_index : (Expr → Core) → Expr → List Expr → Core → Core
+set_index d a is w = cond (any_end is)
+  (ssa_let set_arr (d a) (ssa_let set_rhs w (seq (set_args d true 1 (length is) (set_head (ssa_ref set_arr)) is) (ssa_ref set_rhs))))
+  (ssa_let set_rhs w (seq (set_args d false 1 (length is) (set_head (d a)) is) (ssa_ref set_rhs)))
+
+-- Whether an index is splatted or a keyword's (not supported yet).
+abbrev pub odd_index : List Expr → Bool
+odd_index [] = false
+odd_index (x ∷ xs) = is_splat x || kw_arg x || odd_index xs
+
+-- An indexed left side's spine (the indexed value, then the indices), and the value's tree.
+abbrev pub set_of : (Expr → Core) → List Expr → Core → Core
+set_of d [] w = bad
+set_of d (a ∷ is) w = cond (odd_index is) bad (set_index d a is w)
+
+-- `x = v`; `f(x) = v`, a definition; `a[i] = v`, `Base.setindex!`; `a.x = v`, `Base.setproperty!`; a
+-- pattern of names is destructured; with any other left side, `=` stays a head over its arguments.
+abbrev pub eq_of : (Expr → Core) → Head → Span → List Expr → Core
+eq_of d h sp (e_sym x _ ∷ v ∷ []) = assign x sp (d v)
+eq_of d h sp (l ∷ v ∷ []) = cond (is_typed_name l) (typed_assign d sp l (d v)) (cond (is_call l) (def_of d (Span.start sp) l (d v))
+  (cond (is_where l) (def_where d (Span.start sp) l (d v))
+  (cond (doc_root Ref l) (cond (doc_root (HeadToken Eq) v) bad (set_of d (spine l).1 (d v)))
+  (cond (is_getter (d l)) (setter (d l) (d v))
+    (cond (pat (d l)) (destructure (d l) sp (d v)) (generic d h (l ∷ v ∷ [])))))))
+eq_of d h sp args = generic d h args
 
 -- A `global` statement (`decls`), or `global const` (`global_const`, #2373).
 abbrev pub global_of : (Expr → Core) → List Expr → Core

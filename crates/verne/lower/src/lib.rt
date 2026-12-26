@@ -504,6 +504,15 @@ fn eq_of(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
                         let value = dsg(n, v);
                         return def_where(n, sp.start, l, value);
                     }
+                    // `a[i, …] = v` (#2090, #2457): `Base.setindex!`, in JuliaLowering's order.
+                    if doc_root(Head::Ref, &l) {
+                        if doc_root(Head::Token(TokenKind::Eq), &v) {
+                            return Core::Bad;
+                        }
+                        let w = dsg(n, v);
+                        let (_, parts) = spine(l);
+                        return set_of(n, parts, w);
+                    }
                     let p = dsg(n, l);
                     let value = dsg(n, v);
                     // `a.x = v` (#740): `setproperty!(a, :x, v)`.
@@ -521,6 +530,192 @@ fn eq_of(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
         }
     }
     generic_from(n, Core::Head(hd), rest)
+}
+
+/// Whether a name is `end` or `begin` (`ds.end_name`).
+fn end_name(x: &[u8]) -> bool
+    ensures { result ≡ ds.end_name x.now }
+{
+    same(x, b"end") | same(x, b"begin")
+}
+
+/// Whether an expression names `end` or `begin` (`ds.names_end`, #2090).
+fn names_end(e: &Expr) -> bool
+    ensures { result ≡ ds.names_end e.now }
+{
+    match e {
+        Expr::Sym(x, _) => end_name(x),
+        Expr::App(p) => names_end(&p.0) | names_end(&p.1),
+        _ => false,
+    }
+}
+
+/// Whether an index names `end` or `begin`, the indices given the latest first: `rev[k - 1]` down to
+/// `rev[0]` (`ds.any_end` of them in order).
+fn any_end_from(rev: &[Expr], k: usize) -> bool
+    requires { k ≤ length rev.now }
+    ensures { result ≡ ds.any_end (reverse (take k rev.now)) }
+{
+    if k > 0 {
+        names_end(&rev[k - 1]) | any_end_from(rev, k - 1)
+    } else {
+        false
+    }
+}
+
+/// Whether an index is splatted or a keyword's, given the latest first (`ds.odd_index`).
+fn odd_index_from(rev: &[Expr], k: usize) -> bool
+    requires { k ≤ length rev.now }
+    ensures { result ≡ ds.odd_index (reverse (take k rev.now)) }
+{
+    if k > 0 {
+        is_splat(&rev[k - 1]) | kw_arg(&rev[k - 1]) | odd_index_from(rev, k - 1)
+    } else {
+        false
+    }
+}
+
+/// Whether a tree is the spine of an `x[…]` (`ds.ref_spine`).
+fn ref_spine(c: &Core) -> bool
+    ensures { result ≡ ds.ref_spine c.now }
+{
+    match c {
+        Core::Head(h) => same_head(*h, Head::Ref),
+        Core::App(p) => ref_spine(&p.0),
+        _ => false,
+    }
+}
+
+/// Whether the argument `app f a` takes is an index of an `x[…]` (`ds.in_index`).
+fn in_index(c: &Core) -> bool
+    ensures { result ≡ ds.in_index c.now }
+{
+    match c {
+        Core::App(p) => ref_spine(&p.0),
+        _ => false,
+    }
+}
+
+/// Whether `end` or `begin` stands outside the indices of every `x[…]` in a tree (`ds.stray_end`).
+fn stray_end(c: &Core) -> bool
+    ensures { result ≡ ds.stray_end c.now }
+{
+    match c {
+        Core::Ref(x) => end_name(x),
+        Core::App(p) => stray_end(&p.0) | (if in_index(&p.0) { false } else { stray_end(&p.1) }),
+        Core::Assign(_, _, v) => stray_end(v),
+        Core::TypedDecl(_, t) => stray_end(t),
+        Core::Seq(p) => stray_end(&p.0) | stray_end(&p.1),
+        Core::Scope(_, b) => stray_end(b),
+        Core::LetIn(_, _, p) => stray_end(&p.0) | stray_end(&p.1),
+        Core::SsaLet(_, p) => stray_end(&p.0) | stray_end(&p.1),
+        Core::LoopFor(_, p) => stray_end(&p.0) | stray_end(&p.1),
+        Core::Destructure(p, _) => stray_end(&p.0) | stray_end(&p.1),
+        Core::Method(_, _, p) => stray_end(&p.0) | stray_end(&p.1),
+        Core::Lambda(_, _, p) => stray_end(&p.0) | stray_end(&p.1),
+        _ => false,
+    }
+}
+
+/// `Base.lastindex` (`f`) of `#arr` for the `k`-th of `m` indices (`ds.end_call`).
+fn end_call(f: Vec<u8>, k: u64, m: u64) -> Core
+    ensures { result ≡ ds.end_call f k m }
+{
+    let c = app(app(Core::Head(Head::Call), Core::TopRef(f)), Core::SsaRef(b"#arr".to_vec()));
+    if m == 1 { c } else { app(c, int_lit(k)) }
+}
+
+/// `end` and `begin` in the `k`-th of `m` indices, replaced (`ds.at_end`, #2090).
+fn at_end(k: u64, m: u64, c: Core) -> Core
+    ensures { result ≡ ds.at_end k m c }
+{
+    match c {
+        Core::Ref(x) => {
+            if same(&x, b"end") {
+                end_call(b"lastindex".to_vec(), k, m)
+            } else if same(&x, b"begin") {
+                end_call(b"firstindex".to_vec(), k, m)
+            } else {
+                Core::Ref(x)
+            }
+        }
+        Core::App(p) => {
+            let (f, a) = *p;
+            let ix = in_index(&f);
+            let f2 = at_end(k, m, f);
+            let a2 = if ix { a } else { at_end(k, m, a) };
+            app(f2, a2)
+        }
+        Core::SsaLet(x, p) => {
+            let (v, b) = *p;
+            let v2 = at_end(k, m, v);
+            let b2 = if same(&x, b"#arr") {
+                if stray_end(&b) { Core::Bad } else { b }
+            } else {
+                at_end(k, m, b)
+            };
+            Core::SsaLet(x, Box::new((v2, b2)))
+        }
+        other => {
+            if stray_end(&other) { Core::Bad } else { other }
+        }
+    }
+}
+
+/// `Base.setindex!(a, #rhs)` (`ds.set_head`).
+fn set_head(a: Core) -> Core
+    ensures { result ≡ ds.set_head a }
+{
+    app(app(app(Core::Head(Head::Call), Core::TopRef(b"setindex!".to_vec())), a), Core::SsaRef(b"#rhs".to_vec()))
+}
+
+/// The call `g` applied to the indices from the `k`-th on, of `m`, given the latest first (`ds.set_args`).
+fn set_args(n: u64, e: bool, k: u64, m: u64, g: Core, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.set_args (ds.dsg n) e k m g (reverse rev) }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        None => g,
+        Some(i) => {
+            let c = dsg(n, i);
+            let c2 = if e { at_end(k, m, c) } else { c };
+            set_args(n, e, k.saturating_add(1), m, app(g, c2), rest)
+        }
+    }
+}
+
+/// `a[i…] = w`, the indices given the latest first (`ds.set_index`, #2090).
+fn set_index(n: u64, a: Expr, rev: Vec<Expr>, w: Core) -> Core
+    ensures { result ≡ ds.set_index (ds.dsg n) a (reverse rev) w }
+{
+    let m = rev.len() as u64;
+    if any_end_from(&rev, rev.len()) {
+        let arr = dsg(n, a);
+        let call = set_args(n, true, 1, m, set_head(Core::SsaRef(b"#arr".to_vec())), rev);
+        let body = Core::Seq(Box::new((call, Core::SsaRef(b"#rhs".to_vec()))));
+        Core::SsaLet(b"#arr".to_vec(), Box::new((arr, Core::SsaLet(b"#rhs".to_vec(), Box::new((w, body))))))
+    } else {
+        let call = set_args(n, false, 1, m, set_head(dsg(n, a)), rev);
+        let body = Core::Seq(Box::new((call, Core::SsaRef(b"#rhs".to_vec()))));
+        Core::SsaLet(b"#rhs".to_vec(), Box::new((w, body)))
+    }
+}
+
+/// An indexed left side's spine, given the latest first, and the value's tree (`ds.set_of`, #2090).
+fn set_of(n: u64, rev: Vec<Expr>, w: Core) -> Core
+    ensures { result ≡ ds.set_of (ds.dsg n) (reverse rev) w }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        None => Core::Bad,
+        Some(a) => {
+            if odd_index_from(&rest, rest.len()) {
+                Core::Bad
+            } else {
+                set_index(n, a, rest, w)
+            }
+        }
+    }
 }
 
 /// Whether a desugared tree is `getproperty(a, :x)`, as `a.x` desugars (`ds.is_getter`, #740).
