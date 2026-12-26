@@ -149,12 +149,17 @@ class ProgramsTest(unittest.TestCase):
             tree = tree.children[1] if tree.head == "macrocall-p" else tree.children[0]
         return tree.text
 
+    def call_of(self, d):
+        """A definition's call, under its declared return type (#2085)."""
+        sig = d.children[0]
+        return sig.children[0] if sig.head == "::-i" else sig
+
     def definitions(self, tree):
         """Each definition's name, and its parts: each default with the parameters before it, which it
         can read, and the body's parts with all of them."""
         for d in self.nodes(tree):
             if d.head in ("function", "function-="):
-                name, *params = d.children[0].children
+                name, *params = self.call_of(d).children
                 named = [self.parameter(p) for p in params]
                 parts = [(p.children[1], named[:i]) for i, p in enumerate(params) if isinstance(p, Node) and p.head == "="]
                 yield name.text, parts + [(b, named) for b in d.children[1:]]
@@ -192,7 +197,7 @@ class ProgramsTest(unittest.TestCase):
         for tree in self.trees("defrun"):
             for d in self.nodes(tree):
                 if d.head in ("function", "function-="):
-                    defaults = [p for p in d.children[0].children[1:] if isinstance(p, Node) and p.head == "="]
+                    defaults = [p for p in self.call_of(d).children[1:] if isinstance(p, Node) and p.head == "="]
                     kinds["both parameters"] += len(defaults) == 2
                     for p in defaults:
                         name, made = self.parameter(p), p.children[1]
@@ -201,6 +206,17 @@ class ProgramsTest(unittest.TestCase):
                         kinds["calls its own name"] += isinstance(made, Node) and made.head == "call" and made.children[0].text == name
         for kind, count in kinds.items():
             self.assertGreater(count, 10, kind)
+
+    def test_return_types(self):
+        """Declared return types are made (#2085), each of `DEF_RETURN_TYPES`."""
+        made = {}
+        for tree in self.trees("defrun"):
+            for d in self.nodes(tree):
+                if d.head in ("function", "function-=") and d.children[0].head == "::-i":
+                    t = d.children[0].children[1].text
+                    made[t] = made.get(t, 0) + 1
+        for t in {t for kinds in difftest.DEF_RETURN_TYPES.values() for t, _ in kinds}:
+            self.assertGreater(made.get(t, 0), 5, t)
 
     def test_calls_through_a_local(self):
         """Each kind of call through a local that #745 needs is made, and each annotation of #764's."""
@@ -216,7 +232,7 @@ class ProgramsTest(unittest.TestCase):
                             isinstance(a, Node) and a.head == "block-p" and a.children[0].children[0].text == "t"
                             for a in made.children[1:])
                 if n.head in ("function", "function-="):
-                    sig = n.children[0].children
+                    sig = self.call_of(n).children
                     kinds["own name"] += sig[0].text in {self.parameter(p) for p in sig[1:]}
         for kind, count in kinds.items():
             self.assertGreater(count, 20, kind)
@@ -304,7 +320,8 @@ class ProgramsTest(unittest.TestCase):
         for name in ("m4prog", "m5run", "defrun"):
             c = Choices(given=[])
             self.assertGreater(difftest.GENERATORS[name](c), 0)
-            self.assertLess(len(c.made), 40, name)
+            # 41: `defrun`'s declared return type (#2085) takes one draw more.
+            self.assertLess(len(c.made), 41, name)
 
 
 if __name__ == "__main__":

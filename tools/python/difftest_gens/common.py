@@ -968,6 +968,16 @@ DEF_ANNOTATION_MACROS = ["(macrocall (macro_name inline) ?d)", "(macrocall (macr
 BODY_HINTS = ["(macrocall (macro_name inline))", "(macrocall (macro_name noinline))",
               "(macrocall (. Base (macro_name _propagate_inbounds_meta)))"]
 
+# Declared return types (#2085), by the sort a body gives: the type, and the sort of what the call then
+# gives. Its own type, a wider one, or one it converts to: `Int` from a `Bool`, and `Bool` from an `Int`,
+# which throws an `InexactError` but for 0 and 1.
+DEF_RETURN_TYPES = {
+    "Int": [("Int", "Int"), ("Integer", "Int"), ("Any", "Int"), ("Bool", "Bool")],
+    "Bool": [("Bool", "Bool"), ("Int", "Int"), ("Any", "Bool")],
+    "Type": [("DataType", "Type"), ("Type", "Type"), ("Any", "Type")],
+    "Tuple": [("Tuple", "Tuple"), ("Any", "Tuple")],
+}
+
 # Docstrings' texts (#2076): any, since lowering drops them.
 DOC_TEXTS = ['"Doc."', '"Adds `x`."', '"f(x)\\n\\nTwice."']
 
@@ -989,7 +999,9 @@ def gen_def_run_program(c):
     global that its default reads, and a default may assign an earlier parameter (#745). Or a Vararg
     last parameter (`b...`, `b::Int...`), called with one argument fewer or more (#739). A body or a
     `let` may call through a local that holds a function (#745), now and then one that an argument
-    assigns, or that is undefined. Ends with `nothing`, so that no function is the outcome.
+    assigns, or that is undefined. Now and then a declared return type (`f(a)::Integer = …`, #2085), the
+    body's sort's own type, a wider one, or one it converts to. Ends with `nothing`, so that no function is
+    the outcome.
 
     Expressions are typed (#752): each is made for a sort, from forms whose holes have the sorts their
     places need, and a call passes what the callee's signature takes. Now and then one is of any sort
@@ -1046,24 +1058,27 @@ def gen_def_run_program(c):
         me = pick(c, ["f", "g", "h"])
         called = set()
 
-        def expr(sort, depth, scope):
-            """An expression of a sort, over the parameters in `scope` (each a name and its sort)."""
-            sort = astray(sort)
+        def expr(sort, depth, scope, exact=False):
+            """An expression of a sort, over the parameters in `scope` (each a name and its sort). An `exact`
+            one's value is of that sort whenever it has one (#2085): never astray, nor a call or a parameter,
+            whose value may be astray, though an operator's operands may be."""
+            sort = sort if exact else astray(sort)
             make = lambda s: expr(s, depth - 1, scope)
             k = c.draw(4) if depth > 0 else 0
             if k == 1 or k == 2:
                 forms = DEF_FORMS.get(sort)
                 if forms:
                     return T(pick(c, forms)).fill(make)
-            if k == 3:
+            if k == 3 and not exact:
                 some = [x for x in able(me, scope) if fits(x[2], sort)]
                 if some:
                     f, takes, _ = pick(c, some)
                     called.add(f)
                     return call(f, [make(s) for s in takes])
             if k == 4:
-                return T("(? ?c:Bool ?a ?b)").fill(make, a=make(sort), b=make(sort))
-            near = [p for p, s in scope if fits(s, sort)]
+                branch = lambda: expr(sort, depth - 1, scope, exact)
+                return T("(? ?c:Bool ?a ?b)").fill(make, a=branch(), b=branch())
+            near = [p for p, s in scope if fits(s, sort) and not exact]
             return atom(pick(c, near)) if near and c.draw(3) else value(sort)
 
         def default(name, sort, before):
@@ -1126,8 +1141,12 @@ def gen_def_run_program(c):
         sig = T("(call ?f ?params...)").fill(f=me, params=typed)
         gives = pick(c, ["Int", "Bool", "Int", "Bool", "Type", "Tuple"])
         k = c.draw(3)
+        # Now and then a declared return type (#2085), which converts each value the method returns: then the
+        # values returned are of the sort asked for, never astray, so that none fails to convert, a
+        # `MethodError` that eval doesn't write yet (#836).
+        typed_return = k < 3 and gives in DEF_RETURN_TYPES and c.draw(5) == 5
         if k < 3:
-            body = expr(gives, 2 + c.draw(1), scope)
+            body = expr(gives, 2 + c.draw(1), scope, typed_return)
         else:
             # Mostly plain values, so that more calls have a method.
             body, gives = through_local(me, called, lambda s: value(astray(s)) if c.draw(3) else expr(s, 1, scope), scope)
@@ -1142,7 +1161,10 @@ def gen_def_run_program(c):
             tree = T("(function ?sig (block (local (= t ?body)) t))").fill(sig=sig, body=body)
         else:
             tree = T("(function ?sig (block (if ?c (block (return ?early))) ?body))").fill(
-                sig=sig, body=body, c=expr("Bool", 1, scope), early=expr(gives, 1, scope))
+                sig=sig, body=body, c=expr("Bool", 1, scope), early=expr(gives, 1, scope, typed_return))
+        if typed_return:
+            rt, gives = pick(c, DEF_RETURN_TYPES[gives])
+            tree = swap(tree, sig, T("(::-i ?s ?t)").fill(s=sig, t=atom(rt)))
         # Now and then a typed parameter that nothing reads is unnamed, `::T` (#2078).
         for x in typed:
             inner = x.children[0] if isinstance(x, Node) and x.head == "..." else x

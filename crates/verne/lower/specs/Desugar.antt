@@ -19,6 +19,7 @@ from Rattle.lexer.specs.Lex use same
 from text.TextBytes use bytes
 from Rattle.lexer.types use Eq, KwLocal, KwGlobal, KwWhile, KwFor, KwLet, KwOuter, Amp, KwFunction, ColonColon, KwAbstract, Subtype, KwStruct, KwQuote, Dot
 from Rattle.lexer.types use KwWhere, Supertype, Arrow, KwMacro, KwPrimitive, KwConst, KwModule, KwBaremodule, KwDo
+from Rattle.lexer.types use KwReturn
 from Rattle.syntax.specs.Classes use same_head
 from Rattle.base.specs.Print use decimal
 from Rattle.ir.specs use Foreign
@@ -700,15 +701,72 @@ def_shape d at (e_head g sp) args body = cond (same_head g Call) (def_args d at 
   (cond (same_head g Tuple) (lambda (bytes "#anon#") at (lambda_params args) body) bad)
 def_shape d at other args body = bad
 
--- A definition starting at byte `at`: its signature and body.
-abbrev pub def_of : (Expr → Core) → ℕ → Expr → Core → Core
-def_of d at sig body = let (h, args) = spine sig in def_shape d at h args body
-
 -- Whether a left side is a call (its spine's head `Call`), `f(x) = …` being a definition.
 abbrev pub is_call : Expr → Bool
 is_call (e_app f a) = is_call f
 is_call (e_head g sp) = same_head g Call
 is_call other = false
+
+-- A definition starting at byte `at`: its signature, with no declared return type, and body.
+abbrev pub def_call : (Expr → Core) → ℕ → Expr → Core → Core
+def_call d at sig body = let (h, args) = spine sig in def_shape d at h args body
+
+-- ---- Declared return types (#2085)
+
+-- A value converted to the declared return type, bound to `#rt`, and asserted to be one:
+-- `Core.typeassert(Base.convert(T, v), T)`, as JuliaLowering's `emit_return` converts. (Its `isa` test
+-- first only skips a `convert` that would give the value back; typed locals convert the same way, #2080.)
+abbrev pub rt_conv : Core → Core
+rt_conv v = ssa_let (bytes "#rv") v
+  (capply (head Call) (core_ref (bytes "typeassert")
+    ∷ capply (head Call) (top_ref (bytes "convert") ∷ ssa_ref (bytes "#rt") ∷ ssa_ref (bytes "#rv") ∷ [])
+    ∷ ssa_ref (bytes "#rt") ∷ []))
+
+-- Whether a tree is the `return` head.
+abbrev pub is_return : Core → Bool
+is_return (head h) = same_head h (HeadToken KwReturn)
+is_return other = false
+
+-- A body's `return`s, each value converted (`rt_conv`); a bare `return` converts `nothing`. A function
+-- defined inside the body (a method or a lambda) keeps its own `return`s.
+abbrev pub rt_returns : Core → Core
+rt_returns (head h) = cond (same_head h (HeadToken KwReturn)) (app (head h) (rt_conv (lit l_nothing))) (head h)
+rt_returns (app f a) = cond (is_return f) (app f (rt_conv (rt_returns a))) (app (rt_returns f) (rt_returns a))
+rt_returns (assign x sp v) = assign x sp (rt_returns v)
+rt_returns (typed_decl x t) = typed_decl x (rt_returns t)
+rt_returns (scope k b) = scope k (rt_returns b)
+rt_returns (let_in k x v b) = let_in k x (rt_returns v) (rt_returns b)
+rt_returns (ssa_let x v b) = ssa_let x (rt_returns v) (rt_returns b)
+rt_returns (loop_for l it b) = loop_for l (rt_returns it) (rt_returns b)
+rt_returns (seq a b) = seq (rt_returns a) (rt_returns b)
+rt_returns (destructure p sp v) = destructure p sp (rt_returns v)
+rt_returns other = other
+
+-- A method's body under its declared return type `t`: `t` evaluated once, first, and bound to `#rt` (as
+-- JuliaLowering's `ret_type` is, in the body, where the parameters and static parameters are seen); then
+-- each `return`'s value and the body's own value converted to it.
+abbrev pub rt_body : Core → Core → Core
+rt_body t body = ssa_let (bytes "#rt") t (rt_conv (rt_returns body))
+
+-- Whether a signature declares a return type: `f(x)::T`, `::` over a call. (Julia refuses one on an
+-- anonymous function, `function (x)::T`, "expected `call` expression": that stays unsupported.)
+abbrev pub is_rettype : Expr → Bool
+is_rettype (e_app (e_app (e_head g sp) s) t) = same_head g (HeadToken ColonColon) && is_call s
+is_rettype other = false
+
+-- `f(x)::T`'s method: the call's, its body under `T`.
+abbrev pub def_rt : (Expr → Core) → ℕ → Expr → Core → Core
+def_rt d at (e_app (e_app h s) t) body = def_call d at s (rt_body (d t) body)
+def_rt d at other body = bad
+
+-- A definition starting at byte `at`: its signature and body, with a declared return type or not.
+abbrev pub def_of : (Expr → Core) → ℕ → Expr → Core → Core
+def_of d at sig body = cond (is_rettype sig) (def_rt d at sig body) (def_call d at sig body)
+
+
+-- Whether `=`'s left side defines a method: a call, `f(x) = …`, or one with a return type, `f(x)::T = …`.
+abbrev pub is_def_lhs : Expr → Bool
+is_def_lhs l = is_call l || is_rettype l
 
 -- Whether a signature is a `where`: `f(x::T) where T = …` and `function f(x::T) where T … end` define a
 -- method with static parameters (#1235).
@@ -1906,7 +1964,7 @@ set_of d (a ∷ is) w = cond (odd_index is) bad (set_index d a is w)
 -- pattern of names is destructured; with any other left side, `=` stays a head over its arguments.
 abbrev pub eq_of : (Expr → Core) → Head → Span → List Expr → Core
 eq_of d h sp (e_sym x _ ∷ v ∷ []) = assign x sp (d v)
-eq_of d h sp (l ∷ v ∷ []) = cond (is_typed_name l) (typed_assign d sp l (d v)) (cond (is_call l) (def_of d (Span.start sp) l (d v))
+eq_of d h sp (l ∷ v ∷ []) = cond (is_typed_name l) (typed_assign d sp l (d v)) (cond (is_def_lhs l) (def_of d (Span.start sp) l (d v))
   (cond (is_where l) (def_where d (Span.start sp) l (d v))
   (cond (doc_root Ref l) (cond (doc_root (HeadToken Eq) v) bad (set_of d (spine l).1 (d v)))
   (cond (is_getter (d l)) (setter (d l) (d v))
