@@ -76,6 +76,8 @@ export function generators(): Generator[] {
         `${cratePath("unicode")}/specs/Category.antt`,
         `${cratePath("unicode")}/src/width.rt`,
         `${cratePath("unicode")}/specs/Width.antt`,
+        `${cratePath("unicode")}/src/case_table.rt`,
+        `${cratePath("unicode")}/specs/CaseTable.antt`,
       ],
       needs: "julia",
       keyed: true,

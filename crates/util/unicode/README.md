@@ -14,14 +14,15 @@ checks in string chunks and block comments. The fourth is the general category (
 `category_code`, with the classes Julia defines on it: `isspace`, `isletter`, `isnumeric`, `ispunct`
 and `isassigned`. The fifth is `textwidth` (#1453), the columns a character takes, which error
 underlines and `show`'s alignment need; the lexer's widths and `isspace` read it and `is_space` (#1758),
-in place of tables of their own. The last are no properties but what reads them: Julia's `Char` word
+in place of tables of their own. The sixth is case (#2000): `uppercase`, `lowercase`, `titlecase`,
+`isuppercase` and `islowercase`, as one table of kinds. The last are no properties but what reads them: Julia's `Char` word
 (`chars`, #1770), one home for the word of some bytes, its bytes, UTF-8, `Char(u)` and `codepoint`,
 which four crates each defined with specs of their own, now proved to agree; and Julia's `repr` of a
 `Char` and `escape_string` (`escape`, #1770), moved out of `syntax`'s error messages so that `eval`,
 `cli` and `base` can write a character as Julia shows it without depending on the parser.
 
 **Use it when** you need one of Julia's Unicode properties of a code point (`is_print`, the general
-category, `isspace` and the classes on the category, `textwidth`, the grapheme properties), or Julia's grapheme cluster breaks (`grapheme::is_break`), as `graphemes`, `length` of
+category, `isspace` and the classes on the category, `textwidth`, case, the grapheme properties), or Julia's grapheme cluster breaks (`grapheme::is_break`), as `graphemes`, `length` of
 them, `titlecase` and JuliaSyntax's `lex_identifier` use them. `eval` reads the general category for its builtins `isspace`, `isprint`, `isletter`,
 `isnumeric` and `ispunct` of a `Char`, and the width for `textwidth` (#1757). The lexer's identifiers go through
 clusters by it (`lexer::scan::identifier_rest`, #42). Or when you need to know whether a text's
@@ -43,6 +44,10 @@ bidirectional formatting balances as Julia's lexer counts it (`bidi`, #43). Or w
 | `classes::is_letter`, `is_numeric`, `is_punct`, `is_assigned` | Julia's `isletter` (Lu to Lo), `isnumeric` (Nd to No), `ispunct` (Pc to Po) and `Base.Unicode.isassigned` (Cn excluded, to Co), each `specs.Classes`' transcription of Julia's definition on `category_code`. |
 | `width::STARTS`, `VALUES` (generated) | `textwidth` as runs: 958 of them over 0 to 0x1fffff, each value 0, 1 or 2 columns. |
 | `width::textwidth(p)` | Julia's `textwidth` of the `Char` whose code point is `p` (`specs.Width.textwidth`), ASCII's fast path included (a control character 0, the rest 1); 1 past U+10FFFF, as Julia has it to 0x1fffff, and on to every `u32`. A string's width is the sum over its characters, as Julia's `textwidth(s)`; a malformed `Char` is 1 wide in Julia, and has no code point here. |
+| `case_table::STARTS`, `VALUES`, `UPPER`, `LOWER`, `TITLE`, `IS_UPPER`, `IS_LOWER` (generated) | Case as runs (#2000): 1,754 of them over 0 to 0x1fffff, each value a kind, an index into the five tables of 193 kinds: what `uppercase`, `lowercase` and `titlecase` add to the code point, as a 32-bit word (`4294967264` is -32), and `isuppercase` and `islowercase`, 1 or 0. Kind 0 maps a code point to itself and is neither. One table, not five: the five answers change together, and their runs are 1,754 where each alone has about 1,350. |
+| `case_table::kind(p)` | Code point `p`'s case kind (`specs.CaseTable.kind`). |
+| `case::to_upper(p)`, `to_lower`, `to_title` | Julia's `uppercase`, `lowercase` and `titlecase` of the `Char` whose code point is `p`, as a code point (`specs.Case`): `p` plus its kind's entry, modulo 2^32. Julia's ASCII fast path agrees with utf8proc's tables, which the generator reads through Julia's own functions. A surrogate and every code point past U+10FFFF map to themselves. |
+| `case::is_upper(p)`, `is_lower` | Julia's `isuppercase` and `islowercase` (`specs.Case`): utf8proc's `isupper` and `islower`, Unicode's `Uppercase` and `Lowercase` properties, not the category: `ª` (Lo) is lower case, `Ⅰ` (Nl) upper, and the titlecase digraph `ǅ` neither. |
 | `grapheme_table::STARTS`, `VALUES` (generated) | The grapheme cluster break properties as runs: 2,168 of them, each value a byte, utf8proc's boundclass below 64 and Indic_Conjunct_Break times 64 (the list is in the file's header). |
 | `grapheme_table::property(p)` | Code point `p`'s properties byte (`specs.GraphemeTable.property`); past U+10FFFF, Other, as utf8proc has it. |
 | `grapheme::is_break(state, c1, c2)` | Julia's `isgraphemebreak!(state, c1, c2)` on code points: whether a cluster breaks between `c1` and `c2`, with `state` moved on (`specs.Grapheme.step_break`, `step_state` of the two properties). Start a text at state 0 and call it on each pair in order; the state is utf8proc's own, so a state Julia gives works here. |
@@ -87,6 +92,10 @@ bidirectional formatting balances as Julia's lexer counts it (`bidi`, #43). Or w
 - **Tests, width** (#1453): `width_known_values` checks `textwidth` on ASCII (a tab, a line feed and DEL
   0, the rest 1), zero-width marks, format characters, U+2028 and a surrogate, two-wide Hangul, kana,
   U+3000, a fullwidth letter and an emoji, and U+00AD, private use, unassigned, U+10FFFF and past it (1).
+- **Tests, case** (#2000): `case_known_values` checks the five answers on rc1's for ASCII's `A`, `a`,
+  `z` and `[`, `µ`, `ª`, `ß`, `ÿ`, Turkish `İ` and `ı`, the digraphs `Ǆ`, `ǅ` and `ǆ`, final sigma,
+  Cherokee (its lower case far above it), Roman numeral one and `Ⓐ` (upper case by property), `ẞ`,
+  `ﬀ`, Deseret and Adlam above the BMP, a surrogate, U+10FFFF, U+110000 and 0x1fffff.
 - **Tests, graphemes** (#42): `grapheme_known_values` checks the properties and breaks on known
   values (CR LF, a combining accent, an emoji modifier, three Regional_Indicators, a ZWJ family and a
   ZWJ after a letter, KA virama SSA and a virama with no consonant before it, Hangul L, LV and T);
@@ -126,6 +135,8 @@ bidirectional formatting balances as Julia's lexer counts it (`bidi`, #43). Or w
   through `tests/drivers/unicode`, and compares their runs with the reference Julia's, byte for byte;
   none differ (10,228 runs and ends, on 2026-12-25). The full presubmit runs it, a few seconds, and
   `tools/typescript/src/difftest.ts unicode` runs generated code points one at a time.
+  The case table is Julia's `uppercase`, `lowercase`, `titlecase`, `isuppercase` and `islowercase` of
+  each `Char` from 0 to 0x1fffff.
   The category table is Julia's `category_code` on every code point from 0 to 0x1fffff, read the same
   way; the generator first checks that `category_code` of each `Char` is that of its code point. The
   width table is Julia's `textwidth` of each `Char` from 0 to 0x1fffff.
@@ -135,7 +146,7 @@ bidirectional formatting balances as Julia's lexer counts it (`bidi`, #43). Or w
 - **Up to date:** presubmit's generated-files check (`tools/typescript/src/generated.ts`) reruns the generator
   under the reference Julia whenever its key changes (its scripts, the Julia, Base's source or an output) and compares `src/grapheme_table.rt`,
   `specs/GraphemeTable.antt`, `src/grapheme_samples.rt`, `src/bidi_samples.rt`, `src/category.rt`,
-  `specs/Category.antt`, `src/width.rt`, `specs/Width.antt` and `proofs/Tables.antt`,
+  `specs/Category.antt`, `src/width.rt`, `specs/Width.antt`, `src/case_table.rt`, `specs/CaseTable.antt` and `proofs/Tables.antt`,
   headers included, so a table from another utf8proc or Unicode version fails it. Without the reference
   Julia the check is skipped.
 
