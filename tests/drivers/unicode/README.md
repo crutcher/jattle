@@ -41,7 +41,7 @@ printf 'isspace 3000\ncategory 41\nruns isspace\n' | bazel-bin/tests/drivers/uni
 
 ## How it is checked
 
-- **Proofs** (#1883): two claims, listed in [`PROOFS.md`](PROOFS.md).
+- **Proofs** (#1883, #2418): three claims, listed in [`PROOFS.md`](PROOFS.md).
   - `respond`, the driver's answer to its whole input, is total and never panics: every slice of a line
     is in bounds (`testfiles`' `Spans`, as the loop invariants in `proofs/Invariants.antt`), and the
     walk over every code point ends. Before the proof, a code point that wasn't hex stopped the driver
@@ -50,9 +50,15 @@ printf 'isspace 3000\ncategory 41\nruns isspace\n' | bazel-bin/tests/drivers/uni
     (`point_answer`'s contract): the named function's spec at the code point, in hex, or `unknown`.
     `auto` proves it.
   - `main` is the thin host at the system's edge (ADR 0002), accepted by inspection.
+  - `respond`'s whole output is [`specs/Respond.antt`](specs/Respond.antt)'s `Respond` (#2418): for each
+    line of the input, in order, the reply to that line and a `\n`, and nothing for a line of fewer than
+    two words. Another line's first word is the request and its second the argument: `runs` replies with
+    a text, and any other request at the code point the argument is in hex, `malformed` if it isn't,
+    `error` past 0x1fffff, and otherwise `Answer`. The lines and words are `testfiles`' `line_spans` and
+    `word_spans`, so this says which line each answer is for. `Respond` is [`driver`](../../driver)'s,
+    given unicode's reply, and `proofs/Respond.antt` matches the loop's facts to driver's lemmas.
 - **Not proved:** what `runs` writes. It is total, but no spec says its lines are the runs of the
-  function's answers; `unicode_check.sh` compares them with Julia's, every code point. Nor which line
-  and words an answer is for: `testfiles`' `lines` and `words` promise only `Spans`.
+  function's answers; `unicode_check.sh` compares them with Julia's, every code point.
 - **The ledger** ([`PROOFS.md`](PROOFS.md)) is in the usual format, but `proof_ledger.py` reads only the
   crates under `crates/` today (#1096).
 - **Tests** (`src/tests.rt`): the tests check `respond` on known answers of Julia 1.14.0-rc1, one code
