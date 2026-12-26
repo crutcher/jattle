@@ -1,0 +1,393 @@
+# For tools/typescript/src/julia_tests.ts: reads Julia's own test files (`test/`, `stdlib/*/test`) and
+# writes, for each, the shape the extractor needs, as one line of JSON: each top-level statement, and
+# inside `@testset`s, `for`, `while`, `let`, `if` and `begin` blocks, each statement of the body. A
+# statement has its byte span (0-based, end exclusive, in the file's UTF-8 bytes), its first line, the
+# names it defines, the names it uses, and which of those no definition in the file or Base explains
+# (`ext`). Every `@test`-family macro call is either a statement of its own (`test`, `throws`, `broken`,
+# `skip`, `other_test`) or counted where it is buried (in a function, a `try`, an `else`, another macro).
+#
+#     julia tools/julia/julia_tests_read.jl ROOT FILE...     FILE relative to ROOT; one JSON line per FILE
+#
+# Names are found approximately (#2551): every symbol, less those a function's signature, a `let`, a
+# `for`, a comprehension or an assignment binds inside the statement. Too many names only makes the
+# extractor keep more setup than it needs; Julia's run of the extracted program is still the expectation.
+const JS = Base.JuliaSyntax
+# A module with nothing in it but what every program sees: Base's and Core's exports.
+const CLEAN = Module(:Clean)
+# Test's own names, which a program gets by `using Test`.
+const TEST = (Base.require(Base.PkgId(Base.UUID("8dfed614-e22c-5e08-85e1-65c5234f0b40"), "Test")))
+
+const TEST_MACROS = Dict(
+    "@test" => "test", "@test_throws" => "throws", "@test_broken" => "broken", "@test_skip" => "skip",
+    "@test_warn" => "other_test", "@test_nowarn" => "other_test", "@test_logs" => "other_test",
+    "@test_deprecated" => "other_test", "@testset" => "testset",
+)
+
+# Symbols that are syntax, not names: `new` in a struct, a macro's own arguments.
+const KEYWORDS = Set([:new, :__source__, :__module__, :end, :begin, :(:), :..., :., Symbol("'")])
+
+# ---- JSON, by hand: Base has no writer.
+json(io, x::AbstractString) = (print(io, '"'); for c in x
+    if c == '"' print(io, "\\\"") elseif c == '\\' print(io, "\\\\") elseif c == '\n' print(io, "\\n")
+    elseif c < ' ' print(io, "\\u", string(UInt32(c), base = 16, pad = 4)) else print(io, c) end
+end; print(io, '"'))
+json(io, x::Integer) = print(io, x)
+json(io, x::Bool) = print(io, x)
+json(io, x::Symbol) = json(io, String(x))
+json(io, x::AbstractVector) = (print(io, '['); for (i, y) in enumerate(x) i > 1 && print(io, ','); json(io, y) end; print(io, ']'))
+json(io, x::AbstractDict) = (print(io, '{'); for (i, (k, v)) in enumerate(sort!(collect(x), by = first))
+    i > 1 && print(io, ','); json(io, string(k)); print(io, ':'); json(io, v) end; print(io, '}'))
+
+# ---- Spans.
+span(n) = (r = JS.byte_range(n); [first(r) - 1, last(r)])
+kids(n) = (c = JS.children(n); c === nothing ? JS.SyntaxNode[] : c)
+k(n) = JS.kind(n)
+line(n) = JS.source_line(n)
+
+"The macro's name as written, `@test` for `@test` and `Test.@test`; nothing if `n` isn't a macro call."
+function macro_name(n)
+    k(n) == JS.K"macrocall" || return nothing
+    ex = Expr(n).args[1]
+    ex isa Symbol && return String(ex)
+    ex isa Expr && ex.head == :. && ex.args[end] isa QuoteNode && return string(ex.args[end].value)
+    return nothing
+end
+test_kind(n) = (m = macro_name(n); m === nothing ? nothing : get(TEST_MACROS, m, nothing))
+
+# ---- Names.
+"The symbols a pattern (an assignment's left side, a signature's argument) binds."
+function bound!(out, x)
+    if x isa Symbol
+        push!(out, x)
+    elseif x isa Expr
+        if x.head in (:tuple, :parameters, :vect, :block)
+            foreach(y -> bound!(out, y), x.args)
+        elseif x.head == :(::) && length(x.args) == 2
+            bound!(out, x.args[1])
+        elseif x.head in (:kw, :(=)) || x.head == :...
+            bound!(out, x.args[1])
+        elseif x.head == :call  # a definition's signature: its arguments
+            foreach(y -> bound!(out, y), x.args[2:end])
+        elseif x.head == :where
+            bound!(out, x.args[1]); foreach(y -> bound!(out, y isa Expr && y.head == :<: ? y.args[1] : y), x.args[2:end])
+        end
+    end
+    return out
+end
+
+"The name a definition's left side defines: `f` for `f(x)`, `Base.f(x)`, `f(x)::T where T`, `S{T} <: A`."
+function defined_name(x)
+    x isa Symbol && return x
+    x isa Expr || return nothing
+    x.head in (:call, :where, :(::), :curly, :<:) && return defined_name(x.args[1])
+    x.head == :. && x.args[end] isa QuoteNode && return x.args[end].value
+    return nothing
+end
+
+is_definition_lhs(x) = x isa Expr && (x.head == :call || (x.head in (:where, :(::)) && is_definition_lhs(x.args[1])))
+
+"Every symbol `x` uses, less those it binds itself; and the macros it calls."
+function uses!(out, macros, x, bound = Set{Symbol}())
+    if x isa Symbol
+        x in bound || push!(out, x)
+    elseif x isa Expr
+        h = x.head
+        if h == :macrocall
+            push!(macros, x.args[1] isa Symbol ? String(x.args[1]) : sprint(print, x.args[1]))
+            foreach(y -> uses!(out, macros, y, bound), x.args[2:end])
+        elseif h in (:function, :(->)) || (h == :(=) && is_definition_lhs(x.args[1]))
+            inner = union(bound, bound!(Set{Symbol}(), x.args[1]))
+            sig = x.args[1]
+            while sig isa Expr && sig.head in (:where, :(::))
+                sig isa Expr && sig.head == :(::) && uses!(out, macros, sig.args[2], inner)
+                sig = sig.args[1]
+            end
+            sig isa Expr && sig.head == :call && foreach(a -> a isa Expr && a.head == :(::) && length(a.args) == 2 && uses!(out, macros, a.args[2], inner), sig.args[2:end])
+            length(x.args) > 1 && uses!(out, macros, x.args[2], union(inner, assigned(x.args[2])))
+        elseif h in (:let, :for)
+            inner = union(bound, bound!(Set{Symbol}(), first_lhs(x.args[1])))
+            uses_rhs!(out, macros, x.args[1], bound)
+            uses!(out, macros, x.args[2], union(inner, assigned(x.args[2])))
+        elseif h in (:generator, :flatten, :comprehension)
+            inner = copy(bound)
+            for spec in x.args[2:end]
+                spec isa Expr && (bound!(inner, first_lhs(spec)); uses_rhs!(out, macros, spec, bound))
+            end
+            uses!(out, macros, x.args[1], inner)
+        elseif h in (:(=), :kw) || (h isa Symbol && endswith(String(h), "=") && h ∉ (:(==), :(>=), :(<=), :(!=)))
+            uses!(out, macros, x.args[1] isa Symbol ? nothing : x.args[1], bound)  # x[i] = v uses x
+            uses!(out, macros, x.args[2], bound)
+            h != :(=) && h != :kw && x.args[1] isa Symbol && push!(out, x.args[1])  # x += 1 reads x
+        elseif h == :parameters
+            foreach(a -> uses!(out, macros, a isa Expr && a.head == :kw ? a.args[2] : a, bound), x.args)
+        elseif h == :. && length(x.args) == 2 && x.args[2] isa QuoteNode
+            uses!(out, macros, x.args[1], bound)
+        elseif h in (:quote, :inert, :line, :using, :import)
+        else
+            foreach(y -> uses!(out, macros, y, bound), x.args)
+        end
+    end
+    return out
+end
+first_lhs(spec) = spec isa Expr && spec.head == :block ? Expr(:tuple, [first_lhs(s) for s in spec.args if !(s isa LineNumberNode)]...) :
+                  spec isa Expr && spec.head in (:(=), :in, :∈) ? spec.args[1] : spec
+function uses_rhs!(out, macros, spec, bound)
+    if spec isa Expr && spec.head == :block
+        foreach(s -> uses_rhs!(out, macros, s, bound), spec.args)
+    elseif spec isa Expr && spec.head in (:(=), :in, :∈)
+        uses!(out, macros, spec.args[2], bound)
+    end
+end
+"The names assigned anywhere in a body: locals there, not uses."
+function assigned(x, out = Set{Symbol}())
+    if x isa Expr
+        if x.head in (:(=),) && !is_definition_lhs(x.args[1])
+            a = x.args[1]
+            (a isa Symbol || (a isa Expr && a.head in (:tuple, :(::)))) && bound!(out, a)
+        elseif x.head == :local
+            foreach(a -> bound!(out, a), x.args)
+        end
+        x.head in (:function, :(->), :quote) || foreach(y -> assigned(y, out), x.args)
+    end
+    return out
+end
+
+"What a statement defines at its own level: names a later statement can use."
+defines(ex) = Symbol[s for s in defines_any(ex) if s isa Symbol]
+function defines_any(ex)
+    out = Any[]
+    ex isa Expr || return out
+    h = ex.head
+    if h in (:function, :macro)
+        n = defined_name(ex.args[1]); n === nothing || push!(out, h == :macro ? Symbol("@", n) : n)
+    elseif h == :(=) && is_definition_lhs(ex.args[1])
+        n = defined_name(ex.args[1]); n === nothing || push!(out, n)
+    elseif h == :(=) || (endswith(String(h), "=") && h ∉ (:(==), :(>=), :(<=), :(!=), :(===)))
+        a = ex.args[1]
+        if a isa Symbol || (a isa Expr && a.head in (:tuple, :(::), :parameters))
+            append!(out, bound!(Symbol[], a))
+        elseif a isa Expr && a.head in (:ref, :.)  # x[i] = v, x.f = v: a change to x
+            n = a.args[1]; while n isa Expr && n.head in (:ref, :.); n = n.args[1]; end
+            n isa Symbol && push!(out, n)
+        end
+    elseif h in (:const, :global, :local)
+        foreach(a -> append!(out, defines_any(a isa Symbol ? Expr(:(=), a, nothing) : a)), ex.args)
+    elseif h == :struct
+        n = defined_name(ex.args[2]); n === nothing || push!(out, n)
+    elseif h in (:abstract, :primitive)
+        n = defined_name(ex.args[1]); n === nothing || push!(out, n)
+    elseif h == :module
+        push!(out, ex.args[2])
+    elseif h == :macrocall && length(ex.args) >= 3  # @noinline f(x) = …, @kwdef struct …
+        append!(out, defines_any(ex.args[end]))
+    end
+    return out
+end
+
+function kind_of(ex)
+    ex isa Expr || return "other"
+    h = ex.head
+    h in (:function, :macro, :struct, :abstract, :primitive, :module) && return "def"
+    h == :(=) && is_definition_lhs(ex.args[1]) && return "def"
+    h == :const && return "def"
+    h in (:using, :import) && return "using"
+    h == :call && ex.args[1] == :include && return "include"
+    h == :macrocall && length(ex.args) >= 3 && kind_of(ex.args[end]) == "def" && return "def"
+    isempty(defines(ex)) || return "assign"
+    return "other"
+end
+
+# ---- The walk.
+"Every `@test`-family call inside `n`, with its line."
+function tests_in(n, out = Any[])
+    t = test_kind(n)
+    if t !== nothing && t != "testset"
+        push!(out, Dict("k" => t, "line" => line(n)))
+    end
+    foreach(c -> tests_in(c, out), kids(n))
+    return out
+end
+
+"`@inferred X` and `@inferred T X` inside `n`: each call's span and its last argument's."
+function inferred_in(n, out = Any[])
+    if macro_name(n) == "@inferred"
+        a = kids(n)[end]
+        push!(out, [span(n)..., span(a)...])
+        return out
+    end
+    foreach(c -> inferred_in(c, out), kids(n))
+    return out
+end
+
+"The names a statement may change in place: the first argument of each call of a `!` function (`push!(v, 1)`)."
+function mutated!(out, ex)
+    if ex isa Expr
+        if ex.head == :call && length(ex.args) >= 2 && endswith(string(ex.args[1]), "!")
+            a = ex.args[2]
+            while a isa Expr && a.head in (:ref, :.); a = a.args[1]; end
+            a isa Symbol && push!(out, a)
+        end
+        foreach(y -> mutated!(out, y), ex.args)
+    end
+    return out
+end
+
+modname(a) = a isa Expr && a.head == :. ? repeat(".", count(==(:.), a.args)) * join(string.(filter(!=(:.), a.args)), ".") : string(a)
+
+control(ex) = ex isa Expr ? (ex.head in (:break, :continue, :return) || (!(ex.head in (:for, :while, :function, :(->))) && any(control, ex.args))) : false
+
+function names(n)
+    ex = Expr(n)
+    macros = Set{String}()
+    use = uses!(Set{Symbol}(), macros, ex)
+    return ex, use, macros
+end
+
+function statement(n, file_names)
+    t = test_kind(n)
+    t == "testset" && return testset(n, file_names)
+    if t !== nothing
+        d = Dict{String,Any}("k" => t, "s" => span(n)[1], "e" => span(n)[2], "line" => line(n))
+        args = kids(n)[2:end]
+        if t == "test" || t == "throws"
+            pos = [a for a in args if !(k(a) == JS.K"=")]
+            kws = [a for a in args if k(a) == JS.K"="]
+            x = t == "test" ? pos[1] : pos[end]
+            d["x"] = span(x)
+            d["kw"] = [span(a) for a in kws]
+            d["kwnames"] = [string(Expr(a).args[1]) for a in kws]
+            if k(x) == JS.K"call" && !isempty(kws)
+                c = kids(x)
+                if JS.is_infix_op_call(x)
+                    d["call"] = Dict("f" => span(c[2]), "args" => [span(c[1]), span(c[3])])
+                else
+                    d["call"] = Dict("f" => span(c[1]), "args" => [span(a) for a in c[2:end]])
+                end
+            end
+            ex, use, macros = names(x)
+            for a in kws; _, u, m = names(a); union!(use, u); union!(macros, m); end
+            put_names!(d, use, macros, file_names)
+            d["inf"] = inferred_in(x)
+        end
+        return d
+    end
+    kd = k(n)
+    has_tests = !isempty(tests_in(n))
+    if !has_tests
+    elseif kd == JS.K"for" || kd == JS.K"while"
+        c = kids(n)
+        return container(kd == JS.K"for" ? "for" : "while", n, c[end], file_names)
+    elseif kd == JS.K"let"
+        c = kids(n)
+        return container("let", n, c[end], file_names)
+    elseif kd == JS.K"if"
+        c = kids(n)
+        d = container("if", n, c[2], file_names)
+        d["buried"] = vcat([tests_in(x) for x in c[3:end]]...)
+        foreach(b -> b["why"] = "else", d["buried"])
+        return d
+    elseif kd == JS.K"module"  # a test file's own module: its body is the program's top level
+        return Dict{String,Any}("k" => "module", "s" => span(n)[1], "e" => span(n)[2], "line" => line(n),
+            "body" => [statement(c, file_names) for c in kids(kids(n)[end])])
+    elseif kd == JS.K"block"  # begin … end
+        return Dict{String,Any}("k" => "block", "s" => span(n)[1], "e" => span(n)[2], "line" => line(n),
+            "body" => [statement(c, file_names) for c in kids(n)])
+    end
+    ex, use, macros = names(n)
+    d = Dict{String,Any}("k" => kind_of(ex), "s" => span(n)[1], "e" => span(n)[2], "line" => line(n),
+        "def" => unique(defines(ex)), "inf" => inferred_in(n))
+    control(ex) && (d["ctl"] = true)
+    d["mut"] = sort!([String(x) for x in mutated!(Set{Symbol}(), ex) if x in file_names])
+    if d["k"] == "using"
+        d["mods"] = [modname(a isa Expr && a.head == :(:) ? a.args[1] : a) for a in ex.args]
+    end
+    put_names!(d, use, macros, file_names)
+    buried = tests_in(n)
+    if !isempty(buried)
+        why = kd == JS.K"try" ? "try" : ex isa Expr && ex.head == :do ? "do" : d["k"] == "def" ? "function" : kd == JS.K"macrocall" ? "macro" : "other"
+        foreach(b -> b["why"] = why, buried)
+        d["buried"] = buried
+    end
+    return d
+end
+
+function container(kind, n, body, file_names)
+    ex, use, macros = names(n)
+    header = Expr(n).args[1]
+    d = Dict{String,Any}("k" => kind, "s" => span(n)[1], "e" => span(n)[2], "line" => line(n),
+        "he" => span(body)[1], "inf" => inferred_in(n), "def" => kind in ("for", "let") ? collect(bound!(Set{Symbol}(), first_lhs(header))) : Symbol[])
+    hu = Set{Symbol}(); hm = Set{String}()
+    if kind in ("for", "let")
+        uses_rhs!(hu, hm, header, Set{Symbol}())
+    else
+        uses!(hu, hm, header)
+    end
+    put_names!(d, hu, hm, file_names)
+    d["body"] = [statement(c, file_names) for c in kids(body)]
+    return d
+end
+
+function testset(n, file_names)
+    args = kids(n)[2:end]
+    body = args[end]
+    d = Dict{String,Any}("k" => "testset", "s" => span(n)[1], "e" => span(n)[2], "line" => line(n))
+    if k(body) == JS.K"for"
+        d["loop"] = statement(body, file_names)
+    elseif k(body) == JS.K"let"
+        d["loop"] = statement(body, file_names)
+    elseif k(body) == JS.K"block"
+        d["body"] = [statement(c, file_names) for c in kids(body)]
+    else
+        d["buried"] = tests_in(body); foreach(b -> b["why"] = "testset_form", d["buried"])
+    end
+    return d
+end
+
+"The names the file defines anywhere: a name is `ext` if neither the file nor Base nor Core defines it."
+function file_defined(tree)
+    out = Set{Symbol}()
+    walk(n) = begin
+        ex = Expr(n)
+        union!(out, defines(ex))
+        ex isa Expr && ex.head in (:for, :let) && union!(out, bound!(Set{Symbol}(), first_lhs(ex.args[1])))
+        ex isa Expr && ex.head in (:function, :(->)) && union!(out, bound!(Set{Symbol}(), ex.args[1]))
+        ex isa Expr && union!(out, assigned(ex))
+        foreach(walk, kids(n))
+    end
+    walk(tree)
+    return out
+end
+
+function put_names!(d, use, macros, file_names)
+    d["use"] = sort!([String(s) for s in use if s in file_names])  # only these can pick setup
+    d["ext"] = sort!([String(s) for s in use if !(s in file_names) && !isdefined(CLEAN, s) && !(s in KEYWORDS)])
+    m = sort!([x for x in macros if !haskey(TEST_MACROS, x) && x != "@inferred"])
+    isempty(m) || (d["mac"] = m)
+    t = [x for x in d["ext"] if Base.isexported(TEST, Symbol(x))]
+    isempty(t) || (d["testnames"] = t)
+end
+
+function read_file(root, rel)
+    src = read(joinpath(root, rel), String)
+    out = Dict{String,Any}("path" => rel)
+    tree = try
+        JS.parseall(JS.SyntaxNode, src; filename = rel)
+    catch e
+        out["error"] = sprint(showerror, e)[1:min(end, 300)]
+        return out
+    end
+    try
+        file_names = file_defined(tree)
+        out["body"] = [statement(c, file_names) for c in kids(tree)]
+    catch e  # a form the reader doesn't know: the file is counted as unread, with why
+        out["error"] = sprint(showerror, e)[1:min(end, 300)]
+    end
+    return out
+end
+
+let root = ARGS[1]
+    for rel in ARGS[2:end]
+        json(stdout, read_file(root, rel))
+        println()
+    end
+end

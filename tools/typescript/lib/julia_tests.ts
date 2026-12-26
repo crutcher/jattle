@@ -1,0 +1,268 @@
+/**
+ * Julia's own tests as small programs (#2551): each `@test ex` of a test file becomes a program that
+ * runs the setup `ex` needs and prints `repr(ex)`; each `@test_throws T ex` one that runs the setup and
+ * then `ex`, so that the program ends with `ex`'s error. Neither checks the test's own claim: what the
+ * program should print is what the reference Julia prints when it runs it.
+ *
+ * The file's shape comes from `tools/julia/julia_tests_read.jl` (JuliaSyntax, in the reference Julia):
+ * a tree of statements, each with its byte span, the names it defines and uses, and, for `@testset`s,
+ * `for`, `while`, `let`, `if` and `begin` blocks that hold tests, the statements of the body. This
+ * module picks the setup and writes the program; it reads no Julia itself.
+ *
+ * The setup of a test is picked frame by frame, from the body that holds the test out to the file:
+ * - in each body, the statements before the test (and after it, in a loop's body, as the next turn sees
+ *   them) that define a name the test needs, or change one in place (`push!(v, 1)`, the first argument of
+ *   a `!` function), or that break or continue a loop; a picked statement's names are needed in turn,
+ *   until nothing more is picked;
+ * - each enclosing `for`, `while`, `let` and `if` is kept around the test with its header, as written
+ *   (an `if`'s first branch only); a `@testset … begin` becomes the `let` that Test makes of it, and a
+ *   `@testset … for` its loop; a `begin` block adds nothing;
+ * - the file's `using` and `import` lines are kept when a name the program needs is defined by none of
+ *   the file, Base or Core (by Test, or by a package).
+ * A name a loop or `let` binds hides the same name outside it. Too much setup is harmless, as Julia's
+ * run of the program is the expectation; too little makes Julia fail, and the program is dropped.
+ */
+
+/** A statement of a test file, as `julia_tests_read.jl` writes it. */
+export interface Stmt {
+  k: string;
+  s: number;
+  e: number;
+  line: number;
+  def?: string[];
+  use?: string[];
+  ext?: string[];
+  testnames?: string[];
+  mac?: string[];
+  inf?: number[][];
+  ctl?: boolean;
+  mut?: string[];
+  he?: number;
+  body?: Stmt[];
+  loop?: Stmt;
+  buried?: { k: string; line: number; why: string }[];
+  mods?: string[];
+  x?: number[];
+  kw?: number[][];
+  kwnames?: string[];
+  call?: { f: number[]; args: number[][] };
+}
+
+/** A test file's shape: its path under the Julia tree, and its top-level statements (or why none). */
+export interface FileShape {
+  path: string;
+  body?: Stmt[];
+  error?: string;
+}
+
+/**
+ * What a test needs, most demanding first (the survey's columns): a package's names (`using` kept), Test's
+ * own, a macro besides Test's, helper definitions (functions, types, constants), setup statements, only
+ * the `for`, `while`, `let` or `if` around it, or nothing but Base: literals and Base's functions.
+ */
+export const NEEDS = ["package", "Test", "macros", "helpers", "setup", "wrapped", "literal"] as const;
+export type Need = (typeof NEEDS)[number];
+
+/** Why a test isn't made into a program. */
+export const SKIPS = [
+  "broken",
+  "skip",
+  "other_test",
+  "function",
+  "try",
+  "else",
+  "macro",
+  "testset_form",
+  "do",
+  "other",
+  "keywords",
+  "include",
+  "unresolved",
+] as const;
+
+/** One test of a file: its program, or why there is none. */
+export interface Extracted {
+  /** `PATH:LINE`, and `#N` after it for the N-th test (from 2) that starts on the line. */
+  id: string;
+  path: string;
+  line: number;
+  /** `test` or `throws`, or the skipped macro's kind. */
+  kind: string;
+  need?: Need;
+  skip?: string;
+  program?: string;
+}
+
+const TEST_KINDS = new Set(["test", "throws", "broken", "skip", "other_test"]);
+const CONTAINERS = new Set(["testset", "for", "while", "let", "if", "block", "module"]);
+
+/** A body with the test's place in it, and what encloses the body. */
+interface Frame {
+  body: Stmt[];
+  index: number;
+  /** The statement whose body this is: null for the file's top level. */
+  owner: Stmt | null;
+  /** How the program writes `owner` around what is inside: `wrap` keeps its header, `let` is a testset's. */
+  how: "top" | "wrap" | "let" | "flat";
+}
+
+/** The text of `src`'s bytes `[s, e)`. */
+const slice = (src: Buffer, s: number, e: number) => src.subarray(s, e).toString("utf8");
+
+/** `text` (bytes `[s, e)` of `src`) with each `@inferred X` inside it replaced by `(X)`. */
+function stripInferred(src: Buffer, s: number, e: number, inf: number[][] = []): string {
+  let out = "";
+  let at = s;
+  for (const [is = 0, ie = 0, xs = 0, xe = 0] of [...inf].sort((a, b) => (a[0] ?? 0) - (b[0] ?? 0))) {
+    if (is < at || ie > e) continue;
+    out += slice(src, at, is) + "(" + slice(src, xs, xe) + ")";
+    at = ie;
+  }
+  return out + slice(src, at, e);
+}
+
+const statementText = (src: Buffer, st: Stmt) => stripInferred(src, st.s, st.e, st.inf);
+
+/** Whether a statement may be setup: not a test, and not a block that holds tests. */
+const isSetup = (st: Stmt) => !TEST_KINDS.has(st.k) && !CONTAINERS.has(st.k) && st.k !== "using" && st.k !== "include" && st.buried === undefined;
+
+const intersects = (a: string[] | undefined, b: Set<string>) => (a ?? []).some((x) => b.has(x));
+
+/** The statements of `frame`'s body that the names in `needed` pick, in source order; `needed` grows. */
+function pickInFrame(frame: Frame, needed: Set<string>): Stmt[] {
+  const loop = frame.owner !== null && (frame.owner.k === "for" || frame.owner.k === "while");
+  const candidates = frame.body.filter((st, i) => isSetup(st) && (i < frame.index || (loop && i > frame.index)));
+  const picked = new Set<Stmt>();
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const st of candidates) {
+      if (picked.has(st)) continue;
+      const wanted =
+        intersects(st.def, needed) || (st.k === "other" && intersects(st.mut, needed)) || (loop && st.ctl === true);
+      if (!wanted) continue;
+      picked.add(st);
+      for (const n of st.use ?? []) needed.add(n);
+      grew = true;
+    }
+  }
+  return frame.body.filter((st) => picked.has(st));
+}
+
+/** The program's lines for a test, inside out: each frame's setup, and the frames' headers around them. */
+function assemble(src: Buffer, frames: Frame[], last: string, needed: Set<string>): { text: string; setup: Stmt[] } {
+  // Inside out: the innermost frame first.
+  let inner: string[] = [last];
+  const setup: Stmt[] = [];
+  for (let f = frames.length - 1; f >= 0; f--) {
+    const frame = frames[f] as Frame;
+    const picked = pickInFrame(frame, needed);
+    setup.push(...picked);
+    const before = picked.filter((st) => frame.body.indexOf(st) < frame.index).map((st) => statementText(src, st));
+    const after = picked.filter((st) => frame.body.indexOf(st) > frame.index).map((st) => statementText(src, st));
+    let lines = [...before, ...inner, ...after];
+    const owner = frame.owner;
+    if (owner !== null && frame.how !== "flat") {
+      for (const n of owner.def ?? []) needed.delete(n);
+      for (const n of owner.use ?? []) needed.add(n);
+      const indent = (xs: string[]) => xs.map((x) => "    " + x.replace(/\n/g, "\n    "));
+      const header = frame.how === "let" ? "let" : stripInferred(src, owner.s, owner.he ?? owner.s, owner.inf).trimEnd();
+      lines = [header, ...indent(lines), "end"];
+    }
+    inner = lines;
+  }
+  return { text: inner.join("\n"), setup };
+}
+
+/** The statements before the test in each of its frames, outermost first. */
+const before = (frames: Frame[]) => frames.flatMap((f) => f.body.slice(0, f.index));
+
+/** The `using`/`import` lines before the test, in any of its frames. */
+const usings = (src: Buffer, frames: Frame[]) => before(frames).filter((st) => st.k === "using").map((st) => statementText(src, st));
+
+/** The text of `@test ex kw=v…`'s call, with the keywords Test adds to it: `f(a, b; kw=v)`. */
+function withKeywords(src: Buffer, t: Stmt): string | null {
+  const c = t.call;
+  if (c === undefined || (t.kw ?? []).length === 0) return null;
+  const f = slice(src, c.f[0] ?? 0, c.f[1] ?? 0);
+  const args = c.args.map(([s = 0, e = 0]) => stripInferred(src, s, e, t.inf).trim());
+  const kws = (t.kw ?? []).map(([s = 0, e = 0]) => slice(src, s, e).trim());
+  return `(${f})(${args.join(", ")}; ${kws.join(", ")})`;
+}
+
+/** The header comment every program starts with. */
+export function header(id: string, kind: string, source: string): string {
+  return `# ${kind === "throws" ? "@test_throws" : "@test"} at ${id} of ${source}, extracted by tools/typescript/src/julia_tests.ts (#2551)`;
+}
+
+/** Every test of a file: a program for each one that can have one, and why not for the others. */
+export function extract(shape: FileShape, src: Buffer, source: string): Extracted[] {
+  const out: Extracted[] = [];
+  const perLine = new Map<number, number>();
+  const idOf = (line: number) => {
+    const n = (perLine.get(line) ?? 0) + 1;
+    perLine.set(line, n);
+    return `${shape.path}:${line}${n > 1 ? `#${n}` : ""}`;
+  };
+  const top = shape.body ?? [];
+  // A file that loads helpers (`include("testhelpers/…")`, also inside `@eval`) before the test.
+  const hasInclude = (frames: Frame[]) => before(frames).some((st) => st.k === "include" || slice(src, st.s, st.e).includes("include("));
+
+  const howOf = (st: Stmt): Frame["how"] => (st.k === "testset" ? "let" : st.k === "block" || st.k === "module" ? "flat" : "wrap");
+
+  // `body` is `owner`'s (null: the file's), written around what it holds as `how` says; `outer` are the
+  // frames that hold `owner`.
+  const visit = (body: Stmt[], owner: Stmt | null, how: Frame["how"], outer: Frame[]) => {
+    body.forEach((st, index) => {
+      const frames: Frame[] = [...outer, { body, index, owner, how }];
+      for (const b of st.buried ?? []) out.push({ id: idOf(b.line), path: shape.path, line: b.line, kind: b.k, skip: b.why });
+      if (st.k === "testset" && st.loop !== undefined) return visit([st.loop], st, "flat", frames);
+      if (CONTAINERS.has(st.k) && st.body !== undefined) return visit(st.body, st, howOf(st), frames);
+      if (!TEST_KINDS.has(st.k)) return;
+      out.push(one(st, frames));
+    });
+  };
+
+  const one = (st: Stmt, frames: Frame[]): Extracted => {
+    const base = { id: idOf(st.line), path: shape.path, line: st.line, kind: st.k };
+    if (st.k !== "test" && st.k !== "throws") return { ...base, skip: st.k };
+    const kwnames = st.kwnames ?? [];
+    if (kwnames.includes("broken")) return { ...base, skip: "broken" };
+    if (kwnames.includes("skip")) return { ...base, skip: "skip" };
+    let ex: string | null;
+    if (kwnames.length > 0) {
+      ex = st.k === "test" ? withKeywords(src, st) : null;
+      if (ex === null) return { ...base, skip: "keywords" };
+    } else {
+      ex = stripInferred(src, st.x?.[0] ?? 0, st.x?.[1] ?? 0, st.inf).trim();
+    }
+    const last = st.k === "test" ? `println(repr(${ex}))` : ex;
+    const { text, setup } = assemble(src, frames, last, new Set(st.use ?? []));
+    const ext = new Set([...(st.ext ?? []), ...setup.flatMap((x) => x.ext ?? [])]);
+    const testNames = new Set([...(st.testnames ?? []), ...setup.flatMap((x) => x.testnames ?? [])]);
+    const macros = [...(st.mac ?? []), ...setup.flatMap((x) => x.mac ?? [])];
+    let need: Need;
+    let prelude: string[] = [];
+    if (ext.size > 0) {
+      const pkgs = usings(src, frames);
+      if ([...ext].every((n) => testNames.has(n))) {
+        need = "Test";
+        prelude = ["using Test"];
+      } else if (hasInclude(frames)) {
+        return { ...base, skip: "include" };
+      } else if (pkgs.length > 0) {
+        need = "package";
+        prelude = testNames.size > 0 ? ["using Test", ...pkgs] : pkgs;
+      } else {
+        return { ...base, skip: "unresolved" };
+      }
+    } else if (macros.length > 0) need = "macros";
+    else if (setup.some((x) => x.k === "def")) need = "helpers";
+    else if (setup.length > 0) need = "setup";
+    else if (frames.some((f) => f.owner !== null && f.how === "wrap")) need = "wrapped";
+    else need = "literal";
+    return { ...base, need, program: [header(base.id, st.k, source), ...prelude, text, ""].join("\n") };
+  };
+
+  visit(top, null, "top", []);
+  return out.sort((a, b) => a.line - b.line);
+}
