@@ -684,7 +684,9 @@ fn definitions_are_methods() -> u8
         // A required parameter after a default: Julia's error, not supported yet.
         expect_that_pure!(log, core_of(b"f(x = 1, y) = x"), eq(text("bad")));
         expect_that_pure!(log, core_of(b"f(x::Vector{Int}) = x"), eq(text("(method f (tuple x::Vector{Int}) (block x))")));
-        expect_that_pure!(log, core_of(b"f(x)::Int = x"), eq(text("(Eq (call Core.typeassert (call f x) Int) (block x))")));
+        // A return type with defaults (#2085): only the method with every parameter converts, as 1.14's do.
+        expect_that_pure!(log, core_of(b"f(x = 1)::Int = x"),
+            eq(text("(seq (method f (tuple) (call #self# 1)) (method f (tuple x) (ssa #rt Int (ssa #rv (block x) (call Core.typeassert (call Base.convert #rt #rv) #rt)))))")));
         // Static parameters aren't supported yet (#1235, #1236): `bad` over the method without them.
         expect_that_pure!(log, core_of(b"function f(x) where T x end"), eq(text("(bad (method f (tuple x) (block x)))")));
             Ok(())
@@ -790,10 +792,18 @@ fn desugars_a_type_assertion_to_core_typeassert() -> u8
         expect_that_pure!(log, core_of(b"f(x)::Union{Nothing, Int}"), eq(text("(call Core.typeassert (call f x) (curly Union Nothing Int))")));
         expect_that_pure!(log, core_of(b"y = (x + 1)::Int"), eq(text("(= y (call Core.typeassert (call + x 1) Int))")));
         expect_that_pure!(log, core_of(b"function g(v) v::Int end"), eq(text("(method g (tuple v) (block (call Core.typeassert v Int)))")));
-        // A parameter's type is read before. A method's return type isn't supported yet: the `=` stays as it is,
-        // over its sides desugared.
+        // A parameter's type is read before.
         expect_that_pure!(log, core_of(b"g(v::Int) = v"), eq(text("(method g (tuple v::Int) (block v))")));
-        expect_that_pure!(log, core_of(b"f(x)::Int = x"), eq(text("(Eq (call Core.typeassert (call f x) Int) (block x))")));
+        // A declared return type (#2085): evaluated once, first, bound to `#rt`; the body's value and each
+        // `return`'s converted and asserted, a bare `return`'s `nothing` too; a function defined inside keeps
+        // its own returns. On an anonymous function it is Julia's syntax error, unsupported.
+        expect_that_pure!(log, core_of(b"f(x)::Int = x"),
+            eq(text("(method f (tuple x) (ssa #rt Int (ssa #rv (block x) (call Core.typeassert (call Base.convert #rt #rv) #rt))))")));
+        expect_that_pure!(log, core_of(b"function f(x)::Int return end"),
+            eq(text("(method f (tuple x) (ssa #rt Int (ssa #rv (block (KwReturn (ssa #rv nothing (call Core.typeassert (call Base.convert #rt #rv) #rt)))) (call Core.typeassert (call Base.convert #rt #rv) #rt))))")));
+        expect_that_pure!(log, core_of(b"function f(x)::T x && return 1; g() = return 2 end"),
+            eq(text("(method f (tuple x) (ssa #rt T (ssa #rv (block (AmpAmp x (KwReturn (ssa #rv 1 (call Core.typeassert (call Base.convert #rt #rv) #rt)))) (method g (tuple) (block (KwReturn 2)))) (call Core.typeassert (call Base.convert #rt #rv) #rt))))")));
+        expect_that_pure!(log, core_of(b"function (x)::Int x end"), eq(text("bad")));
             Ok(())
     }).finish()
 }
