@@ -125,8 +125,10 @@ def gen_closure_run_program(c):
     closure reads a variable of an enclosing scope (captures aren't lowered yet). Now and then the program
     ends in a call that has no method (#1661): an anonymous function called with too many arguments or
     one its typed parameter doesn't take, a local function of one or two methods (#1732) with too many,
-    a struct's instance called, or a value that isn't callable (#1801); `run` compares the exception by its name, `MethodError`. A local
-    function in a `let` has a second method now and then, on the same closure type (#1732)."""
+    a struct's instance called, a call method (#1850) with an argument it doesn't take, or a value that
+    isn't callable (#1801); `run` compares the exception by its name, `MethodError`. A local
+    function in a `let` has a second method now and then, on the same closure type (#1732). A struct has
+    a call method now and then (#1850), with or without a default."""
     small = lambda: b"%d" % c.draw(9)
 
     def body(params):
@@ -190,10 +192,32 @@ def gen_closure_run_program(c):
                          + small() + b"))")
         else:
             stmts.append(b"nest() = () -> z -> " + body([b"z"]) + b"\nprintln(nest()()(" + small() + b"))")
+    # A method on a struct's objects now and then (#1850), with no name, its callee read as `q`: a typed
+    # or untyped parameter, a default that reads the object, the `function` form beside `(::C)(x)`, a
+    # recursion through the object; then calls, printed.
+    if c.draw(2) == 0:
+        k = c.draw(3)
+        stmts.append(b"struct C\n    k::Int\nend")
+        if k == 0:
+            stmts.append(b"(q::C)(x) = q.k + " + body([b"x"]))
+            calls = [b"C(" + small() + b")(" + small() + b")"]
+        elif k == 1:
+            stmts.append(b"(q::C)(x::Int, y = " + pick(c, [small(), b"q.k", b"x + 1"]) + b") = q.k * x + y")
+            calls = [b"C(" + small() + b")(" + small() + b")", b"C(" + small() + b")(" + small() + b", " + small() + b")"]
+        elif k == 2:
+            stmts.append(b"function (q::C)(x, y)\n    q.k + " + body([b"x", b"y"]) + b"\nend\n(::C)(x::Bool) = !x")
+            calls = [b"C(" + small() + b")(" + small() + b", " + small() + b")", b"C(1)(" + pick(c, [b"true", b"false"]) + b")"]
+        else:
+            stmts.append(b"(q::C)(n::Int) = n <= 0 ? q.k : q(n - 1) + 1")
+            calls = [b"C(" + small() + b")(" + small() + b")"]
+        stmts.append(b"println(" + b", \" \", ".join(calls) + b")")
     # A call with no method (#1661), which ends the run.
     if c.draw(3) == 0:
-        k = c.draw(4)
-        if k == 4:
+        k = c.draw(5)
+        if k == 5:
+            # A call method (#1850) its argument's type doesn't match.
+            stmts.append(b"struct BadC end\n(q::BadC)(x::Int) = x\nBadC()(" + small() + b".5)")
+        elif k == 4:
             # A value that isn't callable, called in a method (#1801): a number's and a range's hints.
             v = pick(c, [small(), small() + b".5", b"true", b"nothing", b"(" + small() + b", 2.5)", b"1:" + small(), b":x",
                          b"\"a\"", b"'c'"])
