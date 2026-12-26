@@ -1,0 +1,153 @@
+from RattleGenerated.Prelude use ThisTarget
+mod PutCell ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_clones
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use inl, inr, None, Some
+from native.List use get_elem?, get_elem?-eq-none, length, set
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from text.TextBytes use bytes
+use julia.Lists as L
+use julia.Maps as M
+from julia.Maps use get
+from julia.Memory use put_cell
+from julia.Rows use unit
+from julia.State use Cell, Map, Obj, Ref, State, undefined
+from julia.Verbs use change, find_cell, got, obj_set, perform, stopped
+from Rattle.transcribe.specs use ordered
+from Rattle.transcribe.crate.needs use
+    memory-put_cell-known-10, memory-put_cell-in_bounds-value-2-goal, memory-put_cell-in_bounds-value-goal, memory-put_cell-returns-clause-same-goal,
+    memory-put_cell-returns-then-i-len-clause-kept-goal, memory-put_cell-returns-then-i-len-clause-same-goal
+
+nth-is : {A : Type 0} (xs : List A) (n : ℕ) → L.nth xs n ≡ get_elem? xs n
+nth-is [] n = refl
+nth-is (x ∷ xs) zero = refl
+nth-is (x ∷ xs) (suc n) = nth-is xs n
+
+set-is : {A : Type 0} (xs : List A) (n : ℕ) (a : A) → L.set xs n a ≡ set xs n a
+set-is [] n a = refl
+set-is (x ∷ xs) zero a = refl
+set-is (x ∷ xs) (suc n) a = ap (λ l. x ∷ l) (set-is xs n a)
+
+-- What's behind the first of a map in order is in order.
+ordered-rest : {A : Type 0} (x : Ref × A) (m : Map A) → ordered (x ∷ m) → ordered m
+ordered-rest x m in-order i j y z lt = in-order (suc i) (suc j) y z (omega only lt)
+
+-- In a map in order, `put` writes where the name is found.
+put-there : {A : Type 0} (m : Map A) (j : ℕ) (k : Ref) (a b : A) → ordered m → get_elem? m j ≡ some (k, a)
+    → M.put k b m ≡ set m j (k, b)
+put-there [] j k a b in-order at = absurd (grind only at)
+put-there ((h, x) ∷ m) zero k a b in-order at =
+    let same : h ≡ k = grind only at in rw (same, M.side_self k) refl
+put-there ((h, x) ∷ m) (suc j) k a b in-order at =
+    rw (in-order zero (suc j) (h, x) (k, a) omega refl at)
+      (ap (λ l. (h, x) ∷ l) (put-there m j k a b (ordered-rest (h, x) m in-order) at))
+
+-- Writing under a name that's there already keeps the order, for only the names count.
+set-ordered : {A : Type 0} (m : Map A) (j : ℕ) (k : Ref) (a b : A) → ordered m → get_elem? m j ≡ some (k, a) → ordered (set m j (k, b))
+set-ordered {A} m j k a b in-order at i l x y lt at-i at-l =
+    let (u, u-at, u-is) = was i x at-i in
+    let (v, v-at, v-is) = was l y at-l in
+    rw (sym u-is, sym v-is) (in-order i l u v lt u-at v-at)
+  where
+    was : (i : ℕ) (x : Ref × A) → get_elem? (set m j (k, b)) i ≡ some x → (u : Ref × A) × (get_elem? m i ≡ some u) × (u.0 ≡ x.0)
+    was i x found = elim (at_set m j i (k, b) found) [
+        inl here ↦ ((k, a), rw here.0 at, ap (λ p. p.0) (sym here.1))
+      | inr other ↦ (x, other.1, refl) ]
+
+put-done : (me r : Ref) (i j : ℕ) (c old : Cell) (s : State) (o : Obj) → ordered s.heap → get_elem? s.heap j ≡ some (r, o)
+    → get r s.heap ≡ some o → get_elem? o.cells i ≡ some old
+    → perform me (put_cell r i c) s ≡ (got unit, record s { heap = set s.heap j (r, record o { cells = set o.cells i c }) })
+put-done me r i j c old s o in-order at found there =
+    let cell-is : find_cell r i s ≡ some old = rw found (nth-is o.cells i ∙ there) in
+    let written : change r (obj_set i c) s.heap ≡ set s.heap j (r, record o { cells = set o.cells i c }) =
+      rw (found, set-is o.cells i c) (put-there s.heap j r o (record o { cells = set o.cells i c }) in-order at) in
+    rw cell-is (ap (λ h. (got unit, record s { heap = h })) written)
+
+put-past : (me r : Ref) (i : ℕ) (c : Cell) (s : State) → find_cell r i s ≡ none
+    → perform me (put_cell r i c) s ≡ (stopped (undefined (bytes "a write past the end of an object")), s)
+put-past me r i c s gone = rw gone refl
+
+-- The heap as `place` saw it, and as each later borrow sees it
+pub memory-put_cell-in_bounds-value {𝓁} : memory-put_cell-in_bounds-value-goal {𝓁}
+memory-put_cell-in_bounds-value facts =
+    let found = facts.place.ensures.some facts.in-Some.field-0 facts.in-Some.is in
+    let same : facts.deref.result.now ≡ facts.deref-in-Some.result.now =
+      grind only (facts.deref.ensures.value, facts.deref-in-Some.ensures.value) in
+    rw (sym same) (at_bound facts.deref.result.now facts.in-Some.field-0 found.1)
+
+pub memory-put_cell-in_bounds-value-2 {𝓁} : memory-put_cell-in_bounds-value-2-goal {𝓁}
+memory-put_cell-in_bounds-value-2 facts =
+    let found = facts.place.ensures.some facts.in-Some.field-0 facts.in-Some.is in
+    let same : facts.deref.result.now ≡ facts.deref_mut.result.old =
+      grind only (facts.deref.ensures.value, facts.deref_mut.ensures.before) in
+    rw (sym same) (at_bound facts.deref.result.now facts.in-Some.field-0 found.1)
+
+-- What the code has done to the state when it has written: `i` of the object at `j`, and nothing else
+wrote {𝓁} : (facts : memory-put_cell-known-10 {𝓁}) → let s = facts.args.s.old in let j = facts.in-Some.field-0 in
+    (o : Obj) × (get_elem? s.heap j ≡ some (facts.args.r.now, o)) × (get facts.args.r.now s.heap ≡ some o)
+      × (get_elem? o.cells facts.args.i ≡ some facts.element-value-3.value)
+      × (facts.args.s.new ≡ record s { heap = set s.heap j (facts.args.r.now, record o { cells = set o.cells facts.args.i facts.args.c }) })
+wrote facts =
+    let r = facts.args.r.now in
+    let s = facts.args.s.old in
+    let j = facts.in-Some.field-0 in
+    let found = facts.place.ensures.some j facts.in-Some.is in
+    let o = found.0 in
+    let heap-is : s.heap ≡ facts.fields_of-s.heap = ap (λ s. s.heap) facts.fields_of-s.is in
+    let seen : facts.deref.result.now ≡ s.heap = grind only (facts.deref.ensures.value, heap-is) in
+    let borrowed : facts.deref_mut.result.old ≡ s.heap = grind only (facts.deref_mut.ensures.before, heap-is) in
+    let at : get_elem? s.heap j ≡ some (r, o) = subst (λ h. get_elem? h j ≡ some (r, o)) seen found.1 in
+    let there : get r s.heap ≡ some o = subst (λ h. get r h ≡ some o) seen found.2 in
+    let entry : facts.element-value-2.value ≡ (r, o) = grind only (at, borrowed, facts.element-value-2.is) in
+    let object : o ≡ record { type = facts.fields_of-value-field-1-2.type_; at = facts.fields_of-value-field-1-2.at;
+        bytes = facts.fields_of-value-field-1-2.bytes; cells = facts.fields_of-value-field-1-2.cells } =
+      sym (ap (λ p. p.1) entry) ∙ facts.fields_of-value-field-1-2.is in
+    let cells-are : facts.deref_mut-then-i-len.result.old ≡ o.cells =
+      grind only (facts.deref_mut-then-i-len.ensures.before, ap (λ o. o.cells) object) in
+    let old : get_elem? o.cells facts.args.i ≡ some facts.element-value-3.value = grind only (cells-are, facts.element-value-3.is) in
+    let X = set o.cells facts.args.i facts.args.c in
+    let cells-new : facts.borrow-deref_mut-then-i-len.new ≡ X =
+      grind only (facts.deref_mut-then-i-len.ensures.after, facts.end-value, cells-are) in
+    let H = set s.heap j (r, record o { cells = X }) in
+    let heap-new : facts.borrow-deref_mut.new ≡ H =
+      sym facts.deref_mut.ensures.after ∙ facts.end-value-2
+        ∙ rw (borrowed, ap (λ p. p.0) entry, cells-new) (ap (λ v. set s.heap j (r, record v { cells = X })) (sym object)) in
+    (o, at, there, old, facts.end-s ∙ rw heap-new (ap (λ s. record s { heap = H }) (sym facts.fields_of-s.is)))
+
+pub memory-put_cell-returns-then-i-len-clause-same {𝓁} : memory-put_cell-returns-then-i-len-clause-same-goal {𝓁}
+memory-put_cell-returns-then-i-len-clause-same facts me =
+    let (o, at, there, old, state-new) = wrote facts in
+    rw (facts.unit.ensures.value, state-new) (sym (put-done me facts.args.r.now facts.args.i facts.in-Some.field-0 facts.args.c
+      facts.element-value-3.value facts.args.s.old o facts.requires at there old))
+
+pub memory-put_cell-returns-then-i-len-clause-kept {𝓁} : memory-put_cell-returns-then-i-len-clause-kept-goal {𝓁}
+memory-put_cell-returns-then-i-len-clause-kept facts =
+    let (o, at, there, old, state-new) = wrote facts in
+    subst (λ s. ordered s.heap) (sym state-new) (set-ordered facts.args.s.old.heap facts.in-Some.field-0 facts.args.r.now o
+      (record o { cells = set o.cells facts.args.i facts.args.c }) facts.requires at)
+
+pub memory-put_cell-returns-clause-same {𝓁} : memory-put_cell-returns-clause-same-goal {𝓁}
+memory-put_cell-returns-clause-same facts me =
+    let r = facts.args.r.now in
+    let s = facts.args.s.old in
+    let text : facts.to_vec.result ≡ bytes "a write past the end of an object" = grind (facts.to_vec.ensures.value, equal_clones) in
+    let seen : facts.deref.result.now ≡ s.heap = facts.deref.ensures.value ∙ sym (ap (λ s. s.heap) facts.fields_of-s.is) in
+    let gone : find_cell r facts.args.i s ≡ none = elim facts.after-match-place.branch [
+        inl way ↦
+          let found = facts.place.ensures.some way.in-Some.field-0 way.in-Some.is in
+          let there : get r s.heap ≡ some found.0 = subst (λ h. get r h ≡ some found.0) seen found.2 in
+          let same : facts.deref.result.now ≡ way.deref-in-Some.result.now =
+            grind only (facts.deref.ensures.value, way.deref-in-Some.ensures.value) in
+          let entry : way.element-value.value ≡ (r, found.0) = grind only (found.1, same, way.element-value.is) in
+          let cells-are : found.0.cells ≡ way.fields_of-value-field-1.cells =
+            ap (λ o. o.cells) (sym (ap (λ p. p.1) entry) ∙ way.fields_of-value-field-1.is) in
+          let short : length found.0.cells ≤ facts.args.i = rw cells-are (omega only (way.if-i-len.is, way.len.ensures.value)) in
+          rw there (nth-is found.0.cells facts.args.i ∙ get_elem?-eq-none found.0.cells short)
+      | inr way ↦
+          let lost : get r s.heap ≡ none = subst (λ h. get r h ≡ none) seen (facts.place.ensures.none way.in-None.is) in
+          rw lost refl ] in
+    rw (text, facts.end-s) (sym (put-past me r facts.args.i facts.args.c s gone))

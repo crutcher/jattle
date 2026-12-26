@@ -1,0 +1,165 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Heap ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Traits.Clone use equal_clones
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from RattleGenerated.Prelude use cond, inl, inr, None, Some
+from native.List use drop, get_elem?, get_elem?-eq-none, length, length-append, set
+from std.Bool use Bool, false, true
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from text.TextBytes use bytes
+use julia.Lists as L
+use julia.Maps as M
+from julia.Maps use get, here, before, side, side_is, same_ref
+from julia.Memory use read_cells, put_cell
+from julia.Rows use undefined_behavior
+from julia.State use Cell, Defs, Map, Obj, Ref, State, Text, undefined
+from julia.Verbs use
+    Do, Got, begin, define, find_cell, give, got, known, load, locate, look, make, perform, stop, stopped, store, stored, threw, throw,
+    ◌>>=◌, with_new, with_task, with_defs, next_name, find_head, find_holder
+from Rattle.transcribe.specs use after, ordered
+from Rattle.transcribe.crate.needs use
+    maps-place-loop-j-preserved-goal, maps-place-returns-then-same_ref-clause-some-goal,
+    memory-read_cells-loop-k-preserved-goal, memory-read_cells-returns-in-None-goal
+
+-- ---- Looking a name up
+
+found-here : {A : Type 0} (k h : Ref) (a : A) (m : Map A) → same_ref k h ≡ true → (k ≡ h) × (get k ((h, a) ∷ m) ≡ some a)
+found-here k h a m is = go (side k h) refl is
+  where
+    go : (d : M.Side) → side k h ≡ d → elim d [ here ↦ true | _ ↦ false ] ≡ true
+        → (k ≡ h) × (get k ((h, a) ∷ m) ≡ some a)
+    go here e _ = (side_is k h e, rw e refl)
+    go before e is = absurd (grind only is)
+    go M.after e is = absurd (grind only is)
+
+not-here : {A : Type 0} (k h : Ref) (a : A) (m : Map A) → same_ref k h ≡ false → get k ((h, a) ∷ m) ≡ get k m
+not-here k h a m is = go (side k h) refl is
+  where
+    go : (d : M.Side) → side k h ≡ d → elim d [ here ↦ true | _ ↦ false ] ≡ false → get k ((h, a) ∷ m) ≡ get k m
+    go here e is = absurd (grind only is)
+    go before e _ = rw e refl
+    go M.after e _ = rw e refl
+
+pub maps-place-returns-then-same_ref-clause-some {𝓁} : maps-place-returns-then-same_ref-clause-some-goal {𝓁}
+maps-place-returns-then-same_ref-clause-some generics facts j is =
+    let known-true : same_ref facts.args.k.now facts.element-m.value.0 ≡ true = grind only (facts.if-same_ref.is, facts.same_ref.ensures.value) in
+    let at : j ≡ facts.loop-j.j = grind only is in
+    let both = found-here facts.args.k.now facts.element-m.value.0 facts.element-m.value.1
+      (drop (facts.loop-j.j + 1) facts.args.m.now) known-true in
+    ( facts.element-m.value.1
+    , rw (at, both.0) facts.element-m.is
+    , sym facts.loop-j.invariant ∙ ap (get facts.args.k.now) (drop_next facts.args.m.now facts.loop-j.j facts.element-m.is) ∙ both.1 )
+
+pub maps-place-loop-j-preserved {𝓁} : maps-place-loop-j-preserved-goal {𝓁}
+maps-place-loop-j-preserved generics facts =
+    let known-false : same_ref facts.args.k.now facts.element-m.value.0 ≡ false = grind only (facts.if-same_ref.is, facts.same_ref.ensures.value) in
+    let next = not-here facts.args.k.now facts.element-m.value.0 facts.element-m.value.1
+      (drop (facts.loop-j.j + 1) facts.args.m.now) known-false in
+    rw facts.j.is (sym next ∙ sym (ap (get facts.args.k.now) (drop_next facts.args.m.now facts.loop-j.j facts.element-m.is)) ∙ facts.loop-j.invariant)
+
+-- ---- A program that does one thing after another
+
+-- What comes of going on with `f`, whose state may have changed
+and-then : {A B : Type 0} → Ref → (A → Do B) → Got A × State → Got B × State
+and-then me f (got a, s) = perform me (f a) s
+and-then me f (threw e, s) = (threw e, s)
+and-then me f (stopped w, s) = (stopped w, s)
+
+perform-bind : {A B : Type 0} (me : Ref) (m : Do A) (f : A → Do B) (s : State)
+    → perform me (m >>= f) s ≡ and-then me f (perform me m s)
+unfolding and-then
+perform-bind me (give a) f s = refl
+perform-bind me (throw e) f s = refl
+perform-bind me (stop w) f s = refl
+perform-bind me (load r i k) f s = perform-bind me (k (find_cell r i s)) f s
+perform-bind me (store r i c k) f s = perform-bind me k f (stored r i c s)
+perform-bind me (look r k) f s = perform-bind me (k (find_head r s)) f s
+perform-bind me (locate n k) f s = perform-bind me (k (find_holder n s)) f s
+perform-bind me (make T n h k) f s = perform-bind me (k (next_name me s)) f (with_new me T n h s)
+perform-bind me (begin r T k) f s = perform-bind me k f (with_task me r T s)
+perform-bind me (known k) f s = perform-bind me (k s.defs) f s
+perform-bind me (define ts ms es k) f s = perform-bind me k f (with_defs ts ms es s)
+
+-- ---- `read_cells`
+
+past-text : Text
+past-text = bytes "a copy past the end of a Memory"
+
+-- One more cell, if it's there
+read-more : (me r : Ref) (i n : ℕ) (s : State) (x : Cell) → find_cell r i s ≡ some x
+    → perform me (read_cells r i (suc n)) s ≡ after (x ∷ []) (perform me (read_cells r (suc i) n) s)
+unfolding and-then
+read-more me r i n s x is =
+    perform-bind me (read_cells r (suc i) n) _ s ∙ go (perform me (read_cells r (suc i) n) s)
+  where
+    go : (p : Got (List Cell) × State)
+        → and-then me (λ rest. elim (find_cell r i s) [ none ↦ undefined_behavior "a copy past the end of a Memory" | some y ↦ give (y ∷ rest) ]) p
+          ≡ after (x ∷ []) p
+    go (got ys, s′) = rw is refl
+    go (threw e, s′) = refl
+    go (stopped w, s′) = refl
+
+nth-next : {A : Type 0} (xs : List A) (i : ℕ) → L.nth xs i ≡ none → L.nth xs (suc i) ≡ none
+nth-next [] i is = refl
+nth-next (x ∷ xs) zero is = absurd (grind only is)
+nth-next (x ∷ []) (suc i) is = refl
+nth-next (x ∷ y ∷ xs) (suc i) is = nth-next (y ∷ xs) i is
+
+next-gone : (r : Ref) (i : ℕ) (s : State) → find_cell r i s ≡ none → find_cell r (suc i) s ≡ none
+next-gone r i s is = go (get r s.heap) is
+  where
+    go : (o : Option Obj) → elim o [ none ↦ none | some o ↦ L.nth o.cells i ] ≡ none
+        → elim o [ none ↦ none | some o ↦ L.nth o.cells (suc i) ] ≡ none
+    go none _ = refl
+    go (some o) is = nth-next o.cells i is
+
+read-past : (me r : Ref) (i n : ℕ) (s : State) → find_cell r i s ≡ none
+    → perform me (read_cells r i (suc n)) s ≡ (stopped (undefined past-text), s)
+unfolding and-then past-text
+read-past me r i zero s is = rw is refl
+read-past me r i (suc n) s is =
+    perform-bind me (read_cells r (suc i) (suc n)) _ s ∙ rw (read-past me r (suc i) n s (next-gone r i s is)) refl
+
+after-after : (xs : List Cell) (x : Cell) (p : Got (List Cell) × State)
+    → after xs (after (x ∷ []) p) ≡ after (xs ++ (x ∷ [])) p
+after-after xs x (got ys, s) = ap (λ zs. (got zs, s)) (sym (append_assoc xs (x ∷ []) ys))
+after-after xs x (threw e, s) = refl
+after-after xs x (stopped w, s) = refl
+
+pub memory-read_cells-returns-in-None {𝓁} : memory-read_cells-returns-in-None-goal {𝓁}
+unfolding past-text
+memory-read_cells-returns-in-None facts me =
+    let r = facts.args.r.now in
+    let s = facts.args.s.now in
+    let left = facts.args.n - facts.loop-k.k - 1 in
+    let some-left : facts.args.n - facts.loop-k.k ≡ suc left = omega (facts.loop-k-test.is) in
+    let ends : perform me (read_cells r facts.args.i facts.args.n) s ≡ (stopped (undefined past-text), s) =
+      facts.loop-k.invariant.2 me ∙ ap (after facts.loop-k.out)
+        (ap (λ n. perform me (read_cells r (facts.args.i + facts.loop-k.k) n) s) some-left
+          ∙ read-past me r (facts.args.i + facts.loop-k.k) left s (facts.find_cell.ensures.none facts.in-None.is)) in
+    let text : facts.to_vec.result ≡ past-text = grind (facts.to_vec.ensures.value, equal_clones) in
+    rw text (sym ends)
+
+pub memory-read_cells-loop-k-preserved {𝓁} : memory-read_cells-loop-k-preserved-goal {𝓁}
+memory-read_cells-loop-k-preserved facts =
+    let r = facts.args.r.now in
+    let s = facts.args.s.now in
+    let left = facts.args.n - facts.loop-k.k - 1 in
+    let some-left : facts.args.n - facts.loop-k.k ≡ suc left = omega (facts.loop-k-test.is) in
+    let still : facts.args.n - facts.k.result ≡ left = omega (facts.k.is) in
+    let next : facts.args.i + facts.k.result ≡ suc (facts.args.i + facts.loop-k.k) = omega (facts.k.is) in
+    let there : find_cell r (facts.args.i + facts.loop-k.k) s ≡ some facts.copy_cell.result =
+      facts.find_cell.ensures.some facts.in-Some.field-0 facts.in-Some.is ∙ ap some (sym facts.copy_cell.ensures.value) in
+    let one-more : (me : Ref) → perform me (read_cells r (facts.args.i + facts.loop-k.k) (facts.args.n - facts.loop-k.k)) s
+        ≡ after (facts.copy_cell.result ∷ []) (perform me (read_cells r (suc (facts.args.i + facts.loop-k.k)) left) s) =
+      λ me. ap (λ n. perform me (read_cells r (facts.args.i + facts.loop-k.k) n) s) some-left
+        ∙ read-more me r (facts.args.i + facts.loop-k.k) left s facts.copy_cell.result there in
+    ( omega (facts.k.is, facts.loop-k-test.is)
+    , grind only (facts.push.ensures.value, facts.loop-k.invariant.1, facts.k.is, length-append)
+    , λ me. rw (facts.push.ensures.value, still, next)
+        (facts.loop-k.invariant.2 me ∙ ap (after facts.loop-k.out) (one-more me)
+          ∙ after-after facts.loop-k.out facts.copy_cell.result (perform me (read_cells r (suc (facts.args.i + facts.loop-k.k)) left) s)) )

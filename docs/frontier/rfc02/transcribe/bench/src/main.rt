@@ -1,0 +1,95 @@
+//! Times the transcribed functions. `bazel run` this target prints nanoseconds a call, as crates/rattle/bench/README.md says.
+
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use bench::{main_of, repeat, Suite};
+use core::hint::black_box;
+use nat::Nat;
+use transcribe::bits::{add64, slt64, two};
+use transcribe::copy::copy_val;
+use transcribe::data::{Cell, Ref, Ty, Val, Var};
+use transcribe::memory::{load, read_cells};
+use transcribe::names::Intrinsic;
+use transcribe::state::{Defs, Obj, State};
+use transcribe::types::same_ty;
+
+const NAMES: [&[u8]; 9] = [
+    b"add64", b"slt64", b"add_int, any size", b"same_ty, Int", b"same_ty, Array{Int,1}", b"same_ty, Array{T,1} where T",
+    b"copy_val, an Int", b"load, 16 objects", b"load, 1024 objects",
+];
+
+fn int() -> Ty {
+    Ty::Named(1, Vec::new())
+}
+
+fn vector(element: Ty) -> Ty {
+    let mut ps: Vec<Cell> = Vec::new();
+    ps.push(Some(Val::Typ(element)));
+    ps.push(Some(Val::Bits(int(), Nat::from_u64(1))));
+    Ty::Named(2, ps)
+}
+
+fn var() -> Var {
+    Var { id: Ref::Start(7), name: b"T".to_vec(), lower: Ty::Bottom, upper: Ty::Named(0, Vec::new()) }
+}
+
+fn heap(objects: u64) -> State {
+    let mut heap: Vec<(Ref, Obj)> = Vec::new();
+    for n in 0..objects {
+        let mut cells: Vec<Cell> = Vec::new();
+        cells.push(Some(Val::Bits(int(), Nat::from_u64(n))));
+        heap.push((Ref::Made(Box::new(Ref::Start(0)), n), Obj { type_: int(), at: Some(n), bytes: 8, cells }));
+    }
+    let defs = Defs { decls: Vec::new(), modules: Vec::new(), events: Vec::new() };
+    State { heap, makers: Vec::new(), room: 0, tasks: Vec::new(), defs, threads: Vec::new(), over: None }
+}
+
+#[derive(Drop)]
+struct Inputs {
+    int: Ty,
+    vector: Ty,
+    every: Ty,
+    one: Nat,
+    value: Val,
+    small: State,
+    large: State,
+}
+
+impl Suite for Inputs {
+    fn count(&self) -> u32 {
+        NAMES.len() as u32
+    }
+
+    fn name(&self, which: u32) -> Vec<u8> {
+        NAMES[which as usize % NAMES.len()].to_vec()
+    }
+
+    fn run(&self, which: u32, iterations: u64) {
+        match which {
+            0 => repeat(iterations, || add64(black_box(3), black_box(4))),
+            1 => repeat(iterations, || slt64(black_box(3), black_box(4))),
+            2 => repeat(iterations, || two(Intrinsic::add_int, 64, black_box(&self.one), black_box(&self.one))),
+            3 => repeat(iterations, || same_ty(black_box(&self.int), black_box(&self.int))),
+            4 => repeat(iterations, || same_ty(black_box(&self.vector), black_box(&self.vector))),
+            5 => repeat(iterations, || same_ty(black_box(&self.every), black_box(&self.every))),
+            6 => repeat(iterations, || copy_val(black_box(&self.value))),
+            7 => repeat(iterations, || load(black_box(&Ref::Made(Box::new(Ref::Start(0)), 15)), 0, black_box(&self.small))),
+            _ => repeat(iterations, || load(black_box(&Ref::Made(Box::new(Ref::Start(0)), 1023)), 0, black_box(&self.large))),
+        }
+    }
+}
+
+#[partial]
+#[unconfined]
+fn main() -> u8 {
+    main_of(&Inputs {
+        int: int(),
+        vector: vector(int()),
+        every: Ty::Every(Box::new(var()), Box::new(vector(Ty::Var(Box::new(var()))))),
+        one: Nat::from_u64(1),
+        value: Val::Bits(int(), Nat::from_u64(5)),
+        small: heap(16),
+        large: heap(1024),
+    })
+}

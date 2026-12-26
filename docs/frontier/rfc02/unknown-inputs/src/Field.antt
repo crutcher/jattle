@@ -1,0 +1,121 @@
+-- mutable struct Sum; total::Int; end
+-- function add!(r::Sum, n); while n > 0; r.total += n; n -= 1; end; r.total; end
+from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+use julia.Known as K
+from julia.Choice use ours
+from julia.Maps use get, get-put, get-put_other
+from julia.Meaning use paused, run
+from julia.Verbs use change, find_cell, obj_set
+from julia.State use Frame, Map, Obj, Ref, State, Val, bits, empty, named, ref
+from unknown.Common use add, as_moves, fn, i, less, more_moves, moved, quiets, rounds, sub
+from unknown.Local use Cells, Rest, body_of, calls, cells, got_back, rest_of, state_at, vals_of, with_heap
+from unknown.Reads use doing, fed, reading, todo
+from unknown.Sums use added, down, positive, up_to, wraps
+
+abbrev pub sum_at : Ref → Val
+sum_at p = ref (named 180 empty) p
+
+abbrev pub head : Rest → Ref → ℕ → ℕ → Cells 16 → State
+head w p n0 n c = state_at w (body_of 182) 2 [ some (fn 182), some (sum_at p), some (i n0), some (i n) ] (cells 16 c)
+
+abbrev fork : Rest → Ref → ℕ → ℕ → Cells 16 → Bool → State
+fork w p n0 n c b = state_at w (body_of 182) 5 [ some (fn 182), some (sum_at p), some (i n0), some (i n) ]
+  (c.0 ∷ some (fn 114) ∷ some (i n) ∷ some (bits K.Bool (cond b 1 0)) ∷ cells 12 c.1.1.1.1)
+
+to_fork : (w : Rest) (p : Ref) (n0 n : ℕ) (c : Cells 16) → moved 9 (head w p n0 n c) ≡ fork w p n0 n c (less 0 n)
+to_fork w p n0 n c = refl
+
+-- ---- The heap
+
+-- a `Sum` whose field is `r`, at whatever address
+abbrev pub sum_of : Option ℕ → ℕ → ℕ → Obj
+sum_of at_ size r = record { type = named 180 empty; at = at_; bytes = size; cells = some (i r) ∷ [] }
+
+-- Object `p` is `o`, and every other one is as in `h0`.
+abbrev pub Only : Ref → Obj → Map Obj → Map Obj → Type 0
+Only p o h0 h = (get p h ≡ some o) × ((q : Ref) → q ≢ p → get q h ≡ get q h0)
+
+-- ---- One round, and the way out
+
+mod _ (p : Ref) (a : Option ℕ) (b : ℕ) (n0 : ℕ) (h0 : Map Obj) where
+  abbrev pub Holds : ℕ → Map Obj → Type 0
+  Holds r h = Only p (sum_of a b r) h0 h
+
+  -- what the machine's write leaves
+  abbrev written : ℕ → Map Obj → Map Obj
+  written r h = change p (obj_set 0 (some (i r))) h
+
+  keeps : (r r' : ℕ) (h : Map Obj) → Holds r h → Holds r' (written r' h)
+  keeps r r' h (e, others) = rw e (get-put p _ h, λ q d. get-put_other q p _ h d ∙ others q d)
+
+  finds : (r : ℕ) (h : Map Obj) (w : Rest) (n : ℕ) (c : Cells 16) (t : Bool) → Holds r h → find_cell p 0 (fork (with_heap h w) p n0 n c t) ≡ some (some (i r))
+  finds r h w n c t (e, others) = rw e refl
+
+  -- the state before the read of `r.total`, and after it
+  abbrev at_read : Rest → ℕ → Cells 16 → State
+  at_read w n c = moved 5 (fork w p n0 n c true)
+  abbrev read : Rest → ℕ → ℕ → Cells 16 → State
+  read w r n c = doing (at_read w n c) (fed (at_read w n c).defs (some (some (i r))) (todo (at_read w n c)))
+
+  back : (w : Rest) (r n : ℕ) (c : Cells 16)
+      → moved 29 (read w r n c) ≡ head (with_heap (written (add r n) w.heap) w) p n0 (sub n 1) (vals_of 16 (moved 29 (read w r n c)))
+  back w r n c = refl
+
+  -- **One round:** 44 moves, and the machine is at the head again.
+  pub round : (w : Rest) (r n : ℕ) (h : Map Obj) (c : Cells 16) → Holds r h → less 0 n ≡ true
+      → (h' : Map Obj) × (c' : Cells 16) × Holds (add r n) h' × (moved 44 (head (with_heap h w) p n0 n c) ≡ head (with_heap h' w) p n0 (sub n 1) c')
+  round w r n h c has pos =
+    let v = with_heap h w in
+    (written (add r n) h, vals_of 16 (moved 29 (read v r n c)), keeps r (add r n) h has,
+      ap (moved 35) (to_fork v p n0 n c ∙ ap (fork v p n0 n c) pos)
+      ∙ ap (moved 29) (reading (at_read v n c) (todo (at_read v n c)) (some (some (i r))) (finds r h w n c true has))
+      ∙ back v r n c)
+
+  -- ---- The whole call, from any caller
+  -- `g` is the frame that calls: its statement is any that wants a value
+  mod _ (w : Rest) (g : Frame) where
+    abbrev pub began : Map Obj → State
+    began h = calls (with_heap h w) g (fn 182) [ sum_at p, i n0 ]
+    -- the caller's part of the state, from inside of the call
+    abbrev inside : Rest
+    inside = rest_of (moved 2 (began w.heap))
+
+    into : (h : Map Obj) → moved 2 (began h) ≡ head (with_heap h inside) p n0 n0 (vals_of 16 (moved 2 (began h)))
+    into h = refl
+
+    abbrev at_last : Map Obj → ℕ → Cells 16 → State
+    at_last h n c = moved 4 (fork (with_heap h inside) p n0 n c false)
+
+    out : (r n : ℕ) (h : Map Obj) (c : Cells 16) → Holds r h → less 0 n ≡ false
+        → moved 16 (head (with_heap h inside) p n0 n c) ≡ got_back (with_heap h w) g (i r)
+    out r n h c has done =
+      let v = with_heap h inside in
+      ap (moved 7) (to_fork v p n0 n c ∙ ap (fork v p n0 n c) done)
+      ∙ ap (moved 2) (reading (at_last h n c) (todo (at_last h n c)) (some (some (i r))) (finds r h inside n c false has))
+
+    loops : (r m : ℕ) (h : Map Obj) (c : Cells 16) → m < 2 ^ 63 → Holds r h
+        → (h' : Map Obj) × (c' : Cells 16) × Holds (added r m) h'
+        × (run ours (rounds 44 m) (head (with_heap h inside) p n0 m c) ≡ head (with_heap h' inside) p n0 0 c')
+    loops r zero h c small has = (h, c, has, refl)
+    loops r (suc m) h c small has =
+      let (h1, c1, has1, one) = round inside r (suc m) h c has (positive m small) in
+      let (h2, c2, has2, rest) = loops (add r (suc m)) m h1 c1 (omega) has1 in
+      (h2, c2, has2, paused ours (quiets 44) (rounds 44 m) (head (with_heap h inside) p n0 (suc m) c)
+        ∙ ap (run ours (rounds 44 m)) (one ∙ ap (λ k. head (with_heap h1 inside) p n0 k c1) (down m small)) ∙ rest)
+
+    pub whole : (r : ℕ) → n0 < 2 ^ 63 → r < 2 ^ 64 → Holds r w.heap
+        → (h' : Map Obj) × Holds ((r + up_to n0) % 2 ^ 64) h'
+        × (moved (2 + (44 * n0 + 16)) (began w.heap) ≡ got_back (with_heap h' w) g (i ((r + up_to n0) % 2 ^ 64)))
+    whole r small word has =
+      let (h', c', has', all) = loops r n0 w.heap (vals_of 16 (moved 2 (began w.heap))) small has in
+      let e = wraps r n0 word in
+      (h', subst (λ x. Holds x h') e has',
+        more_moves 2 (44 * n0 + 16) (began w.heap) ∙ more_moves (44 * n0) 16 (moved 2 (began w.heap))
+        ∙ ap (moved 16) (ap (moved (44 * n0)) (into w.heap) ∙ ap (λ l. run ours l (head (with_heap w.heap inside) p n0 n0 (vals_of 16 (moved 2 (began w.heap))))) (sym (as_moves 44 n0)) ∙ all)
+        ∙ out (added r n0) 0 h' c' has' refl
+        ∙ ap (λ x. got_back (with_heap h' w) g (i x)) e)

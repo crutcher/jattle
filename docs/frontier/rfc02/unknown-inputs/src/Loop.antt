@@ -1,0 +1,81 @@
+-- function s(n); r = 0; while n > 0; r += n; n -= 1; end; r; end
+from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌/◌, ◌^◌
+from native.Nat use zero-add
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+use julia.Known as K
+from julia.State use State, bits, returned
+from julia.Bits use negative
+from julia.Choice use ours
+from julia.Meaning use paused, run
+from unknown.Common use Ends, add, as_moves, ends, fn, i, less, more_moves, moved, quiets, rounds, start, sub
+from unknown.Local use Cells, Rest, body_of, cells, rest_of, state_at, vals_of
+from unknown.Sums use added, down, halved, positive, up_to, up_to_is, wraps
+
+
+-- at the loop's head, statement 3: the argument `n0` stands in slot 2, `r` in 3, the loop's own `n` in 4
+abbrev pub head : Rest → ℕ → ℕ → ℕ → Cells 16 → State
+head w n0 r n c = state_at w (body_of 172) 3 [ some (fn 172), some (i n0), some (i r), some (i n) ] (cells 16 c)
+
+-- the first three moves, of a program that is this one call
+abbrev alone : ℕ → Rest
+alone n = rest_of (moved 3 (start 172 [ i n ]))
+abbrev fresh : ℕ → Cells 16
+fresh n = vals_of 16 (moved 3 (start 172 [ i n ]))
+into : (n : ℕ) → moved 3 (start 172 [ i n ]) ≡ head (alone n) n 0 n (fresh n)
+into n = refl
+
+-- at the branch, with the test's answer
+abbrev fork : Rest → ℕ → ℕ → ℕ → Cells 16 → Bool → State
+fork w n0 r n c b = state_at w (body_of 172) 6 [ some (fn 172), some (i n0), some (i r), some (i n) ]
+  (c.0 ∷ c.1.0 ∷ some (fn 114) ∷ some (i n) ∷ some (bits K.Bool (cond b 1 0)) ∷ cells 11 c.1.1.1.1.1)
+
+to_fork : (w : Rest) (n0 r n : ℕ) (c : Cells 16) → moved 9 (head w n0 r n c) ≡ fork w n0 r n c (less 0 n)
+to_fork w n0 r n c = refl
+
+back : (w : Rest) (n0 r n : ℕ) (c : Cells 16)
+    → moved 15 (fork w n0 r n c true) ≡ head w n0 (add r n) (sub n 1) (vals_of 16 (moved 15 (fork w n0 r n c true)))
+back w n0 r n c = refl
+
+-- **One round:** 24 moves, and the machine is at the head again.
+pub round : (w : Rest) (n0 r n : ℕ) (c : Cells 16) → less 0 n ≡ true
+    → (c' : Cells 16) × (moved 24 (head w n0 r n c) ≡ head w n0 (add r n) (sub n 1) c')
+round w n0 r n c pos = (_, ap (moved 15) (to_fork w n0 r n c ∙ ap (fork w n0 r n c) pos) ∙ back w n0 r n c)
+
+-- ---- The whole loop
+
+-- **All rounds,** from any `r`, for every `m` that is no negative `Int64`.
+pub loops : (w : Rest) (n0 r m : ℕ) (c : Cells 16) → m < 2 ^ 63
+    → (c' : Cells 16) × (run ours (rounds 24 m) (head w n0 r m c) ≡ head w n0 (added r m) 0 c')
+loops w n0 r zero c h = (c, refl)
+loops w n0 r (suc m) c h =
+  let (c1, one) = round w n0 r (suc m) c (positive m h) in
+  let (c2, rest) = loops w n0 (add r (suc m)) m c1 (omega) in
+  (c2, paused ours (quiets 24) (rounds 24 m) (head w n0 r (suc m) c)
+    ∙ ap (run ours (rounds 24 m)) (one ∙ ap (λ k. head w n0 (add r (suc m)) k c1) (down m h)) ∙ rest)
+
+-- ---- The way out, and the theorem
+
+out : (n0 r n : ℕ) (c : Cells 16) → less 0 n ≡ false → (moved 12 (head (alone n0) n0 r n c)).over ≡ some (returned (i r))
+out n0 r n c done = ap (λ s. (moved 3 s).over) (to_fork (alone n0) n0 r n c ∙ ap (fork (alone n0) n0 r n c) done)
+
+-- For `n` that isn't negative: 24 n + 15 moves.
+pub sums : (n : ℕ) → n < 2 ^ 63 → (moved (3 + (24 * n + 12)) (start 172 [ i n ])).over ≡ some (returned (i (up_to n % 2 ^ 64)))
+sums n h =
+  let s = start 172 [ i n ] in
+  let c = fresh n in
+  let (c', all) = loops (alone n) n 0 n c h in
+  ap (λ t. t.over) (more_moves 3 (24 * n + 12) s ∙ more_moves (24 * n) 12 (moved 3 s))
+  ∙ ap (λ t. (moved 12 t).over) (ap (moved (24 * n)) (into n) ∙ ap (λ l. run ours l (head (alone n) n 0 n c)) (sym (as_moves 24 n)) ∙ all)
+  ∙ out n (added 0 n) 0 c' refl
+  ∙ ap (λ r. some (returned (i r))) (wraps 0 n (omega) ∙ ap (λ x. x % 2 ^ 64) (zero-add (up_to n)))
+
+-- **For every `Int64`,** `s(n)` comes back with `n (n + 1) / 2` as a word, and with 0 if `n` is negative.
+pub s_is : (n : ℕ) → n < 2 ^ 64 → Ends (start 172 [ i n ]) (returned (i (cond (negative 64 n) 0 (n * (n + 1) / 2 % 2 ^ 64))))
+s_is n h = go (negative 64 n) refl
+  where
+    go : (b : Bool) → negative 64 n ≡ b → Ends (start 172 [ i n ]) (returned (i (cond (negative 64 n) 0 (n * (n + 1) / 2 % 2 ^ 64))))
+    go false e = ends (3 + (24 * n + 12)) _ _ (sums n (grind) ∙ rw (e, halved (n * (n + 1)) (up_to n) (up_to_is n)) refl)
+    go true e = ends 15 _ _ (ap (λ t. (moved 12 t).over) (into n) ∙ out n 0 n (fresh n) (grind) ∙ rw e refl)

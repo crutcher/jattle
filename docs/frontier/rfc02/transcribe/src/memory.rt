@@ -1,0 +1,98 @@
+//! Three primitives over the heap, from `Memory.antt` and `Fields.antt`. In the definition each is a `Do`, a tree of requests with
+//! what to do on each answer, and `perform` runs it. Here each is plain code, and the contract says what `perform` would give.
+
+use core::marker::Model;
+use crate::copy::{copy_cell, copy_val};
+use crate::data::{Cell, Ref, Ty, Val};
+use crate::maps::place;
+use crate::state::{State, Stop};
+use crate::verbs::find_cell;
+
+ghost { use julia.Verbs as jverbs };
+ghost { from julia.Verbs use perform, cell, ◌>>=◌ };
+ghost { use julia.Memory as jmemory };
+ghost { from julia.Fields use loaded };
+ghost { use julia.Rows as jrows };
+
+#[derive(Drop)]
+pub enum Got<A> {
+    Got(A),
+    Threw(Val),
+    Stopped(Stop),
+}
+
+impl<A> Model for Got<A> {
+    ghost Value = { jverbs.Got A };
+    ghost Got = { jverbs.got };
+    ghost Threw = { jverbs.threw };
+    ghost Stopped = { jverbs.stopped };
+}
+
+/// `unit`, which is `nothing`
+pub fn unit() -> Val
+    ensures { result ≡ jrows.unit }
+{
+    Val::Struct(Ty::Named(11, Vec::new()), Vec::new())
+}
+
+/// `cell`, and then `loaded`
+pub fn load(r: &Ref, i: u64, s: &State) -> Got<Val>
+    ensures { (me : _) → (result, s.now) ≡ perform me (cell r.now i >>= loaded) s.now }
+{
+    match find_cell(r, i, s) {
+        Some(Some(v)) => Got::Got(copy_val(v)),
+        Some(None) => Got::Threw(Val::Struct(Ty::Named(58, Vec::new()), Vec::new())),
+        None => Got::Stopped(Stop::Undefined(b"a cell that its object doesn't have".to_vec())),
+    }
+}
+
+/// `read_cells`
+pub fn read_cells(r: &Ref, i: u64, n: u64, s: &State) -> Got<Vec<Cell>>
+    requires { i + n < 2 ^ 64 }
+    ensures { (me : _) → (result, s.now) ≡ perform me (jmemory.read_cells r.now i n) s.now }
+{
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < n {
+        match find_cell(r, i + k, s) {
+            Some(c) => out.push(copy_cell(c)),
+            None => return Got::Stopped(Stop::Undefined(b"a copy past the end of a Memory".to_vec())),
+        }
+        k += 1;
+    }
+    Got::Got(out)
+}
+
+/// `put_cell`
+pub fn put_cell(r: &Ref, i: u64, c: Cell, s: &mut State) -> Got<Val>
+    requires { specs.ordered s.old.heap }
+    ensures same { (me : _) → (result, s.new) ≡ perform me (jmemory.put_cell r.now i c) s.old }
+    ensures kept { specs.ordered s.new.heap }
+{
+    if let Some(j) = place(r, &s.heap) {
+        if i < s.heap[j].1.cells.len() as u64 {
+            s.heap[j].1.cells[i as usize] = c;
+            return Got::Got(unit());
+        }
+    }
+    Got::Stopped(Stop::Undefined(b"a write past the end of an object".to_vec()))
+}
+
+/// `write_cells`
+pub fn write_cells(r: &Ref, i: u64, cs: Vec<Cell>, s: &mut State) -> Got<Val>
+    requires { specs.ordered s.old.heap }
+    requires { i + length cs < 2 ^ 64 }
+    ensures same { (me : _) → (result, s.new) ≡ perform me (jmemory.write_cells r.now i cs) s.old }
+    ensures kept { specs.ordered s.new.heap }
+{
+    let mut at = i;
+    for c in cs {
+        match put_cell(r, at, c, s) {
+            Got::Got(_) => {}
+            Got::Threw(e) => return Got::Threw(e),
+            Got::Stopped(w) => return Got::Stopped(w),
+        }
+        at += 1;
+    }
+    Got::Got(unit())
+}

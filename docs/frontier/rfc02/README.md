@@ -7,6 +7,8 @@ The research of RFC 02 (crutcher/verne#921), with RFC 01 and 12. This branch, `r
 |---|---|---|
 | [definition](definition/ARCHITECTURE.md) | Julia without `Base`: a state of plain data, one move for one statement, and a table of primitives | checks from nothing in 8 s; its programs agree with 1.14.0-rc1 as its `LOG.md` counts |
 | [evaluator](evaluator) | Runs that definition as data, outside the proof checker, and says in six minutes what a change breaks or repairs (`count.ts`). Turns a program into a checked theorem about its run (`prove.ts`) | agrees with the checker on all 1,163 programs that have an answer; **nothing proved** |
+| [unknown-inputs](unknown-inputs) | Theorems about Julia functions for all inputs, straight from Julia's lowered code, and a script that writes the mechanical part | proved, for nine small functions |
+| [transcribe](transcribe) | Rattle code whose contracts are about the definition's own functions | proved, 38 functions; a trial |
 | [kernel](kernel) | Julia's own `Base` on a kernel in Rattle | runs all 204 test programs; **nothing proved** |
 | [front-end](front-end) | Verne's own parser and lowerer before Julia's `Base`, on that kernel | measured: 541 of 1,008 examples refused, 380 agree; **nothing proved** |
 | [prove-base](prove-base) | 22 functions of `Base`, proved from the code that Julia lowers | proved, over a small machine of its own |

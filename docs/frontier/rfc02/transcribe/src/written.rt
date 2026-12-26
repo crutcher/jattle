@@ -1,0 +1,221 @@
+//! `Written.antt`: types and values as lists of numbers. Each `write_` adds to `out` what the definition's `written_` gives.
+
+use nat::Nat;
+use crate::copy::copy_ref;
+use crate::data::{Place, Ref, Ty, Val, Var};
+use crate::maps::{get, side, Side};
+use crate::names::name_of;
+
+ghost { use julia.State as jstate };
+ghost { use julia.Written as jwritten };
+ghost { from julia.Lists use join };
+ghost { from std.List use reverse };
+ghost { from julia.Types use pack_cells };
+
+fn put(out: &mut Vec<Nat>, n: u64)
+    ensures { out.new ≡ join out.old (n ∷ []) }
+{
+    out.push(Nat::from_u64(n));
+}
+
+/// `written_text`
+pub fn write_text(out: &mut Vec<Nat>, text: &[u8])
+    ensures { out.new ≡ join out.old (jwritten.written_text text.now) }
+{
+    put(out, text.len() as u64);
+    for &b in text {
+        put(out, b as u64);
+    }
+}
+
+/// `written_ref`
+pub fn write_ref(out: &mut Vec<Nat>, r: &Ref)
+    ensures { out.new ≡ join out.old (jwritten.written_ref r.now) }
+{
+    match r {
+        Ref::Start(n) => {
+            put(out, 0);
+            put(out, *n);
+        }
+        Ref::Made(q, n) => {
+            put(out, 1);
+            write_ref(out, q);
+            put(out, *n);
+        }
+    }
+}
+
+/// `binder`, with the innermost binder last in `bs`
+pub fn binder(bs: &[Ref], r: &Ref) -> Option<u64>
+    ensures { result ≡ jwritten.binder (reverse bs.now) r.now 0 }
+{
+    let mut n = 0;
+    while n < bs.len() {
+        if let Side::Here = side(&bs[bs.len() - 1 - n], r) {
+            return Some(n as u64);
+        }
+        n += 1;
+    }
+    None
+}
+
+/// `written_ty`
+fn write_every(texts: &[(Ref, Vec<u8>)], bs: &mut Vec<Ref>, out: &mut Vec<Nat>, v: &Var, t: &Ty)
+    ensures same { bs.new ≡ bs.old }
+    ensures { out.new ≡ join out.old (jwritten.written_ty texts.now (reverse bs.old) (jstate.every v.now t.now)) }
+{
+    put(out, 3);
+    write_text(out, &v.name);
+    write_ty(texts, bs, out, &v.lower);
+    write_ty(texts, bs, out, &v.upper);
+    bs.push(copy_ref(&v.id));
+    write_ty(texts, bs, out, t);
+    bs.pop();
+}
+
+pub fn write_ty(texts: &[(Ref, Vec<u8>)], bs: &mut Vec<Ref>, out: &mut Vec<Nat>, t: &Ty)
+    ensures same { bs.new ≡ bs.old }
+    ensures { out.new ≡ join out.old (jwritten.written_ty texts.now (reverse bs.old) t.now) }
+{
+    match t {
+        Ty::Named(n, ps) => {
+            put(out, 0);
+            put(out, *n);
+            write_vals(texts, bs, out, ps);
+        }
+        Ty::Union(a, b) => {
+            put(out, 1);
+            write_ty(texts, bs, out, a);
+            write_ty(texts, bs, out, b);
+        }
+        Ty::Bottom => put(out, 2),
+        Ty::Every(v, t) => write_every(texts, bs, out, v, t),
+        Ty::Var(v) => match binder(bs, &v.id) {
+            Some(n) => {
+                put(out, 4);
+                put(out, n);
+            }
+            None => {
+                put(out, 5);
+                write_ref(out, &v.id);
+            }
+        },
+        Ty::Vararg(t) => {
+            put(out, 6);
+            write_ty(texts, bs, out, t);
+        }
+        Ty::Varargs(t, n) => {
+            put(out, 7);
+            write_ty(texts, bs, out, t);
+            write_val(texts, bs, out, n);
+        }
+        Ty::Type(x) => {
+            put(out, 8);
+            write_val(texts, bs, out, x);
+        }
+        Ty::Only(x) => {
+            put(out, 9);
+            write_val(texts, bs, out, x);
+        }
+    }
+}
+
+/// `written_val`
+pub fn write_val(texts: &[(Ref, Vec<u8>)], bs: &mut Vec<Ref>, out: &mut Vec<Nat>, v: &Val)
+    ensures same { bs.new ≡ bs.old }
+    ensures { out.new ≡ join out.old (jwritten.written_val texts.now (reverse bs.old) v.now) }
+{
+    match v {
+        Val::Bits(t, n) => {
+            put(out, 10);
+            write_ty(texts, bs, out, t);
+            out.push(n.clone());
+        }
+        Val::Struct(t, vs) => {
+            put(out, 11);
+            write_ty(texts, bs, out, t);
+            write_vals(texts, bs, out, vs);
+        }
+        Val::Ref(t, r) => match get(r, texts) {
+            None => {
+                put(out, 12);
+                write_ty(texts, bs, out, t);
+                write_ref(out, r);
+            }
+            Some(x) => {
+                put(out, 13);
+                write_text(out, x);
+            }
+        },
+        Val::Item(t, r, i) => {
+            put(out, 14);
+            write_ty(texts, bs, out, t);
+            write_ref(out, r);
+            put(out, *i);
+        }
+        Val::Ptr(t, p, n) => {
+            put(out, 15);
+            write_ty(texts, bs, out, t);
+            write_place(texts, bs, out, p);
+            put(out, *n);
+        }
+        Val::Sym(x) => {
+            put(out, 16);
+            write_text(out, x);
+        }
+        Val::Typ(t) => {
+            put(out, 17);
+            write_ty(texts, bs, out, t);
+        }
+        Val::Def(t, n) => {
+            put(out, 18);
+            write_ty(texts, bs, out, t);
+            put(out, *n);
+        }
+    }
+}
+
+/// `written_place`
+pub fn write_place(texts: &[(Ref, Vec<u8>)], bs: &mut Vec<Ref>, out: &mut Vec<Nat>, p: &Place)
+    ensures same { bs.new ≡ bs.old }
+    ensures { out.new ≡ join out.old (jwritten.written_place texts.now (reverse bs.old) p.now) }
+{
+    match p {
+        Place::Nowhere => put(out, 19),
+        Place::Inside(r) => {
+            put(out, 20);
+            write_ref(out, r);
+        }
+        Place::Letters(x) => {
+            put(out, 21);
+            write_text(out, x);
+        }
+        Place::Layout(t, x, n) => {
+            put(out, 22);
+            write_ty(texts, bs, out, t);
+            out.push(x.clone());
+            put(out, *n);
+        }
+        Place::Entry(f) => {
+            put(out, 23);
+            write_text(out, name_of(f));
+        }
+    }
+}
+
+/// `written_vals`
+pub fn write_vals(texts: &[(Ref, Vec<u8>)], bs: &mut Vec<Ref>, out: &mut Vec<Nat>, vs: &[Option<Val>])
+    ensures same { bs.new ≡ bs.old }
+    ensures { out.new ≡ join out.old (jwritten.written_vals texts.now (reverse bs.old) (pack_cells vs.now)) }
+{
+    for v in vs {
+        match v {
+            Some(v) => {
+                put(out, 25);
+                write_val(texts, bs, out, v);
+            }
+            None => put(out, 26),
+        }
+    }
+    put(out, 24);
+}

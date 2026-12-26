@@ -1,0 +1,103 @@
+-- One move is a program over eight verbs, a `Do`. Where a run with an unknown heap comes to a halt, it stands at a `load`, for that is the verb
+-- whose answer is an unknown object's. Here is how it goes on, from an equation that says what the cell holds.
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌≡◌
+use julia.State as S
+from julia.State use Cell, Defs, State, Val, impossible, quiet
+from julia.Calls use Next, gives
+from julia.Choice use ours
+from julia.Lists use each, nth
+from julia.Maps use get
+from julia.Rows use bool
+from julia.Step use does, outcome, settled
+from julia.Verbs use Do, Got, find_cell, give, got, known, load, perform, stop, store, stored
+
+-- the program that the first thread's next move does
+abbrev pub todo : State → Do Next
+todo s = elim (nth s.threads 0) [ none ↦ stop (impossible []) | some th ↦
+  elim (get th.runs s.tasks) [ none ↦ stop (impossible []) | some T ↦ does ours th T T.doing quiet ] ]
+
+-- the state after that move, had its program been `d`
+abbrev pub doing : State → Do Next → State
+doing s d = elim (nth s.threads 0) [ none ↦ s | some th ↦
+  elim (get th.runs s.tasks) [ none ↦ s | some T ↦ let (g, s') = perform th.runs d s in settled 0 th (outcome th.runs T g) s' ] ]
+
+-- What is left of a program once its first `load` got `x`; `D` answers what comes before, questions about definitions.
+abbrev pub fed : {A : Type 0} → Defs → Option Cell → Do A → Do A
+fed D x (known k) = fed D x (k D)
+fed D x (store r i c k) = store r i c (fed D x k)
+fed D x (load r i k) = k x
+fed D x d = d
+
+-- that `x` is what this first `load` gets
+abbrev pub Finds : {A : Type 0} → State → Do A → Option Cell → Type 0
+Finds s (known k) x = Finds s (k s.defs) x
+Finds s (store r i c k) x = Finds (stored r i c s) k x
+Finds s (load r i k) x = find_cell r i s ≡ x
+Finds s d x = Unit {0}
+
+pub finds : {A : Type 0} (me : S.Ref) (s : State) (d : Do A) (x : Option Cell) → Finds s d x → perform me d s ≡ perform me (fed s.defs x d) s
+finds me s (known k) x e = finds me s (k s.defs) x e
+finds me s (store r i c k) x e = finds me (stored r i c s) k x e
+finds me s (load r i k) x e = ap (λ c. perform me (k c) s) e
+finds me s d x e = refl
+
+pub reading : (s : State) (d : Do Next) (x : Option Cell) → Finds s d x → doing s d ≡ doing s (fed s.defs x d)
+reading s d x e = go (nth s.threads 0)
+  where
+    settle : S.Thread → S.Task → Got Next × State → State
+    settle th T p = settled 0 th (outcome th.runs T p.0) p.1
+    inner : (th : S.Thread) (o : Option S.Task)
+        → elim o [ none ↦ s | some T ↦ settle th T (perform th.runs d s) ] ≡ elim o [ none ↦ s | some T ↦ settle th T (perform th.runs (fed s.defs x d) s) ]
+    inner th none = refl
+    inner th (some T) = ap (settle th T) (finds th.runs s d x e)
+    go : (t : Option S.Thread)
+        → elim t [ none ↦ s | some th ↦ elim (get th.runs s.tasks) [ none ↦ s | some T ↦ settle th T (perform th.runs d s) ] ]
+        ≡ elim t [ none ↦ s | some th ↦ elim (get th.runs s.tasks) [ none ↦ s | some T ↦ settle th T (perform th.runs (fed s.defs x d) s) ] ]
+    go none = refl
+    go (some th) = inner th (get th.runs s.tasks)
+
+-- the state after a move whose first `load` got `x`
+abbrev pub after_read : State → Option Cell → State
+after_read s x = doing s (fed s.defs x (todo s))
+
+-- the state after a move that only gives a value to the running statement, had that value been `v`; and a test's answer
+abbrev pub after_value : State → Val → State
+after_value s v = doing s (give (gives v))
+abbrev pub after_test : State → Bool → State
+after_test s b = after_value s (bool b)
+
+-- A move that gives a value, and changes nothing else. `Gives s d v` is what a lemma about a row of the table says.
+abbrev pub me : State → S.Ref
+me s = elim (nth s.threads 0) [ none ↦ S.start 0 | some th ↦ th.runs ]
+abbrev pub Gives : State → Do Next → Val → Type 0
+Gives s d v = perform (me s) d s ≡ (got (gives v), s)
+pub giving : (s : State) (d : Do Next) (v : Val) → Gives s d v → doing s d ≡ after_value s v
+giving s d v e = go (nth s.threads 0) e
+  where
+    settle : S.Thread → S.Task → Got Next × State → State
+    settle th T p = settled 0 th (outcome th.runs T p.0) p.1
+    inner : (th : S.Thread) (o : Option S.Task) → perform th.runs d s ≡ (got (gives v), s)
+        → elim o [ none ↦ s | some T ↦ settle th T (perform th.runs d s) ] ≡ elim o [ none ↦ s | some T ↦ settle th T (got (gives v), s) ]
+    inner th none e = refl
+    inner th (some T) e = ap (settle th T) e
+    go : (t : Option S.Thread) → perform (elim t [ none ↦ S.start 0 | some th ↦ th.runs ]) d s ≡ (got (gives v), s)
+        → elim t [ none ↦ s | some th ↦ elim (get th.runs s.tasks) [ none ↦ s | some T ↦ settle th T (perform th.runs d s) ] ]
+        ≡ elim t [ none ↦ s | some th ↦ elim (get th.runs s.tasks) [ none ↦ s | some T ↦ settle th T (got (gives v), s) ] ]
+    go none e = refl
+    go (some th) e = inner th (get th.runs s.tasks) e
+
+-- to look at: what a state's next move does first, but for questions about definitions
+abbrev pub peeled : {A : Type 0} → Defs → Do A → Do A
+peeled D (known k) = peeled D (k D)
+peeled D d = d
+abbrev pub next_verb : State → Do Next
+next_verb s = peeled s.defs (todo s)
+-- the places of the frames of the running task, from the inside out, as far as they are known; and the running frame's slots
+abbrev pub places : State → List ℕ
+places s = each (λ f. f.pc) (elim s.tasks [ [] ↦ [] | p ∷ ps ↦ (p.1).stack ])
+abbrev pub slots_of : State → List Cell
+slots_of s = elim s.tasks [ [] ↦ [] | p ∷ ps ↦ elim (p.1).stack [ [] ↦ [] | f ∷ fs ↦ f.slots ] ]
