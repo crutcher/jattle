@@ -580,6 +580,49 @@ fn is_inst(fv: &Value) -> bool
     }
 }
 
+/// The `MethodError` of a call of instance `fv` that dispatch finds no method for (`spec.inst_error`,
+/// #1661): its type as `show` writes it, the closest candidates after `(::T)`, and an
+/// anonymous function's name; `Unsupported` for a type under `Number`, or under `Function` but not an
+/// anonymous function's.
+fn inst_error(store: &[Node], ds: &[Decl], table: &[dispatch::Entry], bodies: &[CodeInfo], w: u64, ct: u32, fv: &Value, vs: &[Value]) -> Exception
+    requires wf { WellFormed store.now }
+    ensures { result ≡ spec.inst_error store.now ds.now table.now bodies.now w ct fv.now vs.now }
+{
+    let Value::Instance(d, _, _) = fv else {
+        return Exception::Unsupported
+    };
+    let Some((c0, _)) = crate::closest::split_tuple(store, ct) else {
+        return Exception::Unsupported
+    };
+    let mut ty: Vec<u8> = Vec::new();
+    types::show::show_type(store, ds, c0, &mut ty);
+    let mut head: Vec<u8> = Vec::new();
+    head.extend_from_slice(b"(::");
+    head.extend_from_slice(&ty);
+    head.extend_from_slice(b")");
+    let cs = closest(store, ds, table, bodies, &head, w, ct);
+    if nominal_le(ds, *d, NUMBER) {
+        return Exception::Unsupported;
+    }
+    if nominal_le(ds, *d, FUNCTION) {
+        let di = *d as usize;
+        if di >= ds.len() {
+            return Exception::Unsupported;
+        }
+        let name = crate::reflect::demangle(&ds[di].name);
+        // A local function's (`sq`) isn't supported: one of more than one method lowers to a type per
+        // method (#1732).
+        if same(&name, &ds[di].name) | (name.len() == 0) {
+            return Exception::Unsupported;
+        }
+        if name[0] != 35 {
+            return Exception::Unsupported;
+        }
+        return Exception::MethodInstance(ty, vs.to_vec(), Box::new((cs, name)));
+    }
+    Exception::MethodInstance(ty, vs.to_vec(), Box::new((cs, Vec::new())))
+}
+
 /// A function value's name (`spec.fn_name`).
 fn fn_name(fv: &Value) -> Vec<u8>
     ensures { result ≡ spec.fn_name fv.now }
@@ -1156,14 +1199,18 @@ fn s_apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<V
             }
         }
         Dispatched::NoMethod => {
-            let name = fn_name(fv);
             let none: Vec<CodeInfo> = Vec::new();
             let bs: &[CodeInfo] = match bodies {
                 Some(b) => b,
                 None => &none,
             };
+            // An instance's (#1661): `(::T)(…)`, or not callable.
+            if is_inst(fv) {
+                return SValued::Fail(inst_error(&m.process.defs.store, &m.process.defs.decls, &m.process.defs.table, bs, m.world, ct as u32, fv, vs));
+            }
+            let name = fn_name(fv);
             let cs = closest(&m.process.defs.store, &m.process.defs.decls, &m.process.defs.table, bs, &name, m.world, ct as u32);
-            if is_inst(fv) | (is_typ(fv) & lacks_ctors(&m.process.defs.store, &m.process.defs.decls, dl, cs.len() == 0)) {
+            if is_typ(fv) & lacks_ctors(&m.process.defs.store, &m.process.defs.decls, dl, cs.len() == 0) {
                 return SValued::Fail(Exception::Unsupported);
             }
             SValued::Fail(Exception::MethodCandidates(name, vs.to_vec(), Box::new((cs, is_typ(fv)))))
