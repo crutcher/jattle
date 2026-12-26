@@ -1,0 +1,95 @@
+-- The foreign-call binding (ADR 0010, #2479): what eval hands its environment for a `foreigncall` or a
+-- `foreignglobal` (`Request`), what the environment answers (`Reply`), the laws every binding keeps, and
+-- the refusing binding's model (`refuse`). Eval names no entry: what an entry means is its binding's.
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool, true, false
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use refl, ap, ◌≡◌
+from Rattle.base.specs use Value, Exception, Outcome, ok, thrown, foreign_unbound
+from Rattle.eval.specs.Process use Process
+from Rattle.ir.specs use Foreign
+
+-- Why a binding refused a request: it binds no entry of that name, or the call goes through a computed
+-- pointer, which has no portable meaning.
+pub data Refusal : Type 0 where
+  unbound : Refusal
+  pointer : Refusal
+
+-- A foreign call or global, as eval hands it to its binding: whether it is a global (`cglobal`), the
+-- entry's name (none: a computed pointer), the calling convention, `nreq` and how many arguments it
+-- passes, and the operands' values as the statement has them: the library's (or the pointer's, or
+-- `nothing`), and for a call the return type's, each argument type's, each argument's and each GC root's.
+pub record Request : Type 0 where
+  pub global : Bool
+  pub entry : Option (List ℕ)
+  pub conv : List ℕ
+  pub nreq : ℕ
+  pub nargs : ℕ
+  pub operands : List Value
+
+-- A binding's answer: the statement's value; an exception, which eval throws as Julia's; or a refusal,
+-- which ends the run as not supported, naming the entry.
+pub data Reply : Type 0 where
+  returned : Value → Reply
+  threw : Exception → Reply
+  refused : Refusal → Reply
+
+-- A binding's model (ADR 0010, decision 2; the decision on #2479): its reply to a request in a process,
+-- and the process after. What a binding keeps of its own lives in the process.
+abbrev pub Answer : Type 0
+Answer = Process → Request → Reply × Process
+
+-- A foreign call's request: its static parts and its operands' values.
+abbrev pub call_request : Foreign → List Value → Request
+call_request f vs = record { global = false; entry = Foreign.entry f; conv = Foreign.conv f;
+  nreq = Foreign.nreq f; nargs = Foreign.nargs f; operands = vs }
+
+-- A foreign global's request: its entry and its library's value.
+abbrev pub global_request : Option (List ℕ) → Value → Request
+global_request e lib = record { global = true; entry = e; conv = []; nreq = 0; nargs = 0; operands = lib ∷ [] }
+
+-- ---- The laws every binding keeps (ADR 0010, decision 2), stated on the trait over its ghost members
+
+-- A computed pointer is refused, and the process is left as it was.
+abbrev pub RefusesPointer : (Process → Request → Reply × Process) → Type 0
+RefusesPointer a = (p : Process) (q : Request) → Request.entry q ≡ none → a p q ≡ (refused pointer, p)
+
+-- An entry the binding doesn't bind (`binds`, its table's names) is refused, and the process is left as
+-- it was.
+abbrev pub RefusesUnbound : (List ℕ → Bool) → (Process → Request → Reply × Process) → Type 0
+RefusesUnbound binds a =
+  (p : Process) (q : Request) (n : List ℕ) → Request.entry q ≡ some n → binds n ≡ false → a p q ≡ (refused unbound, p)
+
+-- A refusal changes nothing.
+abbrev pub RefusalKeeps : (Process → Request → Reply × Process) → Type 0
+RefusalKeeps a = (p : Process) (q : Request) (r : Refusal) → (a p q).0 ≡ refused r → (a p q).1 ≡ p
+
+-- ---- The refusing binding
+
+-- The refusal of a request whose entry is `e`.
+abbrev pub refusal_for : Option (List ℕ) → Refusal
+refusal_for none = pointer
+refusal_for (some n) = unbound
+
+-- The refusing binding's model: every request refused, nothing changed. The default (ADR 0010, decision 3).
+abbrev pub refuse : Process → Request → Reply × Process
+refuse p q = (refused (refusal_for (Request.entry q)), p)
+
+-- The refusing binding binds no name.
+abbrev pub binds_none : List ℕ → Bool
+binds_none n = false
+
+-- ---- What eval makes of a reply
+
+-- An entry's name, as a refusal gives it: empty for a computed pointer.
+abbrev pub entry_name : Option (List ℕ) → List ℕ
+entry_name (some n) = n
+entry_name none = []
+
+-- A reply as the statement's outcome: a value, or an exception thrown; a refusal is `foreign_unbound`,
+-- which names the entry (#2083).
+abbrev pub outcome_of : Request → Reply → Outcome
+outcome_of q (returned v) = ok v
+outcome_of q (threw e) = thrown e
+outcome_of q (refused r) = thrown (foreign_unbound (Request.global q) (entry_name (Request.entry q)))
