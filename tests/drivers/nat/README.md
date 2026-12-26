@@ -36,7 +36,7 @@ printf 'add ff 1\nsub 1 2\nround ff 4 2\n' | bazel-bin/tests/drivers/nat/nat_dri
 
 ## How it is checked
 
-- **Proofs** (#1049): two claims, listed in [`PROOFS.md`](PROOFS.md).
+- **Proofs** (#1049, #2418): three claims, listed in [`PROOFS.md`](PROOFS.md).
   - `respond`, the driver's answer to its whole input, is total and never panics. That covers every
     slice of a line (`testfiles`' `Spans`, as the loop invariants in `proofs/Invariants.antt`) and every
     `requires` of `Nat` that it calls, each met by the check that writes `error` instead. Before the
@@ -49,11 +49,13 @@ printf 'add ff 1\nsub 1 2\nround ff 4 2\n' | bazel-bin/tests/drivers/nat/nat_dri
     `round`'s three parts, which `proofs/Answer.antt` joins by hand.
   - `main` is the thin host at the system's edge (ADR 0002): it reads standard input with `read_all`,
     and writes `respond`'s answer with `write_all`. It is accepted by inspection.
-- **Not proved:** which line and which words an answer is for. `testfiles`' `lines` and `words` promise
-  only that their spans lie in the text (`Spans`), not that they are its lines and words. So the proof
-  says what each answer is for its operation and operands, but not that there is one answer line for
-  each line of input, with the operation its first word. Their tests and the differential test check
-  that.
+  - `respond`'s whole output is [`specs/Respond.antt`](specs/Respond.antt)'s `Respond` (#2418): for each
+    line of the input, in order, the reply to that line and a `\n`, and nothing for a line with no word.
+    A line's reply is read from its words: the first is the operation, and the others are operands in
+    hex; `malformed` if one doesn't read, and otherwise `Answer` of the first three, 0 for one that is
+    missing. The lines and words are `testfiles`' `line_spans` and `word_spans`, so this says which line
+    each answer is for. `Respond` is [`driver`](../../driver)'s, given nat's reply; the proofs, in
+    `proofs/Respond.antt`, match each loop's facts to driver's lemmas, as bigint's do.
 - **The ledger** ([`PROOFS.md`](PROOFS.md)) is in the usual format, but `proof_ledger.py` reads only the
   crates under `crates/` today. #1096 brings `tests/` crates in.
 - **Tests** (`src/tests.rt`, #1189): the tests check `respond` on cases from the regression file,
