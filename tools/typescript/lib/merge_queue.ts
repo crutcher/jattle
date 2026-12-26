@@ -522,7 +522,8 @@ export function importedButUndefined(run: Runner, cwd: string, base: string): Fi
 /**
  * Imports of a module the batch deleted, in the files left at HEAD (B36: #1822's mutants.py still read
  * `from crate_size import crates` after #1792 had retired crate_size.py). A Python module is a deleted
- * `tools/python/NAME.py`, imported as `import NAME` or `from NAME import`; a TypeScript one a deleted
+ * `tools/python/NAME.py`, imported as `import NAME` or `from NAME import`, or one in a package,
+ * `tools/python/PKG/NAME.py`, imported as `PKG.NAME`, `from PKG import NAME` or relatively from beside it; a TypeScript one a deleted
  * `.ts` file, imported by a relative path that ends in its name.
  */
 export function deletedButImported(run: Runner, cwd: string, base: string): Finding[] {
@@ -531,10 +532,21 @@ export function deletedButImported(run: Runner, cwd: string, base: string): Find
   for (const f of gone) {
     const stem = f.split("/").pop()!.replace(/\.(py|ts)$/, "");
     const esc = stem.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const [pattern, glob] = f.endsWith(".py")
-      ? [`^\\s*(from\\s+${esc}\\s+import\\b|import\\s+${esc}\\b)`, "*.py"]
-      : [`\\bfrom\\s+["'][./]+(?:[\\w./-]*/)?${esc}(?:\\.ts)?["']`, "*.ts"];
-    const hits = run(["git", "grep", "-n", "-P", pattern, "--", glob], cwd).stdout.split("\n").filter(Boolean);
+    const pkg = /^tools\/python\/(.+)\/[^/]+\.py$/.exec(f)?.[1];
+    let searches: [string, string][];
+    if (f.endsWith(".ts")) searches = [[`\\bfrom\\s+["'][./]+(?:[\\w./-]*/)?${esc}(?:\\.ts)?["']`, "*.ts"]];
+    else if (pkg === undefined) searches = [[`^\\s*(from\\s+${esc}\\s+import\\b|import\\s+${esc}\\b)`, "*.py"]];
+    else {
+      // A module inside a package (tools/python/difftest_gens/types.py) is reached only through the package
+      // (`difftest_gens.types`, `from difftest_gens import types`) or relatively from beside it: a bare
+      // `import types` is Python's own (L2-B21 flagged mutants_test.py's).
+      const dotted = pkg.replace(/\//g, ".").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      searches = [
+        [`^\\s*(from\\s+${dotted}\\.${esc}\\s+import\\b|import\\s+${dotted}\\.${esc}\\b|from\\s+${dotted}\\s+import\\b.*\\b${esc}\\b)`, "*.py"],
+        [`^\\s*(from\\s+\\.${esc}\\s+import\\b|from\\s+\\.\\s+import\\b.*\\b${esc}\\b)`, `tools/python/${pkg}/*.py`],
+      ];
+    }
+    const hits = searches.flatMap(([pattern, glob]) => run(["git", "grep", "-n", "-P", pattern, "--", glob], cwd).stdout.split("\n").filter(Boolean));
     for (const h of hits.slice(0, 5)) out.push({ check: "deleted but imported", detail: `${f}: ${h.slice(0, 160)}` });
   }
   return out;
