@@ -1,0 +1,89 @@
+//! The reference platform's foreign-call binding (ADR 0010, #2479; `specs/Lib.antt`): ADR 0008's reference
+//! profile (Linux, x86-64), answered as Julia 1.14.0-rc1 answers there. `Reference` is `eval`'s trait
+//! `Foreign` over the entries it binds. Each entry is a name, a signature check and a reply under a spec,
+//! added one at a time when a program or Base statement reaches it (the README's recipe). A name it doesn't
+//! bind, a wrong signature and a computed pointer are refused, so eval reports the entry by name.
+
+#![targets("x86_64-linux")]
+#![total]
+#![never_panics]
+
+use base::values::Value;
+use eval::foreign::{Foreign, Refusal, Reply, Request};
+use eval::process::Process;
+use lexer::scan::same;
+
+#[cfg(test)]
+mod tests;
+
+/// Whether `v` is the type printed `n` (`specs.type_named`).
+fn type_named(n: &[u8], v: &Value) -> bool
+    ensures { result ≡ specs.type_named n.now v.now }
+{
+    match v {
+        Value::Type(_, m) => same(m, n),
+        _ => false,
+    }
+}
+
+/// Whether a call's return type, its second operand, is the type printed `n` (`specs.ret_named`).
+fn ret_named(n: &[u8], vs: &[Value]) -> bool
+    ensures { result ≡ specs.ret_named n.now vs.now }
+{
+    match vs.split_first() {
+        Some((_, rest)) => match rest.split_first() {
+            Some((r, _)) => type_named(n, r),
+            None => false,
+        },
+        None => false,
+    }
+}
+
+/// Whether a request is a `ccall` of no arguments returning the type printed `n` (`specs.nullary`).
+fn nullary(n: &[u8], req: &Request) -> bool
+    ensures { result ≡ specs.nullary n.now req.now }
+{
+    !req.global & ((req.nargs == 0) & (same(&req.conv, b"ccall") & ret_named(n, &req.operands)))
+}
+
+/// `jl_get_UNAME` (`specs.uname`): `:Linux`, for `ccall(:jl_get_UNAME, Any, ())`.
+fn uname(req: &Request) -> Reply
+    ensures { result ≡ specs.uname req.now }
+{
+    if nullary(b"Any", req) {
+        Reply::Returned(Value::Symbol(Box::new(b"Linux".to_vec())))
+    } else {
+        Reply::Refused(Refusal::Signature)
+    }
+}
+
+/// The reply to a request (`specs.reply`): its entry's, by name; an unbound name and a computed pointer are
+/// refused.
+pub fn reply(req: &Request) -> Reply
+    ensures { result ≡ specs.reply req.now }
+{
+    match &req.entry {
+        None => Reply::Refused(Refusal::Pointer),
+        Some(n) => {
+            if same(n, b"jl_get_UNAME") {
+                uname(req)
+            } else {
+                Reply::Refused(Refusal::Unbound)
+            }
+        }
+    }
+}
+
+/// The reference binding (`specs.answer`). No entry it binds reads or changes the process yet.
+#[derive(Drop)]
+pub struct Reference {}
+
+impl Foreign for Reference {
+    ghost answer = { specs.answer };
+
+    ghost binds = { specs.binds };
+
+    fn call(&mut self, p: &mut Process, req: Request) -> Reply {
+        reply(&req)
+    }
+}

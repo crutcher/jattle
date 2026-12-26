@@ -1,0 +1,91 @@
+//! The reference binding's replies (ADR 0010, #2479): each bound entry as rc1 answers it on the reference
+//! platform, and the refusals.
+
+use expect::{expect_that_pure, eq, Env, Failure, Log, Rng};
+
+use base::values::{stage_type, Exception, Outcome, Value};
+use eval::foreign::{call_request, outcome_of, Foreign, Refusal, Reply, Request};
+use eval::process::start;
+use crate::{reply, Reference};
+
+/// `ccall(:NAME, RET, (AT…,), …)`'s request, with `n` (0 or 1) argument types and arguments (each `nothing`), by
+/// convention `conv`. A type value's handle doesn't matter to the binding, which reads its printed name.
+fn request(entry: Option<&[u8]>, conv: &[u8], ret: &[u8], n: usize) -> Request {
+    let e = match entry {
+        Some(x) => Some(x.to_vec()),
+        None => None,
+    };
+    let f = ir::Foreign { entry: e, conv: conv.to_vec(), effects: 0, gc_safe: false, nreq: 0, nargs: n };
+    let mut vs: Vec<Value> = Vec::new();
+    vs.push(Value::Nothing);
+    vs.push(stage_type(0, ret.to_vec()));
+    if n > 0 {
+        vs.push(Value::Nothing);
+        vs.push(Value::Nothing);
+    }
+    call_request(&f, vs)
+}
+
+/// A reply as a number: 1 refused as unbound, 2 as a computed pointer, 3 for its signature, 4 a value, 5 an
+/// exception.
+fn kind(r: &Reply) -> u8 {
+    match r {
+        Reply::Refused(Refusal::Unbound) => 1,
+        Reply::Refused(Refusal::Pointer) => 2,
+        Reply::Refused(Refusal::Signature) => 3,
+        Reply::Returned(_) => 4,
+        Reply::Threw(_) => 5,
+    }
+}
+
+/// The statement's outcome of the reference binding's reply to `req`.
+fn outcome(req: Request) -> Outcome {
+    let r = reply(&req);
+    outcome_of(&req, r)
+}
+
+/// `jl_get_UNAME`: `:Linux`, as rc1 gives `ccall(:jl_get_UNAME, Any, ())` on the reference platform
+/// (probed with `tools/shell/julia_probe.sh`: `:Linux Symbol`); any other signature is refused.
+#[test]
+#[partial]
+fn uname_is_linux() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let linux = Outcome::Ok(Value::Symbol(Box::new(b"Linux".to_vec())));
+        expect_that_pure!(log, outcome(request(Some(b"jl_get_UNAME"), b"ccall", b"Any", 0)), eq(linux));
+        expect_that_pure!(log, kind(&reply(&request(Some(b"jl_get_UNAME"), b"ccall", b"Int64", 0))), eq(3u8));
+        expect_that_pure!(log, kind(&reply(&request(Some(b"jl_get_UNAME"), b"ccall", b"Any", 1))), eq(3u8));
+        expect_that_pure!(log, kind(&reply(&request(Some(b"jl_get_UNAME"), b"stdcall", b"Any", 0))), eq(3u8));
+        Ok(())
+    }).finish()
+}
+
+/// An unbound name and a computed pointer are refused, eval's refusal naming the entry, and the process
+/// is unchanged.
+#[test]
+#[partial]
+fn refuses_the_rest() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        expect_that_pure!(log, kind(&reply(&request(Some(b"jl_getuid"), b"ccall", b"UInt64", 0))), eq(1u8));
+        expect_that_pure!(log, outcome(request(Some(b"jl_getuid"), b"ccall", b"UInt64", 0)),
+            eq(Outcome::Thrown(Exception::ForeignUnbound(false, b"jl_getuid".to_vec()))));
+        expect_that_pure!(log, kind(&reply(&request(None, b"ccall", b"Any", 0))), eq(2u8));
+        let mut env = Reference {};
+        let mut p = start();
+        let before = p.globals.len();
+        let r = env.call(&mut p, request(Some(b"jl_getuid"), b"ccall", b"UInt64", 0));
+        expect_that_pure!(log, kind(&r), eq(1u8));
+        expect_that_pure!(log, p.globals.len(), eq(before));
+        expect_that_pure!(log, p.trace.len(), eq(0usize));
+        Ok(())
+    }).finish()
+}
