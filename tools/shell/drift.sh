@@ -28,7 +28,7 @@
 #      internals (tests/conformance/tools/), so an error there is the harness's, not Julia's: an
 #      expectation it left empty is marked `(harness)`;
 #   6. the difftests: each crate's regressions (tests/difftest/CRATE/regressions.txt) through its driver
-#      and through this Julia (tools/python/difftest.py CRATE --fuzz 0). The drivers are built once.
+#      and through this Julia (tools/typescript/src/difftest.ts CRATE --fuzz 0). The drivers are built once.
 #
 # Under the reference every list is empty. The exit status is 0 if nothing differs under any Julia, 1 if
 # something does, and 2 for a bad argument or a Julia that doesn't run. Each Julia takes about 5 minutes
@@ -145,7 +145,7 @@ one() {
   # 6. The difftests' regressions.
   if [ -n "$difftest" ]; then
     for crate in $crates; do
-      if JULIA=$bin python3 tools/python/difftest.py "$crate" --fuzz 0 --no-build > "$out/difftest.$crate.txt" 2>&1; then
+      if JULIA=$bin bun tools/typescript/src/difftest.ts "$crate" --fuzz 0 --no-build > "$out/difftest.$crate.txt" 2>&1; then
         echo "difftest $crate: $(grep -m1 "^$crate: " "$out/difftest.$crate.txt" | sed "s/^$crate: //")"
       else
         differs=1
