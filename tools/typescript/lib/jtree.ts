@@ -8,10 +8,11 @@
  *       +::Identifier
  *       1::Integer)
  *
- * So far this port holds what `jtree_check.ts` needs: `Leaf`, `Node`, `write`, `oneLine` and `source`.
- * `tools/python/jtree.py` stays whole for difftest, with `read` and the templates (#829's exception for a
- * shared module). The printer's choices are drawn in the order the Python one draws them, so the same
- * draws give the same source, byte for byte: keep the two in step.
+ * So far this port holds what `jtree_check.ts` needs (`Leaf`, `Node`, `write`, `oneLine` and `source`), and
+ * the templates (`atom`, `template`) that difftest's generators build their trees with (#1989).
+ * `tools/python/jtree.py` stays whole for the generators still in Python, with `read` (#829's exception
+ * for a shared module). The printer's choices are drawn in the order the Python one draws them, so the
+ * same draws give the same source, byte for byte: keep the two in step.
  */
 
 export class Leaf {
@@ -671,4 +672,178 @@ function arg(t: Tree, draw: Draw): string {
     }
   }
   return wrap(t, P_ASSIGN + 1, draw);
+}
+
+// ---- Templates (#749; ported from `jtree.py` for difftest's generators, #1989)
+//
+// A template is a tree in S-expression text, with holes: `(call-i ?a + ?b)`. It is read once, and
+// filled as often as a generator draws. `?a` stands for one tree and `?a...` for any number of
+// children; `?a:Int` has a sort, which says what may fill it. What a sort means is the generator's: a
+// name of its grammar (`expr`, `test`), or a type that it tracks (`Int`, `Bool`).
+//
+//     template("(call-i ?a + ?b)").fill(null, { a: "x", b: "1" })   // (call-i x + 1)
+//     template("(? ?c:Bool ?a:Int ?b:Int)").fill(make)              // each hole from make(sort), left to right
+
+// A leaf's kind, after its text: `::` and a name (`Identifier`, `Integer`, `String`, `Char`, `Float`).
+const KIND = /^([\s\S]*)::([A-Za-z][A-Za-z0-9_]*)$/;
+const NUMBER: [string, RegExp][] = [
+  ["Integer", /^-?\d+$/],
+  ["Float", /^-?\d+\.\d+(e-?\d+)?$/],
+];
+const KINDS = new Set(["Identifier", "Integer", "BinInt", "OctInt", "HexInt", "Float", "Float32", "Bool", "String", "Char"]);
+const TOKEN = /\s*(\(|\)|"(?:[^"\\]|\\.)*"(?:::\w+)?|[^\s()"][^\s()]*)/y;
+const HOLE = /^\?([a-z_]\w*)(?::(\w+))?(\.\.\.)?$/;
+// Python's `str.isdigit` on a first character: decimal digits, and the superscripts and subscripts.
+const DIGIT = /^[\p{Nd}\u00b2\u00b3\u00b9\u2070\u2074-\u2079\u2080-\u2089]/u;
+
+/** A template that can't be read, or a hole that isn't filled as it asks. */
+export class TemplateError extends Error {}
+
+/** A hole of a template: its name, its sort (or none), and whether it takes any number of children. */
+export class Hole {
+  constructor(
+    readonly name: string,
+    readonly sort: string | null = null,
+    readonly many = false,
+  ) {}
+}
+
+type Pattern = Tree | Hole | PatternNode;
+class PatternNode {
+  constructor(
+    readonly head: string,
+    readonly children: readonly Pattern[],
+  ) {}
+}
+
+/**
+ * The leaf `text` stands for, its kind from its spelling: `3`, `-2.5` and `5.0e-5` as Julia shows them,
+ * `true`, a string in its quotes, and otherwise a name or an operator. Any other kind is written out
+ * (`'a'::Char`).
+ */
+export function atom(text: string): Leaf {
+  const m = KIND.exec(text);
+  if (m) {
+    if (!m[1] || !KINDS.has(m[2] as string)) throw new TemplateError(`\`${m[2]}\` isn't a leaf's kind: a declaration is \`(::-i ${m[1]} ${m[2]})\``);
+    return new Leaf(m[1], m[2]);
+  }
+  for (const [kind, form] of NUMBER) if (form.test(text)) return new Leaf(text, kind);
+  if (DIGIT.test(text)) throw new TemplateError(`what kind of number is \`${text}\`? Write it as \`${text}::Kind\``);
+  return new Leaf(text, text === "true" || text === "false" ? "Bool" : text.startsWith('"') ? "String" : "Identifier");
+}
+
+/** The tree `text` writes, a `Hole` where it has one. */
+function readTemplate(source: string): Pattern {
+  const text = source.trimEnd();
+  const tokens: string[] = [];
+  let at = 0;
+  while (at < text.length) {
+    TOKEN.lastIndex = at;
+    const m = TOKEN.exec(text);
+    if (!m) throw new TemplateError(`can't read a template's \`${text.slice(at)}\``);
+    tokens.push(m[1] as string);
+    at = TOKEN.lastIndex;
+  }
+  const item = (i: number): [Pattern, number] => {
+    const tok = tokens[i];
+    if (tok === undefined || tok === ")") throw new TemplateError(`a tree is missing in \`${text}\``);
+    if (tok !== "(") {
+      const hole = HOLE.exec(tok);
+      if (hole) return [new Hole(hole[1] as string, hole[2] ?? null, hole[3] !== undefined), i + 1];
+      if (tok.startsWith("?") && tok.length > 1) throw new TemplateError(`\`${tok}\` isn't a hole: \`?name\`, \`?name:sort\`, each with \`...\` or not`);
+      return [atom(tok), i + 1];
+    }
+    const head = tokens[i + 1];
+    if (head === undefined || "()".includes(head)) throw new TemplateError(`a node without its head in \`${text}\``);
+    const children: Pattern[] = [];
+    let j = i + 2;
+    while (j < tokens.length && tokens[j] !== ")") {
+      const [child, next] = item(j);
+      children.push(child);
+      j = next;
+    }
+    if (j >= tokens.length) throw new TemplateError(`\`(${head}\` isn't closed in \`${text}\``);
+    return [new PatternNode(head, children), j + 1];
+  };
+  const [tree, end] = item(0);
+  if (end !== tokens.length) throw new TemplateError(`one tree to a template, and more follows it in \`${text}\``);
+  if (tree instanceof Hole && tree.many) throw new TemplateError(`\`${text}\` has no node to hold its children`);
+  return tree;
+}
+
+const holesOf = (tree: Pattern): Hole[] => (tree instanceof Hole ? [tree] : tree instanceof PatternNode ? tree.children.flatMap(holesOf) : []);
+
+/** What fills a hole: a tree, or a string, which is an atom; a list of them for `?a...`. */
+export type Filler = Tree | string | readonly (Tree | string)[];
+
+/** A tree with holes. `holes` lists them from left to right. */
+export class Template {
+  readonly tree: Pattern;
+  readonly holes: readonly Hole[];
+  readonly names: ReadonlySet<string>;
+
+  constructor(readonly text: string) {
+    this.tree = readTemplate(text);
+    this.holes = holesOf(this.tree);
+    const sorts = new Map<string, Hole>();
+    for (const h of this.holes) {
+      const seen = sorts.get(h.name);
+      if (seen === undefined) sorts.set(h.name, h);
+      else if (seen.sort !== h.sort || seen.many !== h.many) throw new TemplateError(`\`?${h.name}\` is two different holes in \`${text}\``);
+    }
+    this.names = new Set(sorts.keys());
+  }
+
+  /**
+   * The tree with each hole filled, from left to right: from `given` by its name, and otherwise by
+   * `make(sort)`. A string given is an atom. A hole named twice is made once, and is the same tree in both
+   * places. Every hole must be filled, and everything given must have its hole.
+   */
+  fill(make: ((sort: string) => Filler) | null = null, given: Record<string, Filler> = {}): Tree {
+    const extra = Object.keys(given).filter((k) => !this.names.has(k)).sort();
+    if (extra.length) throw new TemplateError(`\`${this.text}\` has no hole \`?${extra[0]}\``);
+    const values = new Map<string, Tree[]>();
+    for (const h of this.holes) {
+      if (values.has(h.name)) continue;
+      let value: Filler;
+      if (Object.hasOwn(given, h.name)) value = given[h.name] as Filler;
+      else if (make !== null && h.sort !== null) value = make(h.sort);
+      else throw new TemplateError(`nothing fills \`?${h.name}\` in \`${this.text}\``);
+      values.set(h.name, this.checked(h, value));
+    }
+    return filled(this.tree, values);
+  }
+
+  private checked(hole: Hole, value: Filler): Tree[] {
+    if (hole.many && !Array.isArray(value)) throw new TemplateError(`\`?${hole.name}...\` in \`${this.text}\` takes a list of trees`);
+    const items = (hole.many ? value : [value]) as readonly unknown[];
+    return items.map((v) => {
+      const t = typeof v === "string" ? atom(v) : v;
+      if (!(t instanceof Leaf || t instanceof Node)) throw new TemplateError(`\`?${hole.name}\` in \`${this.text}\` takes a tree`);
+      return t;
+    });
+  }
+}
+
+function filled(tree: Pattern, values: Map<string, Tree[]>): Tree {
+  if (tree instanceof Hole) return (values.get(tree.name) as Tree[])[0] as Tree;
+  if (!(tree instanceof PatternNode)) return tree;
+  const children: Tree[] = [];
+  for (const c of tree.children) {
+    if (c instanceof Hole) children.push(...(values.get(c.name) as Tree[]));
+    else children.push(filled(c, values));
+  }
+  return new Node(tree.head, children);
+}
+
+const TEMPLATES = new Map<string, Template>();
+
+/** The template `text` writes, read the first time and kept. */
+export function template(text: string): Template {
+  let t = TEMPLATES.get(text);
+  if (t === undefined) {
+    t = new Template(text);
+    TEMPLATES.set(text, t);
+  }
+  return t;
 }
