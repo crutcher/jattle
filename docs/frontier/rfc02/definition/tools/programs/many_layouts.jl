@@ -1,4 +1,4 @@
-# Which types have a layout, and which share one. On 2026-12-25 the definition differed from rc1 in 10 of these 20 (register, F38).
+# Which types have a layout, and which share one. The definition once differed from rc1 in 10 of these 20 (register, F38).
 struct Q{T}; x::Int; end
 struct P1{T}; x::T; end
 struct Pt; x::Int; y::Int; end

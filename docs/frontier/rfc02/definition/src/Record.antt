@@ -1,4 +1,5 @@
--- The record that the runtime keeps of how a type lies in memory, byte for byte: `Base` reads it through `DataType.layout`, a pointer.
+-- The record that the runtime keeps of how a type lies in memory, byte for byte: `Base` reads it through `DataType.layout`, a pointer. And which
+-- types have one, and which share it.
 -- Twenty bytes: size, fields, pointers, the first pointer's word, alignment, flags. Then each field's size and offset, and all pointers' words.
 from Prim.Native.Nat use ℕ, max, suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from native.Bool use eqb, leb, ltb
@@ -7,10 +8,13 @@ from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from text.TextBytes use bytes
 use julia.Known as K
-from julia.State use Defs, Ty, bottom, only, primitive, sym, typ, type, union
-from julia.Lists use each, if_some, join, len, same
-from julia.Types use alike, decl, field_types, has_ty, is_mutable, params
-from julia.Layout use DEEP, Layout, element, every_one, lay, layout_of, placed, stride, struct_layout
+from julia.State use
+    Defs, Text, Ty, Val, Vals, bits, bottom, empty, every, gap, more, named, only, primitive, ref, struct, sym, tvar, typ, type, union,
+    vararg, varargs
+from julia.Lists use each, if_some, join, len, nth, same
+from julia.Types use alike, as_params, decl, field_types, has_ty, is_mutable, is_named, open_ty, pack, params
+from julia.Layout use
+    DEEP, Layout, concrete, element, every_one, is_kind, lay, layout_of, one_layout, placed, stride, struct_layout
 from julia.Bytes use shifted
 from julia.Flags use bit
 
@@ -64,9 +68,6 @@ pads_in (suc n) D t = elim (decl D t) [
     ]
   | none ↦ false
   ]
-
-abbrev pub is_kind : Ty → Bool
-is_kind t = has_ty t (K.DataType ∷ K.UnionAll ∷ K.Union ∷ K.TypeofBottom ∷ K.TypeEq ∷ K.TypeEgal ∷ [])
 
 -- a boxed field whose values are `===` only if they are one object
 abbrev pub by_pointer : Defs → Ty → Bool
@@ -139,19 +140,71 @@ memory_record D t u l =
   let flags = 1 + 2 * elim ptrs [ [] ↦ 2 | _ ↦ k ] + 8 * bit (not l.inline) + 16 * bit l.tagged + 32 * bit (is_atomic t) in
   (header (stride l) 0 ptrs l.align flags + elim ptrs [ [] ↦ shifted 8 1 | _ ↦ 0 ] + shifted 20 ps, 20 + m)
 
-abbrev pub opaque : ℕ → ℕ × ℕ
-opaque align = (header 0 0 [] align 128 + shifted 8 1, 20)
+abbrev pub opaque : ℕ → ℕ → ℕ × ℕ
+opaque align flags = (header 0 0 [] align flags + shifted 8 1, 20)
+
+-- a `Memory{3}`, whose elements have no type
+abbrev pub of_no_type : Ty → Bool
+of_no_type t = is_named K.GenericMemory′ t && elim (params t) [ _ ∷ (typ u ∷ _) ↦ false | _ ↦ true ]
 
 abbrev pub layout_record : Defs → Ty → Option (ℕ × ℕ)
 layout_record D t = elim (element D t) [
     some e ↦ some (memory_record D t e.0 e.1)
-  | none ↦ cond (has_ty t (K.String ∷ K.Symbol ∷ [])) (some (opaque 1)) (cond (has_ty t (K.SimpleVector ∷ K.Module ∷ [])) (some (opaque 8))
-      (elim (decl D t) [
+  | none ↦ cond (has_ty t (K.String ∷ K.Symbol ∷ [])) (some (opaque 1 128)) (cond (has_ty t (K.SimpleVector ∷ K.Module ∷ [])) (some (opaque 8 128))
+      (cond (of_no_type t) (some (opaque 8 0)) (elim (decl D t) [
         none ↦ none
       | some d ↦ elim d.kind [
           primitive b ↦ if_some (layout_of D t) (λ l.
             (header l.size 0 [] l.align (bit (pads_in DEEP D t) + 128 + 256 * cond (alike K.Bool t) 0 (8 * l.size - b)), 20))
         | _ ↦ if_some (every_one (lay DEEP D) (field_types D t)) (struct_record D t)
         ]
-      ]))
+      ])))
   ]
+
+-- ---- Who has a record, and whose it is
+
+-- Did the program declare this type? A module of number 2 is `Main`: 0 and 1 are Core and Base, and any other has its parent beside its name.
+abbrev pub in_main : ℕ → List (Text × ℕ) → ℕ → Bool
+in_main zero ms m = false
+in_main (suc k) ms m = eqb m 2 || (ltb 2 m && elim (nth ms m) [ some p ↦ in_main k ms p.1 | none ↦ false ])
+
+abbrev pub is_new : Defs → ℕ → Bool
+is_new D n = elim (nth D.types n) [ some d ↦ in_main (len D.modules) D.modules d.home | none ↦ true ]
+
+-- is such a type in it?
+abbrev mutual
+  pub has_new : Defs → Ty → Bool
+  has_new D (named n ps) = is_new D n || has_new_in D ps
+  has_new D (union a b) = has_new D a || has_new D b
+  has_new D (every (tvar r x lo hi) t) = has_new D lo || has_new D hi || has_new D t
+  has_new D (vararg t) = has_new D t
+  has_new D (varargs t n) = has_new D t
+  has_new D (type x) = has_new_val D x
+  has_new D (only x) = has_new_val D x
+  has_new D t = false
+
+  pub has_new_val : Defs → Val → Bool
+  has_new_val D (typ t) = has_new D t
+  has_new_val D (bits t n) = has_new D t
+  has_new_val D (struct t vs) = has_new D t || has_new_in D vs
+  has_new_val D (ref t r) = has_new D t
+  has_new_val D v = false
+
+  pub has_new_in : Defs → Vals → Bool
+  has_new_in D empty = false
+  has_new_in D (more v vs) = has_new_val D v || has_new_in D vs
+  has_new_in D (gap vs) = has_new_in D vs
+
+-- `Vector{T}`, with the declaration's own variables
+abbrev pub in_own_terms : Defs → ℕ → Ty
+in_own_terms D n = named n (elim (nth D.types n) [ some d ↦ pack (as_params d.params) | none ↦ empty ])
+
+-- **Which record is a type's: whose it is, and the type that it describes.** None: the type has none, as `Real`, `Tuple{Real}` and `Vector{T}`.
+-- If all types of a declaration are laid out alike, they share the declaration's record. Else a type needs one of its own, and only a concrete type
+-- has one. Two records that a run makes are one if they say the same: such a record is nobody's own. But each type that was there before the program
+-- has a record to itself, since rc1 writes them so into its image, and that's what `Memory{Int}` and `Memory{UInt}` have.
+abbrev pub record_for : Defs → Ty → Option (Ty × Ty)
+record_for D (named n ps) = cond (not (open_ty [] (named n ps)) && concrete D (named n ps) && not (has_new D (named n ps))) (some (named n ps, named n ps))
+  (cond (one_layout D n) (some (cond (is_new D n) bottom (named n empty), in_own_terms D n))
+    (cond (not (open_ty [] (named n ps)) && concrete D (named n ps)) (some (bottom, named n ps)) none))
+record_for D t = none
