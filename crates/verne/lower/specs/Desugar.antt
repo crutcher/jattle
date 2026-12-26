@@ -24,7 +24,7 @@ from Rattle.base.specs.Print use decimal
 from RattleGenerated.Prelude use min
 use Rattle.eval.specs.Ops as eops
 use Rattle.eval.specs.Eval as ev
-from Rattle.base.specs use ok, thrown
+from Rattle.base.specs use ok, thrown, Value, function
 
 -- A scope block's kind: `let`'s are hard; a loop's body is neutral (soft only in the REPL).
 pub data Kind : Type 0 where
@@ -45,6 +45,9 @@ pub data PType : Type 0 where
   tva : List ℕ → PType
   -- A type only Core's path names, `x::Core.Builtin` (#1650): Core's global, not Main's.
   tcore : List ℕ → PType
+  -- The type of Base's function `f`, `typeof(Base.f)` (#2064): the callee's type in a method whose signature
+  -- names `Base.f`.
+  tfn : List ℕ → PType
 
 pub data Core : Type 0 where
   lit : Lit → Core
@@ -543,8 +546,31 @@ abbrev pub self_typed : Span → List Expr → Core
 self_typed sp (t ∷ []) = elim (ptype_of t) [ | some p ↦ param (bytes "#self#") (some p) | none ↦ bad ]
 self_typed sp other = param_typed sp other
 
+-- Whether eval's Base binds `x` to a value (#2064): a builtin's function, a type, `nothing`, `Inf` or `NaN`
+-- (`Eval.base_name` answers one). Every such name is Base's in Julia 1.14 too (`isdefined(Base, x)`).
+abbrev pub is_base_value : List ℕ → Bool
+is_base_value x = elim (ev.base_name x) [ | ok v ↦ true | thrown y ↦ false ]
+
+-- Whether a value is a function's (#2064).
+abbrev pub is_fn_value : Value → Bool
+is_fn_value (function d n) = true
+is_fn_value other = false
+
+-- Whether eval's Base binds `x` to a function (#2064): a builtin's (`Eval.base_name`), not a type's.
+abbrev pub is_base_fn : List ℕ → Bool
+is_base_fn x = elim (ev.base_name x) [ | ok v ↦ is_fn_value v | thrown y ↦ false ]
+
+-- A method's callee named by Base's path, `Base.f(params…) = body` (#2064), for a function eval's Base binds
+-- (`is_base_fn`): `#self#`, of `f`'s type, as JuliaLowering's method on `Core.Typeof(Base.f)`. A type's
+-- constructor by its path (`Base.Int64(…) = …`) isn't supported.
+abbrev pub base_self : List Expr → Core
+base_self (e_sym m _ ∷ e_quoted (e_sym f _) ∷ []) =
+  cond (same m (bytes "Base") && is_base_fn f) (param (bytes "#self#") (some (tfn f))) bad
+base_self other = bad
+
 abbrev pub self_shape : Expr → List Expr → Core
-self_shape (e_head h sp) args = cond (same_head h (HeadToken ColonColon)) (self_typed sp args) bad
+self_shape (e_head h sp) args = cond (same_head h (HeadToken ColonColon)) (self_typed sp args)
+  (cond (same_head h (HeadToken Dot)) (base_self args) bad)
 self_shape other args = bad
 
 abbrev pub self_param : Expr → Core
@@ -955,11 +981,6 @@ intrinsic_path other x = false
 abbrev pub core_type_path : Core → List ℕ → Bool
 core_type_path (ref m) x = same m (bytes "Core") && core_type_name x
 core_type_path other x = false
-
--- Whether eval's Base binds `x` to a value (#2064): a builtin's function, a type, `nothing`, `Inf` or `NaN`
--- (`Eval.base_name` answers one). Every such name is Base's in Julia 1.14 too (`isdefined(Base, x)`).
-abbrev pub is_base_value : List ℕ → Bool
-is_base_value x = elim (ev.base_name x) [ | ok v ↦ true | thrown y ↦ false ]
 
 -- Whether `m.x`, with `m` desugared, is `Base.x` for such a name (#2064). Julia lowers it to `getproperty`
 -- of the module; Verne has no module values, so it reads Base's binding (`base_ref`), as JuliaLowering's
