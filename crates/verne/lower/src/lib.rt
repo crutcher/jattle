@@ -1459,6 +1459,11 @@ fn call_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
     let Some(g) = rest.pop() else {
         return Core::Head(hd)
     };
+    // A splatted argument (#2084): `Core._apply_iterate`.
+    if any_splat_from(&rest, rest.len()) {
+        let f = dsg(n, g);
+        return splat_call(n, hd, f, rest);
+    }
     let callee = dsg(n, g);
     if stands_as_callee(&callee) {
         generic_from(n, app(Core::Head(hd), callee), rest)
@@ -3388,7 +3393,116 @@ fn by_head(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
     if same_head(hd, Head::Macrocall) {
         return macrocall_of(n, hd, rev);
     }
+    // A tuple, splatted when an element is (#2084).
+    if same_head(hd, Head::Tuple) {
+        return tuple_of(n, hd, rev);
+    }
     generic_from(n, Core::Head(hd), rev)
+}
+
+/// Whether an argument is splatted, `x...` (`ds.is_splat`, #2084).
+fn is_splat(e: &Expr) -> bool
+    ensures { result ≡ ds.is_splat e.now }
+{
+    match e {
+        Expr::App(p) => match &p.0 {
+            Expr::Head(h, _) => same_head(*h, Head::Splat),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether an argument is splatted, the arguments given the latest first: `rev[k - 1]` down to `rev[0]`
+/// (`ds.any_splat` of them in order).
+fn any_splat_from(rev: &[Expr], k: usize) -> bool
+    requires { k ≤ length rev.now }
+    ensures { result ≡ ds.any_splat (reverse (take k rev.now)) }
+{
+    if k > 0 {
+        is_splat(&rev[k - 1]) | any_splat_from(rev, k - 1)
+    } else {
+        false
+    }
+}
+
+/// What a splatted argument splats (`ds.splatted`).
+fn splatted(e: Expr) -> Expr
+    ensures { result ≡ ds.splatted e }
+{
+    match e {
+        Expr::App(p) => {
+            let (_, x) = *p;
+            x
+        }
+        other => other,
+    }
+}
+
+/// Whether an argument is a keyword's (`ds.kw_arg`).
+fn kw_arg(e: &Expr) -> bool
+    ensures { result ≡ ds.kw_arg e.now }
+{
+    doc_root(Head::Token(TokenKind::Eq), e) || doc_root(Head::Parameters, e) || kw_shaped(e)
+}
+
+/// The call so far, with the run of plain arguments (`ds.close`).
+fn close(acc: Core, run: Option<Core>) -> Core
+    ensures { result ≡ ds.close acc run }
+{
+    match run {
+        Some(t) => app(acc, t),
+        None => acc,
+    }
+}
+
+/// The run with one more plain argument (`ds.grow`).
+fn grow(run: Option<Core>, c: Core) -> Option<Core>
+    ensures { result ≡ ds.grow run c }
+{
+    match run {
+        Some(t) => Some(app(t, c)),
+        None => Some(app(app(Core::Head(Head::Call), Core::CoreRef(b"tuple".to_vec())), c)),
+    }
+}
+
+/// The arguments from here on, taken from the end, onto the call so far (`ds.splat_from`, #2084).
+fn splat_from(n: u64, acc: Core, run: Option<Core>, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.splat_from (ds.dsg n) acc run (reverse rev) }
+{
+    let mut rest = rev;
+    match rest.pop() {
+        None => close(acc, run),
+        Some(x) => {
+            if kw_arg(&x) {
+                Core::Bad
+            } else if is_splat(&x) {
+                let c = close(acc, run);
+                splat_from(n, app(c, dsg(n, splatted(x))), None, rest)
+            } else {
+                let r = grow(run, dsg(n, x));
+                splat_from(n, acc, r, rest)
+            }
+        }
+    }
+}
+
+/// `Core._apply_iterate` of the callee and the arguments (`ds.splat_call`, #2084).
+fn splat_call(n: u64, hd: Head, f: Core, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.splat_call (ds.dsg n) hd f (reverse rev) }
+{
+    splat_from(n, app(app(Core::Head(hd), Core::CoreRef(b"_apply_iterate".to_vec())), f), None, rev)
+}
+
+/// A tuple, splatted when an element is (`ds.tuple_of`, #2084).
+fn tuple_of(n: u64, hd: Head, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.tuple_of (ds.dsg n) hd (reverse rev) }
+{
+    if any_splat_from(&rev, rev.len()) {
+        splat_call(n, Head::Call, Core::CoreRef(b"tuple".to_vec()), rev)
+    } else {
+        generic_from(n, Core::Head(hd), rev)
+    }
 }
 
 /// A `parameters` entry's keyword name, appended (`ds.entry_name`).

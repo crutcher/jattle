@@ -1,0 +1,17 @@
+# Splatted arguments (#2084): a call or a tuple with `xs...`, each splatted tuple's elements in place.
+f(a, b, c) = a + b + c
+xs = (1, 2, 3)
+println(f(xs...))
+println(f(1, (2, 3)...))
+println(f((1, 2)..., 3))
+println((0, xs...))
+println((xs..., xs...))
+g(x) = (x..., x...)
+println(g((1, 2)))
+println(+(xs...))
+h(args...) = length(args)
+println(h(xs..., 7, xs...))
+println(tuple(1...))
+println(f(1, true..., 2.5))
+println(())
+println((()...,))
