@@ -25,14 +25,21 @@ function run(dir: string, command: string[], check = false) {
   return out + err;
 }
 
-function exportImage(stage: string, image: string) {
-  const begin = performance.now(), root = roots[image]!;
+export function prepareProject() {
+  run(here, ["./antt.sh", "--version"]);
+}
+
+export function exportBatch(stage: string, root: string) {
   const result = run(here, [...julia, "../definition/tools/export.jl", "--batch", root, stage]);
   if (!/\b0 programs left out\b/.test(result)) fail("the exporter skipped a probe in " + root);
   const name = root.split("/").pop()!.split(".")[0]!.split("_").map(s => s[0]!.toUpperCase() + s.slice(1)).join("");
-  const path = stage + "/" + name + "Image.antt";
+  return read(stage + "/" + name + "Image.antt");
+}
+
+function exportImage(stage: string, image: string) {
+  const begin = performance.now();
   // The exporter puts its own local filename in two comments.
-  const code = read(path).replace(/^(-- .*detours.*? |.*?-- .*detours.*? )~?\/[^ ]*\/definition\/tools\/export\.jl/gm, "$1definition/tools/export.jl");
+  const code = exportBatch(stage, roots[image]!).replace(/^(-- .*detours.*? |.*?-- .*detours.*? )~?\/[^ ]*\/definition\/tools\/export\.jl/gm, "$1definition/tools/export.jl");
   if (code.includes(here.split("/docs/")[0]! + "/docs/")) fail("unexpected local path in " + image);
   writeFileSync(stage + "/src/" + image + ".antt", code);
   console.log(image, code.trimEnd().split("\n").length, "lines,", seconds(begin));
@@ -41,10 +48,12 @@ const seconds = (begin: number) => ((performance.now() - begin) / 1000).toFixed(
 
 export function workflow(args: string[]) {
   const [mode, name] = args;
-  const all = mode === "--all", base = mode === "--base";
-  if (all || base ? args.length !== 1 : args.length !== 2 || !Object.hasOwn(jobs, name!))
-    fail("use --all, --base or --build followed by one name from catalog.ts");
-  const selected = (all ? Object.keys(jobs).filter(k => k !== "push!") :
+  const all = mode === "--all", base = mode === "--base", growth = mode === "--growth";
+  if (all || base || growth ? args.length !== 1 : args.length !== 2 || !Object.hasOwn(jobs, name!))
+    fail("use --all, --base, --growth or --build followed by one name from catalog.ts");
+  const selected = (all ? Object.keys(jobs) :
+    growth ? Object.keys(jobs).filter(k => jobs[k]!.proof) :
+    jobs[name!]?.image === "PushImage" ? Object.keys(jobs).filter(k => jobs[k]!.image === "PushImage") :
     base ? Object.keys(jobs).filter(k => jobs[k]!.image === "BaseImage") : [name!]);
   const images = [...new Set(selected.map(k => jobs[k]!.image ?? "ProgramsImage"))];
   const outputs = [...images, ...selected.map(k => jobs[k]!.module)].map(m => m + ".antt");
@@ -56,7 +65,7 @@ export function workflow(args: string[]) {
     if (!saved.has(path)) saved.set(path, existsSync(path) ? read(path) : undefined);
   }
   try {
-    run(here, ["./antt.sh", "--version"]);
+    prepareProject();
     mkdirSync(stage + "/src");
     mkdirSync(stage + "/base");
     for (const f of readdirSync(here + "/base")) if (f.endsWith(".jl"))
@@ -97,7 +106,7 @@ export function workflow(args: string[]) {
       run(crate, command, true);
       run(crate, ["bazel", "build", "--jobs=2", ":plain_rattle", "//docs/frontier/rfc02/plain-rattle/bench:calls"]);
       console.log("Rattle checked and built", modules.join(", "), "in", seconds(start));
-    } else if (!base) {
+    } else if (!base && !growth) {
       const j = jobs[name!]!;
       const reason = j.cuts || j.calls ? "the proof needs a callee result or a continuation"
         : j.compact ? "the compiler does not lower compact Base word operations"

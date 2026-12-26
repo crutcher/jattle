@@ -1,0 +1,154 @@
+-- Copy aligned words in one machine move. Read the entire source first,
+-- so the same proof covers overlapping ranges of one Memory.
+from Prim.Native.Nat use ℕ, suc, ◌%◌, ◌*◌, ◌/◌, ◌<◌
+from native.Bool use eqb
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+use julia.Known as K
+from julia.State use Cell, Ref, State, Ty, bits, inside, ptr
+from julia.Calls use Here, foreign, gives
+from julia.Lists use join, len, nth, set
+from julia.Maps use get, get-put, put, put-put_same
+from julia.Memory use evenly, made_of, move_bytes, read_cells, write_cells
+from julia.Names use memmove
+from julia.Rows use unit
+from julia.Verbs use
+    Do, Got, begin, define, find_cell, find_head, find_holder, give, got, issue, known, load, locate, look, make, next_name, perform, publish, stop, stopped,
+    store, stored, threw, throw, with_defs, with_new, with_task, ◌>>=◌
+from unknown.Memories use memory_of, memory_type
+
+-- The result of a complete verb program can feed the next one.
+mod _ {A B : Type 0} (me : Ref) where
+  abbrev next : (Got A × State) → (A → Do B) → Got B × State
+  next (got x, s) k = perform me (k x) s
+  next (threw e, s) k = (threw e, s)
+  next (stopped w, s) k = (stopped w, s)
+
+  chain : (d : Do A) (k : A → Do B) (s : State)
+      → perform me (d >>= k) s ≡ next (perform me d s) k
+  chain (give x) k s = refl
+  chain (throw e) k s = refl
+  chain (stop w) k s = refl
+  chain (load r i f) k s = chain (f (find_cell r i s)) k s
+  chain (store r i c d) k s = chain d k (stored r i c s)
+  chain (look r f) k s = chain (f (find_head r s)) k s
+  chain (locate n f) k s = chain (f (find_holder n s)) k s
+  chain (publish q f) k s = chain (f (issue q s).0) k (issue q s).1
+  chain (make t n h f) k s = chain (f (next_name me s)) k (with_new me t n h s)
+  chain (begin r t d) k s = chain d k (with_task me r t s)
+  chain (known f) k s = chain (f s.defs) k s
+  chain (define ts ms es d) k s = chain d k (with_defs ts ms es s)
+
+  pub continue : (d : Do A) (s : State) (x : A) (t : State)
+      → perform me d s ≡ (got x, t) → (k : A → Do B) → perform me (d >>= k) s ≡ perform me (k x) t
+  continue d s x t e k = chain d k s ∙ ap (λ p. next p k) e
+
+-- Advance past one cell of a prefix.
+found : (p : List Cell) (x : Cell) (xs : List Cell) → nth (join p (x ∷ xs)) (len p) ≡ some x
+found [] x xs = refl
+found (a ∷ p) x xs = found p x xs
+
+shift : (p : List Cell) (x : Cell) (xs : List Cell) → join (join p [ x ]) xs ≡ join p (x ∷ xs)
+shift [] x xs = refl
+shift (a ∷ p) x xs = ap (λ ys. a ∷ ys) (shift p x xs)
+
+longer : (p : List Cell) (x : Cell) → len (join p [ x ]) ≡ suc (len p)
+longer [] x = refl
+longer (a ∷ p) x = ap suc (longer p x)
+
+put_next : (p : List Cell) (x y : Cell) (xs : List Cell)
+    → set (join p (x ∷ xs)) (len p) y ≡ join p (y ∷ xs)
+put_next [] x y xs = refl
+put_next (a ∷ p) x y xs = ap (λ ys. a ∷ ys) (put_next p x y xs)
+
+mod _ (me r : Ref) (a : Option ℕ) (b : ℕ) where
+  pub read : (s : State) (p xs rest : List Cell)
+      → get r s.heap ≡ some (memory_of a b (join p (join xs rest)))
+      → perform me (read_cells r (len p) (len xs)) s ≡ (got xs, s)
+  read s p [] rest h = refl
+  read s p (x ∷ xs) rest h =
+    let tail = read s (join p [ x ]) xs rest (rw (shift p x (join xs rest)) h) in
+    let e = rw (longer p x) at tail in
+    rw (perform, h, found p x (join xs rest))
+      (continue me (read_cells r (suc (len p)) (len xs)) s xs s e (λ ys. give (x ∷ ys)))
+
+
+  -- An empty write leaves the map exactly as it was. From the second
+  -- iteration on, the first write has made the insertion idempotent.
+  write_from : (s : State) (p old xs rest : List Cell)
+      → get r s.heap ≡ some (memory_of a b (join p (join old rest)))
+      → len old ≡ len xs
+      → (len xs ≡ 0 → put r (memory_of a b (join p (join old rest))) s.heap ≡ s.heap)
+      → perform me (write_cells r (len p) xs) s
+        ≡ (got unit, record s { heap = put r (memory_of a b (join p (join xs rest))) s.heap })
+  write_from s p [] [] rest h size stable = rw (stable refl) refl
+  write_from s p [] (x ∷ xs) rest h size stable = absurd omega
+  write_from s p (y ∷ ys) [] rest h size stable = absurd omega
+  write_from s p (y ∷ ys) (x ∷ xs) rest h size stable =
+    let written = memory_of a b (join p (x ∷ join ys rest)) in
+    let final = memory_of a b (join p (x ∷ join xs rest)) in
+    let t = record s { heap = put r written s.heap } in
+    let tail = write_from t (join p [ x ]) ys xs rest
+          (rw (shift p x (join ys rest)) (get-put r written s.heap)) (omega)
+          (λ e. rw (shift p x (join ys rest)) (put-put_same r written written s.heap)) in
+    let e = rw (longer p x, shift p x (join xs rest), put-put_same r final written s.heap) at tail in
+    rw (perform, h, found p y (join ys rest), perform, h, put_next p y x (join ys rest)) e
+
+  pub write : (s : State) (p old xs rest : List Cell)
+      → get r s.heap ≡ some (memory_of a b (join p (join old rest)))
+      → len old ≡ len xs → 0 < len xs
+      → perform me (write_cells r (len p) xs) s
+        ≡ (got unit, record s { heap = put r (memory_of a b (join p (join xs rest))) s.heap })
+  write s p old xs rest h size pos = write_from s p old xs rest h size (λ e. absurd omega)
+
+
+-- Word bytes are aligned both at the beginning and at the end.
+aligned : (n : ℕ) → eqb ((n * 8) % 8) 0 ≡ true
+aligned n = grind
+
+words : (n : ℕ) → (n * 8) / 8 ≡ n
+words n = grind
+
+nonempty : (n : ℕ) → 0 < n → eqb (n * 8) 0 ≡ false
+nonempty n pos = grind
+
+pub move : (me : Ref) (s : State) (dst src : Ref) (da : Option ℕ) (db : ℕ) (sa : Option ℕ) (sb : ℕ)
+    (left old right pre xs rest : List Cell)
+    → made_of s.defs (memory_type 32) ≡ some (evenly K.Int64 8)
+    → get dst s.heap ≡ some (memory_of da db (join left (join old right)))
+    → get src s.heap ≡ some (memory_of sa sb (join pre (join xs rest)))
+    → len old ≡ len xs → 0 < len xs
+    → perform me (move_bytes (inside dst) (len left * 8) (inside src) (len pre * 8) (len xs * 8)) s
+      ≡ (got unit, record s { heap = put dst (memory_of da db (join left (join xs right))) s.heap })
+move me s dst src da db sa sb left old right pre xs rest layout hd hs size pos =
+  let take = read me src sa sb s pre xs rest hs in
+  let save = write me dst da db s left old xs right hd size pos in
+  let both = continue me (read_cells src (len pre) (len xs)) s xs s take (write_cells dst (len left)) ∙ save in
+  rw (perform, perform, hs, layout, aligned (len xs), words (len xs),
+      perform, hd, layout, aligned (len left), words (len left),
+      perform, hs, layout, aligned (len pre), words (len pre)) both
+
+
+-- The zero-length call returns immediately. For a nonempty range the
+-- state changes by a single insertion, irrespective of the copy length.
+pub copy : (me : Ref) (site : Here) (t a b u : Ty) (s : State) (dst src : Ref)
+    (da : Option ℕ) (db : ℕ) (sa : Option ℕ) (sb : ℕ) (left old right pre xs rest : List Cell)
+    → made_of s.defs (memory_type 32) ≡ some (evenly K.Int64 8)
+    → get dst s.heap ≡ some (memory_of da db (join left (join old right)))
+    → get src s.heap ≡ some (memory_of sa sb (join pre (join xs rest)))
+    → len old ≡ len xs → 0 < len xs
+    → perform me (foreign memmove site t [ ptr a (inside dst) (len left * 8), ptr b (inside src) (len pre * 8), bits u (len xs * 8) ]) s
+      ≡ (got (gives (ptr t (inside dst) (len left * 8))), record s { heap = put dst (memory_of da db (join left (join xs right))) s.heap })
+copy me site t a b u s dst src da db sa sb left old right pre xs rest layout hd hs size pos =
+  let e = move me s dst src da db sa sb left old right pre xs rest layout hd hs size pos in
+  rw (nonempty (len xs) pos)
+    (continue me (move_bytes (inside dst) (len left * 8) (inside src) (len pre * 8) (len xs * 8)) s unit
+      (record s { heap = put dst (memory_of da db (join left (join xs right))) s.heap })
+      e (λ _. give (gives (ptr t (inside dst) (len left * 8)))))
+
+pub empty : (me : Ref) (site : Here) (t a b u : Ty) (s : State) (dst src : Ref) (i j : ℕ)
+    → perform me (foreign memmove site t [ ptr a (inside dst) i, ptr b (inside src) j, bits u 0 ]) s
+      ≡ (got (gives (ptr t (inside dst) i)), s)
+empty me site t a b u s dst src i j = refl

@@ -1,0 +1,152 @@
+-- The request made by push! when the tail is full and the front too small.
+-- A capacity is a number of Int64 cells, including any before the first item.
+from Prim.Native.Nat use log2, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bits use log2_self-le, lt-log2_self, two-pow-le-two-pow
+from native.Bool use eqb, leb, ltb
+from native.Decide use dec_le
+from std.Bool use cond, false, true
+from std.Path use refl, ◌≡◌
+from julia.Bits use fits_checked, high_zeros, minus, sdiv
+from julia.Names use sdiv_int
+from unknown.Common use add, at_most, less, sub
+
+-- Memory.memorynew_row tests the count times one plus the stride.
+abbrev pub valid : ℕ → Type 0
+valid m = m * 9 < 2 ^ 63
+
+-- These quantities are ordinary natural numbers.
+abbrev pub digits : ℕ → ℕ
+digits m = cond (eqb m 0) 0 (suc (log2 m))
+abbrev pub seven : ℕ → ℕ
+seven m = digits m * 7
+abbrev pub shift : ℕ → ℕ
+shift m = seven m / 8
+abbrev pub scale : ℕ → ℕ
+scale m = 2 ^ shift m
+abbrev pub triple : ℕ → ℕ
+triple m = scale m * 3
+abbrev pub extra : ℕ → ℕ
+extra m = triple m + m / 8
+abbrev pub capacity : ℕ → ℕ
+capacity m = m + extra m
+
+abbrev pub limit : ℕ
+limit = 898940725621310856
+
+-- At most 60 significant bits can fit in a count of Int64 cells.
+short : (m : ℕ) → valid m → log2 m < 60
+short zero h = omega
+short (suc n) h = elim (dec_le 60 (log2 (suc n))) [
+    yes p ↦ absurd (omega (two-pow-le-two-pow 60 (log2 (suc n)) p, log2_self-le (suc n) omega))
+  | no q ↦ omega q ]
+
+small : (m : ℕ) → valid m → digits m ≤ 60
+small m h = grind (short m h)
+
+-- Above 2^59 the shift is exactly 52 up to the maximum legal capacity.
+full : (m : ℕ) → valid m → 2 ^ 59 ≤ m → digits m ≡ 60
+full m h b = elim (dec_le (suc (log2 m)) 59) [
+    yes p ↦ absurd (omega (two-pow-le-two-pow (suc (log2 m)) 59 p, lt-log2_self m))
+  | no q ↦ grind (short m h, q) ]
+
+factor : (m : ℕ) → valid m → (1 ≤ scale m) × (scale m ≤ 2 ^ 52)
+factor m h = (two-pow-le-two-pow 0 (shift m) omega, two-pow-le-two-pow (shift m) 52 (omega (small m h)))
+
+-- The largest possible scale already
+-- suffices below the cutoff. At and above it the scale must be that large.
+pub below : (m : ℕ) → valid m → m < limit → valid (capacity m)
+below m h b = omega (factor m h)
+
+pub above : (m : ℕ) → valid m → limit ≤ m → 2 ^ 63 ≤ capacity m * 9
+above m h b = rw (full m h omega) omega
+
+pub accepted : (m : ℕ) → valid m → ltb (capacity m * 9) (2 ^ 63) ≡ ltb m limit
+accepted m h = elim (dec_le limit m) [
+    yes p ↦ grind (above m h p)
+  | no q ↦ grind (below m h (omega q), q) ]
+
+pub enough : (m : ℕ) → valid m → m + 1 ≤ capacity m
+enough m h = omega (factor m h)
+pub bounded : (m : ℕ) → valid m → capacity m < 2 ^ 63
+bounded m h = omega (factor m h)
+
+-- Each step takes the preceding values as natural numbers and proves
+-- what comes out of the corresponding word operation in array.jl:1109–1111.
+abbrev pub left : ℕ → ℕ
+left k = cond (leb 64 k) 0 (1 * 2 ^ k % 2 ^ 64)
+
+pub record Steps (m : ℕ) : Type 0 where
+  pub count : sub 64 (high_zeros 64 m) ≡ digits m
+  pub times_seven : digits m * 7 % 2 ^ 64 ≡ seven m
+  pub div_seven : sdiv 64 (seven m) 8 ≡ shift m
+  pub nonneg : at_most 0 (shift m) ≡ true
+  pub shifted : left (shift m) ≡ scale m
+  pub times_three : scale m * 3 % 2 ^ 64 ≡ triple m
+  pub div_m : sdiv 64 m 8 ≡ m / 8
+  pub sum_extra : add (triple m) (m / 8) ≡ extra m
+  pub subtract : sub (2 ^ 63 - 1) (extra m) ≡ 2 ^ 63 - 1 - extra m
+  pub overflow : less (2 ^ 63 - 1 - extra m) m ≡ false
+  pub sum : add m (extra m) ≡ capacity m
+  pub smaller : less (capacity m) (m + 1) ≡ false
+  pub enough : m + 1 ≤ capacity m
+  pub fits : ltb (capacity m * 9) (2 ^ 63) ≡ ltb m limit
+
+pub div_eight : (x : ℕ) → x < 2 ^ 63 → sdiv 64 x 8 ≡ x / 8
+div_eight x h = grind
+
+pub steps : (m : ℕ) → valid m → Steps m
+steps m h =
+  let d = small m h in
+  let a = factor m h in
+  let c = bounded m h in
+  let b = enough m h in
+  record {
+    count = grind (short m h);
+    times_seven = omega d;
+    div_seven = div_eight (seven m) (omega d);
+    nonneg = grind d;
+    shifted = grind (d, a);
+    times_three = omega a;
+    div_m = div_eight m omega;
+    sum_extra = omega c;
+    subtract = omega c;
+    overflow = grind c;
+    sum = omega c;
+    smaller = grind (b, c);
+    enough = b;
+    fits = accepted m h;
+  }
+
+-- Base uses checked division. The divisor is never zero or minus one.
+pub fits_div : (x : ℕ) → fits_checked sdiv_int 64 x 8 ≡ true
+fits_div x = grind
+
+-- Both operands of ifelse are evaluated in the signed shift in int.jl:617.
+-- The right shift of a positive one has no high bits to extend.
+abbrev pub power : ℕ → ℕ
+power k = cond (at_most 0 k) (left k) (1 / 2 ^ min (minus 64 k) 63)
+
+abbrev pub overallocation : ℕ → ℕ
+overallocation m =
+  let z = sub 64 (high_zeros 64 m) in
+  let k = sdiv 64 (z * 7 % 2 ^ 64) 8 in
+  let e = add (power k * 3 % 2 ^ 64) (sdiv 64 m 8) in
+  let top = 2 ^ 63 - 1 in
+  cond (less (sub top e) m) top (add m e)
+
+pub normalized : (m : ℕ) → valid m → overallocation m ≡ capacity m
+normalized m h =
+  let s = steps m h in
+  rw (s.count, s.times_seven, s.div_seven, s.nonneg, s.shifted, s.times_three,
+      s.div_m, s.sum_extra, s.subtract, s.overflow) s.sum
+
+-- A full tail means offset + (length + 1) = m + 1. The max in array.jl:1194
+-- always chooses the overallocation, even for an empty Memory.
+abbrev pub request : ℕ → ℕ
+request m = let c = overallocation m in cond (less c (m + 1)) (m + 1) c
+
+pub normal : (m : ℕ) → valid m → request m ≡ capacity m
+normal m h = rw (normalized m h, (steps m h).smaller) refl
+
+pub request_fits : (m : ℕ) → valid m → ltb (request m * 9) (2 ^ 63) ≡ ltb m limit
+request_fits m h = rw (normal m h) (accepted m h)

@@ -1,0 +1,244 @@
+-- Copy another vector into the interval just opened by _growend!.
+-- The destination header already covers the new cells. Their old
+-- contents may be undefined. Neither vector needs to start at cell zero.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from julia.Lists use each, join, len
+from julia.Maps use get, get-put, get-put_other, put
+from julia.State use Cell, Frame, Map, Obj, Ref, State
+from unknown.Arrays use contents, tuple, word
+use unknown.Capacity as C
+from unknown.Common use add, at_most, fn, i, less, more_moves, moved, sub
+from unknown.CopyRun use run
+from unknown.Exchange use empty_right
+from unknown.Flat use Back_in, joined_in
+from unknown.Growth use entered
+from unknown.Local use Rest, calls_in, frame_of, got_back_in, rest_of, with_heap
+from unknown.Memories use element_at, memory_of
+from unknown.PushImage use image
+from unknown.Reads use after_read, after_test, after_value, reading, todo
+from unknown.Relocate use word_count
+from unknown.Vector use length, vector_at
+from unknown.Windows use
+    Has, View, With_size, cap, capacity, cells, joined, mem_at, mem_is, offset, point_at, size_at, size_is, slot
+
+abbrev pub waiting : View → List Cell → View
+waiting v old = record v { spare = join old v.spare }
+
+abbrev pub out : View → List ℕ → List ℕ → Map Obj → Map Obj
+out v xs ys h = cond (eqb (len ys) 0) h (put v.mem.p (memory_of v.mem.at v.mem.bytes (cells v (join xs ys))) h)
+
+pub other : (v : View) (xs ys : List ℕ) (h : Map Obj) (q : Ref)
+    → q ≢ v.mem.p → get q (out v xs ys h) ≡ get q h
+other v xs ys h q d = go (eqb (len ys) 0)
+  where
+    go : (b : Bool) → get q (cond b h (put v.mem.p (memory_of v.mem.at v.mem.bytes (cells v (join xs ys))) h)) ≡ get q h
+    go true = refl
+    go false = get-put_other q v.mem.p _ h d
+
+pub has : (v : View) (xs ys : List ℕ) (old : List Cell) (h : Map Obj) → len old ≡ len ys
+    → With_size (waiting v old) xs (len xs + len ys) h → Has v (join xs ys) (out v xs ys h)
+has v xs [] [] h e d =
+  (rw (length xs []) d.0, rw (empty_right xs) d.1)
+has v xs [] (c ∷ cs) h e d = absurd omega
+has v xs (y ∷ ys) [] h e d = absurd omega
+has v xs (y ∷ ys) (c ∷ cs) h e d =
+  let nz : eqb (len (y ∷ ys)) 0 ≡ false = grind in
+  (other v xs (y ∷ ys) h v.front.p v.apart ∙ (rw (length xs (y ∷ ys)) d.0),
+   rw nz (get-put v.mem.p _ h))
+
+-- At unsafe_copyto! the old prefix and the words in xs form one prefix.
+abbrev left : View → List ℕ → List Cell
+left v xs = join v.before (each word xs)
+
+assoc : (p q r : List Cell) → join (join p q) r ≡ join p (join q r)
+assoc [] q r = refl
+assoc (x ∷ p) q r = ap (λ l. x ∷ l) (assoc p q r)
+
+pack : (xs ys : List ℕ) (r : List Cell) → contents xs (contents ys r) ≡ contents (join xs ys) r
+pack [] ys r = refl
+pack (x ∷ xs) ys r = ap (λ l. word x ∷ l) (pack xs ys r)
+
+combined : (v : View) (xs ys : List ℕ) → join (left v xs) (contents ys v.spare) ≡ cells v (join xs ys)
+combined v xs ys = assoc v.before (each word xs) (contents ys v.spare) ∙ ap (join v.before) (pack xs ys v.spare)
+
+mod _ (w : Rest) (g : Frame) (v u : View) (xs ys : List ℕ) (old : List Cell)
+    (count : len old ≡ len ys)
+    (d : With_size (waiting v old) xs (len xs + len ys) w.heap) (s : Has u ys w.heap)
+    (dest : C.valid (cap v (join xs ys))) (source : C.valid (cap u ys)) where
+  abbrev n : ℕ
+  n = len ys
+  abbrev k : ℕ
+  k = len xs
+
+  -- Put the old cells behind the whole prefix. The copy theorem accepts
+  -- both distinct and shared backing stores.
+  copy : Back_in image (with_heap (out v xs ys w.heap) w) g (element_at v.mem.p (slot v k))
+      (calls_in image w g (fn 167) [ element_at v.mem.p (slot v k), element_at u.mem.p (slot u 0), i n ])
+  copy =
+    let p = left v xs in
+    let at_d : len p ≡ slot v k = omega (joined v.before (each word xs), word_count xs) in
+    let at_s : slot u 0 ≡ offset u = omega in
+    let size = word_count ys in
+    let hd : get v.mem.p w.heap ≡ some (memory_of v.mem.at v.mem.bytes (join p (join old v.spare))) =
+          rw (assoc v.before (each word xs) (join old v.spare)) d.1 in
+    let run_ = run w g v.mem u.mem p old v.spare u.before (each word ys) u.spare hd s.1
+          (count ∙ sym size) (omega (capacity u ys))
+          (omega (capacity v (join xs ys), length xs ys)) (omega (capacity u ys)) in
+    rw at_s (rw (size, at_d, combined v xs ys) at run_)
+
+mod _ (w : Rest) (g : Frame) (v u : View) (xs ys : List ℕ) (old : List Cell)
+    (count : len old ≡ len ys)
+    (d : With_size (waiting v old) xs (len xs + len ys) w.heap) (s : Has u ys w.heap)
+    (dest : C.valid (cap v (join xs ys))) (source : C.valid (cap u ys)) where
+  abbrev m : ℕ
+  m = len ys
+  abbrev j : ℕ
+  j = len xs
+  abbrev both : ℕ
+  both = j + m
+  abbrev start : State
+  start = calls_in image w g (fn 228) [ vector_at v.front.p, i (j + 1), vector_at u.front.p, i 1, i m ]
+  abbrev result : Rest
+  result = with_heap (out v xs ys w.heap) w
+  abbrev done : State → Type 0
+  done = Back_in image result g (vector_at v.front.p)
+  abbrev tested : Bool → State
+  tested b = after_test (moved 12 start) b
+  test : (b : Bool) → eqb m 0 ≡ b → moved 13 start ≡ tested b
+  test b e = ap (λ z. after_test (moved 12 start) (cond z true false)) e ∙ select b
+    where
+      select : (q : Bool) → after_test (moved 12 start) (cond q true false) ≡ tested q
+      select true = refl
+      select false = refl
+
+  -- No reference is constructed for an empty range.
+  empty : eqb m 0 ≡ true → done start
+  empty e = joined_in image result g (vector_at v.front.p) 13 start (tested true)
+    (test true e) (5, ap (λ h. got_back_in image (with_heap h w) g (vector_at v.front.p)) (sym (same e)))
+    where
+      same : eqb m 0 ≡ true → out v xs ys w.heap ≡ w.heap
+      same yes_ = rw yes_ refl
+
+  mod _ (positive : 0 < m) where
+    enough : both < 2 ^ 63
+    enough = omega (capacity v (join xs ys), length xs ys)
+    small : m < 2 ^ 63
+    small = omega (capacity u ys)
+
+    -- Check destination index and remaining length.
+    abbrev s1 : State
+    s1 = after_test (moved 8 (tested false)) true
+    to1 : moved 9 (tested false) ≡ s1
+    to1 =
+      let ok : less 0 m ≡ true = grind small in
+      ap (after_test (moved 8 (tested false))) ok
+    abbrev s2 : State
+    s2 = after_read (moved 28 s1) (some (some (tuple both)))
+    to2 : moved 29 s1 ≡ s2
+    to2 = reading (moved 28 s1) (todo (moved 28 s1)) (some (some (tuple both)))
+      (size_at (waiting v old) xs w.heap both d)
+    abbrev s3 : State
+    s3 = after_test (moved 3 s2) true
+    to3 : moved 4 s2 ≡ s3
+    to3 =
+      let ok : ltb (sub (j + 1) 1) both ≡ true = grind enough in
+      ap (after_test (moved 3 s2)) ok
+    abbrev s4 : State
+    s4 = after_read (moved 15 s3) (some (some (tuple both)))
+    to4 : moved 16 s3 ≡ s4
+    to4 = reading (moved 15 s3) (todo (moved 15 s3)) (some (some (tuple both)))
+      (size_at (waiting v old) xs w.heap both d)
+    abbrev s5 : State
+    s5 = after_test (moved 13 s4) true
+    to5 : moved 14 s4 ≡ s5
+    to5 =
+      let ok : at_most m (add (sub both (j + 1)) 1) ≡ true = grind enough in
+      ap (after_test (moved 13 s4)) ok
+
+    -- The same checks on the source start at index one.
+    abbrev s6 : State
+    s6 = after_read (moved 27 s5) (some (some (tuple m)))
+    to6 : moved 28 s5 ≡ s6
+    to6 = reading (moved 27 s5) (todo (moved 27 s5)) (some (some (tuple m))) (size_is u ys w.heap s)
+    abbrev s7 : State
+    s7 = after_test (moved 3 s6) true
+    to7 : moved 4 s6 ≡ s7
+    to7 =
+      let ok : ltb 0 m ≡ true = grind in
+      ap (after_test (moved 3 s6)) ok
+    abbrev s8 : State
+    s8 = after_read (moved 15 s7) (some (some (tuple m)))
+    to8 : moved 16 s7 ≡ s8
+    to8 = reading (moved 15 s7) (todo (moved 15 s7)) (some (some (tuple m))) (size_is u ys w.heap s)
+    abbrev s9 : State
+    s9 = after_test (moved 13 s8) true
+    to9 : moved 14 s8 ≡ s9
+    to9 =
+      let ok : at_most m (add (sub m 1) 1) ≡ true = grind small in
+      ap (after_test (moved 13 s8)) ok
+
+    -- Obtain the two MemoryRefs. Both starting cells are in range.
+    abbrev s10 : State
+    s10 = after_read (moved 40 s9) (some (some (element_at v.mem.p (offset v))))
+    to10 : moved 41 s9 ≡ s10
+    to10 = reading (moved 40 s9) (todo (moved 40 s9)) (some (some (element_at v.mem.p (offset v))))
+      (mem_at (waiting v old) xs w.heap both d)
+    abbrev s11 : State
+    s11 = after_value (moved 15 s10) (element_at v.mem.p (slot v j))
+    to11 : moved 16 s10 ≡ s11
+    to11 =
+      let a = waiting v old in
+      let size = capacity a xs in
+      let rest = joined old v.spare in
+      point_at a xs (moved 15 s10) d.1 (j + 1) j (omega (capacity v (join xs ys), length xs ys))
+        (omega enough) (omega)
+    abbrev s12 : State
+    s12 = after_read (moved 8 s11) (some (some (element_at u.mem.p (offset u))))
+    to12 : moved 9 s11 ≡ s12
+    to12 = reading (moved 8 s11) (todo (moved 8 s11)) (some (some (element_at u.mem.p (offset u))))
+      (mem_is u ys w.heap s)
+    abbrev s13 : State
+    s13 = after_value (moved 15 s12) (element_at u.mem.p (slot u 0))
+    to13 : moved 16 s12 ≡ s13
+    to13 = point_at u ys (moved 15 s12) s.1 1 0 (omega) refl (omega (capacity u ys))
+
+    -- Resume at the caller of unsafe_copyto!. Five further moves
+    -- return through _copyto_impl! and the outer method.
+    abbrev call : State
+    call = moved 4 s13
+    after : done call
+    after =
+      let w' = rest_of call in let g' = frame_of call in
+      let t = with_heap (out v xs ys w.heap) w' in
+      let l = element_at v.mem.p (slot v j) in
+      let r = element_at u.mem.p (slot u 0) in
+      let run_ = copy w' g' v u xs ys old count d s dest source in
+      let (k', e) = entered w' t g' 167 [ l, r, i m ] l run_ in
+      joined_in image result g (vector_at v.front.p) (1 + k') call
+        (got_back_in image t g' l) (more_moves 1 k' call ∙ e) (5, refl)
+
+    through : done (tested false)
+    through =
+      let step = joined_in image result g (vector_at v.front.p) in
+      let pointers = step 41 s9 s10 to10 (step 16 s10 s11 to11
+            (step 9 s11 s12 to12 (step 16 s12 s13 to13 (step 4 s13 call refl after)))) in
+      let src_checks = step 28 s5 s6 to6 (step 4 s6 s7 to7
+            (step 16 s7 s8 to8 (step 14 s8 s9 to9 pointers))) in
+      let dst_checks = step 29 s1 s2 to2 (step 4 s2 s3 to3
+            (step 16 s3 s4 to4 (step 14 s4 s5 to5 src_checks))) in
+      step 9 (tested false) s1 to1 dst_checks
+
+  pub fill : Back_in image (with_heap (out v xs ys w.heap) w) g (vector_at v.front.p)
+      (calls_in image w g (fn 228) [ vector_at v.front.p, i (len xs + 1), vector_at u.front.p, i 1, i (len ys) ])
+  fill = go (eqb m 0) refl
+    where
+      go : (b : Bool) → eqb m 0 ≡ b → done start
+      go true e = empty e
+      go false e = joined_in image result g (vector_at v.front.p) 13 start (tested false)
+        (test false e) (through (grind))

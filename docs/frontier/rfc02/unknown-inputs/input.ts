@@ -16,7 +16,7 @@ if (!fun || positionals.length > 2 || !mod || !/^[A-Z]\w*$/.test(mod))
   fail("use bun flatten.ts FUNCTION [Module] [--image ImageModule] [--source FILE.jl] [--line N]");
 export const imageName = basename(values.image ?? job.image ?? "ProgramsImage", ".antt");
 if (!/^[A-Z]\w*$/.test(imageName) || imageName === mod) fail("choose an image module in src distinct from the output");
-const image = readFileSync(`${import.meta.dir}/src/${imageName}.antt`, "utf8");
+export const image = readFileSync(`${import.meta.dir}/src/${imageName}.antt`, "utf8");
 const file = basename(values.source ?? job.source ?? "programs.jl");
 const source = file.replaceAll(".", "·").replaceAll(" ", "_");
 function select(line?: string | number) {
@@ -73,9 +73,10 @@ while (tail.op === "more") {
   const stem = label(args.length + 1);
   const name = names.has(stem + "0") ? stem + (args.length + 1) + "0" : stem + "0";
   names.add(name);
-  if (arg.op === "Any" && job.types?.[args.length] === "Vector{Int}") args.push({ kind: "vec", name });
+  const sequence = /^union\(Tuple,every\((#s[0-9]+#[0-9]+),named\(AbstractArray′,more\(typ\(var\(\1\)\),more\(bits\(Int64,1\),empty\)\)\)\)\)$/.test(shape(arg));
+  if ((sequence || arg.op === "Any") && job.types?.[args.length] === "Vector{Int}") args.push({ kind: "vec", name });
   else if (["Int64", "Any", "Integer", "var"].includes(arg.op) || shape(arg) === "union(Int128,union(Int64,union(UInt128,UInt64)))") args.push({ kind: "word", name });
-  else if (["AbstractVector", "Vector⟨Int64⟩", "named(Array′,more(typ(Int64),more(bits(Int64,1),empty)))", "named(Array′,more(typ(var(T)),more(bits(Int64,1),empty)))",
+  else if (["AbstractVector", "Vector", "Vector⟨Int64⟩", "named(Array′,more(typ(Int64),more(bits(Int64,1),empty)))", "named(Array′,more(typ(var(T)),more(bits(Int64,1),empty)))",
             "named(AbstractArray′,more(typ(var(T)),more(typ(var(N)),empty)))"].includes(shape(arg).replace(/#\d+/g, "")))
     args.push({ kind: "vec", name });
   else {

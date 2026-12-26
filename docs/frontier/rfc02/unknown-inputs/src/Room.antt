@@ -1,0 +1,146 @@
+-- From concrete paths to one call rule. The caller describes only a
+-- vector name, its list, and other live names it wants preserved.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌^◌, ◌*◌, ◌<◌, ◌≤◌
+from native.Decide use dec_le
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌, inl, inr
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from julia.Lists use len
+from julia.Maps use get, get-put_other
+from julia.State use Frame, Map, Obj, Ref, State
+from unknown.BaseCalls use Reaches
+from unknown.Common use fn, i
+from unknown.Growth use Back, Free, Live, after_new, after_write, away, split_at, ticket, to_front, unused
+from unknown.Local use Rest, calls_in, with_heap
+from unknown.Memories use memory_of
+from unknown.Objects use fresh
+from unknown.Prepare use Refused, blank, new_target, reserve
+from unknown.PushImage use image
+from unknown.GrowEnd use spare, grow_short, grow_close, grow_far, reject_short, reject_close
+from unknown.Relocate use Target, frame, has, linked, target
+from unknown.Vector use vector_at
+from unknown.Windows use
+    Apart, Has, Same, View, cap, capacity, cells, offset, sized, elsewhere
+use unknown.Capacity as C
+from julia.Rows use unit
+from unknown.Common use moved
+from unknown.Growth use fits, request
+from unknown.History use resources
+
+abbrev pub call : Rest → Frame → Ref → ℕ → State
+call w g p d = calls_in image w g (fn 140) [ vector_at p, i d ]
+
+abbrev pub Blocked : View → List ℕ → ℕ → Type 0
+Blocked v xs d = (len v.spare < d) × (offset v ≤ split_at (len xs + d)) × (2 ^ 63 ≤ request v xs d * 9)
+
+-- u is the intermediate heap before the size write. This lets the
+-- caller use the same rule whether it will fill the new slots or not.
+pub record Ready (w : Rest) (v : View) (xs : List ℕ) (d : ℕ) (keep : Ref → Type 0) : Type 0 where
+  pub u : Rest
+  pub out : View
+  pub free : Free u
+  pub eq : out.front.p ≡ v.front.p
+  pub origin : offset out ≤ offset v
+  pub size : (cap out xs ≡ cap v xs) ⊎ (cap out xs ≡ request v xs d)
+  pub holds : Has out xs u.heap
+  pub separate : Apart out keep
+  pub valid : C.valid (cap out xs)
+  pub kept : Same keep w.heap u.heap
+  pub room : d ≤ len out.spare
+  pub run : (r : Rest) (f : Frame) → Back r (with_heap (sized out (len xs + d) u.heap) u) f unit
+    (call (resources r w) f v.front.p d)
+
+abbrev pub result : {w : Rest} {v : View} {xs : List ℕ} {d : ℕ} {keep : Ref → Type 0} → Ready w v xs d keep → Rest
+result {w} {v} {xs} {d} a = with_heap (sized a.out (len xs + d) a.u.heap) a.u
+
+mod _ {w : Rest} {v : View} {xs : List ℕ} {d : ℕ} {keep : Ref → Type 0} (a : Ready w v xs d keep) where
+  pub free_after : Free (result a)
+  free_after = after_write a.u (result a) a.free refl
+    (λ q k. elsewhere q a.out.front.p _ a.u.heap (unused a.u a.out xs a.holds q k).0)
+
+  pub same_after : Same keep w.heap (result a).heap
+  same_after q k = elsewhere q a.out.front.p _ a.u.heap (a.separate q k).0 ∙ a.kept q k
+
+-- Before a copy, both the original header and the destination Memory
+-- exist. Updating those two names preserves every unused name.
+empty_elsewhere : (v : View) (xs : List ℕ) (h : Map Obj) (t : Target v xs h)
+    → Apart t.out (λ q. get q h ≡ none)
+empty_elsewhere v xs h t q e =
+  (λ d. clash (sym e ∙ ap (λ p. get p h) (d ∙ ap (λ b. b.p) t.front) ∙ t.src.0),
+   λ d. clash (sym e ∙ ap (λ p. get p h) d ∙ t.dst))
+  where
+    clash : {o : Obj} → none ≢ some o
+    clash h = absurd cc
+
+mod _ (w : Rest) (v : View) (xs : List ℕ) (d : ℕ) (keep : Ref → Type 0)
+    (h : Has v xs w.heap) (sep : Apart v keep) (valid : C.valid (cap v xs)) (fit : fits v xs d)
+    (free : Free w) (live : Live keep w) where
+  via_copy : (u : Rest) (t : Target v xs u.heap) → Free u → Apart t.out keep
+      → offset t.out ≤ offset v → C.valid (cap t.out xs) → (cap t.out xs ≡ cap v xs) ⊎ (cap t.out xs ≡ request v xs d)
+      → d ≤ len t.out.spare → Same keep w.heap u.heap
+      → ((r : Rest) (f : Frame) → Back r (with_heap (sized t.out (len xs + d) (linked v xs u.heap t)) u) f unit
+          (call (resources r w) f v.front.p d))
+      → Ready w v xs d keep
+  via_copy u t available apart off ok sizes room same run =
+    let b = with_heap (linked v xs u.heap t) u in
+    let other = frame v xs u.heap t (λ q. get q u.heap ≡ none)
+          (unused u v xs t.src) (empty_elsewhere v xs u.heap t) in
+    record {
+      u = b; out = t.out; free = after_write u b available refl other;
+      eq = ap (λ z. z.p) t.front; origin = off; size = sizes;
+      holds = has v xs u.heap t; separate = apart; valid = ok;
+      kept = λ q k. frame v xs u.heap t keep sep apart q k ∙ same q k; room = room; run = run
+    }
+
+  move_front : len v.spare < d → split_at (len xs + d) < offset v → Ready w v xs d keep
+  move_front empty far =
+    let (t, loc, off, count) = target v xs w.heap v.mem (cells v xs) (to_front (len xs + d))
+          h v.apart h.1 (omega) (omega (capacity v xs)) in
+    let apart : Apart t.out keep = λ q k.
+          (λ e. (sep q k).0 (e ∙ ap (λ z. z.p) t.front), λ e. (sep q k).1 (e ∙ ap (λ z. z.p) loc)) in
+    via_copy w t free apart (omega) (omega) (inl count) (omega (capacity t.out xs, capacity v xs)) (λ q k. refl)
+      (λ r f. grow_far (resources r w) f v xs d h valid fit empty far t loc count off)
+
+  replace : len v.spare < d → offset v ≤ split_at (len xs + d) → C.valid (request v xs d) → Ready w v xs d keep
+  replace empty close ok =
+    let n = request v xs d in let b = n * 8 in let u = reserve w n in
+    let enough : offset v + (len xs + d) ≤ n = omega in
+    let (t, loc, off, count) = new_target w v xs n h free ok (omega) in
+    let name = ap (λ z. z.p) loc in
+    let fresh_name : (q : Ref) → keep q → q ≢ (fresh w b).p = λ q k. away w q (live q k) (ticket w) free (omega) in
+    let apart : Apart t.out keep = λ q k.
+          (λ e. (sep q k).0 (e ∙ ap (λ z. z.p) t.front), λ e. fresh_name q k (e ∙ name)) in
+    let obj = memory_of (fresh w b).at b (blank n) in
+    let same : Same keep w.heap u.heap = λ q k. get-put_other q (fresh w b).p obj w.heap (fresh_name q k) in
+    let done = via_copy u t (after_new w b obj free) apart (omega) (omega) (inr count) (omega (capacity t.out xs)) same in
+    elim (dec_le (offset v) (len xs + d)) [
+      yes short ↦ done (λ r f. grow_short (resources r w) f v xs d h valid fit empty short ok free t name off)
+    | no long ↦ done (λ r f. grow_close (resources r w) f v xs d h valid fit empty (omega long) close ok free t name off) ]
+
+  pub success : ¬ Blocked v xs d → Ready w v xs d keep
+  success ok = elim (dec_le d (len v.spare)) [
+      yes room ↦ record { u = w; out = v; free = free; eq = refl; origin = omega; size = inl refl;
+        holds = h; separate = sep; valid = valid; kept = λ q k. refl; room = room;
+        run = λ r f. spare (resources r w) f v xs d h valid fit room }
+    | no empty ↦ elim (dec_le (offset v) (split_at (len xs + d))) [
+        no far ↦ move_front (omega empty) (omega far)
+      | yes close ↦ elim (dec_le (2 ^ 63) (request v xs d * 9)) [
+          yes too_big ↦ absurd (ok (omega empty, close, too_big))
+        | no small ↦ replace (omega empty) close (omega small) ] ] ]
+
+pub failure : (w : Rest) (v : View) (xs : List ℕ) (d : ℕ)
+    → Has v xs w.heap → C.valid (cap v xs) → fits v xs d → Blocked v xs d → (r : Rest) (f : Frame)
+    → Reaches (moved 1 (call (resources r w) f v.front.p d)) (Refused w)
+failure w v xs d h valid fit (empty, close, large) r f = elim (dec_le (offset v) (len xs + d)) [
+    yes short ↦ reject_short (resources r w) f v xs d h valid fit empty short large
+  | no long ↦ reject_close (resources r w) f v xs d h valid fit empty (omega long) close large ]
+
+pub decide : (v : View) (xs : List ℕ) (d : ℕ) → Blocked v xs d ⊎ ¬ Blocked v xs d
+decide v xs d = elim (dec_le d (len v.spare)) [
+    yes room ↦ inr (λ b. absurd (omega b.0))
+  | no empty ↦ elim (dec_le (offset v) (split_at (len xs + d))) [
+      no far ↦ inr (λ b. far b.1)
+    | yes close ↦ elim (dec_le (2 ^ 63) (request v xs d * 9)) [
+        yes large ↦ inl (omega empty, close, large)
+      | no fits ↦ inr (λ b. fits b.2) ] ] ]

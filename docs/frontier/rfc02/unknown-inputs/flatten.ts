@@ -1,8 +1,20 @@
 // Keep a refusal on one line. TRACE includes the normal forms and checker diagnostic.
 try {
   const args = process.argv.slice(2);
-  if (["--build", "--all", "--base"].includes(args[0]!)) (await import("./workflow")).workflow(args);
-  else await import("./emit");
+  if (["--build", "--all", "--base", "--growth"].includes(args[0]!)) (await import("./workflow")).workflow(args);
+  else {
+    const { job } = await import("./input");
+    const { generate } = await import("./checker");
+    if (job.proof === "grow") generate((await import("./growth")).build, true);
+    else if (job.proof === "pop") generate((await import("./pop")).build, true);
+    else if (job.proof === "builder") generate((await import("./builder")).build, true);
+    else if (job.proof === "collect") generate((await import("./range")).build, true);
+    else if (job.proof === "resize") generate((await import("./resize")).build, true);
+    else if (job.proof === "push") generate((await import("./push")).build, true);
+    else if (job.proof === "append") generate((await import("./append")).build, true);
+    else if (job.proof === "filter") generate((await import("./filter")).build, true);
+    else await import("./emit");
+  }
 } catch (error) {
   const message = error instanceof Error ? error.message : String(error);
   console.error(process.env.TRACE ? error : message.replace(/^stops: /, "").replace(/\s+/g, " ").slice(0, 360));

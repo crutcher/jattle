@@ -1,0 +1,136 @@
+-- From concrete paths to one call rule. The caller describes only a
+-- vector name, its list, and other live names it wants preserved.
+from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌<◌, ◌≤◌
+from native.Decide use dec_le
+from julia.Maps use get
+from std.Option use none
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use subst, refl, sym, ◌∙◌, ◌≡◌
+from julia.Lists use join, len
+from julia.State use Frame, Ref, State
+from julia.Rows use unit
+from unknown.History use carried, resources
+from unknown.BaseCalls use Reaches
+from unknown.Common use fn, i
+from unknown.Growth use Back, Free, Live, after_write, fits, request, split_at, unused
+from unknown.Local use Rest, calls_in, with_heap
+from unknown.Prepare use Refused
+from unknown.PushImage use image
+use unknown.Push as P
+use unknown.Room as R
+from unknown.Vector use vector_at
+from unknown.Windows use
+    Apart, Has, Holds, Same, View, advance, cap, capacity, capacity_after, extend, framed, offset, sized, pushed
+use unknown.Capacity as C
+
+abbrev pub call : Rest → Frame → Ref → ℕ → State
+call w g p y = calls_in image w g (fn 138) [ vector_at p, i y ]
+
+-- The exact complement of a successful push in a valid Memory.
+abbrev pub Full : View → List ℕ → Type 0
+Full v xs = (len v.spare ≡ 0) × (offset v ≤ split_at (len xs + 1)) × (C.limit ≤ cap v xs)
+
+-- Details used in an induction starting with an empty vector.
+abbrev pub Size : ℕ → ℕ → Type 0
+Size m n = (n ≡ m) ⊎ ((m < C.limit) × (n ≡ C.capacity m))
+
+pub record Success (w : Rest) (g : Frame) (v : View) (xs : List ℕ) (y : ℕ) (keep : Ref → Type 0) : Type 0 where
+  pub result : Rest
+  pub out : View
+  pub free : Free result
+  pub eq : out.front.p ≡ v.front.p
+  pub origin : offset out ≤ offset v
+  pub size : Size (cap v xs) (cap out (join xs [ y ]))
+  pub holds : Has out (join xs [ y ]) result.heap
+  pub separate : Apart out keep
+  pub valid : C.valid (cap out (join xs [ y ]))
+  pub kept : Same keep w.heap result.heap
+  pub run : Back w result g (vector_at v.front.p) (call w g v.front.p y)
+
+-- Asking for a single cell never increases the overallocation chosen
+-- from the old capacity. This is what makes the size threshold exact.
+one : (v : View) (xs : List ℕ) → C.valid (cap v xs) → request v xs 1 ≡ C.capacity (cap v xs)
+one v xs valid = omega (C.enough (cap v xs) valid, capacity v xs)
+
+classify : (m n : ℕ) → C.valid m → C.valid n → (n ≡ m) ⊎ (n ≡ C.capacity m) → Size m n
+classify m n v u (inl e) = inl e
+classify m n v u (inr e) = elim (dec_le C.limit m) [
+    yes bad ↦ absurd (omega (C.above m v bad))
+  | no ok ↦ inr (omega ok, e) ]
+
+blocking : (v : View) (xs : List ℕ) → C.valid (cap v xs) → R.Blocked v xs 1 → Full v xs
+blocking v xs valid (empty, close, large) = elim (dec_le C.limit (cap v xs)) [
+    yes bad ↦ (omega, close, bad)
+  | no ok ↦ absurd (omega (one v xs valid, C.below (cap v xs) valid (omega ok))) ]
+
+pub success : (w : Rest) (g : Frame) (v : View) (xs : List ℕ) (y : ℕ) (keep : Ref → Type 0)
+    → Has v xs w.heap → Apart v keep → C.valid (cap v xs)
+    → Free w → Live keep w → ¬ Full v xs → Success w g v xs y keep
+success w g v xs y keep h sep valid free live ok =
+  let fit : fits v xs 1 = omega (capacity v xs) in
+  let z = R.success w v xs 1 keep h sep valid fit free live (λ b. ok (blocking v xs valid b)) in
+  let a = z.out in let u = z.u in let room = z.room in
+  let b = with_heap (pushed a xs y u.heap) u in
+  let other = framed a xs u.heap y (λ q. get q u.heap ≡ none) z.holds room (unused u a xs z.holds) in
+  let count = capacity_after a xs y room in
+  let sizes = classify (cap v xs) (cap a xs) valid z.valid (rw (← one v xs valid) z.size) in
+  let next : len xs + 1 ≡ suc (len xs) = omega in
+  let run = P.push w u g a xs y z.holds z.valid room (λ r f.
+        subst (λ p. Back r (with_heap (sized a (suc (len xs)) u.heap) u) f unit (R.call (resources r w) f p 1))
+          (sym z.eq) (rw (← next) (z.run r f))) in
+  record {
+    result = b; out = advance a; free = after_write u b z.free refl other;
+    eq = z.eq; origin = z.origin; size = rw count sizes;
+    holds = extend a xs u.heap y z.holds room; separate = z.separate; valid = rw count z.valid;
+    kept = λ q k. framed a xs u.heap y keep z.holds room z.separate q k ∙ z.kept q k;
+    run = rw (← z.eq) run
+  }
+
+pub failure : (w : Rest) (g : Frame) (v : View) (xs : List ℕ) (y : ℕ)
+    → Has v xs w.heap → C.valid (cap v xs) → Full v xs → Reaches (call w g v.front.p y) (Refused w)
+failure w g v xs y h valid (empty, close, large) =
+  let blocked : R.Blocked v xs 1 = (omega, close, rw (one v xs valid) (C.above (cap v xs) valid large)) in
+  P.through w g v y (Refused w) (λ r f. R.failure w v xs 1 h valid (omega (capacity v xs)) blocked (carried r w) f)
+
+-- The public result hides the old and new representations. Even if
+-- the old Memory stays in the heap, the next call only needs Holds.
+abbrev pub Appended : Rest → Frame → Ref → List ℕ → ℕ → (Ref → Type 0) → Type 0
+Appended w g p xs y keep = (u : Rest) × Free u × Holds p (join xs [ y ]) keep u.heap
+  × Same keep w.heap u.heap × Back w u g (vector_at p) (call w g p y)
+
+mod _ (w : Rest) (g : Frame) (p : Ref) (xs : List ℕ) (y : ℕ) (keep : Ref → Type 0)
+    (free : Free w) (live : Live keep w) where
+  pub push_if : (a : Holds p xs keep w.heap) → ¬ Full a.0 xs → Appended w g p xs y keep
+  push_if (v, e, h, apart, valid) ok =
+    let z = success w g v xs y keep h apart valid free live ok in
+    rw (← e) (z.result, z.free, (z.out, z.eq, z.holds, z.separate, z.valid), z.kept, z.run)
+
+  -- A bound in terms of the length alone covers even the largest
+  -- possible prefix for which Julia would choose reallocation.
+  pub push : Holds p xs keep w.heap → len xs + split_at (len xs + 1) < C.limit → Appended w g p xs y keep
+  push a small = push_if a (λ bad. absurd (omega (capacity a.0 xs, bad.0, bad.1, bad.2)))
+
+  pub all : Holds p xs keep w.heap → Appended w g p xs y keep ⊎ Reaches (call w g p y) (Refused w)
+  all a = elim (dec_le 1 (len a.0.spare)) [
+      yes room ↦ inl (push_if a (λ b. absurd (omega b.0)))
+    | no empty ↦ elim (dec_le (offset a.0) (split_at (len xs + 1))) [
+        no far ↦ inl (push_if a (λ b. far b.1))
+      | yes close ↦ elim (dec_le C.limit (cap a.0 xs)) [
+          no fits ↦ inl (push_if a (λ b. fits b.2))
+        | yes large ↦ inr (rw (← a.1) (failure w g a.0 xs y a.2 a.4 (omega empty, close, large))) ] ] ]
+
+-- This is the largest vector any successful Memory allocation for
+-- Int64 can hold. At that length neither end has any unused cells.
+abbrev pub maximum : ℕ
+maximum = 1024819115206086200
+
+pub bound : (w : Rest) (p : Ref) (xs : List ℕ) (keep : Ref → Type 0)
+    → Holds p xs keep w.heap → len xs ≤ maximum
+bound w p xs keep (v, name, h, apart, valid) = omega (capacity v xs)
+
+pub at_maximum : (w : Rest) (g : Frame) (p : Ref) (xs : List ℕ) (y : ℕ) (keep : Ref → Type 0)
+    → Holds p xs keep w.heap → len xs ≡ maximum → Reaches (call w g p y) (Refused w)
+at_maximum w g p xs y keep (v, name, h, apart, valid) size =
+  let length = capacity v xs in
+  rw (← name) (failure w g v xs y h valid (omega, omega, omega))

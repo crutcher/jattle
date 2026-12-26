@@ -227,7 +227,7 @@ function explore(c: Context, first = true, count = 0, level = 0): Tree {
       const vs = items(y);
       const { xs, has, a } = track(c, j);
       const item = vs[1]!;
-      if (item.op === "ref") fail("reading Memory capacity needs a proof for the spare cells and a changing vector header");
+      if (item.op === "ref") fail("the ordinary path generator cannot read Memory capacity here. Use a checked growth rule for this call site");
       if (item.op !== "item") fail("expected a MemoryRef");
       const fresh = vs.length === 4 && vs[2]!.op === "bits";
       const raw = fresh ? word(vs[2]!) : show(nice(item.args[2]!), true);

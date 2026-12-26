@@ -1,0 +1,123 @@
+-- Vectors built by push! alone, starting with Int[]. In particular, the
+-- first element stays at offset zero. One finite calculation checks all
+-- capacity changes up to the first request that cannot fit.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+from julia.Lists use join, len
+from julia.Maps use get-put, get-put_other
+from julia.State use Frame, Obj, Ref
+from unknown.Append use Full, Size, call, failure, success
+from unknown.BaseCalls use Reaches
+from unknown.Common use i, more_moves, moved
+from unknown.Growth use Back, Free, Live, after_new, allocate, away, entered, ticket
+from unknown.History use consecutive
+from unknown.Local use Rest
+from unknown.Memories use memory_of
+from unknown.Objects use fresh
+from unknown.Prepare use Refused, reserve, failed
+from unknown.Reads use next_verb
+from unknown.Vector use vector_at, vector_of
+from unknown.Windows use Apart, Has, Holds, Same, View, cap, capacity, offset
+use unknown.Capacity as C
+
+abbrev pub last : ℕ
+last = 928768840709055096
+
+abbrev sequence : ℕ → ℕ → Bool
+sequence zero m = eqb m last
+sequence (suc k) m = cond (ltb m C.limit) (sequence k (C.capacity m)) (eqb 0 1)
+
+abbrev pub Scheduled : ℕ → Type 0
+Scheduled m = (k : ℕ) × (sequence k m ≡ true)
+
+pub from_empty : Scheduled 0
+from_empty = (150, refl)
+
+mod _ (m : ℕ) where
+  final : (k : ℕ) → sequence k m ≡ true → C.limit ≤ m → m ≡ last
+  final zero e large = grind
+  final (suc k) e large = let no : ltb m C.limit ≡ eqb 0 1 = grind in absurd (clash (rw no at e))
+    where
+      clash : eqb 0 1 ≢ true
+      clash t = absurd cc
+
+  next : (k : ℕ) → sequence k m ≡ true → m < C.limit → Scheduled (C.capacity m)
+  next zero e small = absurd (grind e)
+  next (suc k) e small = let yes_ : ltb m C.limit ≡ true = grind in (k, rw yes_ at e)
+
+  forward : (n : ℕ) → Scheduled m → Size m n → Scheduled n
+  forward n a (inl eq) = rw eq a
+  forward n (k, e) (inr (small, eq)) = rw eq (next k e small)
+
+abbrev pub Building : Ref → List ℕ → (Ref → Type 0) → Rest → Type 0
+Building p xs keep w = (a : Holds p xs keep w.heap) × (offset a.0 ≡ 0) × Scheduled (cap a.0 xs) × Free w
+
+pub still_live : (keep : Ref → Type 0) (w u : Rest) → Live keep w → Same keep w.heap u.heap → Live keep u
+still_live keep w u live same q k e = live q k (sym (same q k) ∙ e)
+
+-- Int[] makes a Memory of length zero, then the vector header.
+mod _ (w : Rest) where
+  abbrev base : Rest
+  base = reserve w 0
+  abbrev pub name : Ref
+  name = (fresh base 24).p
+  abbrev obj : Obj
+  obj = vector_of (fresh base 24).at 24 (fresh w 0).p 0
+  abbrev pub initial : Rest
+  initial = allocate base 24 obj
+
+  pub begin : (keep : Ref → Type 0) → Free w → Live keep w
+      → Building name [] keep initial × Same keep w.heap initial.heap
+  begin keep free live =
+    let a = fresh base 24 in let b = fresh w 0 in
+    let v : View = record { front = a; mem = b; before = []; spare = []; apart = λ e. consecutive w 0 24 (sym e) } in
+    let memory = memory_of b.at 0 [] in
+    let has : Has v [] initial.heap = (get-put name obj base.heap,
+          get-put_other b.p name obj base.heap (consecutive w 0 24) ∙ get-put b.p memory w.heap) in
+    let unused = after_new w 0 memory free in
+    let no_mem : (q : Ref) → keep q → q ≢ b.p = λ q k. away w q (live q k) (ticket w) free (omega) in
+    let kept : Same keep w.heap base.heap = λ q k. get-put_other q b.p memory w.heap (no_mem q k) in
+    let here = still_live keep w base live kept in
+    let no_header : (q : Ref) → keep q → q ≢ name = λ q k. away base q (here q k) (ticket base) unused (omega) in
+    let apart : Apart v keep = λ q k. (no_header q k, no_mem q k) in
+    (((v, refl, has, apart, omega), refl, from_empty, after_new base 24 obj unused),
+      λ q k. get-put_other q name obj base.heap (no_header q k) ∙ kept q k)
+
+mod _ (w : Rest) (g : Frame) (p : Ref) (xs : List ℕ) (y : ℕ) (keep : Ref → Type 0) where
+  pub append : Building p xs keep w → Live keep w → len xs < last
+      → (u : Rest) × Building p (join xs [ y ]) keep u × Same keep w.heap u.heap
+        × Back w u g (vector_at p) (moved 1 (call w g p y))
+  append ((v, eq, h, apart, valid), start_, (k, path), free) live short =
+    let m = cap v xs in
+    let ok : ¬ Full v xs = λ bad.
+          absurd (omega (capacity v xs, bad.0, final m k path bad.2)) in
+    let r = success w g v xs y keep h apart valid free live ok in
+    let out = r.out in
+    let act : Building v.front.p (join xs [ y ]) keep r.result =
+          ((out, r.eq, r.holds, r.separate, r.valid), omega r.origin,
+           forward m (cap out (join xs [ y ])) (k, path) r.size, r.free) in
+    rw (← eq) (r.result, act, r.kept,
+      entered w r.result g 138 [ vector_at v.front.p, i y ] (vector_at v.front.p) r.run)
+
+  pub exhausted : Building p xs keep w → len xs ≡ last
+      → Reaches (moved 1 (call w g p y)) (Refused w)
+  exhausted ((v, eq, h, apart, valid), start_, (k, path), free) size =
+    let m = cap v xs in let e = capacity v xs in
+    let big : C.limit ≤ m = omega in
+    let full = final m k path big in
+    let bad = failure w g v xs y h valid (omega, omega, big) in
+    rw (← eq) (entered_failure v.front.p bad)
+    where
+      entered_failure : (q : Ref) → Reaches (call w g q y) (Refused w)
+          → Reaches (moved 1 (call w g q y)) (Refused w)
+      entered_failure q (zero, r) = absurd (clash r.2)
+        where
+          clash : next_verb (call w g q y) ≢ failed
+          clash t = absurd cc
+      entered_failure q (suc n, r) =
+        let s = call w g q y in let count : 1 + n ≡ suc n = omega in
+        (n, subst (Refused w) (ap (λ j. moved j s) (sym count) ∙ more_moves 1 n s) r)

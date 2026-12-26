@@ -43,25 +43,25 @@ function run(...command: string[]): string {
   const p = Bun.spawnSync(["nice", "-n", "19", antt, ...command], { cwd: here });
   if (p.exitCode !== 0 && process.env.TRACE && process.env.EVAL_WORK) writeFileSync(process.env.EVAL_WORK + "/" + mod + ".antt", readFileSync(file));
   if (p.exitCode !== 0) {
-    if (process.env.TRACE) console.error(command.join(" "), p.stderr.toString(), p.stdout.toString().slice(0, 450));
+    if (process.env.TRACE) console.error(command.join(" "), p.stderr.toString(), p.stdout.toString().slice(0, 6000));
     fail(`AnTT could not ${command[0] === "nf" ? "follow a path in" : "check the proof for"} ${fun}. Set TRACE=1 for details.`);
   }
   return p.stdout.toString();
 }
 
 export let questions = 0;
-function normal(body: string) {
-  writeFileSync(file, source(body));
+export function normal(body: string, raw = false) {
+  writeFileSync(file, raw ? body : source(body));
   questions++;
   return run("nf", "--whole", "-j", "1", "--process-memory", "3GiB", file, "question")
     .trim().replace(/^λ [^.]*\. /, "");
 }
 export const ask = (body: string) => parse(normal(body));
 const scans = new Map<string, [number, T, number]>();
-export function query(body: string): [number, T, number] {
+export function query(body: string, raw = false): [number, T, number] {
   const saved = scans.get(body);
   if (saved) return saved;
-  const result = normal(body);
+  const result = normal(body, raw);
   const pair = /^\((\d+), (\d+), ([\s\S]*)\)$/.exec(result);
   if (!pair) fail("scan stuck: " + result.slice(0, 260));
   if (process.env.TRACE) console.error(result.slice(0, 250));
@@ -87,16 +87,17 @@ function unfold(body: string) {
 
 // Probe in the destination module, then check the real proof. On a refusal
 // put both the old module and the module index back as they were.
-export function generate(build: () => string) {
+export function generate(build: () => string, raw = false) {
   const add = !before.includes(`pub mod ${mod}\n`);
   if (add) writeFileSync(lib, before + `pub mod ${mod}\n`);
   try {
     if (job.compact) compact(ask);
     const body = build().replace(/(?<=\S) {2,}/g, " ");
     const note = banner + " from the lowered code of `" + fun + "` and the definition's own runs.\n";
-    const hand = job.invariant ? "\n-- The invariant supplied with the probes.\n" + job.invariant + "\n" : "";
-    writeFileSync(file, note + source((job.compact ? unfold(body) : body) + hand));
+    const hand = !raw && job.invariant ? "\n-- The invariant supplied with the probes.\n" + job.invariant + "\n" : "";
+    writeFileSync(file, note + (raw ? body + hand : source((job.compact ? unfold(body) : body) + hand)));
     run("check", "-j", "2", "--process-memory", "4GiB", file);
+    if (raw) console.log(mod, readFileSync(file, "utf8").trimEnd().split("\n").length, "lines,", questions, "queries");
   } catch (e) {
     if (previous === undefined) rmSync(file, { force: true });
     else writeFileSync(file, previous);

@@ -11,7 +11,7 @@ nice -n 19 bun flatten.ts --build 'push!'
 
 The first command regenerates the arithmetic suite and runs a separate
 Julia check of `gcd`. `base/regenerate.sh` calls the same command.
-The second checks a method with an array loop. The last is a refusal probe.
+The second checks a method with an array loop. The last checks the methods in the growth image.
 
 [gcd.jl](gcd.jl) collects methods in a shared image. The selection in
 [the catalog](../catalog.ts) names a source file and line. The script finds
@@ -46,7 +46,11 @@ generated loop equation. [Reversal](../src/Reversal.antt) proves the result
 for vectors at offset zero with length below 2^63. The same header returns,
 the elements are reversed and the spare cells are unchanged.
 
-[push.jl](push.jl) reaches a read of the backing Memory's capacity.
-Growth can consume spare cells, replace the backing Memory and change the
-header. The current vector relation fixes the header and spare cells.
-A proof of growth needs a new relation for those changes.
+[push.jl](push.jl) selects several methods from a single image. They share
+the proof of `_growend!`, including copying from a nonzero offset. The
+`squares` block gives the list after k iterations. The script derives the
+pushed word for squares and cubes. The same loop with `i*(i+1)` stops
+at the expression printer before the script checks the invariant.
+[range.jl](range.jl) selects collection of a unit range in a second image.
+See [Growing vectors](../README.md#growing-vectors) for the call rules,
+size limits, costs and the three probes in [beyond.jl](beyond.jl).

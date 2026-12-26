@@ -1,0 +1,193 @@
+-- The last call in filter. Request the vector's current length, which
+-- either leaves the backing store alone or copies into an exact fit.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use eqb, leb
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from julia.Lists use each, join, len
+from julia.Maps use get, get-put, get-put_other, put-put_same
+from julia.State use Cell, Frame, Obj, Ref, State
+from julia.Verbs use change, obj_set
+from unknown.Arrays use contents, tuple, word
+from unknown.BaseCalls use hop
+from unknown.Capacity use valid, div_eight, fits_div
+from unknown.Common use at_most, fn, i, less, more_moves, moved, sub, together
+from unknown.History use resources
+from unknown.Growth use Back, Free, Live, after_new, after_write, allocate, away, divide, entered, measure, ticket
+from unknown.Local use Rest, calls_in, frame_of, got_back_in, rest_of, with_heap
+from unknown.Memories use element_at, memory_of
+from unknown.Objects use Loc, fresh
+from unknown.Prepare use blank, count, fresh_header, making, reserve, reserving, retained
+from unknown.PushImage use image
+from unknown.Reads use after_read, after_test, after_value, doing, reading, todo
+from unknown.Relocate use word_count
+from unknown.Vector use vector_at
+from unknown.Windows use Apart, Has, Holds, Same, View, cap, capacity, mem_is, offset, size_is
+use unknown.CopyRun as Copy
+
+abbrev pub call : Rest → Frame → Ref → List ℕ → State
+call w g p xs = calls_in image w g (fn 249) [ vector_at p, i (len xs) ]
+
+-- The allocation is fresh. Copying all cells leaves one new object,
+-- even in the empty case where unsafe_copyto! skips memmove.
+abbrev dest : Rest → List ℕ → Loc
+dest w xs = fresh w (len xs * 8)
+abbrev block : Rest → List ℕ → Obj
+block w xs = memory_of (dest w xs).at (len xs * 8) (contents xs [])
+abbrev packed : Rest → List ℕ → Rest
+packed w xs = allocate w (len xs * 8) (block w xs)
+abbrev linked : Rest → View → List ℕ → Rest
+linked w v xs =
+  let u = packed w xs in
+  with_heap (change v.front.p (obj_set 0 (some (element_at (dest w xs).p 0))) u.heap) u
+
+whole : (cs : List Cell) → join cs [] ≡ cs
+whole [] = refl
+whole (c ∷ cs) = ap (λ t. c ∷ t) (whole cs)
+
+copied : (w : Rest) (xs : List ℕ)
+    → Copy.after (dest w xs) [] (each word xs) [] (reserve w (len xs)).heap ≡ (packed w xs).heap
+copied w [] = refl
+copied w (x ∷ xs) =
+  let ys = x ∷ xs in let a = dest w ys in
+  let nonempty : eqb (len (each word ys)) 0 ≡ false = grind in
+  rw nonempty (put-put_same a.p (block w ys) (memory_of a.at a.bytes (blank (len ys))) w.heap)
+
+mod _ (w : Rest) (v : View) (xs : List ℕ) (has : Has v xs w.heap) (fit : valid (cap v xs)) (free : Free w) where
+  abbrev out : View
+  out = record { front = v.front; mem = dest w xs; before = []; spare = [];
+                 apart = fresh_header w v xs (len xs) has free }
+
+  copy : (u : Rest) (g : Frame) → u.heap ≡ (reserve w (len xs)).heap
+      → Back u (with_heap (packed w xs).heap u) g (element_at out.mem.p 0)
+        (calls_in image u g (fn 167) [ element_at out.mem.p 0, element_at v.mem.p (offset v), i (len xs) ])
+  copy u g heap =
+    let n = len xs in let old = blank n in
+    let hd = rw (← heap) at (get-put out.mem.p (memory_of out.mem.at out.mem.bytes old) w.heap) in
+    let hs = rw (← heap) at (retained w v xs n has free).1 in
+    let size = word_count xs in let room = capacity v xs in
+    let run = Copy.run u g out.mem v.mem [] old [] v.before (each word xs) v.spare
+          (rw (whole old) hd) hs (count n ∙ sym size) (omega) (omega) (omega) in
+    rw heap (rw (heap, copied w xs, size) at run)
+
+  front : get v.front.p (packed w xs).heap ≡ get v.front.p w.heap
+  front = get-put_other v.front.p out.mem.p (block w xs) w.heap out.apart
+
+  enough : valid (len xs)
+  enough = omega (capacity v xs)
+
+  changed : Has out xs (linked w v xs).heap
+  changed = rw (front, has.0) (get-put v.front.p _ (packed w xs).heap,
+      get-put_other out.mem.p v.front.p _ (packed w xs).heap (λ e. out.apart (sym e))
+        ∙ get-put out.mem.p (block w xs) w.heap)
+
+  free_after : Free (linked w v xs)
+  free_after =
+    let unused = after_new w (len xs * 8) (block w xs) free in
+    let u = packed w xs in
+    after_write u (linked w v xs) unused refl (λ q dead.
+      rw (front, has.0) (get-put_other q v.front.p _ u.heap
+        (λ e. absurd (clash (sym dead ∙ ap (λ r. get r u.heap) e ∙ front ∙ has.0)))))
+    where
+      clash : {o : Obj} → none ≢ some o
+      clash e = absurd cc
+
+  mod _ (keep : Ref → Type 0) (apart : Apart v keep) (live : Live keep w) where
+    separate : Apart out keep
+    separate q k = ((apart q k).0, away w q (live q k) (ticket w) free (omega))
+
+    kept : Same keep w.heap (linked w v xs).heap
+    kept q k = rw (front, has.0)
+      (get-put_other q v.front.p _ (packed w xs).heap (apart q k).0
+        ∙ get-put_other q out.mem.p (block w xs) w.heap (separate q k).1)
+
+-- Move to the branch at array.jl:1647. Inputs for the max are equal.
+-- The second test always passes because the live prefix fits already.
+saving : (n m : ℕ) → n ≤ m → m < 2 ^ 63 → at_most (sub m n) (m / 8) ≡ leb (m - n) (m / 8)
+saving n m h fit = grind
+
+mod _ (w : Rest) (g : Frame) (v : View) (xs : List ℕ) where
+  abbrev m : ℕ
+  m = cap v xs
+  abbrev n : ℕ
+  n = len xs
+  abbrev start : State
+  start = call w g v.front.p xs
+  abbrev read_size : State
+  read_size = moved 10 start
+  abbrev sized : State
+  sized = after_read read_size (some (some (tuple n)))
+  abbrev read_mem : State
+  read_mem = moved 5 sized
+  abbrev named : State
+  named = after_read read_mem (some (some (element_at v.mem.p (offset v))))
+  abbrev measured : State
+  measured = after_value (moved 13 named) (i m)
+  abbrev compared : State
+  compared = after_test (moved 32 measured) false
+  abbrev within : State
+  within = after_test (moved 29 compared) true
+  abbrev divided : State
+  divided = after_value (moved 18 within) (i (m / 8))
+  abbrev choose : Bool → State
+  choose = after_test (moved 3 divided)
+
+  branch : Has v xs w.heap → valid m → (b : Bool) → leb (m - n) (m / 8) ≡ b
+      → moved 117 start ≡ choose b
+  branch has fit b e =
+    let span = capacity v xs in
+    let same : less n n ≡ false = grind in
+    let ok : at_most n m ≡ true = grind in
+    together 11 106 start sized (reading read_size (todo read_size) _ (size_is v xs w.heap has))
+      (together 6 100 sized named (reading read_mem (todo read_mem) _ (mem_is v xs w.heap has))
+      (together 14 86 named measured (measure v xs (moved 13 named) has)
+      (together 33 53 measured compared (ap (after_test (moved 32 measured)) same)
+      (together 30 23 compared within (ap (after_test (moved 29 compared)) ok)
+      (together 19 4 within divided (divide (moved 18 within) m 8 (m / 8) (fits_div m) (div_eight m omega))
+        (ap choose (saving n m omega omega ∙ e)))))))
+
+  -- Install the new MemoryRef only after the copy has completed.
+  shrink : Has v xs w.heap → valid m → Free w
+      → Back w (linked w v xs) g (vector_at v.front.p) (choose false)
+  shrink has fit free =
+    let post : State → Type 0 = λ s. s ≡ got_back_in image (linked w v xs) g (vector_at v.front.p) in
+    let q = moved 10 (choose false) in let t = doing q (making n) in
+    let s = moved 10 t in let u = rest_of s in let f = frame_of s in
+    let r = with_heap (packed w xs).heap u in
+    let result = element_at (dest w xs).p 0 in
+    let run = copy w v xs has fit free u f refl in
+    let (k, e) = entered u r f 167 [ result, element_at v.mem.p (offset v), i n ] result run in
+    hop 11 (choose false) t post (reserving q n refl (enough w v xs has fit free)) (
+      hop 10 t s post refl (
+        hop (1 + k) s (got_back_in image r f result) post (more_moves 1 k s ∙ e) (7, refl)))
+
+  pub hint : (keep : Ref → Type 0) → Has v xs w.heap → Apart v keep → valid (cap v xs) → Free w → Live keep w
+      → (u : Rest) × Free u × Holds v.front.p xs keep u.heap × Same keep w.heap u.heap
+        × Back w u g (vector_at v.front.p) (call w g v.front.p xs)
+  hint keep has apart fit free live = by_saving (leb (m - n) (m / 8)) refl
+    where
+      by_saving : (b : Bool) → leb (m - n) (m / 8) ≡ b
+          → (u : Rest) × Free u × Holds v.front.p xs keep u.heap × Same keep w.heap u.heap
+            × Back w u g (vector_at v.front.p) start
+      by_saving true e =
+        (w, free, (v, refl, has, apart, fit), λ q k. refl,
+          (122, together 117 5 start (choose true) (branch has fit true e) refl))
+      by_saving false e =
+        let u = linked w v xs in let a = out w v xs has fit free in
+        let post : State → Type 0 = λ s. s ≡ got_back_in image (resources w u) g (vector_at v.front.p) in
+        let vfit : valid (cap a xs) = omega (capacity a xs, capacity v xs) in
+        (u, free_after w v xs has fit free,
+         (a, refl, changed w v xs has fit free, separate w v xs has fit free keep apart live, vfit),
+         kept w v xs has fit free keep apart live,
+         hop 117 start (choose false) post (branch has fit false e) (shrink has fit free))
+
+-- A caller only provides the list and names that must remain untouched.
+pub trim : (w : Rest) (g : Frame) (p : Ref) (xs : List ℕ) (keep : Ref → Type 0)
+    → Holds p xs keep w.heap → Free w → Live keep w
+    → (u : Rest) × Free u × Holds p xs keep u.heap × Same keep w.heap u.heap
+      × Back w u g (vector_at p) (call w g p xs)
+trim w g p xs keep (v, name, has, apart, fit) free live =
+  rw (← name) (hint w g v xs keep has apart fit free live)

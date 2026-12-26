@@ -1,0 +1,143 @@
+-- Preparation for the two slow paths. The source remains readable after
+-- allocation. Copying is a real call with an arbitrary receiving frame.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌*◌, ◌≤◌, ◌<◌, ◌^◌
+from native.Bool use leb, ltb
+from std.Bool use true, false, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use some, none
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+use julia.Known as K
+from julia.Calls use Next, value, gives
+from julia.State use Cell, Frame, Map, Obj, Ref, State, typ
+from julia.Lists use all_of, each, join, len, nth
+from julia.Maps use get, get-put, get-put_other
+from julia.Memory use memorynew_row, memoryrefnew_row, TOO_LARGE
+from julia.Rows use bool, complain
+from julia.Verbs use Do, give, make, change, obj_set
+from unknown.Arrays use word, tuple
+from unknown.Common use fn, i, moved
+from unknown.Growth use Back, Free, allocate, away, mem, ticket
+from unknown.Local use Rest, calls_in, with_heap
+from unknown.Memories use element_at, memory_of, memory_type
+from unknown.Objects use Loc, fresh
+from unknown.PushImage use image
+from unknown.Reads use acting, after_value, doing, giving, next_verb, peeled
+from unknown.Relocate use Target, new_memory, copied, word_count, target, old_header, linked
+from unknown.Windows use View, Has, cap, capacity, offset, joined, cells, sized
+use unknown.Capacity as C
+use unknown.CopyRun as Copy
+
+abbrev pub blank : ℕ → List Cell
+blank n = all_of n (word 0)
+pub count : (n : ℕ) → len (blank n) ≡ n
+count zero = refl
+count (suc n) = ap suc (count n)
+
+abbrev pub reserve : Rest → ℕ → Rest
+reserve w n = allocate w (n * 8) (memory_of (fresh w (n * 8)).at (n * 8) (blank n))
+
+abbrev pub making : ℕ → Do Next
+making n = make (memory_type 32) (n * 8) (blank n) (λ r. give (gives (mem r)))
+
+abbrev pub failed : Do Next
+failed = complain K.ArgumentError TOO_LARGE
+
+abbrev pub ask : ℕ → Do Next
+ask n = value (memorynew_row (typ (memory_type 32)) (i n))
+
+pub reserving : (s : State) (n : ℕ) → s.defs ≡ image.defs → C.valid n
+    → doing s (ask n) ≡ doing s (making n)
+reserving s n defs fit =
+  let test : ltb (n * 9) (2 ^ 63) ≡ true = grind in
+  acting s (ask n) (making n) (rw (defs, test) refl)
+
+pub denied : (s : State) (n : ℕ) → s.defs ≡ image.defs → 2 ^ 63 ≤ n * 9
+    → doing s (ask n) ≡ doing s failed
+denied s n defs large =
+  let test : ltb (n * 9) (2 ^ 63) ≡ false = grind in
+  acting s (ask n) failed (rw (defs, test) refl)
+
+mod _ (w : Rest) (v : View) (xs : List ℕ) (n : ℕ)
+    (h : Has v xs w.heap) (free : Free w) where
+  pub fresh_header : v.front.p ≢ (fresh w (n * 8)).p
+  fresh_header = away w v.front.p (λ e. absurd (clash (sym e ∙ h.0))) (ticket w) free (omega)
+    where
+      clash : {o : Obj} → none ≢ some o
+      clash e = absurd cc
+  pub fresh_memory : v.mem.p ≢ (fresh w (n * 8)).p
+  fresh_memory = away w v.mem.p (λ e. absurd (clash (sym e ∙ h.1))) (ticket w) free (omega)
+    where
+      clash : {o : Obj} → none ≢ some o
+      clash e = absurd cc
+  pub retained : Has v xs (reserve w n).heap
+  retained = (get-put_other v.front.p (fresh w (n * 8)).p _ w.heap fresh_header ∙ h.0,
+              get-put_other v.mem.p (fresh w (n * 8)).p _ w.heap fresh_memory ∙ h.1)
+
+  pub new_target : C.valid n → offset v + len xs < n
+      → (t : Target v xs (reserve w n).heap) × (t.out.mem ≡ fresh w (n * 8))
+        × (offset t.out ≡ offset v) × (cap t.out xs ≡ n)
+  new_target valid enough =
+    let a = fresh w (n * 8) in
+    let (t, name, off, size) = target v xs (reserve w n).heap a (blank n) (offset v)
+          retained fresh_header (get-put a.p _ w.heap) (omega (count n)) (omega (count n)) in
+    (t, name, off, size ∙ count n)
+
+-- These facts concern the destination before the copy.
+mod _ (v : View) (xs : List ℕ) (h : Map Obj) (t : Target v xs h) where
+  pub dest_len : len (join t.out.before (join t.old t.out.spare)) ≡ cap t.out xs
+  dest_len = omega (capacity t.out xs, t.old_len, joined t.out.before (join t.old t.out.spare), joined t.old t.out.spare)
+
+  pub into : (s : State) (r : Ref) (j : ℕ) → s.heap ≡ h → t.out.mem.p ≡ r → offset t.out ≡ j
+      → doing s (value (memoryrefnew_row [ mem r, i (j + 1), bool true ])) ≡ after_value s (element_at r j)
+  into s r j heap name off =
+    giving s (value (memoryrefnew_row [ mem r, i (j + 1), bool true ])) (element_at r j)
+      (rw (in_dst, dest_len, checked, index) refl)
+    where
+      in_dst : get r s.heap ≡ some (memory_of t.out.mem.at t.out.mem.bytes (join t.out.before (join t.old t.out.spare)))
+      in_dst = rw (heap, ← name) t.dst
+      checked : leb 1 (j + 1) && leb (j + 1) (cap t.out xs) ≡ true
+      checked = grind (capacity t.out xs, t.room)
+      index : j + 1 - 1 ≡ j
+      index = omega
+
+  pub copy_run : (w : Rest) (g : Frame) (r : Ref) (j : ℕ)
+      → w.heap ≡ h → t.out.mem.p ≡ r → offset t.out ≡ j → C.valid (cap v xs)
+      → Back w (with_heap (copied v xs h t) w) g (element_at r j)
+        (calls_in image w g (fn 167) [ element_at r j, element_at v.mem.p (offset v), i (len xs) ])
+  copy_run w g r j heap name off valid =
+    let a = t.out in
+    let size = word_count xs in
+    let hd = rw (← heap) at t.dst in
+    let hs = rw (← heap) at t.src.1 in
+    let run = Copy.run w g a.mem v.mem a.before t.old a.spare v.before (each word xs) v.spare hd hs
+          (t.old_len ∙ sym size) (omega (capacity v xs)) (omega (capacity a xs, t.fits)) (omega (capacity v xs)) in
+    rw (← name, ← off, heap) (rw (size, heap) at run)
+
+-- Put the new reference in field zero, then change the size in field one.
+-- The two stores use the original header name even after a relocation.
+  pub moved_to : (b : Loc) → t.out.mem ≡ b → get b.p (copied v xs h t) ≡ some (memory_of b.at b.bytes (cells t.out xs))
+  moved_to b name = rw (← name) (new_memory v xs h t)
+
+  pub old_ref : elim (get v.front.p (copied v xs h t)) [ none ↦ none | some o ↦ nth o.cells 0 ]
+      ≡ some (some (element_at v.mem.p (offset v)))
+  old_ref = rw (old_header v xs h t) refl
+
+  abbrev pub relink : Ref → ℕ → Map Obj
+  relink r j = change v.front.p (obj_set 0 (some (element_at r j))) (copied v xs h t)
+
+  pub resized_eq : (r : Ref) (j n : ℕ) → t.out.mem.p ≡ r → offset t.out ≡ j
+      → sized v n (relink r j) ≡ sized t.out n (linked v xs h t)
+  resized_eq r j n name off = rw (← name, ← off)
+    (ap (λ p. change p (obj_set 1 (some (tuple n))) (linked v xs h t)) (sym (ap (λ a. a.p) t.front)))
+
+-- The first failing move allocates the message and throws ArgumentError.
+-- This describes the point before the caller's handler may take over.
+abbrev pub Refused : Rest → State → Type 0
+Refused w s = (s.heap ≡ w.heap) × (s.over ≡ none) × (next_verb s ≡ failed) × (moved 1 s ≡ doing s failed)
+
+pub refused : (s : State) (n : ℕ) → s.defs ≡ image.defs → 2 ^ 63 ≤ n * 9
+    → peeled s.defs (ask n) ≡ failed
+refused s n defs large =
+  let test : ltb (n * 9) (2 ^ 63) ≡ false = grind in
+  rw (defs, test) refl
