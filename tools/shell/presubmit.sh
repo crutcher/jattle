@@ -203,6 +203,8 @@ tail -3 $TMP/py_tools.$$
 rm -f $TMP/py_tools.$$
 tools/shell/handoff_test.sh > $TMP/handoff_test.$$ 2>&1 || { cat $TMP/handoff_test.$$; rm -f $TMP/handoff_test.$$; fail "tools/shell/handoff_test.sh fails"; }
 rm -f $TMP/handoff_test.$$
+tools/shell/guard_restore_test.sh > $TMP/guard_restore_test.$$ 2>&1 || { cat $TMP/guard_restore_test.$$; rm -f $TMP/guard_restore_test.$$; fail "tools/shell/guard_restore_test.sh fails"; }
+rm -f $TMP/guard_restore_test.$$
 # A crate's one record (NAME.txt) or its records one per file (NAME/, #1710).
 for known in tests/mutants/*.txt tests/mutants/*/; do
   [ -e "$known" ] || continue
