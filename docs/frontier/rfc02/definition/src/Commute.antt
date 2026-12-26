@@ -12,7 +12,7 @@ from julia.State use Cell, Decl, Defs, Event, Maker, Map, Obj, Ref, State, Task,
 from julia.Lists use len, nth, set
 from julia.Maps use get, get-put, get-put_other, put, put-put, put-put_same, same_ref, side_is, side_self
 from julia.Verbs use
-    Do, Got, Head, Touch, any_clash, begin, begins, clash, clashes, define, find_cell, find_head, find_holder, give, got, new_stretch, holder,
+    Do, Got, Head, Touch, any_clash, begin, begins, clash, clashes, define, find_cell, find_head, find_holder, give, got, Ticket, publish, publishes, issue, holder,
     holds, known, knows, load, locate, look, looks, make, maker, makes, next_name, obj_set, only_one, or_this, perform, reads, redefines,
     searches, stop, stopped, store, stored, threw, throw, touches, with_defs, with_new, with_task, writes
 
@@ -24,6 +24,7 @@ pub data Verb : Type 0 where
   storing : Ref → ℕ → Cell → Verb
   looking : Ref → Verb
   locating : ℕ → Verb
+  publishing : Ticket → Verb
   making : Ty → ℕ → List Cell → Verb
   beginning : Ref → Task → Verb
   knowing : Verb
@@ -34,6 +35,7 @@ abbrev pub Reply : Verb → Type 0
 Reply (loading r i) = Option Cell
 Reply (looking r) = Option Head
 Reply (locating n) = Option (Ref × ℕ)
+Reply (publishing q) = Option ℕ
 Reply (making T n h) = Ref
 Reply knowing = Defs
 Reply _ = Unit
@@ -44,7 +46,8 @@ acts me (loading r i) s = (find_cell r i s, s, reads r i)
 acts me (storing r i c) s = (tt, stored r i c s, writes r i)
 acts me (looking r) s = (find_head r s, s, looks r)
 acts me (locating n) s = (find_holder n s, s, searches)
-acts me (making T n h) s = (next_name me s, with_new me T n h s, makes (next_name me s) (new_stretch me n s))
+acts me (publishing q) s = ((issue q s).0, (issue q s).1, publishes)
+acts me (making T n h) s = (next_name me s, with_new me T n h s, makes (next_name me s))
 acts me (beginning r T) s = (tt, with_task me r T s, begins me r)
 acts me knowing s = (s.defs, s, knows)
 acts me (defining ts ms es) s = (tt, with_defs ts ms es s, redefines)
@@ -64,6 +67,7 @@ by_verbs me P e h (load r i k) s = h (loading r i) k s (by_verbs me P e h (k _) 
 by_verbs me P e h (store r i c k) s = h (storing r i c) (λ _. k) s (by_verbs me P e h k _)
 by_verbs me P e h (look r k) s = h (looking r) k s (by_verbs me P e h (k _) s)
 by_verbs me P e h (locate n k) s = h (locating n) k s (by_verbs me P e h (k _) s)
+by_verbs me P e h (publish q k) s = h (publishing q) k s (by_verbs me P e h (k _) _)
 by_verbs me P e h (make T n x k) s = h (making T n x) k s (by_verbs me P e h (k _) _)
 by_verbs me P e h (begin r T k) s = h (beginning r T) (λ _. k) s (by_verbs me P e h k _)
 by_verbs me P e h (known k) s = h knowing k s (by_verbs me P e h (k _) s)
@@ -266,6 +270,7 @@ mod _ {M : Type 0} (act : Doer M) where
   whole (store r i c k) m s = and_then (act (storing r i c) m s) (λ _. whole k)
   whole (look r k) m s = and_then (act (looking r) m s) (λ h. whole (k h))
   whole (locate n k) m s = and_then (act (locating n) m s) (λ x. whole (k x))
+  whole (publish q k) m s = and_then (act (publishing q) m s) (λ x. whole (k x))
   whole (make T n h k) m s = and_then (act (making T n h) m s) (λ r. whole (k r))
   whole (begin r T k) m s = and_then (act (beginning r T) m s) (λ _. whole k)
   whole (known k) m s = and_then (act knowing m s) (λ D. whole (k D))
@@ -285,6 +290,7 @@ mod _ {M : Type 0} (act : Doer M) where
   by_whole P e h (store r i c k) m s = h (storing r i c) (λ _. k) m s (by_whole P e h k _ _)
   by_whole P e h (look r k) m s = h (looking r) k m s (by_whole P e h (k _) _ _)
   by_whole P e h (locate n k) m s = h (locating n) k m s (by_whole P e h (k _) _ _)
+  by_whole P e h (publish q k) m s = h (publishing q) k m s (by_whole P e h (k _) _ _)
   by_whole P e h (make T n x k) m s = h (making T n x) k m s (by_whole P e h (k _) _ _)
   by_whole P e h (begin r T k) m s = h (beginning r T) (λ _. k) m s (by_whole P e h k _ _)
   by_whole P e h (known k) m s = h knowing k m s (by_whole P e h (k _) _ _)
@@ -338,6 +344,7 @@ performs (load r i k) me s = rw (performs (k _) me s) refl
 performs (store r i c k) me s = rw (performs k me _) refl
 performs (look r k) me s = rw (performs (k _) me s) refl
 performs (locate n k) me s = rw (performs (k _) me s) refl
+performs (publish q k) me s = rw (performs (k _) me _) refl
 performs (make T n h k) me s = rw (performs (k _) me _) refl
 performs (begin r T k) me s = rw (performs k me _) refl
 performs (known k) me s = rw (performs (k _) me s) refl
@@ -386,7 +393,7 @@ abbrev pub from_count : Ref → Maker → State → State
 from_count me m s = record s { makers = put me m s.makers }
 
 -- **They work for the task `me`, but count for themselves.** What they make gets the name that the task itself would give it if it counted on
--- from their count, and an address from their own stretch. The task's count in the state stands still meanwhile.
+-- from their count. The task's count in the state stands still meanwhile.
 abbrev pub counting : Ref → Doer Maker
 counting me v m s = let (a, t, x) = acts me v (from_count me m s) in (a, maker me t, from_count me (maker me s) t, x)
 
@@ -438,6 +445,7 @@ itself {A} me p m s = go p m s
     go (store r i c k) m s = one (storing r i c) (λ _. k) m s (go k _ _)
     go (look r k) m s = one (looking r) k m s (go (k _) _ _)
     go (locate n k) m s = one (locating n) k m s (go (k _) _ _)
+    go (publish q k) m s = one (publishing q) k m s (go (k _) _ _)
     go (make T n h k) m s = one (making T n h) k m s (go (k _) _ _)
     go (begin r T k) m s = one (beginning r T) (λ _. k) m s (go k _ _)
     go (known k) m s = one knowing k m s (go (k _) _ _)

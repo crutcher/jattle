@@ -10,9 +10,9 @@ from text.TextBytes use bytes
 use julia.Known as K
 use julia.Names as N
 from julia.Names use Intrinsic, intrinsic_name
-from julia.State use Defs, Ty, Val, bits, empty, named, primitive, ptr, struct, sym, typ
+from julia.State use Defs, Place, Ty, Val, bits, empty, named, nowhere, placed, primitive, ptr, struct, sym, typ
 from julia.Lists use join, nth, same
-from julia.Verbs use Do, definitions, give, throw, ◌>>=◌, ◌>>◌
+from julia.Verbs use Do, FLOOR, definitions, give, throw, ◌>>=◌, ◌>>◌
 from julia.Types use alike, decl, same_ty, typeof, wrapper
 from julia.Layout use concrete
 from julia.Floats use convert_floats, one_float, size_of, test_floats, three_floats, two_floats
@@ -20,7 +20,7 @@ from julia.Bits use checked_quotient, convert, fits_checked, fits_quotient, loss
 from julia.Rows use Judge, bool, complain, no_row, tuple_of, type_error, unit
 from julia.TypeRows use bad_param
 from julia.Orders use both, order_of, reading, two_orders, writing
-from julia.Memory use FIRST, bitcast_row, pointer_fits, pointerref_row, pointerset_row
+from julia.Memory use FIRST, address_eq, address_of, digits, relative, same_place, bitcast_row, pointer_fits, pointerref_row, pointerset_row
 from julia.Swaps use pointerreplace_row, pointerswap_row
 
 -- "add_int: types of a and b must match"
@@ -62,6 +62,7 @@ on_one D i t a = elim (one i) [
 
 abbrev pub one_value : Intrinsic → Val → Do Val
 one_value i (bits t a) = do D ← definitions; on_one D i t a
+one_value i (placed t p o) = do D ← definitions; a ← address_of p o; on_one D i t a
 one_value i (ptr t p o) = no_row (intrinsic_name i)
 one_value i v = elim (one_float i) [
     some f ↦ complain K.ErrorException (join (intrinsic_name i) (bytes "_withtype: value is not a primitive type"))
@@ -99,6 +100,37 @@ abbrev pub is_shift : Intrinsic → Bool
 is_shift i = elim (shift i) [ some f ↦ true | none ↦ false ]
 abbrev pub of_floats : Intrinsic → Bool
 of_floats i = elim (two_floats i) [ some f ↦ true | none ↦ elim (test_floats i) [ some f ↦ true | none ↦ false ] ]
+-- Both operands have already passed the primitive and type checks.
+-- Subtraction cancels a common base. For order, translate both offsets
+-- by the same lower bound whenever that cannot change their order.
+abbrev pub pair_bits : Defs → Intrinsic → Ty → Place → ℕ → Place → ℕ → Do Val
+pair_bits D N.add_int t nowhere a q b = give (placed t q ((a + b) % 2 ^ 64))
+pair_bits D N.add_int t p a nowhere b = give (placed t p ((a + b) % 2 ^ 64))
+pair_bits D N.sub_int t p a nowhere b = give (placed t p ((a + (2 ^ 64 - b)) % 2 ^ 64))
+pair_bits D N.eq_int t p a q b = do e ← address_eq p a q b; give (bool e)
+pair_bits D N.ne_int t p a q b = do e ← address_eq p a q b; give (bool (not e))
+pair_bits D i t p a q b =
+  cond (cancel i && same_place p q) (on_two D i t a b)
+    (cond (ordered i && safe i a && safe i b && (same_place p q || null p a || null q b))
+      (on_two D i t (offset p a) (offset q b))
+      (do x ← address_of p a; y ← address_of q b; on_two D i t x y))
+  where
+    cancel : Intrinsic → Bool
+    cancel N.sub_int = true
+    cancel _ = false
+    ordered : Intrinsic → Bool
+    ordered j = elim (test j) [ some _ ↦ true | none ↦ false ]
+    safe : Intrinsic → ℕ → Bool
+    safe N.slt_int n = relative ((n + 2 ^ 63) % 2 ^ 64)
+    safe N.sle_int n = relative ((n + 2 ^ 63) % 2 ^ 64)
+    safe j n = relative n
+    null : Place → ℕ → Bool
+    null nowhere n = eqb n 0
+    null _ _ = false
+    offset : Place → ℕ → ℕ
+    offset nowhere n = n
+    offset p n = (FLOOR + 16 + n) % 2 ^ 64
+
 
 abbrev pub two_values : Intrinsic → Val → Val → Do Val
 two_values i v w = do
@@ -110,6 +142,9 @@ two_values i v w = do
   where
     numbers : Defs → Val → Val → Do Val
     numbers D (bits t a) (bits u b) = on_two D i t a b
+    numbers D (placed t p a) (placed u q b) = pair_bits D i t p a q b
+    numbers D (placed t p a) (bits u b) = pair_bits D i t p a nowhere b
+    numbers D (bits t a) (placed u q b) = pair_bits D i t nowhere a q b
     numbers D v w = no_row (intrinsic_name i)  -- a pointer's number
 
 -- ---- Three
@@ -154,7 +189,7 @@ changed i c (typ t) v = do
   cond (not (elim (decl D t) [ some d ↦ true | none ↦ false ])) (bad_param (intrinsic_name i) [] K.DataType (typ t))
     (cond (not (concrete D t && is_primitive D t)) (refuse i "target type not a leaf primitive type")
     (cond (not (is_primitive D (typeof v))) (refuse i "value is not a primitive type")
-    (cond (goes D c) (number D v) (FAILS c))))
+    (cond (goes D c) (do x ← digits v; number D x) (FAILS c))))
   where
     goes : Defs → Change → Bool
     goes D (wider who) = ltb (width D (typeof v)) (width D t)
@@ -183,23 +218,23 @@ UNSIGNED = K.UInt64
 
 abbrev pub intrinsic : Intrinsic → Judge → List Val → Do Val
 intrinsic N.bitcast J (t ∷ v ∷ []) = bitcast_row t v
-intrinsic N.add_ptr J (p ∷ n ∷ []) = moved "add_ptr" p n (λ o k. o + k)
+intrinsic N.add_ptr J (p ∷ n ∷ []) = do x ← digits n; moved "add_ptr" p x (λ o k. o + k)
   where
     moved : String → Val → Val → (ℕ → ℕ → ℕ) → Do Val
     moved who (ptr t p o) (bits u n) f = cond (alike UNSIGNED u) (give (ptr t p (f o n % 2 ^ 64))) (type_error who "" UNSIGNED (bits u n))
     moved who (ptr t p o) v f = type_error who "" UNSIGNED v
     moved who v w f = do D ← definitions; type_error who "" (elim (wrapper D K.Ptr′) [ some t ↦ t | none ↦ K.Any ]) v
-intrinsic N.sub_ptr J (p ∷ n ∷ []) = moved "sub_ptr" p n (λ o k. o + (2 ^ 64 - k))
+intrinsic N.sub_ptr J (p ∷ n ∷ []) = do x ← digits n; moved "sub_ptr" p x (λ o k. o + (2 ^ 64 - k))
   where
     moved : String → Val → Val → (ℕ → ℕ → ℕ) → Do Val
     moved who (ptr t p o) (bits u n) f = cond (alike UNSIGNED u) (give (ptr t p (f o n % 2 ^ 64))) (type_error who "" UNSIGNED (bits u n))
     moved who (ptr t p o) v f = type_error who "" UNSIGNED v
     moved who v w f = do D ← definitions; type_error who "" (elim (wrapper D K.Ptr′) [ some t ↦ t | none ↦ K.Any ]) v
-intrinsic N.pointerref J (p ∷ i ∷ (align ∷ [])) = whole_number "pointerref" i (whole_number "pointerref" align (do pointer_fits "pointerref" p false; pointerref_row p i))
+intrinsic N.pointerref J (p ∷ i ∷ (align ∷ [])) = whole_number "pointerref" i (whole_number "pointerref" align (do pointer_fits "pointerref" p false; x ← digits i; pointerref_row p x))
   where
     whole_number : String → Val → Do Val → Do Val
     whole_number who v go = cond (alike K.Int64 (typeof v)) go (type_error who "" K.Int64 v)
-intrinsic N.pointerset J (p ∷ v ∷ (i ∷ (align ∷ []))) = whole_number "pointerset" i (whole_number "pointerset" align (do pointer_fits "pointerset" p false; pointerset_row "pointerset" J p v i))
+intrinsic N.pointerset J (p ∷ v ∷ (i ∷ (align ∷ []))) = whole_number "pointerset" i (whole_number "pointerset" align (do pointer_fits "pointerset" p false; x ← digits i; pointerset_row "pointerset" J p v x))
   where
     whole_number : String → Val → Do Val → Do Val
     whole_number who v go = cond (alike K.Int64 (typeof v)) go (type_error who "" K.Int64 v)

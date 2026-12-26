@@ -19,7 +19,7 @@
 
 1. **A running program is a value:** objects, tasks and definitions as plain data. One *move* does a thread's next statement whole. Only a call takes more: a move to go in, and then the callee's own ([an example](src/Step.antt), first page).
 2. **`Base` is input.** So are Julia's parser, lowerer and inference: they are Julia code in the image, and run like yours.
-3. **What is left of Julia's C code is a table of primitives,** each a small program over eight verbs (read a cell, write one, make an object, ask for a definition, …). So what a primitive touches can be read off, and a theorem is proved once and not for each.
+3. **What is left of Julia's C code is a table of primitives,** each a small program over nine verbs (read a cell, write one, make an object, ask for a definition, …). So what a primitive touches can be read off, and a theorem is proved once and not for each.
 4. **Where C calls back into Julia** (splatting an iterator, a generator, a task's first call, finalizers) there are 536 lines of Julia of our own, the prelude, with ordinary frames.
 5. **Questions about types and methods go to a judge** that answers yes, no, or "can't tell". "Can't tell" ends the run, and is never read as "no".
 6. **The outside is one door:** a task waits with a request, and the answer is an input. A run is its start and its log, the same on every engine.

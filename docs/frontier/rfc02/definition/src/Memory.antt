@@ -10,10 +10,10 @@ use julia.Known as K
 use julia.Names as N
 from julia.Names use name_of
 from julia.State use
-    Cell, Defs, Map, Place, Ref, Text, Ty, Val, Vals, bits, empty, entry, gap, inside, item, layout, letters, more, nowhere, primitive, ptr,
+    Cell, Defs, Place, Ref, Text, Ty, Val, Vals, bits, empty, entry, gap, inside, item, layout, letters, more, nowhere, placed, primitive, ptr,
     ref, struct, sym, typ, union
 from julia.Lists use all_of, if_some, join, len, same
-from julia.Verbs use Do, cell, definitions, give, head, new, whose, write, ◌>>=◌, ◌>>◌
+from julia.Verbs use Do, Ticket, FLOOR, TOP, base, fixed, publish, cell, definitions, give, head, new, whose, write, ◌>>=◌, ◌>>◌
 from julia.Types use alike, decl, field_types, is_named, isa_type, params, same_ty, typeof, wrapper
 from julia.Layout use Layout, concrete, element, fields_placed, layout_of, stride
 from julia.Bytes use byte_list, cut, fresh, is_pointer, of_byte_list, of_number, shifted, spliced, to_number
@@ -97,27 +97,59 @@ write_cells r i [] = give unit
 write_cells r i (c ∷ cs) = do put_cell r i c; write_cells r (suc i) cs
 
 -- ---- Addresses as numbers
+-- A place outside the heap has a stable key and occupies its own range.
+-- Include the terminator of a symbol. Reserve one word for a C entry.
+abbrev pub ticket : Place → Ticket
+ticket (inside r) = base r
+ticket p = fixed (written_place [] [] p) (elim p [ letters x ↦ suc (len x) | layout _ _ k ↦ k | _ ↦ 8 ])
 
-abbrev pub hashed : List ℕ → ℕ → ℕ
-hashed [] h = h
-hashed (x ∷ xs) h = hashed xs ((h * 1099511628211 + x + 1) % 2 ^ 58)
-
--- An object has the address that its maker gave it. What isn't an object, such as a symbol's letters, has a number made from what it is,
--- in the upper half: the same everywhere, and never that of an object.
 abbrev pub address_of : Place → ℕ → Do ℕ
 address_of nowhere o = give o
-address_of (inside r) o = do
-  h ← head r
-  elim h [
-      none ↦ can't_happen "a pointer into no object"
-    | some x ↦ elim x.at [ some a ↦ give ((a + o) % 2 ^ 64) | none ↦ not_yet "an address: this task has used up its own" ]
-  ]
-address_of p o = give ((2 ^ 63 + 16 * hashed (written_place [] [] p) 0 + o) % 2 ^ 64)
+address_of p o = publish (ticket p) (λ x. elim x [
+    some a ↦ give ((a + o) % 2 ^ 64)
+  | none ↦ not_yet "a missing place or no room for its address"
+  ])
+
+abbrev pub same_place : Place → Place → Bool
+same_place p q = same (written_place [] [] p) (written_place [] [] q)
+
+-- This translation stays strictly above zero and does not wrap across
+-- the unsigned boundary for any base the allocator can issue. Shift by
+-- half a word before using it for a signed comparison.
+abbrev pub relative : ℕ → Bool
+relative o = ltb o (2 ^ 64 - TOP) || ltb (2 ^ 64 - (FLOOR + 16)) o
+
+abbrev pub address_eq : Place → ℕ → Place → ℕ → Do Bool
+address_eq p o q i =
+  cond (same_place p q) (give (eqb o i))
+    (cond (apart p o q i || apart q i p o) (give false)
+      (do a ← address_of p o; b ← address_of q i; give (eqb a b)))
+  where
+    apart : Place → ℕ → Place → ℕ → Bool
+    apart nowhere n q i =
+      let a = (n + (2 ^ 64 - i)) % 2 ^ 64 in
+      ltb a (FLOOR + 16) || ltb TOP a || not (eqb (a % 16) 0)
+    apart p o q i = eqb o i || not (eqb (o % 16) (i % 16))
+
+-- Preserve a place on word-sized integer and pointer casts. A plain
+-- numerical pointer has no extra information to carry into an integer.
+abbrev pub as_word : Ty → Place → ℕ → Do Val
+as_word t p o = cond (is_pointer t) (give (ptr t p o))
+  (cond (alike t K.UInt64 || alike t K.Int64)
+    (give (elim p [ nowhere ↦ bits t o | q ↦ placed t q o ]))
+    (do a ← address_of p o; give (bits t a)))
+
+abbrev pub digits : Val → Do Val
+digits (placed t p o) = do a ← address_of p o; give (bits t a)
+digits v = give v
+
+
 
 -- A value with its pointers as plain numbers, and back: which object a number belongs to can be asked.
 abbrev mutual
   pub flat : Val → Do Val
   flat (ptr t p o) = do a ← address_of p o; give (ptr t nowhere a)
+  flat (placed t p o) = digits (placed t p o)
   flat (struct t vs) = do us ← flat_all vs; give (struct t us)
   flat v = give v
 
@@ -344,7 +376,47 @@ pointer_fits who (ptr t p o) at_once = do
       ]))
 pointer_fits who v at_once = do D ← definitions; type_error who "" (elim (wrapper D K.Ptr′) [ some t ↦ t | none ↦ K.Any ]) v
 
--- The `i`th value of type `T` from a pointer. If `T` is a reference, the cell itself.
+-- A whole word transferred between compatible cells keeps its place.
+-- A partial load or write takes the byte path and sees actual digits.
+abbrev pub word_type : Ty → Bool
+word_type t = is_pointer t || alike K.Int64 t || alike K.UInt64 t
+
+abbrev pub word_cell : Defs → Ty → Place → ℕ → Do (Option (Ref × ℕ × Ty))
+word_cell D t (inside r) o = cond (word_type t) (do
+  c ← cell_at D r o
+  give (elim c [ none ↦ none | some x ↦ cond (word_type x.1) (some (r, x.0, x.1)) none ])) (give none)
+word_cell D t p o = give none
+
+abbrev pub read_word : Defs → Ty → Place → ℕ → Do Val → Do Val
+read_word D t p o other = do
+  slot ← word_cell D t p o
+  elim slot [
+      some x ↦ do
+        c ← cell x.0 x.1
+        elim c [
+            some (some (placed u q i)) ↦ as_word t q i
+          | some (some (ptr u q i)) ↦ as_word t q i
+          | _ ↦ other
+          ]
+    | none ↦ other
+    ]
+
+abbrev pub write_word : Defs → Ty → Place → ℕ → Val → Do Val → Do Val
+write_word D t p o v other = elim v [
+    placed u q i ↦ save q i
+  | ptr u q i ↦ save q i
+  | _ ↦ other
+  ]
+  where
+    save : Place → ℕ → Do Val
+    save q i = do
+      slot ← word_cell D t p o
+      elim slot [
+          some x ↦ do w ← as_word x.2 q i; put_cell x.0 x.1 (some w)
+        | none ↦ other
+        ]
+
+-- The ith value from a pointer. If T is a reference, the cell itself.
 abbrev pub pointerref_row : Val → Val → Do Val
 pointerref_row (ptr t (entry (N.other x)) o) (bits _ i) = cond (same x (bytes "jl_n_threads_per_pool")) (give (ptr (target t) (entry (N.other POOLS)) 0))
   (do n ← peek (entry (N.other x)) (o + (i - 1) * 4) 4; give (bits (target t) n))
@@ -353,9 +425,9 @@ pointerref_row (ptr t p o) (bits _ i) = do
   elim (layout_of D (target t)) [
       none ↦ not_yet "a type nested so deep"
     | some l ↦ cond (l.inline && not l.pointers)
-        (do
-          x ← peek p ((o + (i + (2 ^ 64 - 1)) * stride l) % 2 ^ 64) l.size
-          elim (of_number D (target t) x) [ some v ↦ deep v | none ↦ not_yet "a value of this type from bytes" ])
+        (let off = (o + (i + (2 ^ 64 - 1)) * stride l) % 2 ^ 64 in read_word D (target t) p off (do
+          x ← peek p off l.size
+          elim (of_number D (target t) x) [ some v ↦ deep v | none ↦ not_yet "a value of this type from bytes" ]))
         (elim p [
             inside r ↦ do
               c ← cell_at D r ((o + (i + (2 ^ 64 - 1)) * stride l) % 2 ^ 64)
@@ -374,11 +446,14 @@ pointerset_row who J (ptr t p o) v (bits _ i) = do
     (elim (layout_of D (target t)) [
         none ↦ not_yet "a type nested so deep"
       | some l ↦ cond (not l.inline || l.pointers) (to_cell D l) (do
-          u ← flat v
-          elim (to_number D u) [
-              some x ↦ do poke p ((o + (i + (2 ^ 64 - 1)) * stride l) % 2 ^ 64) l.size x; give (ptr t p o)
-            | none ↦ to_cell D l
-            ])
+          let off = (o + (i + (2 ^ 64 - 1)) * stride l) % 2 ^ 64
+          copy ← write_word D (target t) p off v (do
+            u ← flat v
+            elim (to_number D u) [
+                some x ↦ poke p off l.size x
+              | none ↦ to_cell D l
+              ])
+          give (ptr t p o))
     ])
     (type_error who "" (target t) v)
   where
@@ -554,23 +629,11 @@ bitcast_row (typ t) v = do
     ]
   where
     seen_as : Val → Do Val
-    seen_as (ptr u p o) = cond (is_pointer t) (give (ptr t p o)) (do a ← address_of p o; give (bits t a))
+    seen_as (ptr u p o) = as_word t p o
+    seen_as (placed u p o) = as_word t p o
     seen_as (bits u x) = cond (is_pointer t) (pointed t x) (give (bits t (cond (alike K.Bool t) (x % 2) x)))
     seen_as u = can't_happen "a number that isn't one"
 bitcast_row t v = type_error "bitcast" "" K.DataType t
-
--- ---- `===`. Two values are the same if they're written the same, a String by its bytes
-
-abbrev mutual
-  pub strings_in : Val → List Ref → List Ref
-  strings_in (struct t vs) rest = strings_of vs rest
-  strings_in (ref t r) rest = cond (alike K.String t) (r ∷ rest) rest
-  strings_in v rest = rest
-
-  pub strings_of : Vals → List Ref → List Ref
-  strings_of empty rest = rest
-  strings_of (more v vs) rest = strings_in v (strings_of vs rest)
-  strings_of (gap vs) rest = strings_of vs rest
 
 abbrev pub bytes_of : List Cell → List ℕ
 bytes_of [] = []
@@ -586,14 +649,22 @@ read_text r = do
     | window p o n ↦ cond (eqb n 0) (give []) (do x ← peek p o n; give (byte_list n x))
     ]
 
-abbrev pub texts : List Ref → Do (Map Text)
-texts [] = give []
-texts (r ∷ rs) = do
-  x ← read_text r
-  rest ← texts rs
-  give ((r, x) ∷ rest)
+-- Compare fields separately. An unequal ordinary field should not force
+-- an unrelated pointer, and a concrete word can equal a relative one.
+abbrev mutual
+  pub egal : Val → Val → Do Bool
+  egal (struct t vs) (struct u ws) = cond (same_ty t u) (egal_all vs ws) (give false)
+  egal (ref t r) (ref u s) = cond (alike K.String t && alike K.String u)
+    (do x ← read_text r; y ← read_text s; give (same x y))
+    (give (same (written_val [] [] (ref t r)) (written_val [] [] (ref u s))))
+  egal (ptr t p o) (ptr u q i) = cond (same_ty t u) (address_eq p o q i) (give false)
+  egal (placed t p o) (placed u q i) = cond (same_ty t u) (address_eq p o q i) (give false)
+  egal (placed t p o) (bits u i) = cond (same_ty t u) (address_eq p o nowhere i) (give false)
+  egal (bits t o) (placed u q i) = cond (same_ty t u) (address_eq nowhere o q i) (give false)
+  egal v w = give (same (written_val [] [] v) (written_val [] [] w))
 
-abbrev pub egal : Val → Val → Do Bool
-egal v w = do
-  m ← texts (strings_in v (strings_in w []))
-  give (same (written_val m [] v) (written_val m [] w))
+  pub egal_all : Vals → Vals → Do Bool
+  egal_all empty empty = give true
+  egal_all (gap vs) (gap ws) = egal_all vs ws
+  egal_all (more v vs) (more w ws) = do b ← egal v w; cond b (egal_all vs ws) (give false)
+  egal_all vs ws = give false

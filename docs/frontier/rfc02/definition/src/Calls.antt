@@ -11,8 +11,8 @@ use julia.Names as N
 from julia.Names use Builtin, Foreign, Intrinsic, arity, builtin_name, operands
 from julia.State use
     Body, Cell, Datum, Defs, Frame, Ref, Request, Task, Text, Ty, Val, adds, bits, def, empty, every, gave_up, inside, letters, named,
-    nowhere, ptr, ref, struct, sym, tvar, typ, union, var
-from julia.Lists use all_of, each, from, join, len, nth, or_else, same, upto
+    nowhere, placed, ptr, ref, struct, sym, tvar, typ, union, var
+from julia.Lists use all_of, each, from, join, len, nth, or_else, same, set, upto
 from julia.Verbs use Do, definitions, give, new, stop, throw, ◌>>=◌, ◌>>◌
 from julia.Maps use same_ref
 from julia.Types use alike, decl, given, is_named, looked_up, members, open_ty, pack, params, same_val, typeof, tys_of
@@ -21,7 +21,7 @@ from julia.Rows use
     Choice, Judge, bool, can't_happen, complain, new_text, no_row, not_yet, runs, settle, svec, type_error, unit, unsettled, with_count
 from julia.Fields use current_scope, getfield_how, getfield_row, has_number, isdefined_row, nfields_row, setfield_row
 from julia.Memory use
-    egal, isassigned_row, memorynew_row, memoryrefget_row, memoryrefnew_row, memoryrefoffset_row, memoryrefset_row, memoryrefunset_row,
+    digits, flat, deep, egal, isassigned_row, memorynew_row, memoryrefget_row, memoryrefnew_row, memoryrefoffset_row, memoryrefset_row, memoryrefunset_row,
     move_bytes, named_well, one_fits, pointer_fits
 from julia.TypeRows use
     TUPLES, TYPE, apply_type_row, bad_param, bitsizeof_row, body_of_all, fieldtype_row, ifelse_row, is_vararg, isa_row, need_type,
@@ -447,6 +447,43 @@ wants b = []
 abbrev pub well_typed : Builtin → List Ty → List Val → Do Next → Do Next
 well_typed b (t ∷ ts) (v ∷ vs) go = cond (alike t (typeof v)) (well_typed b ts vs go) (bad_param (in_type_errors b) [] t v)
 well_typed b ts vs go = go
+-- Indices, sizes and world numbers consume digits. Values going into
+-- fields, tuples, globals and argument lists keep their places.
+abbrev pub numeric_operand : Builtin → Option ℕ
+numeric_operand N._call_in_world_total = some 0
+numeric_operand N.invoke_in_world = some 0
+numeric_operand N._svec_ref = some 1
+numeric_operand N.fieldtype = some 1
+numeric_operand N.getfield = some 1
+numeric_operand N.setfield = some 1
+numeric_operand N.swapfield = some 1
+numeric_operand N.replacefield = some 1
+numeric_operand N.setfieldonce = some 1
+numeric_operand N.modifyfield = some 1
+numeric_operand N.isdefined = some 1
+numeric_operand N.memorynew = some 1
+numeric_operand N.memoryrefnew = some 1
+numeric_operand N._task = some 1
+numeric_operand N._primitivetype = some 3
+numeric_operand N._structtype = some 6
+numeric_operand _ = none
+
+-- Type equality uses a pure prefix code. Reduce word parameters
+-- before they enter a type, including those inside tuples.
+abbrev pub parameters : List Val → Do (List Val)
+parameters [] = give []
+parameters (v ∷ vs) = do u ← flat v; w ← deep u; us ← parameters vs; give (w ∷ us)
+
+abbrev pub prepared : Builtin → Here → List Val → Do Next
+prepared N.apply_type h vs = do us ← parameters vs; builtin N.apply_type h us
+prepared b h vs = elim (numeric_operand b) [
+    none ↦ builtin b h vs
+  | some i ↦ elim (nth vs i) [
+      some (placed t p o) ↦ do u ← digits (placed t p o); builtin b h (set vs i u)
+    | _ ↦ builtin b h vs
+    ]
+  ]
+
 
 abbrev pub run_call : Here → Val → List Val → Do Next
 run_call h f vs = do
@@ -454,7 +491,7 @@ run_call h f vs = do
   elim (intrinsic_of f) [
       some i ↦ let (lo, hi) = operands i in with_count (bytes "intrinsic_call") lo hi (len vs) (run_intrinsic i h vs)
     | none ↦ elim (builtin_of D f) [
-      some b ↦ let (lo, hi) = arity b in with_count (in_errors b) lo hi (len vs) (well_typed b (wants b) vs (builtin b h vs))
+      some b ↦ let (lo, hi) = arity b in with_count (in_errors b) lo hi (len vs) (well_typed b (wants b) vs (prepared b h vs))
     | none ↦ dispatch h f vs
     ]
     ]

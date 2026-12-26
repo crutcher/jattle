@@ -4,29 +4,35 @@
 --     in a `Do`   as a statement   what it does                                                in the list of touches
 --     load        cell             reads one cell                                              reads
 --     store       write            writes one cell                                             writes
---     look        head             asks what never changes of an object: type, address, size   looks
+--     look        head             asks for type, current address and size   looks
 --     locate      whose            finds the object that holds an address                      searches
+--     publish                      asks for a serial or a base address                        publishes
 --     make        new              makes an object                                             makes
 --     begin       starts           makes a task of an object                                   begins
 --     known       definitions      reads all types, methods and names                          knows
 --     define      defines          adds some                                                   redefines
 --
 -- And three ways to end: `give` a value, `throw` an exception of Julia's, `stop` the run.
-from Prim.Native.Nat use ℕ, max, suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
+from Prim.Native.Nat use ℕ, suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌^◌
 from native.Bool use eqb, leb
-from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, none, some
 from julia.State use Cell, Decl, Defs, Event, Maker, Map, Obj, Ref, State, Stop, Task, Text, Ty, Val, made
-from julia.Lists use join, len, nth, or_else, set
+from julia.Lists use join, len, nth, or_else, same, set
 from julia.Maps use get, put, same_ref
 
--- What never changes of an object.
+-- What can be read without looking at the cells.
 pub record Head : Type 0 where
   pub type : Ty
   pub at : Option ℕ
   pub bytes : ℕ
   pub size : ℕ  -- how many cells
+
+pub data Ticket : Type 0 where
+  identity : Ref → Ticket
+  base : Ref → Ticket
+  fixed : Text → ℕ → Ticket  -- the prefix code of a place outside the heap and its size
 
 pub data Do (A : Type 0) : Type 0 where
   give : A → Do A
@@ -36,7 +42,8 @@ pub data Do (A : Type 0) : Type 0 where
   store : Ref → ℕ → Cell → Do A → Do A
   look : Ref → (Option Head → Do A) → Do A  -- none: there's no such object
   locate : ℕ → (Option (Ref × ℕ) → Do A) → Do A  -- the object that holds the address with this number, and how far in; none: no object does
-  make : Ty → ℕ → List Cell → (Ref → Do A) → Do A  -- a new object, which takes so many bytes of addresses
+  publish : Ticket → (Option ℕ → Do A) → Do A
+  make : Ty → ℕ → List Cell → (Ref → Do A) → Do A  -- a new object with a size and no address
   begin : Ref → Task → Do A → Do A  -- that object is a task, and this is its record. If it's one already, nothing happens
   known : (Defs → Do A) → Do A
   define : List Decl → List (Text × ℕ) → List Event → Do A → Do A  -- more definitions, after all the others
@@ -50,6 +57,7 @@ load r i k >>= f = load r i (λ c. k c >>= f)
 store r i c k >>= f = store r i c (k >>= f)
 look r k >>= f = look r (λ h. k h >>= f)
 locate n k >>= f = locate n (λ x. k x >>= f)
+publish q k >>= f = publish q (λ x. k x >>= f)
 make T n h k >>= f = make T n h (λ r. k r >>= f)
 begin r T k >>= f = begin r T (k >>= f)
 known k >>= f = known (λ D. k D >>= f)
@@ -88,52 +96,57 @@ obj_set i c o = record o { cells = set o.cells i c }
 abbrev pub change : {A : Type 0} → Ref → (A → A) → Map A → Map A
 change r f m = elim (get r m) [ none ↦ m | some a ↦ put r (f a) m ]
 
--- ---- Makers. One maker's stretch of addresses, after two objects and two children:
---
---     | 16 | object | 16 | object |  .... free ....  | second child's part | first child's part |
---                                  ^ low              ^ high
---
--- The state's `room` begins behind all stretches that were ever given out. A new object gets the next bytes at the low end, 16 for a header
--- and then its own, in steps of 16. If they don't fit there, its maker goes on in a new stretch from the state's `room`, and leaves the end
--- of the old one empty. All addresses are below TOP. An object for which there is no room below it has none.
-
+-- Makers own only their private names. Addresses come from a single
+-- counter. Round the size up and reserve a gap for one-past pointers.
+abbrev pub FLOOR : ℕ
+FLOOR = 2 ^ 40
 abbrev pub TOP : ℕ
 TOP = 2 ^ 62
-abbrev pub STRETCH : ℕ  -- how long a new one is, or longer if the object is
-STRETCH = 2 ^ 32
-abbrev pub LEAST : ℕ  -- how long a child's part of its parent's stretch is at least
-LEAST = 2 ^ 20
 
 abbrev pub nobody : Maker
-nobody = record { made = zero; low = zero; high = zero; children = zero }
+nobody = record { made = zero }
+
+abbrev pub one_more : Maker → Maker
+one_more m = record { made = suc m.made }
 
 abbrev pub span : ℕ → ℕ
 span n = 16 + (n + 15) / 16 * 16
 
-abbrev pub fits : Maker → ℕ → Bool
-fits m n = leb (m.low + span n) m.high
+abbrev pub site : Text → List (Text × ℕ) → Option ℕ
+site x [] = none
+site x ((y, n) ∷ ys) = cond (same x y) (some n) (site x ys)
 
--- The maker with a stretch into which `n` bytes fit, and the room that is left then. If there is no room for one, nothing changes.
-abbrev pub stretched : Maker → ℕ → ℕ → Maker × ℕ
-stretched m n room =
-  let next = room + max STRETCH (span n) in cond (fits m n || not (leb next TOP)) (m, room) (record m { low = room; high = next }, next)
+-- No lookup in the side table follows a pointer. Only base can change
+-- the heap. Missing objects and exhausted address space return none.
+abbrev pub offered : Ticket → State → Option ℕ × State
+offered (identity r) s = elim (get r s.numbers) [
+    some n ↦ (some n, s)
+  | none ↦ (some s.serial, record s { numbers = put r s.serial s.numbers; serial = suc s.serial })
+  ]
+offered (base r) s = elim (get r s.heap) [
+    none ↦ (none, s)
+  | some o ↦ elim o.at [
+      some a ↦ (some a, s)
+    | none ↦ let end = s.room + span o.bytes in
+        cond (leb end TOP)
+          (some (s.room + 16), record s { heap = put r (record o { at = some (s.room + 16) }) s.heap; room = end })
+          (none, s)
+    ]
+  ]
+offered (fixed x n) s = elim (site x s.sites) [
+    some a ↦ (some a, s)
+  | none ↦ let end = s.room + span n in
+      cond (leb end TOP)
+        (some (s.room + 16), record s { sites = (x, s.room + 16) ∷ s.sites; room = end })
+        (none, s)
+  ]
 
-abbrev pub address : Maker → ℕ → Option ℕ
-address m n = cond (fits m n) (some (m.low + 16)) none
+-- Expose the frame of this verb even when the ticket is unknown.
+abbrev pub issue : Ticket → State → Option ℕ × State
+issue q s =
+  let a = offered q s in
+  (a.0, record s { numbers = a.1.numbers; serial = a.1.serial; sites = a.1.sites; heap = a.1.heap; room = a.1.room })
 
-abbrev pub one_more : Maker → ℕ → Maker
-one_more m n = record m { made = suc m.made; low = cond (fits m n) (m.low + span n) m.low }
-
--- The `k`th child, from 0, gets one part in k + 2 of what its parent has left, from the high end. If that would be too little, it gets
--- nothing, and takes a new stretch with its first object.
-abbrev pub share : Maker → ℕ
-share m = let part = (m.high - m.low) / (m.children + 2) / 16 * 16 in cond (leb LEAST part) part zero
-
-abbrev pub child_of : Maker → Maker
-child_of m = record { made = zero; low = m.high - share m; high = m.high; children = zero }
-
-abbrev pub parent_of : Maker → Maker
-parent_of m = record m { high = m.high - share m; children = suc m.children }
 
 -- ---- Which object holds an address: from its first byte to just after its last one, for a pointer may stand there. The next object's
 -- header comes then, so no two objects ever hold the same one. If two did, the answer would be none.
@@ -167,20 +180,18 @@ abbrev pub next_name : Ref → State → Ref
 next_name me s = made me (maker me s).made
 
 abbrev pub with_new : Ref → Ty → ℕ → List Cell → State → State
-with_new me T n h s =
-  let (m, room) = stretched (maker me s) n s.room in
-  record s {
-    heap = put (next_name me s) (record { type = T; at = address m n; bytes = n; cells = h }) s.heap;
-    makers = put me (one_more m n) s.makers;
-    room = room;
-  }
+with_new me T n h s = record s {
+  heap = put (next_name me s) (record { type = T; at = none; bytes = n; cells = h }) s.heap;
+  makers = put me (one_more (maker me s)) s.makers;
+}
 
--- `r` gets a maker of its own, a child of `me`'s. If it has one already, it keeps that, and nothing is taken from `me`.
+-- A task gets its own count once.
 abbrev pub with_maker : Ref → Ref → State → State
 with_maker me r s = elim (get r s.makers) [
     some _ ↦ s
-  | none ↦ record s { makers = put me (parent_of (maker me s)) (put r (child_of (maker me s)) s.makers) }
+  | none ↦ record s { makers = put r nobody s.makers }
   ]
+
 
 abbrev pub with_task : Ref → Ref → Task → State → State
 with_task me r T s = elim (get r s.tasks) [ some _ ↦ s | none ↦ with_maker me r (record s { tasks = put r T s.tasks }) ]
@@ -215,6 +226,7 @@ perform me (load r i k) s = perform me (k (find_cell r i s)) s
 perform me (store r i c k) s = perform me k (stored r i c s)
 perform me (look r k) s = perform me (k (find_head r s)) s
 perform me (locate n k) s = perform me (k (find_holder n s)) s
+perform me (publish q k) s = perform me (k (issue q s).0) (issue q s).1
 perform me (make T n h k) s = perform me (k (next_name me s)) (with_new me T n h s)
 perform me (begin r T k) s = perform me k (with_task me r T s)
 perform me (known k) s = perform me (k s.defs) s
@@ -229,6 +241,7 @@ on_end (load r i k) f = load r i (λ c. on_end (k c) f)
 on_end (store r i c k) f = store r i c (on_end k f)
 on_end (look r k) f = look r (λ h. on_end (k h) f)
 on_end (locate n k) f = locate n (λ x. on_end (k x) f)
+on_end (publish q k) f = publish q (λ x. on_end (k x) f)
 on_end (make T n h k) f = make T n h (λ r. on_end (k r) f)
 on_end (begin r T k) f = begin r T (on_end k f)
 on_end (known k) f = known (λ D. on_end (k D) f)
@@ -241,13 +254,11 @@ pub data Touch : Type 0 where
   writes : Ref → ℕ → Touch
   looks : Ref → Touch
   searches : Touch
-  makes : Ref → Bool → Touch  -- and whether it needed a new stretch, from the state's room
+  publishes : Touch
+  makes : Ref → Touch
   begins : Ref → Ref → Touch  -- by whom, and which
   knows : Touch
   redefines : Touch
-
-abbrev pub new_stretch : Ref → ℕ → State → Bool
-new_stretch me n s = not (fits (maker me s) n)
 
 abbrev pub touches : {A : Type 0} → Ref → Do A → State → List Touch
 touches me (give a) s = []
@@ -257,30 +268,33 @@ touches me (load r i k) s = reads r i ∷ touches me (k (find_cell r i s)) s
 touches me (store r i c k) s = writes r i ∷ touches me k (stored r i c s)
 touches me (look r k) s = looks r ∷ touches me (k (find_head r s)) s
 touches me (locate n k) s = searches ∷ touches me (k (find_holder n s)) s
-touches me (make T n h k) s = makes (next_name me s) (new_stretch me n s) ∷ touches me (k (next_name me s)) (with_new me T n h s)
+touches me (publish q k) s = publishes ∷ touches me (k (issue q s).0) (issue q s).1
+touches me (make T n h k) s = makes (next_name me s) ∷ touches me (k (next_name me s)) (with_new me T n h s)
 touches me (begin r T k) s = begins me r ∷ touches me k (with_task me r T s)
 touches me (known k) s = knows ∷ touches me (k s.defs) s
 touches me (define ts ms es k) s = redefines ∷ touches me k (with_defs ts ms es s)
 
 -- Which two touches must keep their order, whoever makes them:
 -- two of one cell, unless both read; anything of an object and its making; two makings of one name, or two beginnings of one task;
--- the beginning of a task and whatever else its maker makes, for a child takes a part of its maker's stretch; two makings that both need a new stretch;
+-- two actions of a maker, and conservatively every publication with any other action;
 -- a search for an address and the making of an object; and asking about definitions while another defines.
 abbrev pub clash : Touch → Touch → Bool
+clash publishes _ = true
+clash _ publishes = true
 clash (reads r i) (writes s j) = same_ref r s && eqb i j
 clash (writes r i) (reads s j) = same_ref r s && eqb i j
 clash (writes r i) (writes s j) = same_ref r s && eqb i j
-clash (reads r i) (makes s h) = same_ref r s
-clash (writes r i) (makes s h) = same_ref r s
-clash (looks r) (makes s h) = same_ref r s
-clash (makes r g) (reads s j) = same_ref r s
-clash (makes r g) (writes s j) = same_ref r s
-clash (makes r g) (looks s) = same_ref r s
-clash searches (makes s h) = true
-clash (makes r g) searches = true
-clash (makes r g) (makes s h) = same_ref r s || g && h
-clash (makes (made me i) g) (begins you s) = same_ref me you
-clash (begins me r) (makes (made you j) h) = same_ref me you
+clash (reads r i) (makes s) = same_ref r s
+clash (writes r i) (makes s) = same_ref r s
+clash (looks r) (makes s) = same_ref r s
+clash (makes r) (reads s j) = same_ref r s
+clash (makes r) (writes s j) = same_ref r s
+clash (makes r) (looks s) = same_ref r s
+clash searches (makes s) = true
+clash (makes r) searches = true
+clash (makes r) (makes s) = same_ref r s
+clash (makes (made me i)) (begins you s) = same_ref me you
+clash (begins me r) (makes (made you j)) = same_ref me you
 clash (begins me r) (begins you s) = same_ref r s || same_ref me you
 clash knows redefines = true
 clash redefines knows = true

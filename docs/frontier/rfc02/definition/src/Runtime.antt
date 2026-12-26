@@ -19,7 +19,7 @@ from julia.Types use
 from julia.Layout use concrete, element, fields_placed, stride
 from julia.Bytes use byte_list, is_pointer
 from julia.Fields use Store, VOID, elements, memory_of, new_row, ref_type, store_of, window
-from julia.Memory use TOO_LARGE, address_of, cell_at, hides_more, is_union, move_elements, peek, poke, read_cells, read_text, write_cells
+from julia.Memory use TOO_LARGE, address_of, cell_at, digits, hides_more, is_union, move_elements, peek, poke, read_cells, read_text, write_cells
 from julia.Characters use category, category_name, in_name, is_lower, is_upper, lower_case, operator, sign_break, starts_name, title_case, upper_case, width
 from julia.Bindings use binding, module_of_row, partition_row, restriction_row
 from julia.Globals use it_is, meaning, module_name, read_global
@@ -139,18 +139,25 @@ wrapped t p o n = do
   D ← definitions
   elim (element D t) [
       none ↦ not_yet "unsafe_wrap of such elements"
-    | some e ↦ do
-        a ← address_of p o
-        let k = cond e.1.inline e.1.align 8
+    | some e ↦
+        -- Every base is aligned to 16. Only the error needs its digits.
+        let k = cond e.1.inline e.1.align 8 in
         cond (is_union e.0) (complain K.ArgumentError (bytes "unsafe_wrap: unspecified layout for union element type"))
-          (cond (not (eqb (a % cond (ltb 16 k) 16 k) 0))
-            (complain K.ArgumentError (join (bytes "unsafe_wrap: pointer 0x") (hexadecimal 16 a (join (bytes " is not properly aligned to ") (join (decimal k) (bytes " bytes"))))))
+          (cond (not (eqb (o % cond (ltb 16 k) 16 k) 0))
+            (do a ← address_of p o; complain K.ArgumentError (join (bytes "unsafe_wrap: pointer 0x") (hexadecimal 16 a (join (bytes " is not properly aligned to ") (join (decimal k) (bytes " bytes"))))))
             (cond (ltb (n * stride e.1) (2 ^ 63 - 1) && ltb n (2 ^ 63 - 1)) (new_window t p o n) (complain K.ArgumentError TOO_LARGE)))
     ]
 
-abbrev pub sizes_in : List Val → List ℕ
-sizes_in (bits t n ∷ vs) = n ∷ sizes_in vs
-sizes_in vs = []
+-- Each dimension needs its digits, including one carried by a pointer-sized
+-- integer in a tuple. Leave the pointer to the array data alone.
+abbrev pub sizes_in : List Val → Do (List ℕ)
+sizes_in [] = give []
+sizes_in (v ∷ vs) = do
+  x ← digits v
+  elim x [
+      bits _ n ↦ do ns ← sizes_in vs; give (n ∷ ns)
+    | _ ↦ give []
+    ]
 
 abbrev pub how_many : List ℕ → ℕ
 how_many [] = 1
@@ -185,7 +192,9 @@ runtime N.jl_alloc_string J w t (bits u n ∷ []) = do
 runtime N.jl_string_to_genericmemory J w t (ref u r ∷ []) = do n ← elements r; new_window (memory_of K.UInt8) (inside r) 0 n
 runtime N.jl_ptr_to_genericmemory J w t (typ u ∷ ptr a p o ∷ (bits b n ∷ (_ ∷ []))) = wrapped u p o n
 runtime N.jl_ptr_to_array_1d J w t (typ u ∷ ptr a p o ∷ (bits b n ∷ (_ ∷ []))) = wrapped_array u p o (n ∷ [])
-runtime N.jl_ptr_to_array J w t (typ u ∷ ptr a p o ∷ (struct b ns ∷ (_ ∷ []))) = wrapped_array u p o (sizes_in (given ns))
+runtime N.jl_ptr_to_array J w t (typ u ∷ ptr a p o ∷ (struct b ns ∷ (_ ∷ []))) = do
+  ds ← sizes_in (given ns)
+  wrapped_array u p o ds
 runtime N.jl_set_precompile_field_replace J w t vs = give unit  -- only matters while a system image is written
 runtime N.jl_genericmemory_owner J w t (v ∷ []) = owner_row v
 runtime N.jl_genericmemory_to_string J w t (ref u r ∷ bits v n ∷ []) = string_of_memory r n
