@@ -999,6 +999,78 @@ fn declares_structs() -> u8
     }).finish()
 }
 
+/// A struct whose field types name it (#1008), as `struct L; v::Int; next::Union{Nothing, L}; end` is
+/// lowered: reserved (its type statement 1's value, `L` not bound yet), `Union{Nothing, L}` made from that
+/// type, then filled and `L` bound to it. A linked pair of instances is made and is an `L`. A struct filled
+/// twice, one with no fields, and a field type that isn't a type are refused as `declare_struct` refuses.
+#[test]
+#[partial]
+fn declares_self_referential_structs() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let fields = || -> Vec<Vec<u8>> total_if { ⊤ } {
+            let mut fs: Vec<Vec<u8>> = Vec::new();
+            fs.push(b"v".to_vec());
+            fs.push(b"next".to_vec());
+            fs
+        };
+        let types = |t: Operand| -> Vec<Operand> total_if { ⊤ } {
+            let mut ts = Vec::new();
+            ts.push(Operand::Global(Module::Main, b"Int".to_vec()));
+            ts.push(t);
+            ts
+        };
+        let reserve_l = |s: &mut Vec<Stmt>| total_if { ⊤ } {
+            s.push(Stmt::ReserveStruct(b"L".to_vec(), core(b"Any"), false, fields()));
+            s.push(call(core(b"apply_type"), vec![core(b"Union"), core(b"Nothing"), Operand::Ssa(1)]));
+            s.push(Stmt::FillStruct(Operand::Ssa(1), types(Operand::Ssa(2))));
+            s.push(Stmt::LatestWorld);
+        };
+        let next = (types::builtins::COUNT + 3) as u32;
+        let mut s = Vec::new();
+        reserve_l(&mut s);
+        s.push(Stmt::Atom(Operand::Global(Module::Main, b"L".to_vec())));
+        s.push(Stmt::Ret(Operand::Ssa(5)));
+        let (run, p) = run_ir(1000, &code(s, &[]));
+        expect_that_pure!(log, run, eq(Run::returned(base::values::stage_type(next, b"L".to_vec()))));
+        expect_that_pure!(log, last_decl(&p.defs.decls), eq((0, 2, 2)));
+        // `isa(L(2, L(1, nothing)), L)`.
+        let mut t = Vec::new();
+        reserve_l(&mut t);
+        t.push(Stmt::NewStruct(vec![Operand::Ssa(1), int(1), Operand::Literal(Value::Nothing)]));
+        t.push(Stmt::NewStruct(vec![Operand::Ssa(1), int(2), Operand::Ssa(5)]));
+        t.push(call(core(b"isa"), vec![Operand::Ssa(6), Operand::Ssa(1)]));
+        t.push(Stmt::Ret(Operand::Ssa(7)));
+        let (run2, _) = run_ir(1000, &code(t, &[]));
+        expect_that_pure!(log, run2, eq(Run::returned(Value::Bool(true))));
+        // Filled twice.
+        let mut u = Vec::new();
+        reserve_l(&mut u);
+        u.push(Stmt::FillStruct(Operand::Ssa(1), types(Operand::Ssa(2))));
+        u.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
+        let (run3, _) = run_ir(1000, &code(u, &[]));
+        expect_that_pure!(log, run3, eq(Run::threw(Exception::Unsupported)));
+        // No fields.
+        let mut w = Vec::new();
+        w.push(Stmt::ReserveStruct(b"E".to_vec(), core(b"Any"), false, Vec::new()));
+        w.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
+        let (run4, _) = run_ir(1000, &code(w, &[]));
+        expect_that_pure!(log, run4, eq(Run::threw(Exception::Unsupported)));
+        // A field type that isn't a type.
+        let mut x = Vec::new();
+        x.push(Stmt::ReserveStruct(b"L".to_vec(), core(b"Any"), false, fields()));
+        x.push(Stmt::FillStruct(Operand::Ssa(1), types(int(3))));
+        x.push(Stmt::Ret(Operand::Literal(Value::Nothing)));
+        let (run5, _) = run_ir(1000, &code(x, &[]));
+        expect_that_pure!(log, run5, eq(Run::threw(Exception::TypeErrorIn(Box::new(b"L".to_vec()), Box::new(b"type definition".to_vec()), Box::new(b"Type".to_vec()), Box::new(Value::Int(3))))));
+        Ok(())
+    }).finish()
+}
+
 /// A struct with parameters (#1236, layer 2), as 1.14 lowers `struct P{T<:Number}; x::T; y::Int; end`:
 /// `Core.TypeVar(:T, Number)`, then the declaration over it, binding `P` to its wrapper, whose type is
 /// `UnionAll`; `P{Int}` is the declaration `P{Int64}`, made once and found again; `P{String}` is Julia's
