@@ -138,7 +138,9 @@ Ten altered or unaltered records show it: a digit of a hex number, a byte, a wor
 
 Without the 349 programs that stop at printing a type: 682 of 783, 87.1%. If the 15 counted as wrong and not as *wrapping*, it would be 682 of 1,147, 59.5%.
 
-**All 1158 programs that ended or stopped, 56,295,561 moves**, the same definition as in the counts. In each the notes add up to the moves that the checker counted.
+## What they reach, all of them
+
+**The 1158 programs that the checker answered, 56,295,561 moves**, the same definition as in the counts. In each the notes add up to the moves that the checker counted.
 
 - **Written primitives reached: 213 of 310.** `reach.tsv` has each with how often it ran and in how many programs; the 97 with a 0 are the rules that no program reaches: the fast-math
   operations, atomic operations on pointers and on fields, the collector's switches, clocks, threads, `ios_*` streams, an `exit`, and single ones such as `udiv_int`, `srem_int` and `ne_int`.
