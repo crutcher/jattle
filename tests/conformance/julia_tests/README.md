@@ -33,3 +33,14 @@ each program's id, verdict, hash and detail). Julia's runs are remembered in the
     bun tools/typescript/src/julia_tests.ts check           the set, which must still agree
     bun tools/typescript/src/julia_tests.ts survey          what every test of test/ and stdlib/ needs
     bun tools/typescript/src/julia_tests.ts survey --files  the same, per file: which to add next
+    bun tools/typescript/src/julia_tests.ts rank            the last run's blockers, ranked (build/julia_tests/rank.tsv)
+
+`rank` gives each refused program of the last `run` its blockers. One is the refusal code Verne printed
+(`[R3001]`, named by #2544's `tests/refusals/registry.tsv`). Until every refusal has a code, a stand-in
+is used too: the Base and Core names the program reads that Verne lacks (`x = (NAME)` doesn't run).
+Each blocker's row counts:
+- the programs it blocks;
+- those it alone blocks;
+- its step in the greedy order, which frees the most programs at each step.
+
+The feature-order review reads `rank.tsv`.

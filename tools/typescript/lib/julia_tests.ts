@@ -36,6 +36,8 @@ export interface Stmt {
   def?: string[];
   use?: string[];
   ext?: string[];
+  /** Base's and Core's names it reads (`map`, `Base.BitInteger_types`): the ranking's stand-in asks which Verne lacks. */
+  glob?: string[];
   testnames?: string[];
   mac?: string[];
   inf?: number[][];
@@ -114,6 +116,8 @@ export interface Extracted {
   need?: Need;
   skip?: string;
   program?: string;
+  /** Base's and Core's names the program reads, sorted: in the test, its setup, and the headers around it. */
+  globals?: string[];
 }
 
 const TEST_KINDS = new Set(["test", "throws", "broken", "skip", "other_test"]);
@@ -326,7 +330,8 @@ export function extract(shape: FileShape, src: Buffer, source: string): Extracte
     else if (setup.length > 0) need = "setup";
     else if (frames.some((f) => f.owner !== null && f.how === "wrap")) need = "wrapped";
     else need = "literal";
-    return { ...base, need, program: [header(base.id, st.k, source), ...prelude, text, ""].join("\n") };
+    const globals = [...new Set(held.flatMap((x) => x.glob ?? []))].sort();
+    return { ...base, need, program: [header(base.id, st.k, source), ...prelude, text, ""].join("\n"), globals };
   };
 
   visit(top, null, "top", []);

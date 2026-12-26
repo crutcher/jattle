@@ -20,6 +20,10 @@
  *                                                                  still be extracted the same and agree, and
  *                                                                  every known difference must still differ
  *
+ *     bun tools/typescript/src/julia_tests.ts rank                 the blockers of the last run's refused programs,
+ *                                                                  ranked by how many programs they free
+ *                                                                  (build/julia_tests/rank.tsv)
+ *
  * PATH is a file of the Julia tree, `test/int.jl`. The tree is the reference Julia's at the commit that
  * `tests/conformance/julia_tests/files.txt` pins, read from the clone at `JULIA_SRC` (default
  * `~/git/julia`) by `git archive` into `build/julia_tests/src/COMMIT`: the clone's checkout is never
@@ -40,6 +44,13 @@
  * programs on which Verne is known to differ from Julia, each for a filed bug. A run counts them as
  * `known`, not `differ`; `check` runs them too, and fails for one that no longer differs, which then
  * leaves the list (and `run --update` adds it to the set if it agrees).
+ *
+ * `rank` gives each refused program of the last run its blockers: the refusal code Verne printed
+ * (`not supported by verne yet [R3001]`, named by #2544's `tests/refusals/registry.tsv`), and, standing
+ * in until every refusal has a code, the Base and Core names the program reads that Verne lacks (a name
+ * lacks when `x = (NAME)` doesn't run on the built binary). Each blocker's row counts the programs it
+ * blocks, those it alone blocks, and its step in the greedy order that frees the most programs at each
+ * step. Base methods reached by call dependency (layer 4) and #2541's detectors are not counted yet.
  *
  * Exits 0; 1 for a failed check; 2 for a usage error or a missing tool.
  */
@@ -341,6 +352,142 @@ export function ratchet(
   return { bad, missing, fresh, stale };
 }
 
+// ---- rank
+
+/** A row of `tests/refusals/registry.tsv` (#2544): a refusal code's stable name and the issues whose work lifts it. */
+export interface Refusal {
+  name: string;
+  issues: string;
+}
+
+/** `tests/refusals/registry.tsv`: `code name crate function issues what`, tab-separated, with a header. */
+export function parseRegistry(text: string): Map<number, Refusal> {
+  const out = new Map<number, Refusal>();
+  const [head = "", ...rows] = text.split("\n");
+  const cols = head.split("\t");
+  const at = (r: string[], c: string) => r[cols.indexOf(c)] ?? "";
+  for (const line of rows) {
+    if (line.trim() === "") continue;
+    const r = line.split("\t");
+    out.set(Number(at(r, "code")), { name: at(r, "name"), issues: at(r, "issues") });
+  }
+  return out;
+}
+
+/** The refusal code in a refused program's detail: `[R3001]`, as Verne prints it after #2544. */
+export const refusalCode = (detail: string): number | null => {
+  const m = /\[R(\d+)\]/.exec(detail);
+  return m ? Number(m[1]) : null;
+};
+
+/** A blocker: a refusal code (`R3001 eval.params.type_var`) or, standing in until every site has one, a Base name Verne lacks (`name:map`). */
+export interface RankRow {
+  blocker: string;
+  issues: string;
+  /** Refused programs it blocks. */
+  programs: number;
+  /** Refused programs it alone blocks. */
+  alone: number;
+  /** Its step in the greedy order (0: not reached), and the programs that step frees. */
+  step: number;
+  frees: number;
+  example: string;
+}
+
+/**
+ * Blocking features ranked by how much of the corpus they unblock (#2551): `blocked` gives each refused
+ * program its blockers. A program is freed when all its blockers are lifted. `alone` counts the programs
+ * a blocker is the only blocker of; the greedy order lifts, at each step, the blocker that frees the most
+ * programs (ties: the one in more programs, then by name), until no single blocker frees any. Rows come
+ * in greedy order, then by programs.
+ */
+export function rank(blocked: Map<string, Set<string>>, issues: (b: string) => string = () => ""): RankRow[] {
+  const rows = new Map<string, RankRow>();
+  for (const [id, bs] of [...blocked].sort(([a], [b]) => byCodePoint(a, b))) {
+    for (const b of bs) {
+      const row = rows.get(b) ?? { blocker: b, issues: issues(b), programs: 0, alone: 0, step: 0, frees: 0, example: id };
+      row.programs++;
+      if (bs.size === 1) row.alone++;
+      rows.set(b, row);
+    }
+  }
+  // Each program's blockers not yet lifted; a step frees the programs left with one, the one lifted.
+  const left = [...blocked.values()].map((bs) => new Set(bs));
+  for (let step = 1; ; step++) {
+    const frees = new Map<string, number>();
+    for (const bs of left) if (bs.size === 1) for (const b of bs) frees.set(b, (frees.get(b) ?? 0) + 1);
+    const best = [...frees].sort(
+      ([a, n], [b, m]) => m - n || (rows.get(b)?.programs ?? 0) - (rows.get(a)?.programs ?? 0) || byCodePoint(a, b),
+    )[0];
+    if (best === undefined) break;
+    const row = rows.get(best[0]) as RankRow;
+    row.step = step;
+    row.frees = best[1];
+    for (const bs of left) bs.delete(best[0]);
+  }
+  const order = (r: RankRow) => (r.step === 0 ? Number.MAX_SAFE_INTEGER : r.step);
+  return [...rows.values()].sort((a, b) => order(a) - order(b) || b.programs - a.programs || byCodePoint(a.blocker, b.blocker));
+}
+
+/** `rank.tsv`'s text: a header, then a row a blocker. */
+export function formatRank(rows: RankRow[]): string {
+  const head = "blocker\tissues\tprograms\talone\tgreedy_step\tgreedy_frees\texample\n";
+  return head + rows.map((r) => `${r.blocker}\t${r.issues}\t${r.programs}\t${r.alone}\t${r.step || ""}\t${r.step ? r.frees : ""}\t${r.example}\n`).join("");
+}
+
+/**
+ * Which of `names` (Base's and Core's) the built Verne lacks, as the stand-in for refusals with no code:
+ * a name is lacking when `x = (NAME)` doesn't run. Remembered per binary, in
+ * `build/julia_tests/names/HASH.tsv` (`NAME<TAB>ok` or the status).
+ */
+async function lacking(names: string[]): Promise<Set<string>> {
+  const binary = createHash("sha256").update(readFileSync(BINARY)).digest("hex").slice(0, 16);
+  const dir = join(BUILD, "names");
+  mkdirSync(dir, { recursive: true });
+  const kept = join(dir, `${binary}.tsv`);
+  const known = new Map<string, string>();
+  if (existsSync(kept)) for (const l of readFileSync(kept, "utf8").split("\n")) if (l) known.set(l.split("\t")[0] ?? "", l.split("\t")[1] ?? "");
+  const todo = names.filter((n) => !known.has(n));
+  const probes = join(dir, "probes");
+  mkdirSync(probes, { recursive: true });
+  const got = await pool(todo, JOBS, async (n) => {
+    const file = join(probes, `${createHash("sha256").update(n).digest("hex").slice(0, 16)}.jl`);
+    writeFileSync(file, `x = (${n})\n`);
+    return (await runOne([BINARY], file, 30)).status;
+  });
+  todo.forEach((n, i) => known.set(n, got[i] ?? ""));
+  writeFileSync(kept, [...known].sort(([a], [b]) => byCodePoint(a, b)).map(([n, st]) => `${n}\t${st}\n`).join(""));
+  return new Set(names.filter((n) => known.get(n) !== "ok"));
+}
+
+/** The registry of refusal codes, when #2544's is there. */
+function registry(): Map<number, Refusal> {
+  const at = join(ROOT, "tests", "refusals", "registry.tsv");
+  return existsSync(at) ? parseRegistry(readFileSync(at, "utf8")) : new Map();
+}
+
+/**
+ * Each refused program of the last run's report, with its blockers: its refusal's code, where Verne
+ * printed one, and the Base names it reads that Verne lacks.
+ */
+async function blockers(all: Extracted[], report: Verdict[], codes: Map<number, Refusal>): Promise<{ blocked: Map<string, Set<string>>; unexplained: string[] }> {
+  const byId = new Map(all.map((x) => [x.id, x]));
+  const refused = report.filter((v) => v.verdict === "refused" && byId.has(v.id));
+  const names = [...new Set(refused.flatMap((v) => byId.get(v.id)?.globals ?? []))].sort(byCodePoint);
+  const lacks = await lacking(names);
+  const blocked = new Map<string, Set<string>>();
+  const unexplained: string[] = [];
+  for (const v of refused) {
+    const bs = new Set<string>();
+    const code = refusalCode(v.detail);
+    if (code !== null) bs.add(`R${code} ${codes.get(code)?.name ?? "(unregistered)"}`);
+    for (const n of byId.get(v.id)?.globals ?? []) if (lacks.has(n)) bs.add(`name:${n}`);
+    if (bs.size === 0) unexplained.push(v.id);
+    else blocked.set(v.id, bs);
+  }
+  return { blocked, unexplained };
+}
+
 export async function main(argv: string[]): Promise<number> {
   try {
     const [command = "", ...rest] = argv;
@@ -357,7 +504,32 @@ export async function main(argv: string[]): Promise<number> {
       console.log(survey(extractAll(commit, paths.length > 0 ? paths : allTestFiles(tree(commit))), byFile).trimEnd());
       return 0;
     }
-    if (command !== "run" && command !== "check") throw new Exit("usage: julia_tests.ts survey [--files] [PATH...] | run [--update] [PATH...] | check", 2);
+    if (command === "rank") {
+      const reportPath = join(BUILD, "report.tsv");
+      if (!existsSync(reportPath)) throw new Exit("error: no build/julia_tests/report.tsv: `julia_tests.ts run` first", 2);
+      if (!existsSync(BINARY)) throw new Exit(`error: no ${BINARY}: bazel build //crates/verne/cli/verne`, 2);
+      const report = readFileSync(reportPath, "utf8")
+        .split("\n")
+        .filter((l) => l !== "")
+        .map((l) => {
+          const [id = "", verdict = "", hash = "", detail = ""] = l.split("\t");
+          return { id, verdict, hash, detail } as Verdict;
+        });
+      const ran = [...new Set(report.map((v) => v.id.split(":")[0] ?? ""))].sort(byCodePoint);
+      const codes = registry();
+      const { blocked, unexplained } = await blockers(extractAll(commit, ran), report, codes);
+      const rows = rank(blocked, (b) => {
+        const code = /^R(\d+) /.exec(b);
+        return code ? (codes.get(Number(code[1]))?.issues ?? "") : "";
+      });
+      writeFileSync(join(BUILD, "rank.tsv"), formatRank(rows));
+      const coded = [...blocked.values()].filter((bs) => [...bs].some((b) => b.startsWith("R"))).length;
+      console.log(`${blocked.size + unexplained.length} refused programs: ${coded} with a refusal code, ${unexplained.length} with no blocker found`);
+      console.log(formatRank(rows.slice(0, 30)).trimEnd());
+      console.log(`\nall ${rows.length} blockers: build/julia_tests/rank.tsv`);
+      return 0;
+    }
+    if (command !== "run" && command !== "check") throw new Exit("usage: julia_tests.ts survey [--files] [PATH...] | run [--update] [PATH...] | check | rank", 2);
     const checked = (id: string) => passing.has(id) || known.has(id);
     const chosen =
       command === "check" ? [...new Set([...passing.keys(), ...known.keys()].map((id) => id.split(":")[0] ?? ""))].sort(byCodePoint) : paths.length > 0 ? paths : files;

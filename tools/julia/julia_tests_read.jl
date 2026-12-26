@@ -319,7 +319,7 @@ function statement(n, file_names)
             t == "test" && (c = comparison(x); c === nothing || (d["cmp"] = c))
             ex, use, macros = names(x)
             for a in kws; _, u, m = names(a); union!(use, u); union!(macros, m); end
-            put_names!(d, use, macros, file_names)
+            put_names!(d, use, macros, file_names, Any[ex, (Expr(a) for a in kws)...])
             d["inf"] = inferred_in(x)
         end
         return d
@@ -373,7 +373,7 @@ function statement(n, file_names)
     if d["k"] == "using"
         d["mods"] = [modname(a isa Expr && a.head == :(:) ? a.args[1] : a) for a in ex.args]
     end
-    put_names!(d, use, macros, file_names)
+    put_names!(d, use, macros, file_names, Any[ex])
     buried = tests_in(n)
     if !isempty(buried)
         why = kd == JS.K"try" ? "try" : ex isa Expr && ex.head == :do ? "do" : d["k"] == "def" ? "function" : kd == JS.K"macrocall" ? "macro" : "other"
@@ -394,7 +394,7 @@ function container(kind, n, body, file_names)
     else
         uses!(hu, hm, header)
     end
-    put_names!(d, hu, hm, file_names)
+    put_names!(d, hu, hm, file_names, Any[header])
     d["body"] = [statement(c, file_names) for c in kids(body)]
     return d
 end
@@ -406,9 +406,10 @@ from `cond`: each condition before it negated, and its own (for an `elseif`) as 
 function branch(ifnode, body, conds, file_names)
     hu = Set{Symbol}(); hm = Set{String}()
     foreach(((x, _),) -> uses!(hu, hm, Expr(x)), conds)
+    exs = Any[Expr(x) for (x, _) in conds]
     d = Dict{String,Any}("k" => "if", "s" => span(ifnode)[1], "e" => span(ifnode)[2], "line" => line(body),
         "def" => Symbol[], "inf" => inferred_in(ifnode), "cond" => [[span(x)..., neg ? 1 : 0] for (x, neg) in conds])
-    put_names!(d, hu, hm, file_names)
+    put_names!(d, hu, hm, file_names, exs)
     d["body"] = [statement(c, file_names) for c in kids(body)]
     return d
 end
@@ -444,13 +445,32 @@ function file_defined(tree)
     return out
 end
 
-function put_names!(d, use, macros, file_names)
-    d["use"] = sort!([String(s) for s in use if s in file_names])  # only these can pick setup
+"""
+A statement's names: `use`, those the file defines (only these can pick setup); `ext`, those neither the
+file, Base nor Core defines; `glob`, Base's and Core's that it reads (`map`, `Base.BitInteger_types`, in
+the expressions `exs`), for the ranking's stand-in (#2551): which of them Verne lacks.
+"""
+function put_names!(d, use, macros, file_names, exs = Any[])
+    d["use"] = sort!([String(s) for s in use if s in file_names])
     d["ext"] = sort!([String(s) for s in use if !(s in file_names) && !isdefined(CLEAN, s) && !(s in KEYWORDS)])
     m = sort!([x for x in macros if !haskey(TEST_MACROS, x) && x != "@inferred"])
     isempty(m) || (d["mac"] = m)
     t = [x for x in d["ext"] if Base.isexported(TEST, Symbol(x))]
     isempty(t) || (d["testnames"] = t)
+    g = Set{String}(String(s) for s in use if !(s in file_names) && isdefined(CLEAN, s) && !(s in KEYWORDS) && !(getfield(CLEAN, s) isa Module))
+    foreach(x -> qualified!(g, x), exs)
+    isempty(g) || (d["glob"] = sort!(collect(g)))
+end
+
+"The names `Base.x` and `Core.x` that `x` reads (`Base.:+` too), written so."
+function qualified!(out, x)
+    x isa Expr || return out
+    if x.head == :. && length(x.args) == 2 && x.args[1] in (:Base, :Core) && x.args[2] isa QuoteNode && x.args[2].value isa Symbol
+        isdefined(getfield(Main, x.args[1]), x.args[2].value) && push!(out, "$(x.args[1]).$(x.args[2].value)")
+        return out
+    end
+    x.head in (:quote, :inert) || foreach(y -> qualified!(out, y), x.args)
+    return out
 end
 
 function read_file(root, rel)
