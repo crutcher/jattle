@@ -3,71 +3,188 @@
 -- call's type is under, the one that beats every other; none such, but some applicable, is an
 -- ambiguity. Specificity isn't transitive, so the claims (`lemmas/Dispatch.antt`) say exactly that,
 -- and don't assume an order.
+--
+-- `where` signatures (#1234; docs/design/parametric.md §5, task 13). An entry's signature is a `TyRef`:
+-- a Stage A handle (`ty_a`), decided by `is_sub` and `more_specific` as before, or a handle of the open
+-- store (`ty_g`), decided by `grefute::sub_closed` and `gspecific::more_specific_g`, each on the store as
+-- it is (a copy, in the code, so the answer is a function of the store). Those may give up. Where an
+-- entry's applicability gives up, or a comparison of two applicable entries does, the call gives up
+-- (`GaveUp`, RFC 01): never a wrong method. An applicable entry's verdict carries its static
+-- parameters (`static_params`).
 pub mod Lemmas
 pub mod Allows
-from Prim.Native.Nat use ℕ, suc, zero, ◌%◌
+from Prim.Native.Nat use ℕ, suc, zero, ◌%◌, ◌^◌
+from RattleGenerated.Prelude use ⊤
 from native.Bool use eqb, ltb, leb
 from native.List use length, get_elem?, set, replicate
 from Rattle.types.specs.Sets use wf_from
 from Rattle.facts.specs.Lemmas.PlainState use PSt
+from Rattle.facts.specs.Lemmas.State use St, Step, done, stop, ret, bind
 from std.Bool use Bool, cond, true, false, not, ◌&&◌, ◌||◌
 from std.List use List, [], ◌∷◌
 from std.Option use Option, some, none
 from std.Path use ◌≡◌
-from Rattle.types.types use Node, Decl
+from Rattle.types.types use Node, Decl, gstore-GNode, Closed, gsets-Verdict, Yes, No
 from Rattle.types.specs.Atoms use is_sub
 from Rattle.types.specs.Specific use more_specific
-from Rattle.dispatch.types use Entry, Dispatched, Runs, NoMethod, Ambiguous, Cache, Hit, SLOTS
+from Rattle.types.specs.GStore use put_g
+from Rattle.types.specs.GEnv use and3
+from Rattle.types.specs.GRefute use sub_open, sub_closed
+from Rattle.types.specs.GSpecific use more_specific_g
+from Rattle.base.specs use TyRef, ty_a, ty_g
+from Rattle.dispatch.types use Entry, Dispatched, Runs, NoMethod, Ambiguous, GaveUp, Cache, Hit, SLOTS
 from Rattle.facts.specs.Lemmas.Lists use every
 
 -- Live in world `w`: from its first world, to its last if it has one.
 abbrev pub live : ℕ → Entry → Bool
 live w e = leb (Entry.min e) w && elim (Entry.max e) [ | some m ↦ leb w m | none ↦ true ]
 
+-- A Stage A signature's node; `none` for an open one (`where`), which messages don't show yet (#1236).
+abbrev pub sig_node : List Node → TyRef → Option Node
+sig_node store (ty_a h) = get_elem? store h
+sig_node store (ty_g h) = none
+
+-- ---- Applicability: a verdict
+
+-- Whether a call of type `ct` is under a signature: a Stage A one by `is_sub`, an open one by
+-- `sub_closed` (`Yes` with the static parameters, `No`, or `GaveUp`).
+abbrev pub sig_verdict : List Node → List Decl → List gstore-GNode → ℕ → TyRef → gsets-Verdict
+sig_verdict store ds g ct (ty_a h) = cond (is_sub store ds ct h) (Yes []) No
+sig_verdict store ds g ct (ty_g h) = (sub_closed store ds g ct h).0
+
+-- Entry `e`'s verdict for a call of type `ct` in world `w`: `No` where it isn't live.
+abbrev pub verdict : List Node → List Decl → List gstore-GNode → ℕ → ℕ → Entry → gsets-Verdict
+verdict store ds g w ct e = cond (live w e) (sig_verdict store ds g ct (Entry.sig e)) No
+
+abbrev pub is_yes : gsets-Verdict → Bool
+is_yes (Yes env) = true
+is_yes v = false
+
+abbrev pub gave_up : gsets-Verdict → Bool
+gave_up (Yes env) = false
+gave_up No = false
+gave_up v = true
+
+-- A `Yes`'s static parameters; none for another verdict.
+abbrev pub env_of : gsets-Verdict → List ℕ
+env_of (Yes env) = env
+env_of v = []
+
 -- A call of type `ct` in world `w` can run it.
-abbrev pub applicable : List Node → List Decl → ℕ → ℕ → Entry → Bool
-applicable store ds w ct e = live w e && is_sub store ds ct (Entry.sig e)
+abbrev pub applicable : List Node → List Decl → List gstore-GNode → ℕ → ℕ → Entry → Bool
+applicable store ds g w ct e = is_yes (verdict store ds g w ct e)
 
--- `e` beats `f` (`jl_method_morespecific`): more specific; between type-equal signatures, the later.
-abbrev pub beats : List Node → List Decl → Entry → Entry → Bool
-beats store ds e f = cond (is_sub store ds (Entry.sig e) (Entry.sig f) && is_sub store ds (Entry.sig f) (Entry.sig e))
-  (ltb (Entry.min f) (Entry.min e)) (more_specific store ds (Entry.sig e) (Entry.sig f))
+-- The static parameters entry `e` runs with, for a call of type `ct` in world `w`: its verdict's.
+abbrev pub static_params : List Node → List Decl → List gstore-GNode → ℕ → ℕ → Entry → List ℕ
+static_params store ds g w ct e = env_of (verdict store ds g w ct e)
 
--- The same, by index into the table; an index past it is neither.
-abbrev pub applicable_at : List Node → List Decl → ℕ → ℕ → List Entry → ℕ → Bool
-applicable_at store ds w ct table i = elim (get_elem? table i) [ | some e ↦ applicable store ds w ct e | none ↦ false ]
+-- ---- Specificity, three-valued
 
-abbrev pub beats_at : List Node → List Decl → List Entry → ℕ → ℕ → Bool
-beats_at store ds table i j = elim (get_elem? table i) [
-  | some e ↦ elim (get_elem? table j) [ | some f ↦ beats store ds e f | none ↦ false ]
-  | none ↦ false
+-- `<:` from a verdict: `none` where it gave up.
+abbrev pub sub3 : gsets-Verdict → Option Bool
+sub3 (Yes env) = some true
+sub3 No = some false
+sub3 v = none
+
+-- A signature's handle in the open store, which takes a Stage A one as its `Closed` node.
+abbrev pub g_of : TyRef → St (List gstore-GNode) ⊤ ℕ
+g_of (ty_g h) g = (done h, g)
+g_of (ty_a h) g = put_g (Closed h) g
+
+abbrev pub g_pair : TyRef → TyRef → St (List gstore-GNode) ⊤ (ℕ × ℕ)
+g_pair x y = bind (g_of x) (λ gx. bind (g_of y) (λ gy. ret (gx, gy)))
+
+-- Two signatures, handles `x` and `y` of the open store `g`: type-equal (each `<:` the other, by
+-- `sub_open`), `later`; else `more_specific_g`; `none` where either gives up.
+abbrev pub open_beats : List Node → List Decl → List gstore-GNode → Bool → ℕ → ℕ → Option Bool
+open_beats store ds g later x y = elim (and3 (sub3 (sub_open store ds g x y).0) (sub3 (sub_open store ds g y x).0)) [
+  | some b ↦ cond b (some later) (cond (ltb (length g) (2 ^ 32)) (more_specific_g store ds g x y).0 none)
+  | none ↦ none
 ]
 
+abbrev pub open_pair : List Node → List Decl → Bool → Step ⊤ (ℕ × ℕ) × List gstore-GNode → Option Bool
+open_pair store ds later (done p, g2) = open_beats store ds g2 later p.0 p.1
+open_pair store ds later (stop u, g2) = none
+
+-- `x` beats `y` (`jl_method_morespecific`): more specific; between type-equal signatures, `later`. Two
+-- Stage A signatures as Stage A decides it; else on the open store.
+abbrev pub sig_beats : List Node → List Decl → List gstore-GNode → Bool → TyRef → TyRef → Option Bool
+sig_beats store ds g later (ty_a x) (ty_a y) =
+  some (cond (is_sub store ds x y && is_sub store ds y x) later (more_specific store ds x y))
+sig_beats store ds g later x y = open_pair store ds later (g_pair x y g)
+
+-- `e` beats `f`: more specific; between type-equal signatures, the later. `none` where it gave up.
+abbrev pub beats3 : List Node → List Decl → List gstore-GNode → Entry → Entry → Option Bool
+beats3 store ds g e f = sig_beats store ds g (ltb (Entry.min f) (Entry.min e)) (Entry.sig e) (Entry.sig f)
+
+-- The same, two-valued: a give-up as `false`. Dispatch asks it only where no comparison gave up.
+abbrev pub beats : List Node → List Decl → List gstore-GNode → Entry → Entry → Bool
+beats store ds g e f = elim (beats3 store ds g e f) [ | some b ↦ b | none ↦ false ]
+
+-- ---- By index into the table; an index past it is neither applicable nor beats
+
+abbrev pub verdict_at : List Node → List Decl → List gstore-GNode → ℕ → ℕ → List Entry → ℕ → gsets-Verdict
+verdict_at store ds g w ct table i = elim (get_elem? table i) [ | some e ↦ verdict store ds g w ct e | none ↦ No ]
+
+abbrev pub applicable_at : List Node → List Decl → List gstore-GNode → ℕ → ℕ → List Entry → ℕ → Bool
+applicable_at store ds g w ct table i = elim (get_elem? table i) [ | some e ↦ applicable store ds g w ct e | none ↦ false ]
+
+abbrev pub beats3_at : List Node → List Decl → List gstore-GNode → List Entry → ℕ → ℕ → Option Bool
+beats3_at store ds g table i j = elim (get_elem? table i) [
+  | some e ↦ elim (get_elem? table j) [ | some f ↦ beats3 store ds g e f | none ↦ some false ]
+  | none ↦ some false
+]
+
+abbrev pub beats_at : List Node → List Decl → List gstore-GNode → List Entry → ℕ → ℕ → Bool
+beats_at store ds g table i j = elim (beats3_at store ds g table i j) [ | some b ↦ b | none ↦ false ]
+
+-- ---- The search
+
 -- The indices of the applicable entries, in order; `i` is the first entry's.
-abbrev pub applicables : List Node → List Decl → ℕ → ℕ → List Entry → ℕ → List ℕ
-applicables store ds w ct [] i = []
-applicables store ds w ct (e ∷ es) i =
-  cond (applicable store ds w ct e) (i ∷ applicables store ds w ct es (suc i)) (applicables store ds w ct es (suc i))
+abbrev pub applicables : List Node → List Decl → List gstore-GNode → ℕ → ℕ → List Entry → ℕ → List ℕ
+applicables store ds g w ct [] i = []
+applicables store ds g w ct (e ∷ es) i =
+  cond (applicable store ds g w ct e) (i ∷ applicables store ds g w ct es (suc i)) (applicables store ds g w ct es (suc i))
+
+-- Whether some entry's verdict gave up.
+abbrev pub any_gave_up : List Node → List Decl → List gstore-GNode → ℕ → ℕ → List Entry → Bool
+any_gave_up store ds g w ct [] = false
+any_gave_up store ds g w ct (e ∷ es) = gave_up (verdict store ds g w ct e) || any_gave_up store ds g w ct es
+
+-- A comparison's answer is known.
+abbrev pub decided : Option Bool → Bool
+decided (some b) = true
+decided none = false
+
+-- No comparison of two of `app` gave up.
+abbrev pub settled_from : List Node → List Decl → List gstore-GNode → List Entry → List ℕ → ℕ → Bool
+settled_from store ds g table app i = every (λ j. eqb i j || decided (beats3_at store ds g table i j)) app
+
+abbrev pub settled : List Node → List Decl → List gstore-GNode → List Entry → List ℕ → Bool
+settled store ds g table app = every (settled_from store ds g table app) app
 
 -- Entry `i` beats every other of `app`.
-abbrev pub wins : List Node → List Decl → List Entry → List ℕ → ℕ → Bool
-wins store ds table app i = every (λ j. eqb i j || beats_at store ds table i j) app
+abbrev pub wins : List Node → List Decl → List gstore-GNode → List Entry → List ℕ → ℕ → Bool
+wins store ds g table app i = every (λ j. eqb i j || beats_at store ds g table i j) app
 
 -- The first of `is` that wins over `app`.
-abbrev pub first_winner : List Node → List Decl → List Entry → List ℕ → List ℕ → Option ℕ
-first_winner store ds table app [] = none
-first_winner store ds table app (i ∷ is) = cond (wins store ds table app i) (some i) (first_winner store ds table app is)
+abbrev pub first_winner : List Node → List Decl → List gstore-GNode → List Entry → List ℕ → List ℕ → Option ℕ
+first_winner store ds g table app [] = none
+first_winner store ds g table app (i ∷ is) = cond (wins store ds g table app i) (some i) (first_winner store ds g table app is)
 
-abbrev pub decide : List Node → List Decl → List Entry → List ℕ → Dispatched
-decide store ds table [] = NoMethod
-decide store ds table (i ∷ is) = elim (first_winner store ds table (i ∷ is) (i ∷ is)) [
+abbrev pub decide : List Node → List Decl → List gstore-GNode → List Entry → List ℕ → Dispatched
+decide store ds g table [] = NoMethod
+decide store ds g table (i ∷ is) = elim (first_winner store ds g table (i ∷ is) (i ∷ is)) [
   | some k ↦ Runs k
   | none ↦ Ambiguous (i ∷ is)
 ]
 
--- What a call of type `ct` in world `w` runs.
-abbrev pub dispatch : List Node → List Decl → List Entry → ℕ → ℕ → Dispatched
-dispatch store ds table w ct = decide store ds table (applicables store ds w ct table 0)
+-- What a call of type `ct` in world `w` runs: `GaveUp` where an entry's verdict gave up, or a
+-- comparison of two applicable entries did; else as before.
+abbrev pub dispatch : List Node → List Decl → List gstore-GNode → List Entry → ℕ → ℕ → Dispatched
+dispatch store ds g table w ct = cond (any_gave_up store ds g w ct table) GaveUp
+  (cond (settled store ds g table (applicables store ds g w ct table 0))
+    (decide store ds g table (applicables store ds g w ct table 0)) GaveUp)
 
 -- ---- A leaf cache of dispatch's answers (#352)
 --
@@ -110,16 +227,16 @@ learn w ct other c = c
 
 -- What a call of type `ct` in world `w` runs, through the cache: what it holds; else, in a well-formed
 -- store, what the search finds, which it then holds; `none` in a store that isn't.
-abbrev pub through : List Node → List Decl → List Entry → ℕ → ℕ → PSt Cache (Option Dispatched)
-through store ds table w ct c = elim (probe c w ct) [
+abbrev pub through : List Node → List Decl → List gstore-GNode → List Entry → ℕ → ℕ → PSt Cache (Option Dispatched)
+through store ds g table w ct c = elim (probe c w ct) [
   | some k ↦ (some (Runs k), c)
   | none ↦ cond (wf_from store 0)
-      (some (dispatch store ds table w ct), learn w ct (dispatch store ds table w ct) c) (none, c)
+      (some (dispatch store ds g table w ct), learn w ct (dispatch store ds g table w ct) c) (none, c)
 ]
 
--- The cache holds for a store, declarations and a table: each answer it holds was found in a well-formed
+-- The cache holds for a store, declarations, an open store and a table: each answer it holds was found in a well-formed
 -- store, and is what the search finds now. Opaque, so that a goal of a crate that keeps a cache doesn't
 -- unfold the search; its laws are `lemmas/Cache.antt`'s.
-unfoldable pub CacheOk : List Node → List Decl → List Entry → Cache → Type 0
-CacheOk store ds table c = (i : ℕ) (h : Hit) → get_elem? (Cache.slots c) i ≡ some (some h)
-  → (wf_from store 0 ≡ true) × (dispatch store ds table (Hit.world h) (Hit.ct h) ≡ Runs (Hit.entry h))
+unfoldable pub CacheOk : List Node → List Decl → List gstore-GNode → List Entry → Cache → Type 0
+CacheOk store ds g table c = (i : ℕ) (h : Hit) → get_elem? (Cache.slots c) i ≡ some (some h)
+  → (wf_from store 0 ≡ true) × (dispatch store ds g table (Hit.world h) (Hit.ct h) ≡ Runs (Hit.entry h))

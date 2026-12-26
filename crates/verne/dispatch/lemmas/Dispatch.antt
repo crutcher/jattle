@@ -1,9 +1,16 @@
 -- Dispatch's claims (#640; docs/SPEC.md, Dispatch): what `dispatch` returns, case by case, with no
--- assumption that specificity is an order (it isn't transitive).
---   - `dispatch-runs`: the entry it runs is applicable, and beats every other applicable entry.
+-- assumption that specificity is an order (it isn't transitive). With `where` signatures (#1234), each
+-- answer but `GaveUp` is given only where no entry's verdict gave up and no comparison of two
+-- applicable entries did.
+--   - `dispatch-runs`: the entry it runs is applicable (its verdict is `Yes`, with its static
+--     parameters), and beats every other applicable entry.
 --   - `dispatch-none`: no entry is applicable.
 --   - `dispatch-ambiguous`: the entries it gives are the applicable ones, there is one at least, and
 --     none of them beats every other.
+--   - `dispatch-gave-up`: some entry's verdict gave up (`gave-up-at`), or a comparison of two
+--     applicable entries did (`unsettled-at`).
+--   - `closed-decided`: a table of Stage A signatures never gives up, so its answers are the ones
+--     dispatch gave before `where` signatures.
 from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌-◌
 from native.Bool use eqb
 from native.List use length, get_elem?
@@ -13,46 +20,52 @@ from std.Option use Option, some, none
 from std.Logic use ◌⊎◌, inl, inr
 from std.Path use refl, sym, subst, ◌≡◌, ◌∙◌
 from Rattle.facts.specs.Lemmas.Cases use dec, dec_opt
-from Rattle.types.types use Node, Decl
+from Rattle.types.types use Node, Decl, gstore-GNode
 from Rattle.types.specs.Sets use has
-from Rattle.dispatch.types use Entry, Dispatched, Runs, NoMethod, Ambiguous
-from Rattle.dispatch.specs use applicable, applicable_at, applicables, beats_at, wins, first_winner, decide, dispatch
+from Rattle.dispatch.types use Entry, Dispatched, Runs, NoMethod, Ambiguous, GaveUp
+from Rattle.types.types use gsets-Verdict, Yes, No
+from Rattle.base.specs use TyRef, ty_a, ty_g
+from Rattle.types.specs.Atoms use is_sub
+from Rattle.facts.specs.Lemmas.Lists use every
+from std.Bool use not
+from Rattle.dispatch.specs use applicable, applicable_at, applicables, beats_at, beats3_at, beats3, wins, first_winner, decide, dispatch,
+    verdict, verdict_at, gave_up, any_gave_up, decided, settled, settled_from, live, sig_verdict
 
 -- ---- The applicable entries
 
 -- Below the first index, none.
-pub app-below : (store : List Node) (ds : List Decl) (w ct : ℕ) (es : List Entry) (i j : ℕ) → j < i
-    → has j (applicables store ds w ct es i) ≡ false
-app-below store ds w ct [] i j lt = refl
-app-below store ds w ct (e ∷ es) i j lt =
+pub app-below : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (w ct : ℕ) (es : List Entry) (i j : ℕ) → j < i
+    → has j (applicables store ds g w ct es i) ≡ false
+app-below store ds g w ct [] i j lt = refl
+app-below store ds g w ct (e ∷ es) i j lt =
     let lt' : j < suc i = omega in
-    let r = app-below store ds w ct es (suc i) j lt' in
-    elim (dec (applicable store ds w ct e)) [
+    let r = app-below store ds g w ct es (suc i) j lt' in
+    elim (dec (applicable store ds g w ct e)) [
       | inl t ↦ grind (t, r, lt)
       | inr f ↦ grind (f, r)
     ]
 
 -- An index is among them exactly when its entry is applicable.
-pub app-at : (store : List Node) (ds : List Decl) (w ct : ℕ) (es : List Entry) (i j : ℕ) → i ≤ j
-    → has j (applicables store ds w ct es i) ≡ applicable_at store ds w ct es (j - i)
-app-at store ds w ct [] i j le = refl
-app-at store ds w ct (e ∷ es) i j le =
+pub app-at : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (w ct : ℕ) (es : List Entry) (i j : ℕ) → i ≤ j
+    → has j (applicables store ds g w ct es i) ≡ applicable_at store ds g w ct es (j - i)
+app-at store ds g w ct [] i j le = refl
+app-at store ds g w ct (e ∷ es) i j le =
     let cases : (j ≤ i) ⊎ (suc i ≤ j) = omega in
     elim cases [
       | inl same ↦
           let z : j - i ≡ zero = omega in
           let ji : eqb j i ≡ true = grind (same, le) in
           let b : j < suc i = omega in
-          let r = app-below store ds w ct es (suc i) j b in
-          elim (dec (applicable store ds w ct e)) [
+          let r = app-below store ds g w ct es (suc i) j b in
+          elim (dec (applicable store ds g w ct e)) [
             | inl t ↦ grind (t, z, ji)
             | inr f ↦ grind (f, z, r)
           ]
       | inr more ↦
           let s : j - i ≡ suc (j - suc i) = omega in
           let ne : eqb j i ≡ false = grind (more) in
-          let r = app-at store ds w ct es (suc i) j more in
-          elim (dec (applicable store ds w ct e)) [
+          let r = app-at store ds g w ct es (suc i) j more in
+          elim (dec (applicable store ds g w ct e)) [
             | inl t ↦ grind (t, s, ne, r)
             | inr f ↦ grind (f, s, r)
           ]
@@ -60,104 +73,284 @@ app-at store ds w ct (e ∷ es) i j le =
 
 -- ---- The winner
 
-pub fw-some : (store : List Node) (ds : List Decl) (table : List Entry) (app is : List ℕ) (k : ℕ)
-    → first_winner store ds table app is ≡ some k → (has k is ≡ true) × (wins store ds table app k ≡ true)
-fw-some store ds table app [] k e = absurd (grind (e))
-fw-some store ds table app (i ∷ is) k e =
-    elim (dec (wins store ds table app i)) [
+pub fw-some : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (table : List Entry) (app is : List ℕ) (k : ℕ)
+    → first_winner store ds g table app is ≡ some k → (has k is ≡ true) × (wins store ds g table app k ≡ true)
+fw-some store ds g table app [] k e = absurd (grind (e))
+fw-some store ds g table app (i ∷ is) k e =
+    elim (dec (wins store ds g table app i)) [
       | inl t ↦
           let ik : i ≡ k = grind (t, e) in
-          (grind (ik), subst (λ x. wins store ds table app x ≡ true) ik t)
+          (grind (ik), subst (λ x. wins store ds g table app x ≡ true) ik t)
       | inr f ↦
-          let r = fw-some store ds table app is k (grind (f, e)) in
+          let r = fw-some store ds g table app is k (grind (f, e)) in
           (grind (r.0), r.1)
     ]
 
-pub fw-none : (store : List Node) (ds : List Decl) (table : List Entry) (app is : List ℕ)
-    → first_winner store ds table app is ≡ none → (k : ℕ) → has k is ≡ true → wins store ds table app k ≡ false
-fw-none store ds table app [] e k h = absurd (grind (h))
-fw-none store ds table app (i ∷ is) e k h =
-    elim (dec (wins store ds table app i)) [
+pub fw-none : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (table : List Entry) (app is : List ℕ)
+    → first_winner store ds g table app is ≡ none → (k : ℕ) → has k is ≡ true → wins store ds g table app k ≡ false
+fw-none store ds g table app [] e k h = absurd (grind (h))
+fw-none store ds g table app (i ∷ is) e k h =
+    elim (dec (wins store ds g table app i)) [
       | inl t ↦ absurd (grind (t, e))
       | inr f ↦
           elim (dec (eqb k i)) [
-            | inl q ↦ let ki : k ≡ i = grind (q) in subst (λ x. wins store ds table app x ≡ false) (sym ki) f
-            | inr q ↦ fw-none store ds table app is (grind (f, e)) k (grind (h, q))
+            | inl q ↦ let ki : k ≡ i = grind (q) in subst (λ x. wins store ds g table app x ≡ false) (sym ki) f
+            | inr q ↦ fw-none store ds g table app is (grind (f, e)) k (grind (h, q))
           ]
     ]
 
 -- A winner over `app` beats each other member of it.
-pub wins-at : (store : List Node) (ds : List Decl) (table : List Entry) (app : List ℕ) (i j : ℕ)
-    → wins store ds table app i ≡ true → has j app ≡ true → eqb i j ≡ false → beats_at store ds table i j ≡ true
-wins-at store ds table [] i j w h n = absurd (grind (h))
-wins-at store ds table (x ∷ xs) i j w h n =
+pub wins-at : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (table : List Entry) (app : List ℕ) (i j : ℕ)
+    → wins store ds g table app i ≡ true → has j app ≡ true → eqb i j ≡ false → beats_at store ds g table i j ≡ true
+wins-at store ds g table [] i j w h n = absurd (grind (h))
+wins-at store ds g table (x ∷ xs) i j w h n =
     elim (dec (eqb j x)) [
       | inl q ↦ let jx : j ≡ x = grind (q) in grind (w, jx, n)
-      | inr q ↦ wins-at store ds table xs i j (grind (w)) (grind (h, q)) n
+      | inr q ↦ wins-at store ds g table xs i j (grind (w)) (grind (h, q)) n
     ]
 
 -- ---- What `decide` gives
 
-pub decide-runs : (store : List Node) (ds : List Decl) (table : List Entry) (app : List ℕ) (k : ℕ)
-    → decide store ds table app ≡ Runs k → (has k app ≡ true) × (wins store ds table app k ≡ true)
-decide-runs store ds table [] k e = absurd (grind (e))
-decide-runs store ds table (i ∷ is) k e =
-    elim (dec_opt (first_winner store ds table (i ∷ is) (i ∷ is))) [
+pub decide-runs : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (table : List Entry) (app : List ℕ) (k : ℕ)
+    → decide store ds g table app ≡ Runs k → (has k app ≡ true) × (wins store ds g table app k ≡ true)
+decide-runs store ds g table [] k e = absurd (grind (e))
+decide-runs store ds g table (i ∷ is) k e =
+    elim (dec_opt (first_winner store ds g table (i ∷ is) (i ∷ is))) [
       | inl p ↦
           let kk : p.0 ≡ k = grind (p.1, e) in
-          let r = fw-some store ds table (i ∷ is) (i ∷ is) p.0 p.1 in
-          (subst (λ x. has x (i ∷ is) ≡ true) kk r.0, subst (λ x. wins store ds table (i ∷ is) x ≡ true) kk r.1)
+          let r = fw-some store ds g table (i ∷ is) (i ∷ is) p.0 p.1 in
+          (subst (λ x. has x (i ∷ is) ≡ true) kk r.0, subst (λ x. wins store ds g table (i ∷ is) x ≡ true) kk r.1)
       | inr q ↦ absurd (grind (q, e))
     ]
 
-pub decide-none : (store : List Node) (ds : List Decl) (table : List Entry) (app : List ℕ)
-    → decide store ds table app ≡ NoMethod → app ≡ []
-decide-none store ds table [] e = refl
-decide-none store ds table (i ∷ is) e =
-    elim (dec_opt (first_winner store ds table (i ∷ is) (i ∷ is))) [
+pub decide-none : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (table : List Entry) (app : List ℕ)
+    → decide store ds g table app ≡ NoMethod → app ≡ []
+decide-none store ds g table [] e = refl
+decide-none store ds g table (i ∷ is) e =
+    elim (dec_opt (first_winner store ds g table (i ∷ is) (i ∷ is))) [
       | inl p ↦ absurd (grind (p.1, e))
       | inr q ↦ absurd (grind (q, e))
     ]
 
-pub decide-amb : (store : List Node) (ds : List Decl) (table : List Entry) (app a : List ℕ)
-    → decide store ds table app ≡ Ambiguous a
-    → (a ≡ app) × (app ≡ [] → ⊥) × ((k : ℕ) → has k app ≡ true → wins store ds table app k ≡ false)
-decide-amb store ds table [] a e = absurd (grind (e))
-decide-amb store ds table (i ∷ is) a e =
-    elim (dec_opt (first_winner store ds table (i ∷ is) (i ∷ is))) [
+pub decide-amb : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (table : List Entry) (app a : List ℕ)
+    → decide store ds g table app ≡ Ambiguous a
+    → (a ≡ app) × (app ≡ [] → ⊥) × ((k : ℕ) → has k app ≡ true → wins store ds g table app k ≡ false)
+decide-amb store ds g table [] a e = absurd (grind (e))
+decide-amb store ds g table (i ∷ is) a e =
+    elim (dec_opt (first_winner store ds g table (i ∷ is) (i ∷ is))) [
       | inl p ↦ absurd (grind (p.1, e))
-      | inr q ↦ (grind (q, e), λ z. absurd (grind (z)), fw-none store ds table (i ∷ is) (i ∷ is) q)
+      | inr q ↦ (grind (q, e), λ z. absurd (grind (z)), fw-none store ds g table (i ∷ is) (i ∷ is) q)
     ]
+
+-- `decide` never gives up.
+pub decide-not-gave-up : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (table : List Entry) (app : List ℕ)
+    → decide store ds g table app ≡ GaveUp → ⊥
+decide-not-gave-up store ds g table [] e = absurd (cc (e))
+decide-not-gave-up store ds g table (i ∷ is) e =
+    elim (dec_opt (first_winner store ds g table (i ∷ is) (i ∷ is))) [
+      | inl p ↦ absurd (grind (p.1, e))
+      | inr q ↦ absurd (grind (q, e))
+    ]
+
+-- ---- Give-ups
+
+-- Where no entry gave up and every comparison is known, dispatch decides as before.
+pub dispatch-decided : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (table : List Entry) (w ct : ℕ)
+    → (d : Dispatched) → dispatch store ds g table w ct ≡ d → (d ≡ GaveUp → ⊥)
+    → (any_gave_up store ds g w ct table ≡ false) × (settled store ds g table (applicables store ds g w ct table zero) ≡ true)
+      × (decide store ds g table (applicables store ds g w ct table zero) ≡ d)
+dispatch-decided store ds g table w ct d e ng = elim (dec (any_gave_up store ds g w ct table)) [
+  | inl t ↦ absurd (ng (sym e ∙ grind (t)))
+  | inr f ↦ elim (dec (settled store ds g table (applicables store ds g w ct table zero))) [
+    | inl s ↦ (f, s, grind (f, s) ∙ e)
+    | inr ns ↦ absurd (ng (sym e ∙ grind (f, ns)))
+  ]
+]
+
+-- Where some entry gave up, there is one: an index whose verdict gave up.
+pub gave-up-at : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (w ct : ℕ) (es : List Entry)
+    → any_gave_up store ds g w ct es ≡ true → (j : ℕ) × (gave_up (verdict_at store ds g w ct es j) ≡ true)
+gave-up-at store ds g w ct [] e = absurd (grind (e))
+gave-up-at store ds g w ct (x ∷ xs) e = elim (dec (gave_up (verdict store ds g w ct x))) [
+  | inl t ↦ (zero, grind (t))
+  | inr f ↦
+    let r = gave-up-at store ds g w ct xs (grind (e, f)) in
+    (suc r.0, grind (r.1))
+]
+
+-- Where the comparisons aren't settled, there are two of `app` whose comparison gave up.
+pub unsettled-from : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (table : List Entry) (app : List ℕ) (i : ℕ)
+    → (js : List ℕ) → every (λ j. eqb i j || decided (beats3_at store ds g table i j)) js ≡ false
+    → (j : ℕ) × (has j js ≡ true) × (eqb i j ≡ false) × (beats3_at store ds g table i j ≡ none)
+unsettled-from store ds g table app i [] e = absurd (grind (e))
+unsettled-from store ds g table app i (j ∷ js) e =
+  elim (dec (eqb i j || decided (beats3_at store ds g table i j))) [
+    | inl t ↦
+      let r = unsettled-from store ds g table app i js (grind (e, t)) in
+      (r.0, grind (r.1), r.2, r.3)
+    | inr f ↦
+      let ne : eqb i j ≡ false = grind (f) in
+      let nd : decided (beats3_at store ds g table i j) ≡ false = grind (f) in
+      elim (dec_opt (beats3_at store ds g table i j)) [
+        | inl y ↦ absurd (grind (nd, y.1))
+        | inr n0 ↦ (j, grind (refl), ne, n0)
+      ]
+  ]
+
+pub unsettled-at : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (table : List Entry) (app : List ℕ)
+    → (is : List ℕ) → every (settled_from store ds g table app) is ≡ false
+    → (i j : ℕ) × (has i is ≡ true) × (has j app ≡ true) × (eqb i j ≡ false) × (beats3_at store ds g table i j ≡ none)
+unsettled-at store ds g table app [] e = absurd (grind (e))
+unsettled-at store ds g table app (i ∷ is) e = elim (dec (settled_from store ds g table app i)) [
+  | inl t ↦
+    let r = unsettled-at store ds g table app is (grind (e, t)) in
+    (r.0, r.1, grind (r.2), r.3, r.4, r.5)
+  | inr f ↦
+    let r = unsettled-from store ds g table app i app f in
+    (i, r.0, grind (refl), r.1, r.2, r.3)
+]
 
 -- ---- The claims
 
--- The entry a call runs is applicable, and beats every other applicable entry.
-pub dispatch-runs : (store : List Node) (ds : List Decl) (table : List Entry) (w ct k : ℕ)
-    → dispatch store ds table w ct ≡ Runs k
-    → (applicable_at store ds w ct table k ≡ true)
-      × ((j : ℕ) → applicable_at store ds w ct table j ≡ true → eqb k j ≡ false → beats_at store ds table k j ≡ true)
-dispatch-runs store ds table w ct k e =
-    let r = decide-runs store ds table (applicables store ds w ct table zero) k e in
-    let a = app-at store ds w ct table zero k (omega) in
+-- The entry a call runs is applicable, and beats every other applicable entry; no entry gave up.
+pub dispatch-runs : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (table : List Entry) (w ct k : ℕ)
+    → dispatch store ds g table w ct ≡ Runs k
+    → (applicable_at store ds g w ct table k ≡ true)
+      × ((j : ℕ) → applicable_at store ds g w ct table j ≡ true → eqb k j ≡ false → beats_at store ds g table k j ≡ true)
+      × (any_gave_up store ds g w ct table ≡ false)
+dispatch-runs store ds g table w ct k e0 =
+    let dd = dispatch-decided store ds g table w ct (Runs k) e0 (λ q. absurd (cc (q))) in
+    let e = dd.2 in
+    let r = decide-runs store ds g table (applicables store ds g w ct table zero) k e in
+    let a = app-at store ds g w ct table zero k (omega) in
     (grind (r.0, a), λ j aj n.
-      let b = app-at store ds w ct table zero j (omega) in
-      wins-at store ds table (applicables store ds w ct table zero) k j r.1 (grind (aj, b)) n)
+      let b = app-at store ds g w ct table zero j (omega) in
+      wins-at store ds g table (applicables store ds g w ct table zero) k j r.1 (grind (aj, b)) n, dd.0)
 
--- No entry is applicable.
-pub dispatch-none : (store : List Node) (ds : List Decl) (table : List Entry) (w ct : ℕ)
-    → dispatch store ds table w ct ≡ NoMethod → (j : ℕ) → applicable_at store ds w ct table j ≡ false
-dispatch-none store ds table w ct e j =
-    let z = decide-none store ds table (applicables store ds w ct table zero) e in
-    let a = app-at store ds w ct table zero j (omega) in
-    grind (z, a)
+-- No entry is applicable, and none gave up.
+pub dispatch-none : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (table : List Entry) (w ct : ℕ)
+    → dispatch store ds g table w ct ≡ NoMethod
+    → ((j : ℕ) → applicable_at store ds g w ct table j ≡ false) × (any_gave_up store ds g w ct table ≡ false)
+dispatch-none store ds g table w ct e0 =
+    let dd = dispatch-decided store ds g table w ct NoMethod e0 (λ q. absurd (cc (q))) in
+    let z = decide-none store ds g table (applicables store ds g w ct table zero) dd.2 in
+    (λ j. let a = app-at store ds g w ct table zero j (omega) in grind (z, a), dd.0)
 
--- The entries given are the applicable ones; there is one at least; none of them beats every other.
-pub dispatch-ambiguous : (store : List Node) (ds : List Decl) (table : List Entry) (w ct : ℕ) (app : List ℕ)
-    → dispatch store ds table w ct ≡ Ambiguous app
-    → (app ≡ applicables store ds w ct table zero) × (app ≡ [] → ⊥)
-      × ((k : ℕ) → applicable_at store ds w ct table k ≡ true → wins store ds table app k ≡ false)
-dispatch-ambiguous store ds table w ct app e =
-    let r = decide-amb store ds table (applicables store ds w ct table zero) app e in
+-- The entries given are the applicable ones; there is one at least; none of them beats every other;
+-- no entry gave up, and every comparison of two of them is known.
+pub dispatch-ambiguous : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (table : List Entry) (w ct : ℕ) (app : List ℕ)
+    → dispatch store ds g table w ct ≡ Ambiguous app
+    → (app ≡ applicables store ds g w ct table zero) × (app ≡ [] → ⊥)
+      × ((k : ℕ) → applicable_at store ds g w ct table k ≡ true → wins store ds g table app k ≡ false)
+      × (any_gave_up store ds g w ct table ≡ false) × (settled store ds g table app ≡ true)
+dispatch-ambiguous store ds g table w ct app e0 =
+    let dd = dispatch-decided store ds g table w ct (Ambiguous app) e0 (λ q. absurd (cc (q))) in
+    let r = decide-amb store ds g table (applicables store ds g w ct table zero) app dd.2 in
     (r.0, λ z. r.1 (sym r.0 ∙ z), λ k ak.
-      let a = app-at store ds w ct table zero k (omega) in
-      subst (λ x. wins store ds table x k ≡ false) (sym r.0) (r.2 k (grind (ak, a))))
+      let a = app-at store ds g w ct table zero k (omega) in
+      subst (λ x. wins store ds g table x k ≡ false) (sym r.0) (r.2 k (grind (ak, a))), dd.0,
+      subst (λ x. settled store ds g table x ≡ true) (sym r.0) dd.1)
+
+-- A give-up: some entry's verdict gave up, or two applicable entries' comparison did.
+pub dispatch-gave-up : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (table : List Entry) (w ct : ℕ)
+    → dispatch store ds g table w ct ≡ GaveUp
+    → ((j : ℕ) × (gave_up (verdict_at store ds g w ct table j) ≡ true))
+      ⊎ ((i j : ℕ) × (applicable_at store ds g w ct table i ≡ true) × (applicable_at store ds g w ct table j ≡ true)
+          × (eqb i j ≡ false) × (beats3_at store ds g table i j ≡ none))
+dispatch-gave-up store ds g table w ct e = elim (dec (any_gave_up store ds g w ct table)) [
+  | inl t ↦ inl (gave-up-at store ds g w ct table t)
+  | inr f ↦
+    let app = applicables store ds g w ct table zero in
+    elim (dec (settled store ds g table app)) [
+      | inl s ↦
+        let d0 : decide store ds g table app ≡ GaveUp = sym (grind (f, s)) ∙ e in
+        absurd (decide-not-gave-up store ds g table app d0)
+      | inr ns ↦
+        let r = unsettled-at store ds g table app app ns in
+        let ai = app-at store ds g w ct table zero r.0 (omega) in
+        let aj = app-at store ds g w ct table zero r.1 (omega) in
+        let i1 : applicable_at store ds g w ct table r.0 ≡ true = grind only (r.2, ai) in
+        let j1 : applicable_at store ds g w ct table r.1 ≡ true = grind only (r.3, aj) in
+        inr (r.0, r.1, i1, j1, r.4, r.5)
+    ]
+]
+
+-- ---- A table of Stage A signatures never gives up
+
+-- A Stage A signature's verdict is `Yes` or `No`.
+pub sig_a-decided : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (w ct : ℕ) (e : Entry) (h : ℕ)
+    → Entry.sig e ≡ ty_a h → gave_up (verdict store ds g w ct e) ≡ false
+sig_a-decided store ds g w ct e h q = elim (dec (live w e)) [
+  | inl l ↦ elim (dec (is_sub store ds ct h)) [
+    | inl s ↦ grind (l, q, s)
+    | inr n ↦ grind (l, q, n)
+  ]
+  | inr n ↦ grind (n)
+]
+
+-- Every signature of the table is a Stage A one.
+abbrev pub is_a : TyRef → Bool
+is_a (ty_a h) = true
+is_a (ty_g h) = false
+
+abbrev pub AllA : List Entry → Type 0
+AllA table = every (λ e. is_a (Entry.sig e)) table ≡ true
+
+pub a-of : (e : Entry) → is_a (Entry.sig e) ≡ true → (h : ℕ) × (Entry.sig e ≡ ty_a h)
+a-of e t = elim (Entry.sig e) as (λ s. is_a s ≡ true → (h : ℕ) × (s ≡ ty_a h)) [
+  | ty_a h ↦ λ u. (h, refl)
+  | ty_g h ↦ λ u. absurd (grind (u))
+] t
+
+pub closed-no-gave-up : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (w ct : ℕ) (es : List Entry)
+    → every (λ e. is_a (Entry.sig e)) es ≡ true → any_gave_up store ds g w ct es ≡ false
+closed-no-gave-up store ds g w ct [] a = refl
+closed-no-gave-up store ds g w ct (x ∷ xs) a =
+  let ax = a-of x (grind (a)) in
+  let gx = sig_a-decided store ds g w ct x ax.0 ax.1 in
+  let r = closed-no-gave-up store ds g w ct xs (grind (a)) in
+  grind (gx, r)
+
+-- Two Stage A signatures' comparison is known.
+pub beats3-a : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (e f : Entry) (x y : ℕ)
+    → Entry.sig e ≡ ty_a x → Entry.sig f ≡ ty_a y → decided (beats3 store ds g e f) ≡ true
+beats3-a store ds g e f x y qe qf = grind (qe, qf)
+
+pub every-at : {A : Type 0} (P : A → Bool) (xs : List A) (i : ℕ) (x : A) → every P xs ≡ true → get_elem? xs i ≡ some x → P x ≡ true
+every-at P [] i x e g0 = absurd (grind (g0))
+every-at P (y ∷ ys) zero x e g0 = grind (e, g0)
+every-at P (y ∷ ys) (suc i) x e g0 = every-at P ys i x (grind (e)) (grind (g0))
+
+pub decided-a : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (table : List Entry) → AllA table
+    → (i j : ℕ) → decided (beats3_at store ds g table i j) ≡ true
+decided-a store ds g table al i j = elim (dec_opt (get_elem? table i)) [
+  | inl yi ↦ elim (dec_opt (get_elem? table j)) [
+    | inl yj ↦
+      let ai = a-of yi.0 (every-at (λ e. is_a (Entry.sig e)) table i yi.0 al yi.1) in
+      let aj = a-of yj.0 (every-at (λ e. is_a (Entry.sig e)) table j yj.0 al yj.1) in
+      let b = beats3-a store ds g yi.0 yj.0 ai.0 aj.0 ai.1 aj.1 in
+      grind (yi.1, yj.1, b)
+    | inr nj ↦ grind (yi.1, nj)
+  ]
+  | inr ni ↦ grind (ni)
+]
+
+pub settled_from-a : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (table : List Entry) → AllA table
+    → (app : List ℕ) (i : ℕ) (js : List ℕ) → every (λ j. eqb i j || decided (beats3_at store ds g table i j)) js ≡ true
+settled_from-a store ds g table al app i [] = refl
+settled_from-a store ds g table al app i (j ∷ js) =
+  grind (decided-a store ds g table al i j, settled_from-a store ds g table al app i js)
+
+pub settled-a : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (table : List Entry) → AllA table
+    → (app is : List ℕ) → every (settled_from store ds g table app) is ≡ true
+settled-a store ds g table al app [] = refl
+settled-a store ds g table al app (i ∷ is) =
+  grind (settled_from-a store ds g table al app i app, settled-a store ds g table al app is)
+
+-- **A table of Stage A signatures never gives up:** dispatch decides it as before `where` signatures.
+pub closed-decided : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (table : List Entry) (w ct : ℕ) → AllA table
+    → dispatch store ds g table w ct ≡ decide store ds g table (applicables store ds g w ct table zero)
+closed-decided store ds g table w ct al =
+  let f = closed-no-gave-up store ds g w ct table al in
+  let s = settled-a store ds g table al (applicables store ds g w ct table zero) (applicables store ds g w ct table zero) in
+  grind (f, s)
