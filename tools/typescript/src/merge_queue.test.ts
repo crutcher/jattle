@@ -1,12 +1,17 @@
 // Tests of tools/typescript/lib/merge_queue.ts (#1741): import clashes, the landing plan, and picking,
 // a PR's own commits and landing on fixture repositories, with a fake GitHub.
-import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { afterAll, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { definedName, deletedButImported, strayFiles, duplicateImports, duplicateTsImports, git, removedButUsed, removedDefinitions, groups, land, ownCommits, pickAll, spawnRunner, type Hub, type PrInfo, type Stack } from "../lib/merge_queue.ts";
 
 const run = spawnRunner;
+
+/** Every temporary directory the tests make, removed after them (4,063 fixtures left in /tmp used up its inodes, B57). */
+const temps: string[] = [];
+const tempDir = (prefix: string) => { const d = mkdtempSync(join(tmpdir(), prefix)); temps.push(d); return d; };
+afterAll(() => { for (const d of temps) rmSync(d, { recursive: true, force: true }); });
 
 test("a name imported twice after a merge (B19's builtin_supers, B20's Decl)", () => {
   const text = [
@@ -68,7 +73,7 @@ test("the plan: a stack's bottom layers at once, everything else alone", () => {
 
 /** A repository with an `origin` (bare) holding main, and a clone to work in. */
 function fixture(): { origin: string; work: string; commit: (file: string, text: string, msg: string) => string } {
-  const dir = mkdtempSync(join(tmpdir(), "merge-queue-"));
+  const dir = tempDir("merge-queue-");
   const origin = join(dir, "origin.git"), work = join(dir, "work");
   git(run, dir, "init", "-q", "--bare", "-b", "main", origin);
   git(run, dir, "clone", "-q", origin, work);
@@ -164,7 +169,7 @@ function fakeHub(origin: string, work: string, prs: Map<number, PrInfo>, stacks:
   const calls: string[] = [];
   const mergeInto = (n: number) => {
     const p = prs.get(n)!;
-    const tmp = mkdtempSync(join(tmpdir(), "hub-"));
+    const tmp = tempDir("hub-");
     git(run, tmp, "clone", "-q", origin, "c");
     const c = join(tmp, "c");
     git(run, c, "config", "user.name", "t"); git(run, c, "config", "user.email", "t@t");

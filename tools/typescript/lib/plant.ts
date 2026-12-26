@@ -180,12 +180,17 @@ export class Planting {
   }
 
   exit(): void {
+    let restored = false;
     try {
       this.restore();
+      restored = true;
     } finally {
       process.off("SIGINT", this.handler);
       process.off("SIGTERM", this.handler);
       rmSync(this.lock, { force: true });
+      // The backups go once every file is back; a failed restore keeps them for a hand repair. (They
+      // were never removed, and with merge_queue's fixtures filled /tmp's inodes, B57.)
+      if (restored && this.manifest.backups !== "") rmSync(this.manifest.backups, { recursive: true, force: true });
     }
   }
 }

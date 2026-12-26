@@ -91,6 +91,17 @@ test("interrupt restores", async () => {
   expect(process.listenerCount("SIGINT")).toBe(handlers);
 });
 
+test("the backups are removed once every file is restored", async () => {
+  let backups = "";
+  await withPlanting(root, ["a.txt"], async (p) => {
+    backups = p.manifest.backups;
+    expect(existsSync(backups)).toBe(true);
+    apply(root, [{ file: "a.txt", old: "x = 1", new: "x = 9" }]);
+  });
+  expect(read("a.txt")).toBe("x = 1\ny = 2\n");
+  expect(existsSync(backups)).toBe(false);
+});
+
 test("a .py's restore clears its bytecode", async () => {
   writeFileSync(join(root, "m.py"), "V = 1\n");
   const cache = join(root, "__pycache__");

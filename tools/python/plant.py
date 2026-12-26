@@ -120,12 +120,17 @@ class Planting:
             raise PlantError(f"restored files differ from their backups: {bad}")
 
     def __exit__(self, *exc):
+        restored = False
         try:
             self.restore()
+            restored = True
         finally:
             for s, h in self.old_handlers.items():
                 signal.signal(s, h)
             self.lock.unlink(missing_ok=True)
+            # The backups go once every file is back; a failed restore keeps them for a hand repair.
+            if restored and self.manifest.get("backups"):
+                shutil.rmtree(self.manifest["backups"], ignore_errors=True)
         return False
 
 

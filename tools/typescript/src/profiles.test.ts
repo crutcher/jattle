@@ -1,5 +1,5 @@
-import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { afterAll, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -49,9 +49,14 @@ features = []
 flags = ["-O1"]
 `;
 
+/** The fixtures' folders, removed after the tests. */
+const temps: string[] = [];
+afterAll(() => { for (const d of temps) rmSync(d, { recursive: true, force: true }); });
+
 /** A fixture: a folder of profiles and a corpus beside it, from a map of paths to contents. */
 function fixture(files: Record<string, string>): { root: string; dir: string; corpus: string } {
   const root = mkdtempSync(join(tmpdir(), "profiles-"));
+  temps.push(root);
   const all = { "profiles/ref.toml": REF, "profiles/fixed.toml": FIXED, "profiles/later.toml": LATER, ...files };
   for (const [path, body] of Object.entries(all)) {
     mkdirSync(dirname(join(root, path)), { recursive: true });
