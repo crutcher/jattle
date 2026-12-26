@@ -944,15 +944,31 @@ abbrev pub keep : Option Expr → List Expr → List Expr
 keep none acc = acc
 keep (some x) acc = x ∷ acc
 
+-- Strings (#1508): parentheses around a string literal, `$("b")`, keep a `(string "b")` around it in
+-- the string they interpolate into, so that it isn't joined into the text around it: JuliaSyntax's
+-- `_string_to_Expr`, which reads the `parens` that its children still have (JuliaLang/julia#38501).
+abbrev pub wrap_str : Expr → Expr
+wrap_str (lit (str s) sp) = node StringLit sp (lit (str s) sp ∷ [])
+wrap_str x = x
+
+-- An argument's `Expr` as its node reads it, `in_str` if the node is a string and `c` the argument's
+-- root: in a string, parentheses' string literal is wrapped (`wrap_str`); elsewhere it is as it is.
+abbrev pub interp : Bool → Node → Expr → Expr
+interp in_str c x = cond (in_str && same_head c.head Parens) (wrap_str x) x
+
+-- An entry's `Expr` as an argument (`interp`), or none for trivia.
+abbrev pub arg_of : Bool → Entry → Option Expr
+arg_of in_str e = elim e.expr [ | none ↦ none | some x ↦ some (interp in_str e.node x) ]
+
 -- The arguments of an inner node: the entries that cover `count` green nodes, off the top of the stack
--- (the latest first), as their `Expr`s in source order, the first of them's root (`fst`), and what is
--- left. `fuel` bounds the entries.
-abbrev pub take_args : ℕ → ℕ → List Entry → List Expr → Option Node → Option (List Expr × Option Node × List Entry)
-take_args zero count stack acc fst = cond (eqb count 0) (some (acc, fst, stack)) none
-take_args (suc f) count [] acc fst = cond (eqb count 0) (some (acc, fst, [])) none
-take_args (suc f) count (e ∷ rest) acc fst =
+-- (the latest first), as their `Expr`s in source order (`arg_of`, `in_str` if the node is a string),
+-- the first of them's root (`fst`), and what is left. `fuel` bounds the entries.
+abbrev pub take_args : Bool → ℕ → ℕ → List Entry → List Expr → Option Node → Option (List Expr × Option Node × List Entry)
+take_args in_str zero count stack acc fst = cond (eqb count 0) (some (acc, fst, stack)) none
+take_args in_str (suc f) count [] acc fst = cond (eqb count 0) (some (acc, fst, [])) none
+take_args in_str (suc f) count (e ∷ rest) acc fst =
     cond (eqb count 0) (some (acc, fst, e ∷ rest))
-      (cond (leb e.size count) (take_args f (count - e.size) rest (keep e.expr acc) (first_of e fst)) none)
+      (cond (leb e.size count) (take_args in_str f (count - e.size) rest (keep (arg_of in_str e) acc) (first_of e fst)) none)
 
 -- A leaf's span, `at` being where its bytes start.
 abbrev pub leaf_span_of : Node → ℕ → Span
@@ -969,7 +985,7 @@ abbrev pub step : List ℕ → Node → ℕ → List Entry → Option (List Entr
 step src n at stack =
     cond n.leaf
       (some (record { size = 1; expr = cond (is_trivia n || same_head n.head Tombstone) none (some (leaf_expr (take n.span (drop at src)) n.head (is_raw n) (leaf_span_of n at))); node = n } ∷ stack))
-      (cond (same_head n.head Tombstone) (some (record { size = 1; expr = none; node = n } ∷ stack)) (elim (take_args n.descendants n.descendants stack [] none) [
+      (cond (same_head n.head Tombstone) (some (record { size = 1; expr = none; node = n } ∷ stack)) (elim (take_args (same_head n.head StringLit) n.descendants n.descendants stack [] none) [
         | none ↦ none
         | some r ↦ some (record { size = suc n.descendants; expr = cond (is_trivia n) none (some (inner_expr n (or_self n r.1) (inner_span n at) r.0)); node = n } ∷ r.2)
       ]))
