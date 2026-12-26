@@ -6,7 +6,7 @@
 //! value printed as Julia 1.14 prints it, a closed one a Stage A type.
 
 use base::values::{Exception, Outcome, TyRef, Value};
-use dispatch::new_cache;
+use dispatch::{new_cache, Entry};
 use types::builtins::{ANYTYPE, COUNT, UNION};
 use types::gnodes::{closed_id, free_id};
 use types::gsettle::{apply_tuple_g, typeof_g};
@@ -32,11 +32,12 @@ pub const FUEL: usize = 64;
 fn lb_handle(rest: &[Value], ds: &mut Defs) -> Option<u32>
     ensures { (sg.as_step result, ds.new) ≡ pm.lb_handle rest.now ds.old }
 {
+    // Each way changes the open store, which dispatch reads (#1236): the cache holds for it no more.
+    ds.cache = new_cache();
     if rest.len() == 2 {
         return g_handle(&mut ds.g, &rest[0]);
     }
     let bot = intern(&mut ds.store, Node::Bottom);
-    ds.cache = new_cache();
     if bot >= 4294967296 {
         return None;
     }
@@ -73,6 +74,7 @@ pub fn type_var(vs: &[Value], ds: &mut Defs) -> Outcome
     let Some(lb) = lb_handle(rest, ds) else {
         return Outcome::Thrown(Exception::Unsupported);
     };
+    ds.cache = new_cache();
     let Some(ub) = ub_handle(rest, &mut ds.g) else {
         return Outcome::Thrown(Exception::Unsupported);
     };
@@ -141,6 +143,8 @@ pub fn union_all_v(vs: &[Value], ds: &mut Defs) -> Outcome
     let Some((id, name, lb, ub)) = var_of(&vs[0], ds) else {
         return Outcome::Thrown(Exception::Unsupported);
     };
+    // It changes the open store, which dispatch reads: the cache holds for it no more.
+    ds.cache = new_cache();
     let Some(b) = g_handle(&mut ds.g, &vs[1]) else {
         return Outcome::Thrown(Exception::Unsupported);
     };
@@ -204,6 +208,7 @@ pub fn apply_open(t: u32, args: &[Value], ds: &mut Defs) -> Outcome
     if (t != UNION) & (t != COUNT as u32 + 1) & (t != ANYTYPE) {
         return Outcome::Thrown(Exception::Unsupported);
     }
+    ds.cache = new_cache();
     let Some(xs) = g_handles(args, &mut ds.g) else {
         return Outcome::Thrown(Exception::Unsupported);
     };
@@ -218,7 +223,6 @@ pub fn apply_open(t: u32, args: &[Value], ds: &mut Defs) -> Outcome
             Err(_) => None,
         }
     };
-    ds.cache = new_cache();
     match r {
         Some(h) => open_value(h, ds),
         None => Outcome::Thrown(Exception::Unsupported),
@@ -233,6 +237,66 @@ fn a_handle(v: &Value) -> Option<u32>
         Value::Type(TyRef::TyA(a), _) => Some(*a),
         _ => None,
     }
+}
+
+/// Whether the method table holds a method over open types (`pm.has_open`, #1236): one whose signature is
+/// in the open store. `MethodError`'s closest candidates and `MethodAmbiguity`'s list leave such a method
+/// out (`closest`, `ambiguity`), so with one in the table both messages are refused.
+pub fn has_open(t: &[Entry]) -> bool
+    ensures { result ≡ pm.has_open t.now }
+{
+    for e in t {
+        if let TyRef::TyG(_) = e.sig {
+            return true;
+        }
+    }
+    false
+}
+
+/// A method of the function whose type is `c`, its argument types the values `vs`, one of them open
+/// (`pm.define_open`, #1236, layer 2): its signature `Tuple{typeof(f), ts…}` (the last a `Vararg` rest
+/// with `va`) made as `jl_method_def` makes it, by `jl_apply_tuple_type` (`apply_tuple_g`, each parameter
+/// normalized, so `Tuple{<:Integer}` is `Tuple{Integer}`), live from the next world. A closed signature
+/// is a Stage A entry, as `define::define` adds one; an open one (`Type{>:Int}`) an entry of the open
+/// store, which dispatch asks there. Whether it was defined: a value that isn't a type, or a signature
+/// `apply_tuple_g` declines or throws for, isn't.
+pub fn define_open(ds: &mut Defs, c: Node, vs: &[Value], b: usize, va: bool) -> bool
+    ensures { (ds.new, result) ≡ pm.define_open ds.old c vs.now b va }
+{
+    // A new method, and a grown store: dispatch's cache holds for neither.
+    ds.cache = new_cache();
+    let f = intern(&mut ds.store, c);
+    if f >= 4294967296 {
+        return false;
+    }
+    let Some(fh) = put_g(&mut ds.g, GNode::Closed(f as u32)) else {
+        return false;
+    };
+    let Some(xs) = g_handles(vs, &mut ds.g) else {
+        return false;
+    };
+    let n = xs.len();
+    let k = if va { n.saturating_sub(1) } else { n };
+    let (front, _) = xs.split_at(k);
+    let mut all: Vec<u32> = Vec::new();
+    all.push(fh);
+    all.extend_from_slice(front);
+    let rest = if va & (n > 0) { Some(xs[n - 1]) } else { None };
+    let supers: Vec<Option<u32>> = Vec::new();
+    let r = apply_tuple_g(FUEL, &mut ds.store, &mut ds.decls, &mut ds.g, &supers, &ds.tvars, &all, rest);
+    let Ok(h) = r else {
+        return false;
+    };
+    if (b >= 4294967296) | (ds.world >= 18446744073709551615) {
+        return false;
+    }
+    let sig = match closed_id(&ds.g, h) {
+        Some(a) => TyRef::TyA(a),
+        None => TyRef::TyG(h),
+    };
+    ds.table.push(Entry { sig, method: b as u32, min: ds.world + 1, max: None });
+    ds.world = ds.world + 1;
+    true
 }
 
 /// Whether a struct with parameters can take the name (`pm.name_free`): unbound, or declared. Julia
@@ -266,6 +330,7 @@ pub fn declare_params(t: &[u8], mu: bool, fs: &[Vec<u8>], sup: &Value, ts: &[Val
     let Some(a) = a_handle(sup) else {
         return Outcome::Thrown(Exception::Unsupported);
     };
+    ds.cache = new_cache();
     match declare_name(&mut ds.g, &mut ds.names, &ds.tvars, t, mu, a, fs, ts, ps) {
         Some(wh) => {
             ds.wrappers.push(wh);
