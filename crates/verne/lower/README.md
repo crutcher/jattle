@@ -472,8 +472,13 @@ operand bound to `#const` and the statement's value (`const_node`). `const x::T 
 `Base.convert(T, v)` instead, `T` first (`top_ref`, JuliaLowering's `top`: `r_top`, called by `top_call`
 with its callee in the call; outside the refinement theorem too). `global const x = v` and `const global
 x = v` (#2373) declare `x` global first (`global_const`, from `global_of` and `const_of`), as 1.14 lowers
-both, so in a `let` the constant is the module's. Any other `const` (a tuple, a curly's alias, `const
-local`) isn't supported yet (#2373). Like the other declarations it is outside the
+both, so in a `let` the constant is the module's. `const a, b = v` (#2373) is `v` bound to `#cv`, its
+elements taken by `Base.indexed_iterate` and `Core.getfield` into SSA names of their own (`const_name`,
+`#c#a`), all before any name is declared, as 1.14 orders it, then each name's `const_decl` in turn; the
+statement's value is `v`'s (`const_tuple`, `const_iter`, `const_decls`). From a tuple literal short of the
+names it is a `destructure`, so scope resolution gives Julia's short-tuple syntax error (`short`, which
+moved here from `Scopes`). A curly's alias, a nested pattern and `const local` aren't supported yet
+(#2474). Like the other declarations it is outside the
 refinement theorem (`Supp … = ⊥`).
 
 **Typed globals (#2351).** `x::T = v`, `global x::T` and `local x::T`, each with or without `= v`, desugar to

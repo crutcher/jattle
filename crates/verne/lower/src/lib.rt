@@ -2464,8 +2464,186 @@ fn quote_of(rev: Vec<Expr>) -> Core
     Core::Bad
 }
 
-/// `const x = v` (`ds.const1`, #1867): the value bound to `#const` (`ds.const_ssa`), then the
-/// declaration; `const x::T = v` (#2351), the value `Base.convert(T, v)`.
+/// A tuple literal's elements counted (`ds.tuple_count`).
+pub(crate) fn tuple_count(c: &Core) -> Option<u64>
+    ensures { result ≡ ds.tuple_count c.now }
+{
+    match c {
+        Core::Head(h) => {
+            if same_head(*h, Head::Tuple) { Some(0) } else { None }
+        }
+        Core::App(p) => match tuple_count(&p.0) {
+            Some(k) => Some(k.saturating_add(1)),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether a destructuring's tuple literal is short of its pattern (`ds.short`).
+pub(crate) fn short(p: &Core, v: &Core) -> bool
+    ensures { result ≡ ds.short p.now v.now }
+{
+    match tuple_count(v) {
+        Some(m) => match tuple_count(p) {
+            Some(n) => m < n,
+            None => false,
+        },
+        None => false,
+    }
+}
+
+/// A pattern of names, one or more (`ds.flat_tup`, #2373).
+fn flat_tup(c: &Core) -> bool
+    ensures { result ≡ ds.flat_tup c.now }
+{
+    match c {
+        Core::App(p) => match &p.1 {
+            Core::Ref(_) => flat_more(&p.0),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// The rest of such a pattern: names down to a `tuple` head (`ds.flat_more`).
+fn flat_more(c: &Core) -> bool
+    ensures { result ≡ ds.flat_more c.now }
+{
+    match c {
+        Core::Head(h) => same_head(*h, Head::Tuple),
+        Core::App(p) => match &p.1 {
+            Core::Ref(_) => flat_more(&p.0),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// The name an element of `const a, b = v` is bound to (`ds.const_name`).
+fn const_name(x: &[u8]) -> Vec<u8>
+    ensures { result ≡ ds.const_name x.now }
+{
+    let mut out = b"#c#".to_vec();
+    out.extend_from_slice(x);
+    out
+}
+
+/// An `Int` literal (`ds.int_lit`).
+fn int_lit(i: u64) -> Core
+    ensures { result ≡ ds.int_lit i }
+{
+    Core::Lit(Lit::Int(false, IntLiteral { value: Nat::from_u64(i), base: 10, digits: 1 }))
+}
+
+/// `Base.indexed_iterate(#cv, i)`, and `#cs` after when `st` (`ds.iterate_at`).
+fn iterate_at(i: u64, st: bool) -> Core
+    ensures { result ≡ ds.iterate_at i st }
+{
+    let f = app(app(app(Core::Head(Head::Call), Core::TopRef(b"indexed_iterate".to_vec())), Core::SsaRef(b"#cv".to_vec())), int_lit(i));
+    if st { app(f, Core::SsaRef(b"#cs".to_vec())) } else { f }
+}
+
+/// `Core.getfield(#cp, k)` (`ds.pair_field`).
+fn pair_field(k: u64) -> Core
+    ensures { result ≡ ds.pair_field k }
+{
+    app(app(app(Core::Head(Head::Call), Core::CoreRef(b"getfield".to_vec())), Core::SsaRef(b"#cp".to_vec())), int_lit(k))
+}
+
+/// The names take the value's elements from position `i` on, then `body` (`ds.const_iter`).
+fn const_iter(names: Vec<Vec<u8>>, i: u64, st: bool, body: Core) -> Core
+    ensures { result ≡ ds.const_iter names i st body }
+{
+    let mut rest = names;
+    if rest.len() == 0 {
+        return body;
+    }
+    let x = rest.remove(0);
+    let name = const_name(&x);
+    if rest.len() == 0 {
+        return Core::SsaLet(b"#cp".to_vec(), Box::new((iterate_at(i, st), Core::SsaLet(name, Box::new((pair_field(1), body))))));
+    }
+    let more = const_iter(rest, i.saturating_add(1), true, body);
+    let state = Core::SsaLet(b"#cs".to_vec(), Box::new((pair_field(2), more)));
+    Core::SsaLet(b"#cp".to_vec(), Box::new((iterate_at(i, st), Core::SsaLet(name, Box::new((pair_field(1), state))))))
+}
+
+/// Each name declared constant to its element, in order, then `fin` (`ds.const_decls`).
+fn const_decls(names: Vec<Vec<u8>>, fin: Core) -> Core
+    ensures { result ≡ ds.const_decls names fin }
+{
+    let mut rest = names;
+    if rest.len() == 0 {
+        return fin;
+    }
+    let x = rest.remove(0);
+    let decl = Core::SsaLet(b"#const".to_vec(), Box::new((Core::SsaRef(const_name(&x)), Core::ConstDecl(x))));
+    Core::Seq(Box::new((decl, const_decls(rest, fin))))
+}
+
+/// `const a, b = v` (`ds.const_tuple`, #2373).
+fn const_tuple(n: u64, sp: Span, l: Expr, v: Expr) -> Core
+    ensures { result ≡ ds.const_tuple (ds.dsg n) sp l v }
+{
+    let p = dsg(n, l);
+    if !flat_tup(&p) {
+        return Core::Bad;
+    }
+    let w = dsg(n, v);
+    if short(&p, &w) {
+        return Core::Destructure(Box::new((p, w)), sp);
+    }
+    let iter = const_iter(pnames(&p), 1, false, const_decls(pnames(&p), Core::SsaRef(b"#cv".to_vec())));
+    Core::SsaLet(b"#cv".to_vec(), Box::new((w, iter)))
+}
+
+/// `x::T`'s `T` (`ds.typed_type`).
+fn typed_type(e: Expr) -> Expr
+    ensures { result ≡ ds.typed_type e }
+{
+    match e {
+        Expr::App(p) => {
+            let (f, t) = *p;
+            match f {
+                Expr::App(q) => {
+                    let (c, x) = *q;
+                    match c {
+                        Expr::Head(ch, csp) => match x {
+                            Expr::Sym(_, _) => t,
+                            other => Expr::App(Box::new((Expr::App(Box::new((Expr::Head(ch, csp), other))), t))),
+                        },
+                        other => Expr::App(Box::new((Expr::App(Box::new((other, x))), t))),
+                    }
+                }
+                other => Expr::App(Box::new((other, t))),
+            }
+        }
+        other => other,
+    }
+}
+
+/// A `const`'s left side and value (`ds.const_lhs`): a name (#1867), a typed name (#2351), or a
+/// tuple of names (#2373).
+fn const_lhs(n: u64, sp: Span, l: Expr, v: Expr) -> Core
+    ensures { result ≡ ds.const_lhs (ds.dsg n) sp l v }
+{
+    match l {
+        Expr::Sym(x, _) => Core::SsaLet(b"#const".to_vec(), Box::new((dsg(n, v), Core::ConstDecl(x)))),
+        other => {
+            if is_typed_name(&other) {
+                let x = typed_var(&other);
+                let t = dsg(n, typed_type(other));
+                let call = capply_all(Core::Head(Head::Call), vec![Core::TopRef(b"convert".to_vec()), t, dsg(n, v)]);
+                Core::SsaLet(b"#const".to_vec(), Box::new((call, Core::ConstDecl(x))))
+            } else {
+                const_tuple(n, sp, other, v)
+            }
+        }
+    }
+}
+
+/// One `const` statement's assignment (`ds.const1`).
 fn const1(n: u64, e: Expr) -> Core
     ensures { result ≡ ds.const1 (ds.dsg n) e }
 {
@@ -2474,42 +2652,15 @@ fn const1(n: u64, e: Expr) -> Core
             let (g, v) = *p;
             match g {
                 Expr::App(q) => {
-                    let (h, lhs) = *q;
+                    let (h, l) = *q;
                     match h {
-                        Expr::Head(hd, _) => match lhs {
-                            Expr::Sym(x, _) => {
-                                if same_head(hd, Head::Token(TokenKind::Eq)) {
-                                    Core::SsaLet(b"#const".to_vec(), Box::new((dsg(n, v), Core::ConstDecl(x))))
-                                } else {
-                                    Core::Bad
-                                }
+                        Expr::Head(hd, sp) => {
+                            if same_head(hd, Head::Token(TokenKind::Eq)) {
+                                const_lhs(n, sp, l, v)
+                            } else {
+                                Core::Bad
                             }
-                            // `const x::T = v` (#2351): `Base.convert(T, v)`.
-                            Expr::App(r) => {
-                                let (lf, t) = *r;
-                                match lf {
-                                    Expr::App(s) => {
-                                        let (ch, xe) = *s;
-                                        match ch {
-                                            Expr::Head(c, _) => match xe {
-                                                Expr::Sym(x, _) => {
-                                                    if same_head(hd, Head::Token(TokenKind::Eq)) & same_head(c, Head::Token(TokenKind::ColonColon)) {
-                                                        let call = capply_all(Core::Head(Head::Call), vec![Core::TopRef(b"convert".to_vec()), dsg(n, t), dsg(n, v)]);
-                                                        Core::SsaLet(b"#const".to_vec(), Box::new((call, Core::ConstDecl(x))))
-                                                    } else {
-                                                        Core::Bad
-                                                    }
-                                                }
-                                                _ => Core::Bad,
-                                            },
-                                            _ => Core::Bad,
-                                        }
-                                    }
-                                    _ => Core::Bad,
-                                }
-                            }
-                            _ => Core::Bad,
-                        },
+                        }
                         _ => Core::Bad,
                     }
                 }
@@ -2520,9 +2671,10 @@ fn const1(n: u64, e: Expr) -> Core
     }
 }
 
-/// The name a `const` declares (`ds.const_names`): `x` of `x = v` or `x::T = v`; none for any other.
-fn const_names(e: &Expr) -> Vec<Vec<u8>>
-    ensures { result ≡ ds.const_names e.now }
+/// The names a `const` declares (`ds.const_names`): `x` of `x = v` or `x::T = v`, the names of
+/// `a, b = v`; none for any other.
+fn const_names(n: u64, e: &Expr) -> Vec<Vec<u8>>
+    ensures { result ≡ ds.const_names (ds.dsg n) e.now }
 {
     let mut names: Vec<Vec<u8>> = Vec::new();
     match e {
@@ -2534,6 +2686,11 @@ fn const_names(e: &Expr) -> Vec<Vec<u8>>
                 (Expr::Head(_, _), l) => {
                     if is_typed_name(l) {
                         names.push(typed_var(l));
+                    } else {
+                        let c = dsg(n, ast::copy_expr(l));
+                        if flat_tup(&c) {
+                            return pnames(&c);
+                        }
                     }
                 }
                 _ => {}
@@ -2550,7 +2707,7 @@ fn const_names(e: &Expr) -> Vec<Vec<u8>>
 fn global_const(n: u64, e: Expr) -> Core
     ensures { result ≡ ds.global_const (ds.dsg n) e }
 {
-    let names = const_names(&e);
+    let names = const_names(n, &e);
     Core::Seq(Box::new((decl_all(true, names), const1(n, e))))
 }
 
