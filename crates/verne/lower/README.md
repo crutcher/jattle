@@ -237,7 +237,8 @@ checks against Julia's. `for` is in it (`for_r`, `iter_r`: the iterable, `iterat
 result isn't `nothing`, the element and state by `getfield`, the body with the element in `RCtx.elem`,
 and `iterate` of the iterable and the state; a later spec's `break` ends the outer loops too, in
 `for_node`'s order; `iter_r` tests `!`'s result by `truth`, which `decide-truth` relates to `decide_r`, not by a
-match on `Value`, #1645); `reval_runs_for_loops` does the same for `lowers_for`'s programs without patterns.
+match on `Value`, #1645; it calls `!` through `not_r`, shut so that its proof doesn't follow `!`'s tests of a
+string's candidates, which `for-run` and `iter-len` name on their `unfolding` lines, #1735); `reval_runs_for_loops` does the same for `lowers_for`'s programs without patterns.
 Destructuring is in it (`destructure_r`, in `destructure_node`'s order: from a tuple literal of as many
 elements, their values, each pattern assigned, then `Core.tuple`; otherwise the value once, and
 `unpack_args_r`'s `indexed_iterate` and `getfield` per pattern, a target assigned by `assign_target_r`

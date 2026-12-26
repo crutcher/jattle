@@ -156,6 +156,8 @@ belongs to.
   Lower's M4 checker (`Check.antt`) also computes `call` by `refl` on numbers: put a test those settle
   (`texts_in vs`) before the rest, or its rows wait on the rest; and a row that must read an `unfoldable`
   (`Candidates.listed`, for the constructors) names it on its `unfolding` line.
+  Where the name is in the mask and the value is unknown (`iter_r`'s `!` of `===`'s answer), shut the call in
+  the caller's spec instead (`Reval.not_r`, #1735): `grind` hits its 600 case splits on the stuck tests.
 
 ## Rattle code and contracts
 
