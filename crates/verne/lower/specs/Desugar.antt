@@ -6,7 +6,7 @@ from Rattle.semantics.types use Limits
 from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌
 from native.List use length, take
 from native.Bool use eqb, ltb
-from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌
+from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌, not
 from std.Option use Option, some, none
 from std.List use List, [], ◌∷◌, ◌++◌, map, reverse
 from Rattle.ast.specs use Expr, Lit, spine, apply
@@ -158,6 +158,9 @@ pub data Core : Type 0 where
   -- A foreign callee (#2083), called on its operands: `ccall`'s (the library's or pointer's, the return type's,
   -- the argument types', the arguments' and the GC roots'), or `cglobal`'s (the library's or pointer's).
   foreign : FCallee → Core
+  -- A foreign call's or global's syntax error (#2083), JuliaLowering's `expand_ccall`'s or `cglobal`'s, by its
+  -- code (`sc.foreign_syntax`): a node of its own, so the statement's errors come in Julia's order.
+  ffi_err : ℕ → Core
   -- What no parse gives (or out of fuel).
   bad : Core
 
@@ -1269,37 +1272,56 @@ ffi_call f tgt rt p = ssa_let rt_name rt (ssa_lets p.0 (ssa_lets p.1
 abbrev pub static_of : (Expr → Core) → Expr → List ℕ → ℕ → ℕ → Foreign
 static_of d nm cv nreq nargs = record { entry = (ctarget d nm).0; conv = cv; effects = 0; gc_safe = false; nreq = nreq; nargs = nargs }
 
--- A `ccall` whose arguments' parts are built (none: the counts don't match, or a splatted type isn't
--- last), `nf` types declared before the vararg's `va`, passing `k` arguments: `bad` too for a vararg with no
--- declared type before it, which C's ABI prohibits.
+-- A `ccall` whose arguments' parts are built (none: a splatted type isn't last, Julia's error 7), `nf` types
+-- declared before the vararg's `va`, passing `k` arguments.
 abbrev pub ccall_built : (Expr → Core) → Expr → List ℕ → Expr → ℕ → Option Expr → ℕ → Option Parts → Core
-ccall_built d nm cv rt nf va k none = bad
-ccall_built d nm cv rt nf (some v) k (some p) =
-  cond (eqb nf 0) bad (ffi_call (static_of d nm cv nf k) (ctarget d nm).1 (d rt) p)
+ccall_built d nm cv rt nf va k none = ffi_err 7
+ccall_built d nm cv rt nf (some v) k (some p) = ffi_call (static_of d nm cv nf k) (ctarget d nm).1 (d rt) p
 ccall_built d nm cv rt nf none k (some p) = ffi_call (static_of d nm cv 0 k) (ctarget d nm).1 (d rt) p
 
+-- Whether a `ccall` has a vararg's type.
+abbrev pub has_va : Option Expr → Bool
+has_va (some v) = true
+has_va none = false
+
 -- A `ccall` whose target is `nm`, convention `cv`, return type `rt`, argument types `ts` (the vararg's `va`)
--- and arguments `xs`.
+-- and arguments `xs`, its counts checked in `expand_ccall`'s order: a vararg with no declared type before it
+-- (4), fewer arguments than declared types (5), more with no vararg (6).
 abbrev pub ccall_parts : (Expr → Core) → Expr → List ℕ → Expr → List Expr → Option Expr → List Expr → Core
 ccall_parts d nm cv rt ts va xs =
-  ccall_built d nm cv rt (nfixed ts va) va (length xs) (args_from d 1 (nfixed ts va) ts va xs ([], [], [], [], []))
+  cond (has_va va && eqb (nfixed ts va) 0) (ffi_err 4)
+  (cond (ltb (length xs) (nfixed ts va)) (ffi_err 5)
+  (cond (ltb (nfixed ts va) (length xs) && not (has_va va)) (ffi_err 6)
+    (ccall_built d nm cv rt (nfixed ts va) va (length xs) (args_from d 1 (nfixed ts va) ts va xs ([], [], [], [], [])))))
+
+-- Whether a spine's head is a tuple's.
+abbrev pub tuple_head : Expr → Bool
+tuple_head (e_head h sp) = same_head h Tuple
+tuple_head other = false
+
+-- Whether an expression is a tuple's, `(T,)`.
+abbrev pub is_tuple : Expr → Bool
+is_tuple e = tuple_head (spine e).0
 
 -- The argument types' tuple, its spine's head `h` and the types `ts`.
+-- Not a tuple: error 2, or 3 when the return type is one, as if the two were swapped.
 abbrev pub ccall_ats : (Expr → Core) → Expr → List ℕ → Expr → Expr → List Expr → List Expr → Core
-ccall_ats d nm cv rt (e_head h sp) ts xs = cond (same_head h Tuple) (ccall_parts d nm cv rt ts (va_of (reverse ts)) xs) bad
-ccall_ats d nm cv rt other ts xs = bad
+ccall_ats d nm cv rt (e_head h sp) ts xs = cond (same_head h Tuple) (ccall_parts d nm cv rt ts (va_of (reverse ts)) xs)
+  (ffi_err (cond (is_tuple rt) 3 2))
+ccall_ats d nm cv rt other ts xs = ffi_err (cond (is_tuple rt) 3 2)
 
 -- After the convention: the return type, the argument types' tuple and the arguments.
 abbrev pub ccall_rt : (Expr → Core) → Expr → List ℕ → List Expr → Core
 ccall_rt d nm cv (rt ∷ ats ∷ xs) = ccall_ats d nm cv rt (spine ats).0 (spine ats).1 xs
-ccall_rt d nm cv other = bad
+ccall_rt d nm cv other = ffi_err 1
 
--- `ccall(name, [conv,] RT, (AT…,), args…)`'s arguments after `ccall`.
+-- `ccall(name, [conv,] RT, (AT…,), args…)`'s arguments after `ccall`: fewer than three is Julia's error 0,
+-- and with a convention, fewer than four its error 1.
 abbrev pub ccall_of : (Expr → Core) → List Expr → Core
-ccall_of d (nm ∷ c ∷ rest) = elim (conv_name c) [
-  | some cv ↦ ccall_rt d nm cv rest
-  | none ↦ ccall_rt d nm (bytes "ccall") (c ∷ rest) ]
-ccall_of d other = bad
+ccall_of d (nm ∷ c ∷ r ∷ rest) = elim (conv_name c) [
+  | some cv ↦ ccall_rt d nm cv (r ∷ rest)
+  | none ↦ ccall_rt d nm (bytes "ccall") (c ∷ r ∷ rest) ]
+ccall_of d other = ffi_err 0
 
 -- A foreign global's address: `foreignglobal` of its entry, on its library's or pointer's operand.
 abbrev pub global_addr : Option (List ℕ) → Core → Core
@@ -1315,7 +1337,7 @@ ptr_cast t a = capply (head Call) (top_ref (bytes "bitcast")
 abbrev pub cglobal_of : (Expr → Core) → List Expr → Core
 cglobal_of d (nm ∷ []) = global_addr (ctarget d nm).0 (ctarget d nm).1
 cglobal_of d (nm ∷ t ∷ []) = ptr_cast (d t) (global_addr (ctarget d nm).0 (ctarget d nm).1)
-cglobal_of d other = bad
+cglobal_of d other = ffi_err 8
 
 -- The name a call's computed callee is bound to (#1659): one no program can write.
 abbrev pub callee_name : List ℕ
