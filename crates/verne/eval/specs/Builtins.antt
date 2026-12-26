@@ -16,7 +16,7 @@ from Prim.Native.Nat use ◌-◌, ◌+◌
 from text.TextBytes use bytes
 from Rattle.base.specs use
     Value, Values, tuple, range, function, typ, ty_a, ty_g, instance, symbol, ref, str, chr, vnil, vcons, of_list, to_list, bounds_error, type_error, int, float, bool, nothing, Outcome, ok, thrown, method_error, divide_error, inexact_error, unsupported, identical, string_index_error, construct_error, fixed, substr, sub_text, kind_bits, kind_signed, typed, of_typed, inexact_to,
-    IntKind, kind_name, kind_of, u8k, i8k, u16k, i16k, u32k, i32k, u64k, i128k, u128k
+    IntKind, kind_name, kind_of, u8k, i8k, u16k, i16k, u32k, i32k, u64k, i128k, u128k, argument_error, type_of
 from Rattle.lexer.specs.Lex use same
 use Rattle.base.specs.Int64 as i
 use Rattle.base.specs.Float64 as f
@@ -566,11 +566,15 @@ fixed_unary o name v = elim (typed v) [
   | none ↦ thrown (method_error name [])
 ]
 
+-- `===` of any but two arguments (#2341): Julia's `ArgumentError`, too few (`few`) or too many.
+abbrev pub egal_arity : Bool → Outcome
+egal_arity few = thrown (argument_error (bytes "===: too " ++ cond few (bytes "few") (bytes "many") ++ bytes " arguments (expected 2)"))
+
 -- An operation on one value: `+` and `-` give an Int64; `*`, `&`, `|` and `⊻` give the number back;
 -- `!` and `~` negate. A comparison of one argument is a function, which isn't supported, and `===`
--- of any but two is Julia's `ArgumentError`, which isn't either.
+-- of one is Julia's `ArgumentError` (`egal_arity`).
 abbrev pub unary : ℕ → List ℕ → Value → Outcome
-unary o name a = cond (is_fixed a) (fixed_unary o name a) (
+unary o name a = cond (eqb o 21) (egal_arity true) (cond (is_fixed a) (fixed_unary o name a) (
   cond (eqb o 1) (elim (as_int a) [ | some x ↦ ok (int x) | none ↦ cond (is_float a) (ok a) (thrown (method_error name [])) ]) (
   cond (eqb o 2) (elim (as_int a) [ | some x ↦ ok (int (i.neg x)) | none ↦ elim a [ | float x ↦ ok (float (f.fneg x)) | other ↦ thrown (method_error name []) ] ]) (
   cond (eqb o 3) (elim (as_int a) [ | some x ↦ ok a | none ↦ cond (is_float a) (ok a) (thrown (method_error name [])) ]) (
@@ -578,7 +582,7 @@ unary o name a = cond (is_fixed a) (fixed_unary o name a) (
   cond (eqb o 23) (elim a [ | bool b ↦ ok (bool (not b)) | function d n ↦ thrown unsupported | other ↦ thrown (method_error name []) ]) (
   cond (eqb o 24) (elim a [ | bool b ↦ ok (bool (not b)) | int w ↦ ok (int (i.bnot w)) | other ↦ thrown (method_error name []) ]) (
   cond (leb 28 o && leb o 30) (convert o name a) (
-  cond (leb 15 o && leb o 21) (thrown unsupported) (thrown (method_error name []))))))))))
+  cond (leb 15 o && leb o 20) (thrown unsupported) (thrown (method_error name [])))))))))))
 
 -- The method Julia reports a `MethodError` from, for a call of operation `o` on `vs`: its function under
 -- the name Julia prints (`canon`, so `÷`'s is `div`), or where Julia's generic method calls another that
@@ -621,14 +625,15 @@ abbrev pub is_nil : List Value → Bool
 is_nil [] = true
 is_nil (v ∷ vs) = false
 
--- A call of the wrong number of arguments: `MethodError`, but `===`'s is `ArgumentError`.
-abbrev pub arity_error : ℕ → List ℕ → Outcome
-arity_error o name = cond (eqb o 21) (thrown unsupported) (thrown (method_error name []))
+-- A call of the wrong number of arguments, none (`few`) or too many: `MethodError`, but `===`'s is
+-- `ArgumentError` (`egal_arity`).
+abbrev pub arity_error : ℕ → List ℕ → Bool → Outcome
+arity_error o name few = cond (eqb o 21) (egal_arity few) (thrown (method_error name []))
 
 abbrev pub apply : ℕ → List ℕ → List Value → Outcome
-apply o name [] = arity_error o name
+apply o name [] = arity_error o name true
 apply o name (a ∷ []) = unary o name a
-apply o name (a ∷ b ∷ rest) = cond (is_nary o || is_nil rest) (fold o name a (b ∷ rest)) (arity_error o name)
+apply o name (a ∷ b ∷ rest) = cond (is_nary o || is_nil rest) (fold o name a (b ∷ rest)) (arity_error o name false)
 
 -- How a tuple closes: `(1,)` for one element, `)` otherwise.
 abbrev pub close : Values → List ℕ
@@ -747,10 +752,32 @@ abbrev pub range_at : ℕ → ℕ → ℕ → Outcome
 range_at a z k = cond (i.less k 1 || i.less z (i.add a (i.sub k 1)) || i.less (i.add a (i.sub k 1)) a) (thrown (bounds_error (range a z) (int k ∷ [])))
   (ok (int (i.add a (i.sub k 1))))
 
--- A range takes only an `Int64` position here: Julia's `Bool` or float position into a range is an
--- `ArgumentError` (unsupported), and a range of positions a slice, which M5 doesn't have.
+-- Whether Julia's ranges refuse an index of this kind with `invalid index` (#2341): any but an integer
+-- and a range of positions (a slice), which Julia takes (refused here but for an `Int64`), and a function,
+-- which Julia's message names with its module (`Main.f`), as `show_elem` doesn't.
+abbrev pub bad_index : Value → Bool
+bad_index (int w) = false
+bad_index (fixed k w) = false
+bad_index (range a z) = false
+bad_index (function d n) = false
+bad_index other = true
+
+-- An index a range doesn't take: Julia's `ArgumentError`, `invalid index: 2.0 of type Float64`, for the
+-- kinds `bad_index` names; refused otherwise.
+abbrev pub not_index : Value → Outcome
+not_index v = cond (bad_index v) (thrown (argument_error (bytes "invalid index: " ++ show_elem v ++ bytes " of type " ++ type_of v)))
+  (thrown unsupported)
+
+-- A range takes only an `Int64` position here: another is `not_index`'s, and a range of positions a slice,
+-- which M5 doesn't have.
 abbrev pub range_index : ℕ → ℕ → Value → Outcome
-range_index a z i = elim i [ | int k ↦ range_at a z k | other ↦ thrown unsupported ]
+range_index a z i = elim i [ | int k ↦ range_at a z k | other ↦ not_index other ]
+
+-- `not_index` of the first index that isn't an `Int64`; refused if all are.
+abbrev pub not_index_in : List Value → Outcome
+not_index_in [] = thrown unsupported
+not_index_in (int w ∷ xs) = not_index_in xs
+not_index_in (x ∷ xs) = not_index x
 
 -- Whether each index is an `Int64` (a range takes no other), and each `1`.
 abbrev pub all_int : List Value → Bool
@@ -781,15 +808,15 @@ rebound c ks (thrown e) = thrown (bounds_error c ks)
 rebound c ks o = o
 
 -- `v[]` and `v[i, j, ...]` (#405), as Julia's arrays index: trailing indices must be `1`. A range
--- takes only `Int64` indices (another is Julia's `ArgumentError`, unsupported), the first in range;
+-- takes only `Int64` indices (the first that isn't is `not_index`'s), the first in range;
 -- a number takes integers, each `1`, and none; a tuple or `nothing` takes exactly one. `r[]` of a range is
 -- its element when it has one, else a `BoundsError`.
 abbrev pub index_many : List ℕ → Value → List Value → Outcome
 index_many name (range a z) [] = cond (eqb a z) (ok (int a)) (thrown (bounds_error (range a z) []))
 index_many name (range a z) (int w ∷ rest) =
   cond (all_int rest) (cond (all_one rest) (rebound (range a z) (int w ∷ words rest) (range_at a z w)) (thrown (bounds_error (range a z) (int w ∷ words rest))))
-    (thrown unsupported)
-index_many name (range a z) other = thrown unsupported
+    (not_index_in rest)
+index_many name (range a z) (x ∷ rest) = not_index x
 index_many name (tuple xs) is = thrown (method_error name [])
 index_many name nothing is = thrown (method_error name [])
 index_many name v is = cond (all_integer is) (cond (all_one is) (ok v) (thrown (bounds_error v (words is)))) (thrown (method_error name []))
@@ -842,31 +869,42 @@ colon name (a ∷ b ∷ c ∷ []) = thrown unsupported
 colon name other = thrown (method_error name [])
 
 -- `first` and `last`: a range's ends (also when empty, as Julia's are); a number is its own; a tuple's
--- first or last element: of an empty one, `first` is an `ArgumentError` (unsupported) and `last` a
+-- first or last element: of an empty one, `first` is an `ArgumentError` (`tuple must be non-empty`) and `last` a
 -- `BoundsError`, as Julia 1.14 has them.
+-- `first(v, m)` and `last(v, m)` of a negative `m` (#2341), as Julia 1.14's messages have it: a range's
+-- (`Number of elements`), a string's (which names `m`), and the `Iterators.take` of anything else.
+abbrev pub take_negative : Value → ℕ → Outcome
+take_negative (range a z) m = thrown (argument_error (bytes "Number of elements must be non-negative"))
+take_negative (str b) m = thrown (argument_error (bytes "n cannot be negative: " ++ p.print_int m))
+take_negative (substr b o n) m = thrown (argument_error (bytes "n cannot be negative: " ++ p.print_int m))
+take_negative v m = thrown (argument_error (bytes "Take length must be non-negative"))
+
 -- A range's first (or last) `m` elements, at most all of them, as a range.
 abbrev pub cut : Bool → ℕ → ℕ → ℕ → Value
 cut at_last a z m =
   let k = cond (i.less (range_length a z) m) (range_length a z) m in
   cond at_last (range (i.add (i.sub z k) 1) z) (range a (i.sub (i.add a k) 1))
 
--- `first(v, n)` and `last(v, n)` (#405): of a range, a range; a negative count is Julia's
--- `ArgumentError`, unsupported. Of a tuple or a number Julia gives a `Vector`, which M5 doesn't have:
--- unsupported. `nothing`, or a count that isn't an integer, is a `MethodError`.
+-- `first(v, n)` and `last(v, n)` (#405): of a range, a range. Of another value Julia gives a `Vector`,
+-- which M5 doesn't have: unsupported. `nothing`, or a count that isn't an integer, is a `MethodError`. A
+-- negative count is Julia's `ArgumentError` (#2341), whose message `take_negative` gives.
 abbrev pub end_two : Bool → List ℕ → Value → Value → Outcome
-end_two at_last name nothing n = thrown (method_error name [])
-end_two at_last name (range a z) n = elim (as_int n) [
-  | some m ↦ cond (i.less m 0) (thrown unsupported) (ok (cut at_last a z m))
+end_two at_last name nothing n = elim (as_int n) [
+  | some m ↦ cond (i.less m 0) (take_negative nothing m) (thrown (method_error name []))
   | none ↦ thrown (method_error name [])
 ]
-end_two at_last name v n = elim (as_int n) [ | some m ↦ thrown unsupported | none ↦ thrown (method_error name []) ]
+end_two at_last name (range a z) n = elim (as_int n) [
+  | some m ↦ cond (i.less m 0) (take_negative (range a z) m) (ok (cut at_last a z m))
+  | none ↦ thrown (method_error name [])
+]
+end_two at_last name v n = elim (as_int n) [ | some m ↦ cond (i.less m 0) (take_negative v m) (thrown unsupported) | none ↦ thrown (method_error name []) ]
 
 abbrev pub end_of : Bool → List ℕ → List Value → Outcome
 end_of at_last name (v ∷ []) = elim v [
   | range a z ↦ ok (int (cond at_last z a))
   | tuple xs ↦ elim (get_elem? (to_list xs) (cond at_last (length (to_list xs) - 1) 0)) [
       | some x ↦ ok x
-      | none ↦ cond at_last (thrown (bounds_error (tuple vnil) (int 0 ∷ []))) (thrown unsupported)
+      | none ↦ cond at_last (thrown (bounds_error (tuple vnil) (int 0 ∷ []))) (thrown (argument_error (bytes "tuple must be non-empty")))
     ]
   | nothing ↦ thrown (method_error name [])
   | other ↦ ok other
@@ -1711,8 +1749,14 @@ abbrev pub head_unscalar : List Value → Bool
 head_unscalar [] = false
 head_unscalar (v ∷ vs) = unscalar v
 
+-- Whether a call's second argument is a negative `Int64`: `first(x, n)` and `last(x, n)` then throw
+-- Julia's `ArgumentError` before looking at `x` (`take_negative`, #2341).
+abbrev pub negative_count : List Value → Bool
+negative_count (a ∷ int w ∷ vs) = i.less w 0
+negative_count other = false
+
 abbrev pub no_scalar : ℕ → List Value → Bool
-no_scalar o vs = scalar_op o && head_unscalar vs
+no_scalar o vs = scalar_op o && head_unscalar vs && not ((eqb o 37 || eqb o 38) && negative_count vs)
 
 -- A value's kind, for `kind_refusing` (#2057): a range 1, a function 2, a type 3, a symbol 4, an integer of
 -- another width than `Int64`'s 5, anything else 0. It never reads a number's value, so a call of a
@@ -1744,17 +1788,11 @@ no_range [] = true
 no_range (range a z ∷ vs) = false
 no_range (v ∷ vs) = no_range vs
 
--- Whether a call's second argument is a negative `Int64`.
-abbrev pub negative_count : List Value → Bool
-negative_count (a ∷ int w ∷ vs) = i.less w 0
-negative_count other = false
-
 -- Calls Julia has a method for (or an error of its own) that the operations here would answer with a
 -- `MethodError`, or wrongly (#2057): refused, until each is built. Written operation first, so that a call
 -- of any other operation computes without its arguments.
 -- - an index, a count or a state that is an integer of another width (`x[0x01]`, `first(r, 0x01)`);
 -- - `T[…]`, a `Vector{T}` (#2061);
--- - `first(x, n)` and `last(x, n)` of a negative `n`, an `ArgumentError`;
 -- - `rem(x, T)`, `x % T` and `mod(x, T)`, a conversion;
 -- - `-`, `/` and `mod` with a range (`r / 2`, `-r`, `mod(x, r)`), and `+` and `*` with one among any
 --   number of arguments (`r * 2`, `1 + 2 + r`);
@@ -1763,7 +1801,6 @@ abbrev pub kind_refusing : ℕ → List Value → Bool
 kind_refusing o vs =
   (scalar_op o && (eqb (kind1 vs) 5 || eqb (kind2 vs) 5))
   || (eqb o 33 && eqb (kind0 vs) 3)
-  || ((eqb o 37 || eqb o 38) && negative_count vs)
   || ((eqb o 5 || eqb o 6) && eqb (kind1 vs) 3)
   || ((eqb o 2 || eqb o 6 || eqb o 27) && (eqb (kind0 vs) 1 || eqb (kind1 vs) 1))
   || ((eqb o 1 || eqb o 3) && not (no_range vs))

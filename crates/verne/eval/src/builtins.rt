@@ -2205,6 +2205,9 @@ fn convert(o: u64, name: &[u8], a: &Value) -> Outcome
 fn unary(o: u64, name: &[u8], a: &Value) -> Outcome
     ensures { result ≡ b.unary o name.now a.now }
 {
+    if o == 21 {
+        return egal_arity(true);
+    }
     if is_fixed(a) {
         return fixed_unary(o, name, a);
     }
@@ -2246,19 +2249,34 @@ fn unary(o: u64, name: &[u8], a: &Value) -> Outcome
         }
     } else if (28 <= o) & (o <= 30) {
         convert(o, name, a)
-    } else if (15 <= o) & (o <= 21) {
+    } else if (15 <= o) & (o <= 20) {
         Outcome::Thrown(Exception::Unsupported)
     } else {
         method_error(name)
     }
 }
 
-/// The wrong number of arguments (`b.arity_error`).
-fn arity_error(o: u64, name: &[u8]) -> Outcome
-    ensures { result ≡ b.arity_error o name.now }
+/// `===` of any but two arguments, too few (`few`) or too many: Julia's `ArgumentError` (`b.egal_arity`).
+fn egal_arity(few: bool) -> Outcome
+    ensures { result ≡ b.egal_arity few }
+{
+    let mut m: Vec<u8> = Vec::new();
+    print::append(&mut m, b"===: too ");
+    if few {
+        print::append(&mut m, b"few");
+    } else {
+        print::append(&mut m, b"many");
+    }
+    print::append(&mut m, b" arguments (expected 2)");
+    Outcome::Thrown(Exception::ArgumentError(m))
+}
+
+/// The wrong number of arguments, none (`few`) or too many (`b.arity_error`).
+fn arity_error(o: u64, name: &[u8], few: bool) -> Outcome
+    ensures { result ≡ b.arity_error o name.now few }
 {
     if o == 21 {
-        Outcome::Thrown(Exception::Unsupported)
+        egal_arity(few)
     } else {
         method_error(name)
     }
@@ -2270,14 +2288,14 @@ pub fn apply(o: u64, name: &[u8], vs: &[Value]) -> Outcome
 {
     let n = vs.len();
     if n == 0 {
-        return arity_error(o, name);
+        return arity_error(o, name, true);
     }
     if n == 1 {
         return unary(o, name, &vs[0]);
     }
     let nary = (o == 1) | (o == 3) | ((9 <= o) & (o <= 11));
     if !(nary | (n == 2)) {
-        return arity_error(o, name);
+        return arity_error(o, name, false);
     }
     let mut acc = vs[0].clone();
     let mut k: usize = 1;
@@ -2552,14 +2570,14 @@ fn index_many(name: &[u8], v: &Value, is: &[Value]) -> Outcome
             match &first[0] {
                 Value::Int(w) => {
                     if !all_int(rest) {
-                        Outcome::Thrown(Exception::Unsupported)
+                        not_index_in(rest)
                     } else if all_one(rest) {
                         rebound(Value::Range(*a, *z), words(is), range_at(*a, *z, *w))
                     } else {
                         Outcome::Thrown(Exception::BoundsError(Value::Range(*a, *z), words(is)))
                     }
                 }
-                _ => Outcome::Thrown(Exception::Unsupported),
+                x => not_index(x),
             }
         }
         Value::Tuple(_) => method_error(name),
@@ -2678,8 +2696,48 @@ fn range_index(a: u64, z: u64, i: &Value) -> Outcome
 {
     match i {
         Value::Int(k) => range_at(a, z, *k),
-        _ => Outcome::Thrown(Exception::Unsupported),
+        _ => not_index(i),
     }
+}
+
+/// Whether Julia's ranges refuse an index of this kind with `invalid index` (`b.bad_index`, #2341).
+fn bad_index(v: &Value) -> bool
+    ensures { result ≡ b.bad_index v.now }
+{
+    match v {
+        Value::Int(_) => false,
+        Value::Range(_, _) => false,
+        Value::Function(_, _) => false,
+        _ => !is_fixed(v),
+    }
+}
+
+/// An index a range doesn't take (`b.not_index`): `invalid index: 2.0 of type Float64`, or refused.
+fn not_index(v: &Value) -> Outcome
+    ensures { result ≡ b.not_index v.now }
+{
+    if !bad_index(v) {
+        return Outcome::Thrown(Exception::Unsupported);
+    }
+    let mut m: Vec<u8> = Vec::new();
+    print::append(&mut m, b"invalid index: ");
+    show_value(&mut m, v);
+    print::append(&mut m, b" of type ");
+    values::type_of(v, &mut m);
+    Outcome::Thrown(Exception::ArgumentError(m))
+}
+
+/// `not_index` of the first index that isn't an `Int64`, refused if all are (`b.not_index_in`).
+fn not_index_in(xs: &[Value]) -> Outcome
+    ensures { result ≡ b.not_index_in xs.now }
+{
+    for x in xs {
+        if let Value::Int(_) = x {
+        } else {
+            return not_index(x);
+        }
+    }
+    Outcome::Thrown(Exception::Unsupported)
 }
 
 /// `getindex` of anything but a range (`b.index_plain`).
@@ -2761,11 +2819,20 @@ fn end_two(at_last: bool, name: &[u8], v: &Value, n: &Value) -> Outcome
     ensures { result ≡ b.end_two at_last name.now v.now n.now }
 {
     match v {
-        Value::Nothing => method_error(name),
+        Value::Nothing => match as_int(n) {
+            Some(m) => {
+                if int64::less(m, 0) {
+                    take_negative(v, m)
+                } else {
+                    method_error(name)
+                }
+            }
+            None => method_error(name),
+        },
         Value::Range(a, z) => match as_int(n) {
             Some(m) => {
                 if int64::less(m, 0) {
-                    Outcome::Thrown(Exception::Unsupported)
+                    take_negative(v, m)
                 } else {
                     Outcome::Ok(cut(at_last, *a, *z, m))
                 }
@@ -2773,10 +2840,32 @@ fn end_two(at_last: bool, name: &[u8], v: &Value, n: &Value) -> Outcome
             None => method_error(name),
         },
         _ => match as_int(n) {
-            Some(_) => Outcome::Thrown(Exception::Unsupported),
+            Some(m) => {
+                if int64::less(m, 0) {
+                    take_negative(v, m)
+                } else {
+                    Outcome::Thrown(Exception::Unsupported)
+                }
+            }
             None => method_error(name),
         },
     }
+}
+
+/// `first(v, m)` and `last(v, m)` of a negative `m`: Julia's `ArgumentError` (`b.take_negative`, #2341).
+fn take_negative(v: &Value, m: u64) -> Outcome
+    ensures { result ≡ b.take_negative v.now m }
+{
+    let mut t: Vec<u8> = Vec::new();
+    match v {
+        Value::Range(_, _) => print::append(&mut t, b"Number of elements must be non-negative"),
+        Value::Str(_) | Value::Sub(_, _, _) => {
+            print::append(&mut t, b"n cannot be negative: ");
+            print::print_int(&mut t, m);
+        }
+        _ => print::append(&mut t, b"Take length must be non-negative"),
+    }
+    Outcome::Thrown(Exception::ArgumentError(t))
 }
 
 fn end_of(at_last: bool, name: &[u8], vs: &[Value]) -> Outcome
@@ -2793,7 +2882,12 @@ fn end_of(at_last: bool, name: &[u8], vs: &[Value]) -> Outcome
         Value::Tuple(xs) => {
             let n = xs.len();
             if n == 0 {
-                return if at_last { Outcome::Thrown(Exception::BoundsError(Value::Tuple(Vec::new()), one_word(0))) } else { Outcome::Thrown(Exception::Unsupported) };
+                if at_last {
+                    return Outcome::Thrown(Exception::BoundsError(Value::Tuple(Vec::new()), one_word(0)));
+                }
+                let mut t: Vec<u8> = Vec::new();
+                print::append(&mut t, b"tuple must be non-empty");
+                return Outcome::Thrown(Exception::ArgumentError(t));
             }
             Outcome::Ok(xs[if at_last { n - 1 } else { 0 }].clone())
         }
@@ -3484,7 +3578,20 @@ fn no_scalar(o: u64, vs: &[Value]) -> bool
     if vs.len() == 0 {
         return false;
     }
-    ((o == 32) | (o == 33) | (o == 35) | ((37 <= o) & (o <= 41))) & unscalar(&vs[0])
+    let neg = negative_count(vs);
+    ((o == 32) | (o == 33) | (o == 35) | ((37 <= o) & (o <= 41))) & unscalar(&vs[0]) & !(((o == 37) | (o == 38)) & neg)
+}
+
+/// Whether a call's second argument is a negative `Int64` (`b.negative_count`).
+fn negative_count(vs: &[Value]) -> bool
+    ensures { result ≡ b.negative_count vs.now }
+{
+    if vs.len() > 1 {
+        if let Value::Int(w) = &vs[1] {
+            return int64::less(*w, 0);
+        }
+    }
+    false
 }
 
 /// A value's kind, for `kind_refusing` (`b.arg_kind`, #2057).
@@ -3548,18 +3655,6 @@ fn no_range(xs: &[Value]) -> bool
     true
 }
 
-/// Whether a call's second argument is a negative `Int64` (`b.negative_count`).
-fn negative_count(vs: &[Value]) -> bool
-    ensures { result ≡ b.negative_count vs.now }
-{
-    if vs.len() > 1 {
-        if let Value::Int(w) = &vs[1] {
-            return int64::less(*w, 0);
-        }
-    }
-    false
-}
-
 /// A call Julia has a method for that the operations here lack (`b.kind_refusing`, #2057): not supported yet.
 fn kind_refusing(o: u64, vs: &[Value]) -> bool
     ensures { result ≡ b.kind_refusing o vs.now }
@@ -3568,11 +3663,9 @@ fn kind_refusing(o: u64, vs: &[Value]) -> bool
     let c = kind1(vs);
     let d = kind2(vs);
     let plain = no_range(vs);
-    let neg = negative_count(vs);
     let scalar = (o == 32) | (o == 33) | (o == 35) | ((37 <= o) & (o <= 41));
     (scalar & ((c == 5) | (d == 5)))
         | ((o == 33) & (a == 3))
-        | (((o == 37) | (o == 38)) & neg)
         | (((o == 5) | (o == 6)) & (c == 3))
         | (((o == 2) | (o == 6) | (o == 27)) & ((a == 1) | (c == 1)))
         | (((o == 1) | (o == 3)) & !plain)
