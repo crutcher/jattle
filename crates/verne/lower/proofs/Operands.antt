@@ -21,7 +21,8 @@ from std.Option use Option, some, none
 from std.Path use refl, ◌≡◌, ◌∙◌
 from text.TextBytes use bytes
 from Rattle.base.specs use ok, thrown, bool, int
-from Rattle.ast.specs use Lit
+from Rattle.ast.specs use Lit, int as lit_int
+from Rattle.syntax.specs.Literal use IntLiteral
 from Rattle.ir.specs use main, base, core, CodeInfo
 from Rattle.ir.specs.Lemmas.WellFormed use stmt_args, stmts_args
 from Rattle.ir.specs.Linear use
@@ -312,13 +313,41 @@ call_read-ok go ih c cc f args b g =
   cond-of Ok (lw.has_kw (lw.classify args)) _ _ (kw_node-ok go ih c cc f (lw.classify args) b g)
     (emit-ok (l_call (gg.0 ∷ r.0)) r.1 hr.0 hr.1)
 
+-- `new(…)` in an inner constructor (#1700): each value converted, then the instance.
+pub conv_ops-ok : (t : LOperand) (i : ℕ) (xs : List LOperand) (b : lw.Build) → l_arg t ≡ true → all_args xs ≡ true → Good b
+    → Oks (lw.conv_ops t i xs b)
+conv_ops-ok t i [] b ht hx g = (refl, g)
+conv_ops-ok t i (x ∷ xs) b ht hx g =
+  let f = lw.emit (l_call (l_global core (bytes "fieldtype") ∷ t ∷ l_literal (int i) ∷ [])) b in
+  let gf : Good f.1 = emit-good (l_call (l_global core (bytes "fieldtype") ∷ t ∷ l_literal (int i) ∷ [])) b (grind (ht)) g in
+  let v = lw.emit (l_call (l_global base (bytes "convert") ∷ f.0 ∷ x ∷ [])) f.1 in
+  let gv : Good v.1 = emit-good (l_call (l_global base (bytes "convert") ∷ f.0 ∷ x ∷ [])) f.1 (grind (hx)) gf in
+  let rs = conv_ops-ok t (lw.sat_add i 1) xs v.1 ht (grind (hx)) gv in
+  (grind (rs.0), rs.1)
+
+pub new_ops-ok : (ops : List LOperand) (b : lw.Build) → all_args ops ≡ true → Good b → Ok (lw.new_ops ops b)
+new_ops-ok (t ∷ xs) b h g =
+  let r = lw.conv_ops t 1 xs b in
+  let hr = conv_ops-ok t 1 xs b (grind (h)) (grind (h)) g in
+  emit-ok (l_new_struct (t ∷ r.0)) r.1 (grind (h, hr.0)) hr.1
+new_ops-ok [] b h g = unsupported-ok b g
+
+pub new_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c
+    → (args : List Res) → Code (lw.new_node go c args)
+new_node-ok go ih c cc (sc.r_lit (lit_int neg l) ∷ args) b g =
+  let r = lw.values go c args b in
+  let hr = values-ok go ih c cc args b g in
+  cond-of Ok (not neg && eqb (length args) (suc (IntLiteral.value l))) _ _ (new_ops-ok r.0 r.1 hr.0 hr.1) (unsupported-ok b g)
+new_node-ok go ih c cc other b g = unsupported-ok b g
+
 pub core_call-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (f : List ℕ)
     → (args : List Res) → Code (lw.core_call go c f args)
 core_call-ok go ih c cc f args b g =
   let r = lw.values go c args b in
   let hr = values-ok go ih c cc args b g in
-  cond-of Ok (lw.core_callable f) _ _ (emit-ok (l_call (l_global core (lw.core_callee (lw.Ctx.toplevel c) f) ∷ r.0)) r.1 hr.0 hr.1)
-    (unsupported-ok b g)
+  cond-of Ok (same f (bytes "#new")) _ _ (new_node-ok go ih c cc args b g)
+    (cond-of Ok (lw.core_callable f) _ _ (emit-ok (l_call (l_global core (lw.core_callee (lw.Ctx.toplevel c) f) ∷ r.0)) r.1 hr.0 hr.1)
+      (unsupported-ok b g))
 
 -- A call of a callee bound to a name (#1659): its operand read, or `unsupported`.
 pub ssa_call-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (o : Option LOperand)
@@ -692,19 +721,23 @@ method_def-good f at ns ts body b g =
     (type_ops-args ts b) (type_ops-good ts b g) in
   emit-good l_latestworld (lw.add_def (record { names = ns; nargs = cond (eqb (length f) 0) (lw.sat_add (length ts) 0) (lw.sat_add (length ts) 1); isva = lw.last_va ts; body = body; site = at }) b2) refl g2
 
-pub struct_decl-ok : (at : ℕ) (t : List ℕ) (s : Option (List ℕ)) (m : Bool) (ns : List (List ℕ)) (ts : List (Option PType))
-    → Code (lw.struct_decl_node at t s m ns ts)
-struct_decl-ok at t s m ns ts b g =
+pub default_ctors-good : (at : ℕ) (t : List ℕ) (ns : List (List ℕ)) (ts : List (Option PType)) → Stays (lw.default_ctors at t ns ts)
+default_ctors-good at t ns ts b1 g1 =
+  let b2 = lw.method_def t at (bytes "#self#" ∷ ns) ts (sc.r_new t ns []) b1 in
+  let g2 = method_def-good t at (bytes "#self#" ∷ ns) ts (sc.r_new t ns []) b1 g1 in
+  cond-of Good (lw.any_flag (lw.conv_flags ts)) _ _
+    (method_def-good t at (bytes "#self#" ∷ ns) (replicate (length ts) none) (sc.r_new t ns (lw.conv_flags ts)) b2 g2) g2
+
+pub struct_decl-ok : (at : ℕ) (t : List ℕ) (s : Option (List ℕ)) (m : Bool) (ns : List (List ℕ)) (ts : List (Option PType)) (dc : Bool)
+    → Code (lw.struct_decl_node at t s m ns ts dc)
+struct_decl-ok at t s m ns ts dc b g =
   let so = lw.sup_operand s b in
   let to = lw.type_ops ts so.1 in
   let gt = type_ops-good ts so.1 (sup_operand-good s b g) in
   let b1 = lw.emit_ l_latestworld (lw.emit_ (l_declare_struct t so.0 m ns to.0 []) to.1) in
   let g1 : Good b1 = emit-good l_latestworld (lw.emit_ (l_declare_struct t so.0 m ns to.0 []) to.1) refl
     (emit-good (l_declare_struct t so.0 m ns to.0 []) to.1 (type_ops-args ts so.1) gt) in
-  let b2 = lw.method_def t at (bytes "#self#" ∷ ns) ts (sc.r_new t ns []) b1 in
-  let g2 = method_def-good t at (bytes "#self#" ∷ ns) ts (sc.r_new t ns []) b1 g1 in
-  (refl, cond-of Good (lw.any_flag (lw.conv_flags ts)) _ _
-    (method_def-good t at (bytes "#self#" ∷ ns) (replicate (length ts) none) (sc.r_new t ns (lw.conv_flags ts)) b2 g2) g2)
+  (refl, cond-of Good dc _ _ (default_ctors-good at t ns ts b1 g1) g1)
 
 pub new_fields-good : (t : List ℕ) (i k : ℕ) (ns : List (List ℕ)) (cs : List Bool) → Stays (λ b. (lw.new_fields t i k ns cs b).1)
 new_fields-good t i k [] cs b g = g
@@ -829,7 +862,7 @@ cmp-args (suc n) c cc (sc.take_global x) b g = (refl, emit-good (l_assign (l_to_
 cmp-args (suc n) c cc (sc.r_fn_decl f) b g = emit-ok (l_atom (l_global main f)) (lw.declared f b) refl (declared-good f b g)
 cmp-args (suc n) c cc (sc.r_type_decl t s) b g =
   (refl, emit-good (l_declare_type t (lw.sup_operand s b).0) (lw.sup_operand s b).1 refl (sup_operand-good s b g))
-cmp-args (suc n) c cc (sc.r_struct_decl at t s m ns ts) b g = struct_decl-ok at t s m ns ts b g
+cmp-args (suc n) c cc (sc.r_struct_decl at t s m ns ts dc) b g = struct_decl-ok at t s m ns ts dc b g
 cmp-args (suc n) c cc (sc.r_const x) b g = const-ok x (lw.ssa_op const_ssa (lw.Ctx.ssa c)) (ssa_op-arg const_ssa (lw.Ctx.ssa c) cc.2) b g
 cmp-args (suc n) c cc (sc.r_new t ns cs) b g = new-ok t ns cs b g
 cmp-args (suc n) c cc (sc.r_method f at ns ts body) b g = method_node-ok f at ns ts body b g
