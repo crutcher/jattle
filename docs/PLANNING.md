@@ -214,7 +214,7 @@ maintainer, on #1459). Their accounts have no access to the project, so they cla
 `any`. Their PRs are the contributor's own work, under FLOW.md's [Handoff](../FLOW.md#handoff) rules.
 
 **The mirror runs at plan steps.** `schedule.py sync --apply` mirrors the claim comments into Status
-and Agent, releases expired leases, gives Status Handoff to PRs labelled `handoff` that have none,
+and Agent, releases expired leases, releases hand-offs whose work has all merged (below), gives Status Handoff to PRs labelled `handoff` that have none,
 and keeps the `claim:*` labels and the Claimable field in step. It runs at plan steps only, the same
 rule as the console's refresh (#1459's decision). Between them, a remote claim is live by its
 comment, and `next` and `audit` read the comments, but the project's fields may not show it yet.
@@ -229,6 +229,16 @@ when what is left moves to other issues (say where).
 
 Small fixes inside one PR stay in that PR. A sub-issue is for a layer that is reviewed and merged
 on its own.
+
+**A claim covers its own issue, never its sub-issues** (#2016; until then both were done). Each layer
+is claimed when it starts. The agent building a stack claims its next layer as it hands off the one
+below; where a layer is blocked by the one below, `next` offers it to no one sooner. A parent's own
+claim, where it has one, ends once no open pull request is for it or for one of its open sub-issues
+(one that closes it, one its last hand-off names, or one whose body says `Closes` or `Part of` it,
+as `audit`'s `review_no_pr` reads them). `sync --apply` then posts `` **Released** `…` (hand-off
+merged) `` and clears Agent. A parent with open sub-issues goes to Backlog, with them listed, since
+they are the items to pick, not it. One with none is listed for closing (its Status stays In review,
+and `audit` lists it in `review_no_pr` until it is closed or its comment says what is left).
 
 ## Domains
 
