@@ -1,0 +1,181 @@
+-- `unwrap` on two copies of the open store, each at its own fuel (#646, option (a), layer 3h;
+-- `specs/GSpecific.antt`).
+--
+-- `od_s` reads a side's shape after `unwrap (length g) g`, which takes off a run of binders with the
+-- open store's length for fuel, so two copies read with two fuels. In an open store whose nodes' parts
+-- are below them (`GWellFormed`, as `WellFormed` is for the closed store: a node's parts are put before
+-- it), a binder's body is below the binder, so past a handle more fuel doesn't change the answer
+-- (`unwrap-step`, `unwrap-plus`). Two related sides unwrap in step at one fuel (`unwrap-rel-at`), so
+-- at each copy's own length too (`unwrap-rel`), and their shapes after it are related (`ushape-rel`).
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌+◌
+from native.Bool use ltb
+from native.List use length, get_elem?, get_elem?-eq-none
+from std.Bool use Bool, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Path use ◌≡◌, refl, sym, subst, ap, ◌∙◌
+from std.Logic use inl, inr, ◌⊎◌
+from Rattle.types.types use Node, Decl, gstore-GNode, gstore-GArg, GTy, Closed, App, BVar, Free, All, GUnion, GTuple, GVararg,
+    GTypeOf, gspecific-Side, OnG, OnA
+from Rattle.facts.specs.Lemmas.Lists use every
+from Rattle.types.specs.Sets use all_below
+from Rattle.types.specs.GNodes use closed_id
+from Rattle.types.specs.GSpecific use norm, unwrap, unwrap_node, ushape, shape
+from Rattle.facts.specs.Lemmas.Cases use dec_opt
+from Rattle.types.specs.Lemmas.Atoms use and-r
+from Rattle.types.specs.Lemmas.GSpecificRel use HRel, Corr, gnode_rel, side_rel, shape_rel, norm-rel, gat-pair, shape-rel
+
+-- ---- An open store whose nodes' parts are below them
+
+abbrev pub garg_below : gstore-GArg → ℕ → Bool
+garg_below (GTy k) h = ltb k h
+garg_below a h = true
+
+-- A node's open parts are below `h` (a closed part is a Stage A handle).
+abbrev pub gparts_below : gstore-GNode → ℕ → Bool
+gparts_below (Closed c) h = true
+gparts_below (App w xs) h = every (λ a. garg_below a h) xs
+gparts_below (BVar k) h = true
+gparts_below (Free i) h = true
+gparts_below (All x l u b) h = ltb l h && (ltb u h && ltb b h)
+gparts_below (GUnion xs) h = all_below xs h
+gparts_below (GTuple xs) h = all_below xs h
+gparts_below (GVararg xs r) h = all_below xs h && ltb r h
+gparts_below (GTypeOf a) h = ltb a h
+
+abbrev pub GWellFormed : List gstore-GNode → Type 0
+GWellFormed g = (h : ℕ) (n : gstore-GNode) → get_elem? g h ≡ some n → gparts_below n h ≡ true
+
+pub gsome-lt : (g : List gstore-GNode) (h : ℕ) (n : gstore-GNode) → get_elem? g h ≡ some n → h < length g
+gsome-lt g h n e =
+  let cases : (h < length g) ⊎ (length g ≤ h) = omega in
+  elim cases [ | inl lt ↦ lt | inr ge ↦ absurd (grind (e, get_elem?-eq-none g ge)) ]
+
+-- A binder's body is below it.
+pub body-below : (g : List gstore-GNode) → GWellFormed g → (h : ℕ) (x : List ℕ) (l u b : ℕ) → get_elem? g h ≡ some (All x l u b)
+    → ltb b h ≡ true
+body-below g wf h x l u b e = and-r (ltb u h) (ltb b h) (and-r (ltb l h) (ltb u h && ltb b h) (wf h (All x l u b) e))
+
+-- ---- More fuel past a handle doesn't change `unwrap`
+
+pub unwrap-a : (f : ℕ) (g : List gstore-GNode) (c : ℕ) → unwrap f g (OnA c) ≡ OnA c
+unwrap-a zero g c = refl
+unwrap-a (suc f) g c = refl
+
+-- A handle normalized: itself, or its Stage A handle.
+pub norm-split : (g : List gstore-GNode) (b : ℕ) → (norm g (OnG b) ≡ OnG b) ⊎ ((c : ℕ) × (norm g (OnG b) ≡ OnA c))
+norm-split g b =
+  elim (dec_opt (closed_id g b)) [
+    | inl s ↦ inr (s.0, ap (λ o. elim o [ | some c ↦ OnA c | none ↦ OnG b ]) s.1)
+    | inr z ↦ inl (ap (λ o. elim o [ | some c ↦ OnA c | none ↦ OnG b ]) z)
+  ]
+
+abbrev pub StepAt : List gstore-GNode → ℕ → Type 0
+StepAt g f = (k : ℕ) → k < f → unwrap f g (OnG k) ≡ unwrap (suc f) g (OnG k)
+
+pub side-step : (g : List gstore-GNode) (f : ℕ) → StepAt g f → (b : ℕ) → b < f
+    → unwrap f g (norm g (OnG b)) ≡ unwrap (suc f) g (norm g (OnG b))
+side-step g f ih b lt =
+  elim (norm-split g b) [
+    | inl e ↦ ap (λ s. unwrap f g s) e ∙ ih b lt ∙ sym (ap (λ s. unwrap (suc f) g s) e)
+    | inr c ↦ ap (λ s. unwrap f g s) c.1 ∙ unwrap-a f g c.0 ∙ sym (unwrap-a (suc f) g c.0) ∙ sym (ap (λ s. unwrap (suc f) g s) c.1)
+  ]
+
+pub node-step : (g : List gstore-GNode) → GWellFormed g → (f : ℕ) → StepAt g f → (h : ℕ) (n : gstore-GNode) → get_elem? g h ≡ some n
+    → h < suc f → unwrap_node (λ s. unwrap f g s) g h n ≡ unwrap_node (λ s. unwrap (suc f) g s) g h n
+node-step g wf f ih h (All x l u b) e lt =
+  let bb : ltb b h ≡ true = body-below g wf h x l u b e in
+  side-step g f ih b (grind (lt, bb))
+node-step g wf f ih h (Closed c) e lt = refl
+node-step g wf f ih h (App w xs) e lt = refl
+node-step g wf f ih h (BVar k) e lt = refl
+node-step g wf f ih h (Free i) e lt = refl
+node-step g wf f ih h (GUnion xs) e lt = refl
+node-step g wf f ih h (GTuple xs) e lt = refl
+node-step g wf f ih h (GVararg xs r) e lt = refl
+node-step g wf f ih h (GTypeOf a) e lt = refl
+
+pub unwrap-step : (g : List gstore-GNode) → GWellFormed g → (f h : ℕ) → h < f → unwrap f g (OnG h) ≡ unwrap (suc f) g (OnG h)
+unwrap-step g wf zero h lt = absurd (grind (lt))
+unwrap-step g wf (suc f) h lt =
+  let ih : StepAt g f = λ k lk. unwrap-step g wf f k lk in
+  elim (dec_opt (get_elem? g h)) [
+    | inl s ↦
+      ap (λ o. elim o [ | some n ↦ unwrap_node (λ s. unwrap f g s) g h n | none ↦ OnG h ]) s.1
+        ∙ node-step g wf f ih h s.0 s.1 lt
+        ∙ sym (ap (λ o. elim o [ | some n ↦ unwrap_node (λ s. unwrap (suc f) g s) g h n | none ↦ OnG h ]) s.1)
+    | inr z ↦
+      ap (λ o. elim o [ | some n ↦ unwrap_node (λ s. unwrap f g s) g h n | none ↦ OnG h ]) z
+        ∙ sym (ap (λ o. elim o [ | some n ↦ unwrap_node (λ s. unwrap (suc f) g s) g h n | none ↦ OnG h ]) z)
+  ]
+
+-- Any more fuel past a handle.
+pub unwrap-plus : (g : List gstore-GNode) → GWellFormed g → (k f h : ℕ) → h < f → unwrap f g (OnG h) ≡ unwrap (f + k) g (OnG h)
+unwrap-plus g wf zero f h lt =
+  let e0 : f ≡ f + 0 = grind in
+  ap (λ q. unwrap q g (OnG h)) e0
+unwrap-plus g wf (suc k) f h lt =
+  let lt2 : h < f + k = grind (lt) in
+  let es : suc (f + k) ≡ f + suc k = grind in
+  unwrap-plus g wf k f h lt ∙ unwrap-step g wf (f + k) h lt2 ∙ ap (λ q. unwrap q g (OnG h)) es
+
+-- ---- Two copies
+
+pub unwrap_node-rel : (st1 : List Node) (g1 : List gstore-GNode) (st2 : List Node) (g2 : List gstore-GNode) (RA RG : HRel)
+    → Corr st1 g1 st2 g2 RA RG → (R1 R2 : gspecific-Side → gspecific-Side)
+    → ((x y : gspecific-Side) → side_rel RA RG x y → side_rel RA RG (R1 x) (R2 y))
+    → (h k : ℕ) → RG h k → (m n : gstore-GNode) → gnode_rel RA RG m n → side_rel RA RG (unwrap_node R1 g1 h m) (unwrap_node R2 g2 k n)
+unwrap_node-rel st1 g1 st2 g2 RA RG co R1 R2 rr h k r (All x l u b) (All y l2 u2 b2) nr =
+  rr (norm g1 (OnG b)) (norm g2 (OnG b2)) (norm-rel st1 g1 st2 g2 RA RG co (OnG b) (OnG b2) nr.3)
+unwrap_node-rel st1 g1 st2 g2 RA RG co R1 R2 rr h k r (Closed c) (Closed d) nr = r
+unwrap_node-rel st1 g1 st2 g2 RA RG co R1 R2 rr h k r (App w xs) (App v ys) nr = r
+unwrap_node-rel st1 g1 st2 g2 RA RG co R1 R2 rr h k r (BVar i) (BVar j) nr = r
+unwrap_node-rel st1 g1 st2 g2 RA RG co R1 R2 rr h k r (Free i) (Free j) nr = r
+unwrap_node-rel st1 g1 st2 g2 RA RG co R1 R2 rr h k r (GUnion xs) (GUnion ys) nr = r
+unwrap_node-rel st1 g1 st2 g2 RA RG co R1 R2 rr h k r (GTuple xs) (GTuple ys) nr = r
+unwrap_node-rel st1 g1 st2 g2 RA RG co R1 R2 rr h k r (GVararg xs a) (GVararg ys b) nr = r
+unwrap_node-rel st1 g1 st2 g2 RA RG co R1 R2 rr h k r (GTypeOf a) (GTypeOf b) nr = r
+unwrap_node-rel st1 g1 st2 g2 RA RG co R1 R2 rr h k r m n nr = absurd nr
+
+-- At one fuel, related sides unwrap in step.
+pub unwrap-rel-at : (st1 : List Node) (g1 : List gstore-GNode) (st2 : List Node) (g2 : List gstore-GNode) (RA RG : HRel)
+    → Corr st1 g1 st2 g2 RA RG → (F : ℕ) (x y : gspecific-Side) → side_rel RA RG x y → side_rel RA RG (unwrap F g1 x) (unwrap F g2 y)
+unwrap-rel-at st1 g1 st2 g2 RA RG co zero x y r = norm-rel st1 g1 st2 g2 RA RG co x y r
+unwrap-rel-at st1 g1 st2 g2 RA RG co (suc F) (OnA c) (OnA d) r = r
+unwrap-rel-at st1 g1 st2 g2 RA RG co (suc F) (OnG h) (OnG k) r =
+  let p = gat-pair st1 g1 st2 g2 RA RG co h k r in
+  let v = unwrap_node-rel st1 g1 st2 g2 RA RG co (λ s. unwrap F g1 s) (λ s. unwrap F g2 s)
+    (λ x y q. unwrap-rel-at st1 g1 st2 g2 RA RG co F x y q) h k r p.0 p.1 p.4 in
+  let e1 : unwrap (suc F) g1 (OnG h) ≡ unwrap_node (λ s. unwrap F g1 s) g1 h p.0 =
+    ap (λ o. elim o [ | some n ↦ unwrap_node (λ s. unwrap F g1 s) g1 h n | none ↦ OnG h ]) p.2 in
+  let e2 : unwrap (suc F) g2 (OnG k) ≡ unwrap_node (λ s. unwrap F g2 s) g2 k p.1 =
+    ap (λ o. elim o [ | some n ↦ unwrap_node (λ s. unwrap F g2 s) g2 k n | none ↦ OnG k ]) p.3 in
+  subst (λ q. side_rel RA RG q (unwrap (suc F) g2 (OnG k))) (sym e1)
+    (subst (λ q. side_rel RA RG (unwrap_node (λ s. unwrap F g1 s) g1 h p.0) q) (sym e2) v)
+unwrap-rel-at st1 g1 st2 g2 RA RG co (suc F) x y r = absurd r
+
+-- Each copy at its own length.
+pub unwrap-rel : (st1 : List Node) (g1 : List gstore-GNode) (st2 : List Node) (g2 : List gstore-GNode) (RA RG : HRel)
+    → Corr st1 g1 st2 g2 RA RG → GWellFormed g1 → GWellFormed g2 → (x y : gspecific-Side) → side_rel RA RG x y
+    → side_rel RA RG (unwrap (length g1) g1 x) (unwrap (length g2) g2 y)
+unwrap-rel st1 g1 st2 g2 RA RG co w1 w2 (OnA c) (OnA d) r =
+  subst (λ q. side_rel RA RG q (unwrap (length g2) g2 (OnA d))) (sym (unwrap-a (length g1) g1 c))
+    (subst (λ q. side_rel RA RG (OnA c) q) (sym (unwrap-a (length g2) g2 d)) r)
+unwrap-rel st1 g1 st2 g2 RA RG co w1 w2 (OnG h) (OnG k) r =
+  let p = gat-pair st1 g1 st2 g2 RA RG co h k r in
+  let cm : length g2 + length g1 ≡ length g1 + length g2 = grind in
+  let e1 : unwrap (length g1) g1 (OnG h) ≡ unwrap (length g1 + length g2) g1 (OnG h) =
+    unwrap-plus g1 w1 (length g2) (length g1) h (gsome-lt g1 h p.0 p.2) in
+  let e2 : unwrap (length g2) g2 (OnG k) ≡ unwrap (length g1 + length g2) g2 (OnG k) =
+    unwrap-plus g2 w2 (length g1) (length g2) k (gsome-lt g2 k p.1 p.3) ∙ ap (λ q. unwrap q g2 (OnG k)) cm in
+  let v = unwrap-rel-at st1 g1 st2 g2 RA RG co (length g1 + length g2) (OnG h) (OnG k) r in
+  subst (λ q. side_rel RA RG q (unwrap (length g2) g2 (OnG k))) (sym e1)
+    (subst (λ q. side_rel RA RG (unwrap (length g1 + length g2) g1 (OnG h)) q) (sym e2) v)
+unwrap-rel st1 g1 st2 g2 RA RG co w1 w2 x y r = absurd r
+
+-- Related sides' shapes after unwrapping are related.
+pub ushape-rel : (st1 : List Node) (g1 : List gstore-GNode) (st2 : List Node) (g2 : List gstore-GNode) (RA RG : HRel) (ds : List Decl)
+    → Corr st1 g1 st2 g2 RA RG → GWellFormed g1 → GWellFormed g2 → (x y : gspecific-Side) → side_rel RA RG x y
+    → shape_rel RA RG (ushape st1 ds g1 x) (ushape st2 ds g2 y)
+ushape-rel st1 g1 st2 g2 RA RG ds co w1 w2 x y r =
+  shape-rel st1 g1 st2 g2 RA RG ds co (unwrap (length g1) g1 x) (unwrap (length g2) g2 y) (unwrap-rel st1 g1 st2 g2 RA RG co w1 w2 x y r)
