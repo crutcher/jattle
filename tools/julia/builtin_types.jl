@@ -23,7 +23,9 @@ const TYPES = [Number, Real, Integer, Signed, Unsigned, AbstractFloat, Bool,
     # #744: strings and characters as values, each after its supertype.
     AbstractString, String, AbstractChar, Char,
     # #2199: `strip`'s and `chop`'s result, a view of a `String`.
-    SubString{String}]
+    SubString{String},
+    # #2352: a module's type, `typeof(Main)`.
+    Module]
 
 const NO_SUPER = 65535
 index(T) = (i = findfirst(==(T), TYPES); i === nothing ? error("$T isn't declared before its subtypes") : i - 1)

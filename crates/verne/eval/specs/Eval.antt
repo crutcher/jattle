@@ -25,7 +25,7 @@ from Rattle.facts.specs.Lemmas.Zoo use list-semigroup
 from std.Path use refl, sym as path_sym, ◌≡◌
 from text.TextBytes use bytes
 from Rattle.ast.specs use Expr, lit, sym, head, kw, named, quoted, app, literal_power, Lit, int as lit_int, float as lit_float, bool as lit_bool, str as lit_str, char as lit_char, nothing as lit_nothing, global_ref
-from Rattle.base.specs use typ, ty_a, str, chr,
+from Rattle.base.specs use typ, ty_a, str, chr, main_module, base_module, core_module,
     Value, int, float, bool, nothing, Outcome, OutcomeP, ok, thrown, Exception, undef_var_error, main_scope, type_error, stack_overflow, method_error,
     unsupported, fixed, IntKind, kind_bits, u8k, u16k, u32k, u64k, i128k, u128k, not_callable
 from Rattle.syntax.specs.Literal use IntLiteral
@@ -42,7 +42,7 @@ use Rattle.base.specs.Intrinsics as n
 use Rattle.eval.specs.Builtins as b
 from Rattle.eval.specs.BaseNames use is_base_export
 from Rattle.types.specs.Typeof use type_value
-from Rattle.eval.specs.Process use Event, wrote, uncaught, stdout_of, Defs, start_defs, Cell
+from Rattle.eval.specs.Process use Event, wrote, uncaught, stdout_of, Defs, start_defs, Cell, assign_error, constant
 from Rattle.eval.specs.Reflect use call_process, heap_args, run_builtin_at
 use Rattle.eval.specs.Construct as cs
 
@@ -120,12 +120,19 @@ raised-tell y s = path_sym (tell_at-list state_trace (uncaught y ∷ []) s)
 abbrev pub out_of : State → List ℕ
 out_of s = stdout_of (State.trace s)
 
--- A name that Main has no global for, as Base gives it: `nothing`, `Inf` and `NaN` (0x7ff0… and
+-- The modules reached by name from Main, Base and Core (#2352): `Core`, `Base` and `Main`. Each is a
+-- constant of Main (1.14 binds them in C, `toplevel.c:66-73`; `Process.module_globals`, tested in the
+-- same order), and Base and Core reach the same ones (`Base.Main === Main`, `Core.Core === Core`).
+abbrev pub named_module : List ℕ → Option Value
+named_module n = cond (same (bytes "Core") n) (some core_module)
+  (cond (same (bytes "Base") n) (some base_module) (cond (same (bytes "Main") n) (some main_module) none))
+
+-- A name that Main has no global for, as Base gives it, other than a module's (`base_name`): `nothing`, `Inf` and `NaN` (0x7ff0… and
 -- 0x7ff8…); a type the program can name, as a value (#655, `Typeof.type_value`); a builtin, as a
 -- value, isn't supported, nor any other name Base or Core exports (#513:
 -- Julia finds it, so calling it undefined would be a wrong answer); any other is `UndefVarError`.
-abbrev pub base_name : List ℕ → Outcome
-base_name n =
+abbrev pub base_value : List ℕ → Outcome
+base_value n =
   cond (same n (bytes "nothing")) (ok nothing)
     (cond (same n (bytes "Inf")) (ok (float (of_bits binary64 9218868437227405312)))
     (cond (same n (bytes "NaN")) (ok (float (of_bits binary64 9221120237041090560)))
@@ -135,9 +142,13 @@ base_name n =
           (elim (b.fn_of_op (b.op_of n)) [ | some f ↦ ok f | none ↦ thrown unsupported ])
     ])))
 
+-- A name that Main has no global for, as Base gives it: a module (`named_module`, #2352), else `base_value`.
+abbrev pub base_name : List ℕ → Outcome
+base_name n = elim (named_module n) [ | some m ↦ ok m | none ↦ base_value n ]
+
 -- A name's value: a global's, or Base's (`base_name`).
 abbrev pub read_var : List ℕ → State → Outcome
-read_var n s = elim (lookup n (State.globals s)) [ | some v ↦ ok v | none ↦ base_name n ]
+read_var n s = elim (named_module n) [ | some m ↦ ok m | none ↦ elim (lookup n (State.globals s)) [ | some v ↦ ok v | none ↦ base_name n ] ]
 
 -- ---- Literals
 
@@ -386,10 +397,18 @@ finish (left v t) = ok t
 finish (stopped o) = o
 finish other = thrown unsupported
 
--- `x = e`: the value of `e`, which the global `x` takes.
+-- The global `n` takes `v`; but a module's name is Main's constant (#2352), whose assignment is 1.14's
+-- error, as a process gives it (`assign_error`).
+abbrev pub store_var : List ℕ → Value → State → Outcome × State
+store_var n v s = elim (named_module n) [
+  | some m ↦ (thrown (assign_error n (some (constant m))), s)
+  | none ↦ (ok v, set_global n v s)
+]
+
+-- `x = e`: the value of `e`, which the global `x` takes (`store_var`).
 abbrev pub assign : (Expr → State → Outcome × State) → Expr → State → Outcome × State
 assign ev (app (app (head h sp) (sym n _)) x) s =
-  then_o (ev x s) (λ v s1. (ok v, set_global n v s1))
+  then_o (ev x s) (store_var n)
 assign ev other s = (thrown unsupported, s)
 
 -- `a && b` and `a || b`: the left a `Bool`, or `TypeError`; the right only if the left doesn't decide,
