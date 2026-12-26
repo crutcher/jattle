@@ -1,0 +1,56 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌^◌, ◌/◌, ◌*◌
+from native.List use length, take, take_left, drop_left, take-length, get_elem?, get_elem?-eq-none
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc
+from std.Option use some
+from std.Path use ap, refl, sym, ◌≡◌, ◌∙◌
+from julia.State use State
+from julia.Meaning use Log, paused, run
+from julia.Lists use join
+from julia.Choice use ours
+from basis.Prefix use Report, Reason, prefix
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from Rattle.core.specs.Sequences.Slice.Nested use rows, flattened
+from Rattle.checkpoint.specs use Build, play, put, row, decoded, blocks
+from Rattle.checkpoint.crate.needs use pack-returns-goal
+
+pub snoc : (b : Build) (rs : List (List ℕ)) (k : ℕ) (bs : List ℕ) →
+    play b (rs ++ [ k ∷ bs ]) ≡ put (play b rs) (row k (of_little_endian bs))
+snoc b [] k bs = refl
+snoc b ([] ∷ rs) k bs = snoc b rs k bs
+snoc b ((n ∷ ns) ∷ rs) k bs = snoc (put b (row n (of_little_endian ns))) rs k bs
+
+pub round : (n : ℕ) → n < 2 ^ 64 → of_little_endian (little_endian 8 n) ≡ n
+round n h = omega
+
+pub ruleset default_tactic = (auto, get_elem?-eq-none, append-nil, append_assoc, snoc, round)
+
+unflatten : (rs : List (List ℕ)) → ((i : ℕ) (r : List ℕ) → get_elem? rs i ≡ some r → length r ≡ 9) →
+    rows 9 (length rs) (flattened rs) ≡ rs
+unflatten [] size = refl
+unflatten (r ∷ rs) size =
+  let k = size 0 r refl in
+  let tail = flattened rs in
+  let a = rw k at (take_left r tail) in
+  let b = rw k at (drop_left r tail) in
+  rw (a, b) (ap (λ l. r ∷ l) (unflatten rs (λ i. size (suc i))))
+
+pub pack-returns {𝓁} : pack-returns-goal {𝓁}
+pack-returns k bs h =
+  let same : bs ≡ flattened k.args.rows.now = grind in
+  let count : length bs / 9 ≡ length k.args.rows.now = grind in
+  let total : length bs / 9 * 9 ≡ length bs = grind in
+  let all : take (length bs / 9 * 9) bs ≡ bs = rw total (take-length bs) in
+  (grind, rw (all, count, same) (unflatten k.args.rows.now k.ranges.rows-items-length))
+
+-- Compose two run contracts with the byte equalities from snapshot and unpack.
+-- The equality of the bytes written and read is the host's responsibility.
+pub continued : (s mid restored t : State) (l r : Log) (b b' : ℕ) (p q : ℕ × Reason) (bs : List ℕ) →
+    Report s l b mid p → decoded (blocks bs) ≡ mid → restored ≡ decoded (blocks bs) →
+    Report restored r b' t q → t ≡ run ours (join (prefix l p.0) (prefix r q.0)) s
+continued s mid restored t l r b b' p q bs before saved read after =
+  after.1 ∙ ap (run ours (prefix r q.0)) (read ∙ saved ∙ before.1)
+    ∙ sym (paused ours (prefix l p.0) (prefix r q.0) s)

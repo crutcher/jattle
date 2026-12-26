@@ -1,0 +1,192 @@
+//! A word, a decoded instruction and a stack frame have the models of the definition.
+use core::marker::Model;
+use transcribe::state::Request;
+ghost { use basis.Frames as B };
+ghost { use basis.Effect as E };
+ghost { use julia.Rows as R };
+ghost { use julia.State as S };
+ghost { from std.List use reverse };
+ghost { from text.TextBytes use bytes };
+ghost { use basis.Dispatch as M };
+
+#[derive(Clone, Copy)]
+/// Function names refer to types in the image. Type 113 denotes f in the
+/// export and down in the separate depth test.
+pub enum Word {
+    Int(u64), Bool(bool),
+    F, G, Sum, Gcds, Greater, Less, Plus, Minus, Equal, Different, Negate,
+    AddInt, SubInt, SltInt, NotInt, Egal,
+}
+
+impl Model for Word {
+    ghost Value = { S.Val };
+    ghost Int = { R.int };
+    ghost Bool = { R.bool };
+    ghost F = { B.fn 113 };
+    ghost G = { B.fn 170 };
+    ghost Sum = { B.fn 172 };
+    ghost Gcds = { B.fn 189 };
+    ghost Greater = { B.fn 114 };
+    ghost Less = { B.fn 115 };
+    ghost Plus = { B.fn 116 };
+    ghost Minus = { B.fn 147 };
+    ghost Equal = { B.fn 141 };
+    ghost Different = { B.fn 190 };
+    ghost Negate = { B.fn 191 };
+    ghost AddInt = { B.intr 2 };
+    ghost SubInt = { B.intr 3 };
+    ghost SltInt = { B.intr 27 };
+    ghost NotInt = { B.intr 43 };
+    ghost Egal = { B.fn 201 };
+}
+
+#[derive(Clone, Copy)]
+pub enum Method {
+    F, G, Sum, Gcds, Greater, Less, Plus, Minus, Equal, Different, Negate, Down,
+}
+
+impl Model for Method {
+    ghost Value = { S.Frame };
+    ghost F = { M.fun_f };
+    ghost G = { M.fun_g };
+    ghost Sum = { M.fun_s };
+    ghost Gcds = { M.fun_gcds };
+    ghost Greater = { M.greater };
+    ghost Less = { M.less };
+    ghost Plus = { B.plus };
+    ghost Minus = { M.minus };
+    ghost Equal = { M.equal };
+    ghost Different = { M.different };
+    ghost Negate = { M.negate };
+    ghost Down = { M.fun_down };
+}
+
+#[derive(Clone, Copy)]
+pub enum Name {
+    Greater, Less, Plus, Minus, Equal, Different, Negate, G, Egal,
+    AddInt, SubInt, SltInt, NotInt, Lt, Down, DownMinus,
+}
+
+impl Model for Name {
+    ghost Value = { S.Arg };
+    ghost Greater = { S.global 2 (bytes ">") };
+    ghost Less = { S.global 1 (bytes "<") };
+    ghost Plus = { S.global 2 (bytes "+") };
+    ghost Minus = { S.global 2 (bytes "-") };
+    ghost Equal = { S.global 1 (bytes "==") };
+    ghost Different = { S.global 2 (bytes "!=") };
+    ghost Negate = { S.global 1 (bytes "!") };
+    ghost G = { S.global 2 (bytes "g") };
+    ghost Egal = { S.global 1 (bytes "===") };
+    ghost AddInt = { S.global 1 (bytes "add_int") };
+    ghost SubInt = { S.global 1 (bytes "sub_int") };
+    ghost SltInt = { S.global 1 (bytes "slt_int") };
+    ghost NotInt = { S.global 1 (bytes "not_int") };
+    ghost Lt = { S.global 2 (bytes "lt") };
+    ghost Down = { S.global 2 (bytes "down") };
+    ghost DownMinus = { S.global 2 (bytes "minus") };
+}
+
+#[derive(Clone, Copy)]
+pub enum Source { Slot(usize), Ssa(usize), Lit(Word) }
+
+impl Model for Source {
+    ghost Value = { S.Arg };
+    ghost Slot = { S.slot };
+    ghost Ssa = { S.ssa };
+    ghost Lit = { S.lit };
+}
+
+#[derive(Clone, Copy)]
+pub enum Rhs {
+    Read(Source),
+    Global(Name),
+    One(Source, Source),
+    Two(Source, Source, Source),
+}
+
+impl Model for Rhs {
+    ghost Value = { S.Rhs };
+    ghost Read = { S.arg };
+    ghost Global = { S.arg };
+    ghost One = { λ a b. S.call [ a, b ] };
+    ghost Two = { λ a b c. S.call [ a, b, c ] };
+}
+
+#[derive(Clone, Copy)]
+pub enum Op {
+    Eval(Rhs),
+    Assign(usize, Rhs),
+    Goto(usize),
+    Test(Source, usize),
+    Ret(Source),
+}
+
+impl Model for Op {
+    ghost Value = { S.Stmt };
+    ghost Eval = { S.eval };
+    ghost Assign = { S.assign };
+    ghost Goto = { S.goto };
+    ghost Test = { S.gotoifnot };
+    ghost Ret = { S.return };
+}
+
+#[derive(Drop)]
+pub struct Frame {
+    pub method: Method,
+    pub pc: usize,
+    pub slots: Vec<Option<Word>>,
+    pub vals: Vec<Option<Word>>,
+}
+
+impl Model for Frame {
+    ghost Value = { S.Frame };
+    ghost Frame = { λ method pc slots vals. B.frame method pc slots vals };
+}
+
+#[derive(Drop)]
+pub enum Change {
+    Answer(Word),
+    Push(Frame),
+    Branch(usize),
+    Back(Word),
+}
+
+impl Model for Change {
+    ghost Value = { E.Change };
+    ghost Answer = { E.answer };
+    ghost Push = { E.push };
+    ghost Branch = { E.branch };
+    ghost Back = { E.back };
+}
+
+#[derive(Drop)]
+pub enum Mode {
+    First(bool, Word, Word),
+    Pair(bool, Word, Word, Word),
+    Going,
+    Wait(Request),
+}
+
+impl Model for Mode {
+    ghost Value = { S.Doing };
+    ghost First = { λ d v x. S.calling v [ x ] (B.world d) };
+    ghost Pair = { λ d v x y. S.calling v [ x, y ] (B.world d) };
+    ghost Going = { S.statement };
+    ghost Wait = { S.waiting };
+}
+
+#[derive(Drop)]
+/// The deep flag selects the countdown image. The last element of stack
+/// is the running frame. No host call survives a move.
+pub struct Machine {
+    pub deep: bool,
+    pub mode: Mode,
+    pub stack: Vec<Frame>,
+    pub over: Option<Word>,
+}
+
+impl Model for Machine {
+    ghost Value = { S.State };
+    ghost Machine = { λ deep mode stack over. B.state deep mode (reverse stack) over };
+}

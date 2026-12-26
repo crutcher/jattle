@@ -1,0 +1,146 @@
+-- descend(n) = n > 0 ? descend(n - 1) + 1 : 0. No new evaluator.
+-- The shape of this proof follows unknown-inputs/src/{Loop,Common,Sums}.
+from Prim.Native.Nat use ℕ, suc, zero, ◌*◌, ◌+◌, ◌-◌, ◌%◌, ◌^◌, ◌<◌
+from native.Bool use ltb
+from native.Nat use suc-add, zero-add
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Path use ap, subst, refl, ◌∙◌, ◌≡◌
+use julia.Known as K
+from julia.State use Frame, State, Val, bits, empty, named, quiet, returned, start, struct
+from julia.Lists use len
+from julia.Bits use lifted
+from julia.Choice use ours
+from julia.Run use booted, quietly
+from julia.Step use put_value, move, with_record
+from needs.Trial use main
+from needs.SevenImage use image
+
+abbrev pub fn : ℕ → Val
+fn k = struct (named k empty) empty
+
+abbrev pub word : ℕ → Val
+word = bits K.Int64
+
+abbrev pub begin : ℕ → State
+begin n = booted image (fn 113) [ word n ]
+
+abbrev pub go : ℕ → State → State
+go = quietly ours
+
+split : (a b : ℕ) (s : State) → go (a + b) s ≡ go b (go a s)
+split zero b s = ap (λ k. go k s) (zero-add b)
+split (suc a) b s = ap (λ k. go k s) (suc-add a b) ∙ split a b (move ours 0 quiet s)
+
+-- Only the active frames change. 'first' comes from dispatch in the exported image.
+abbrev here : List Frame → State
+here fs = let s = go 1 (begin 0) in with_record (start 0) (record (main s) { stack = fs }) s
+
+abbrev first : ℕ → Frame
+first n = elim (main (go 1 (begin n))).stack [
+    f ∷ fs ↦ f
+  | [] ↦ record { body = record { name = []; home = 0; file = []; code = []; slots = []; nargs = 0; isva = false; statics = []; lines = [] };
+      pc = 0; slots = []; vals = []; statics = []; handlers = []; world = 0; method = none; called = []; afterwards = none }
+  ]
+
+abbrev inside : ℕ → List Frame → State
+inside n fs = here (first n ∷ fs)
+
+entered : (n : ℕ) → go 1 (begin n) ≡ inside n []
+entered n = refl
+
+abbrev test : ℕ → Bool
+test n = ltb (lifted 64 0) (lifted 64 n)
+
+abbrev fork : ℕ → List Frame → Bool → State
+fork n fs b = here (record (first n) { pc = 3;
+  vals = [ some (fn 114), some (bits K.Bool (cond b 1 0)), none, none, none, none, none, none, none, none, none ] } ∷ fs)
+
+tested : (n : ℕ) (fs : List Frame) → go 8 (inside n fs) ≡ fork n fs (test n)
+tested n fs = refl
+
+-- The caller waits at statement 8. The argument of its child is in SSA cell 7.
+abbrev waits : ℕ → ℕ → Frame
+waits n m = record (first n) { pc = 8;
+  vals = [ some (fn 114), some (bits K.Bool 1), none, some (fn 117), some (fn 113), some (fn 116), some (word m), none, none, none, none ] }
+
+abbrev pred : ℕ → ℕ
+pred n = (n + (2 ^ 64 - 1)) % 2 ^ 64
+
+push : (n : ℕ) (fs : List Frame) → go 9 (fork n fs true) ≡ inside (pred n) (waits n (pred n) ∷ fs)
+push n fs = refl
+
+step : (m : ℕ) (fs : List Frame) → suc m < 2 ^ 63 → go 17 (inside (suc m) fs) ≡ inside m (waits (suc m) m ∷ fs)
+step m fs h = ap (go 9) (tested (suc m) fs ∙ ap (fork (suc m) fs) yes)
+  ∙ push (suc m) fs ∙ ap (λ k. inside k (waits (suc m) k ∷ fs)) smaller
+  where
+    yes : test (suc m) ≡ true
+    yes = grind
+    smaller : pred (suc m) ≡ m
+    smaller = grind
+
+-- Look down the stack after all the pushes, before the base case returns.
+abbrev pub height : State → ℕ
+height s = len (main s).stack
+
+down : (n : ℕ) (fs : List Frame) → n < 2 ^ 63 →
+    height (go (17 * n) (inside n fs)) ≡ suc n + len fs
+down zero fs h = omega
+down (suc m) fs h =
+  ap (λ k. height (go k s)) order
+  ∙ ap height (split 17 (17 * m) s)
+  ∙ ap (λ t. height (go (17 * m) t)) (step m fs h)
+  ∙ down m (waits (suc m) m ∷ fs) (omega)
+  ∙ count
+  where
+    s : State
+    s = inside (suc m) fs
+    order : 17 * suc m ≡ 17 + 17 * m
+    order = omega
+    count : suc m + suc (len fs) ≡ suc (suc m) + len fs
+    count = omega
+
+-- Returning either ends the run or delivers the value to the waiting caller.
+abbrev Back : List Frame → ℕ → State → Type 0
+Back [] n s = s.over ≡ some (returned (word n))
+Back (f ∷ fs) n s = s ≡ here (put_value (word n) f ∷ fs)
+
+abbrev ready : ℕ → List Frame → State
+ready m fs = here (put_value (word m) (waits (suc m) m) ∷ fs)
+
+pop : (m : ℕ) (fs : List Frame) → Back fs ((m + 1) % 2 ^ 64) (go 5 (ready m fs))
+pop m [] = refl
+pop m (f ∷ fs) = refl
+
+whole : (n : ℕ) (fs : List Frame) → n < 2 ^ 63 → Back fs n (go (22 * n + 10) (inside n fs))
+whole zero [] h = refl
+whole zero (f ∷ fs) h = refl
+whole (suc m) fs h = rw (path (whole m (waits (suc m) m ∷ fs) (omega))) (subst (λ k. Back fs k (go 5 (ready m fs))) plus (pop m fs))
+  where
+    s : State
+    s = inside (suc m) fs
+    order : 22 * suc m + 10 ≡ 17 + ((22 * m + 10) + 5)
+    order = omega
+    plus : (m + 1) % 2 ^ 64 ≡ suc m
+    plus = grind
+    path : go (22 * m + 10) (inside m (waits (suc m) m ∷ fs)) ≡ ready m fs → go (22 * suc m + 10) (inside (suc m) fs) ≡ go 5 (ready m fs)
+    path ih = ap (λ k. go k s) order ∙ split 17 ((22 * m + 10) + 5) s
+      ∙ ap (go ((22 * m + 10) + 5)) (step m fs h)
+      ∙ split (22 * m + 10) 5 (inside m (waits (suc m) m ∷ fs))
+      ∙ ap (go 5) ih
+
+pub peak : (n : ℕ) → n < 2 ^ 63 → height (go (1 + 17 * n) (begin n)) ≡ suc n
+peak n h = ap height (split 1 (17 * n) (begin n)) ∙ ap (λ t. height (go (17 * n) t)) (entered n) ∙ down n [] h ∙ count
+  where
+    count : suc n + 0 ≡ suc n
+    count = omega
+
+pub returns : (n : ℕ) → n < 2 ^ 63 → (go (1 + (22 * n + 10)) (begin n)).over ≡ some (returned (word n))
+returns n h = ap (λ t. t.over) (split 1 (22 * n + 10) (begin n)) ∙ ap (λ t. (go (22 * n + 10) t).over) (entered n) ∙ whole n [] h
+
+pub million : height (go 17000001 (begin 1000000)) ≡ 1000001
+million = peak 1000000 (omega)
+
+pub million_back : (go 22000011 (begin 1000000)).over ≡ some (returned (word 1000000))
+million_back = returns 1000000 (omega)

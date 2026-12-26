@@ -1,0 +1,139 @@
+#![targets("x86_64-linux")]
+#![total]
+#![never_panics]
+
+pub mod data;
+mod execute;
+mod code;
+mod stack;
+
+use data::{Change, Machine, Mode};
+use core::marker::Model;
+use transcribe::state::Datum;
+use transcribe::data::Val;
+
+ghost { use basis.Prefix as P };
+ghost { use julia.Run as start };
+ghost { from basis.Frames use program };
+ghost { use julia.State as S };
+
+#[derive(Drop)]
+pub enum Input {
+    Quiet,
+    Answer(Datum),
+    Interrupt(Val),
+    Event(u64),
+}
+
+impl Model for Input {
+    ghost Value = { S.Input };
+    ghost Quiet = { S.quiet };
+    ghost Answer = { S.answers };
+    ghost Interrupt = { S.interrupts };
+    ghost Event = { S.happens };
+}
+
+#[derive(Clone, Copy)]
+pub enum Reason {
+    Over,
+    Budget,
+    NotCovered,
+    Waiting,
+}
+
+impl Model for Reason {
+    ghost Value = { P.Reason };
+    ghost Over = { P.over };
+    ghost Budget = { P.budget };
+    ghost NotCovered = { P.uncovered };
+    ghost Waiting = { P.waiting };
+}
+
+/// Execute a prefix and count only completed moves. A refused move leaves
+/// both the state and that log entry available to a different interpreter.
+/// Missing log entries mean (0, quiet).
+pub fn run(s: &mut Machine, log: &[(usize, Input)], budget: usize) -> (usize, Reason)
+    ensures { P.Report s.old log.now budget s.new result }
+{
+    let mut n = 0;
+    while n < budget {
+        if let Some(reason) = tick(s, log, n, budget) {
+            return (n, reason);
+        }
+        n += 1;
+    }
+    if s.over.is_some() { return (n, Reason::Over); }
+    (n, Reason::Budget)
+}
+
+fn quiet(log: &[(usize, Input)], n: usize) -> bool
+    ensures { result ≡ true → P.item log.now n ≡ (0, S.quiet) }
+{
+    if n >= log.len() {
+        return true;
+    }
+    match &log[n] {
+        (i, Input::Quiet) => *i == 0,
+        _ => false,
+    }
+}
+
+fn tick(s: &mut Machine, log: &[(usize, Input)], n: usize, b: usize) -> Option<Reason>
+    ensures { specs.Tick s.old log.now n b s.new result }
+{
+    if s.over.is_some() {
+        return Some(Reason::Over);
+    }
+    if let Mode::Wait(_) = &s.mode {
+        return Some(Reason::Waiting);
+    }
+    if !quiet(log, n) {
+        return Some(Reason::NotCovered);
+    }
+    if step(s) {
+        return None;
+    }
+    Some(Reason::NotCovered)
+}
+
+fn step(s: &mut Machine) -> bool
+    ensures { specs.Move s.old s.new result }
+{
+    if s.over.is_some() { return false; }
+    match &s.mode {
+        Mode::Going => return stack::statement(s.deep, &mut s.stack, &mut s.over),
+        Mode::First(d, v, x) => {
+            if s.deep != *d || !s.stack.is_empty() { return false; }
+            if let Some(Change::Push(f)) = execute::call1(*d, *v, *x) {
+                s.stack.push(f);
+                s.mode = Mode::Going;
+                return true;
+            }
+            false
+        }
+        Mode::Pair(d, v, x, y) => {
+            if s.deep != *d || !s.stack.is_empty() { return false; }
+            if let Some(Change::Push(f)) = execute::call2(*d, *v, *x, *y) {
+                s.stack.push(f);
+                s.mode = Mode::Going;
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+
+/// Julia begins by calling the entry point in the last world of the selected image.
+pub fn pair(deep: bool, v: data::Word, x: data::Word, y: data::Word) -> Machine
+    ensures { result ≡ start.booted (program deep) v [ x, y ] }
+{
+    Machine { deep, mode: Mode::Pair(deep, v, x, y), stack: Vec::new(), over: None }
+}
+
+pub fn first(deep: bool, v: data::Word, x: data::Word) -> Machine
+    ensures { result ≡ start.booted (program deep) v [ x ] }
+{
+    Machine { deep, mode: Mode::First(deep, v, x), stack: Vec::new(), over: None }
+}

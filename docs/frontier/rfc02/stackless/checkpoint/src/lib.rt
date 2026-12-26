@@ -1,0 +1,222 @@
+#![targets("x86_64-linux")]
+#![total]
+#![never_panics]
+
+//! Checkpoints carry the stack itself, including dead SSA values. They use
+//! the same read-only image in both processes. No Julia step is replayed.
+use core::marker::Model;
+use stackless::data::{Frame, Machine, Method, Mode, Word};
+
+#[derive(Clone, Copy)]
+enum Row {
+    Cell(Option<Word>),
+    Split,
+    Save(Method, usize),
+    First(u64),
+    Result(u64),
+}
+
+impl Model for Row {
+    ghost Value = { specs.Row };
+    ghost Cell = { specs.cell };
+    ghost Split = { specs.split };
+    ghost Save = { specs.save };
+    ghost First = { specs.first };
+    ghost Result = { specs.result };
+}
+
+fn row(tag: u8, n: u64) -> Row
+    ensures { result ≡ specs.row tag n }
+{
+    use Row::{Cell, First, Result, Save, Split};
+    let i = n as usize;
+    let tags = [
+        Cell(None), Cell(Some(Word::Int(n))), Cell(Some(Word::Bool(false))), Cell(Some(Word::Bool(true))),
+        Cell(Some(Word::F)), Cell(Some(Word::G)), Cell(Some(Word::Sum)), Cell(Some(Word::Gcds)),
+        Cell(Some(Word::Greater)), Cell(Some(Word::Less)), Cell(Some(Word::Plus)), Cell(Some(Word::Minus)),
+        Cell(Some(Word::Equal)), Cell(Some(Word::Different)), Cell(Some(Word::Negate)),
+        Cell(Some(Word::AddInt)), Cell(Some(Word::SubInt)), Cell(Some(Word::SltInt)), Cell(Some(Word::NotInt)), Cell(Some(Word::Egal)),
+        Split, Save(Method::F, i), Save(Method::G, i), Save(Method::Sum, i), Save(Method::Gcds, i),
+        Save(Method::Greater, i), Save(Method::Less, i), Save(Method::Plus, i), Save(Method::Minus, i),
+        Save(Method::Equal, i), Save(Method::Different, i), Save(Method::Negate, i), First(n), Result(n),
+    ];
+    if (tag as usize) < tags.len() { tags[tag as usize] } else { Split }
+}
+
+#[derive(Drop)]
+struct Build {
+    mode: Mode,
+    stack: Vec<Frame>,
+    over: Option<Word>,
+    slots: Vec<Option<Word>>,
+    pending: Vec<Option<Word>>,
+}
+
+impl Model for Build {
+    ghost Value = { specs.Build };
+    ghost Build = { λ mode stack over slots pending. record { mode = mode; stack = stack; over = over; slots = slots; pending = pending } };
+}
+
+fn put(b: &mut Build, r: Row)
+    ensures { b.new ≡ specs.put b.old r }
+{
+    match r {
+        Row::Cell(c) => b.pending.push(c),
+        Row::Split => b.slots = core::mem::replace(&mut b.pending, Vec::new()),
+        Row::Save(method, pc) => {
+            let slots = core::mem::replace(&mut b.slots, Vec::new());
+            let vals = core::mem::replace(&mut b.pending, Vec::new());
+            b.stack.push(Frame { method, pc, slots, vals });
+        }
+        Row::First(n) => b.mode = Mode::First(false, Word::Sum, Word::Int(n)),
+        Row::Result(n) => b.over = Some(Word::Int(n)),
+    }
+}
+
+/// Every array of rows has a meaning. The file reader checks the header
+/// and compares a fresh encoding before it runs a restored machine.
+pub fn restore(records: &[[u8; 9]]) -> Machine
+    ensures { result ≡ specs.decoded records.now }
+{
+    let mut b = Build {
+        mode: Mode::Going, stack: Vec::new(), over: None, slots: Vec::new(), pending: Vec::new(),
+    };
+    for record in records {
+        let [tag, a, c, d, e, f, g, h, i] = *record;
+        put(&mut b, row(tag, u64::from_le_bytes([a, c, d, e, f, g, h, i])));
+    }
+    Machine { deep: false, mode: b.mode, stack: b.stack, over: b.over }
+}
+
+fn emit(out: &mut Vec<[u8; 9]>, tag: u8, n: u64)
+    ensures { specs.trace out.new ≡ specs.put (specs.trace out.old) (specs.row tag n) }
+{
+    let [a, b, c, d, e, f, g, h] = n.to_le_bytes();
+    out.push([tag, a, b, c, d, e, f, g, h]);
+}
+
+fn encode(c: Option<Word>) -> (u8, u64)
+    ensures { specs.row result.0 result.1 ≡ specs.cell c }
+{
+    let Some(v) = c else { return (0, 0); };
+    match v {
+        Word::Int(n) => return (1, n),
+        Word::Bool(false) => return (2, 0),
+        Word::Bool(true) => return (3, 0),
+        Word::F => return (4, 0),
+        Word::G => return (5, 0),
+        Word::Sum => return (6, 0),
+        Word::Gcds => return (7, 0),
+        Word::Greater => return (8, 0),
+        Word::Less => return (9, 0),
+        Word::Plus => return (10, 0),
+        Word::Minus => return (11, 0),
+        Word::Equal => return (12, 0),
+        Word::Different => return (13, 0),
+        Word::Negate => return (14, 0),
+        Word::AddInt => return (15, 0),
+        Word::SubInt => return (16, 0),
+        Word::SltInt => return (17, 0),
+        Word::NotInt => return (18, 0),
+        Word::Egal => return (19, 0),
+    }
+}
+
+fn cells(out: &mut Vec<[u8; 9]>, xs: &[Option<Word>])
+    ensures { specs.trace out.new ≡ specs.add (specs.trace out.old) xs.now }
+{
+    for &c in xs {
+        let (tag, payload) = encode(c);
+        emit(out, tag, payload);
+    }
+}
+
+fn method(m: Method) -> Option<u8>
+    ensures { (k n : ℕ) → result ≡ Some k → specs.row k n ≡ specs.save m n }
+{
+    match m {
+        Method::F => return Some(21),
+        Method::G => return Some(22),
+        Method::Sum => return Some(23),
+        Method::Gcds => return Some(24),
+        Method::Greater => return Some(25),
+        Method::Less => return Some(26),
+        Method::Plus => return Some(27),
+        Method::Minus => return Some(28),
+        Method::Equal => return Some(29),
+        Method::Different => return Some(30),
+        Method::Negate => return Some(31),
+        Method::Down => return None,
+    }
+}
+
+fn frame(out: &mut Vec<[u8; 9]>, f: &Frame) -> bool
+    requires { specs.clean (specs.trace out.old) }
+    ensures { result ≡ true → specs.trace out.new ≡ specs.more (specs.trace out.old) [ f.now ] }
+{
+    let Some(tag) = method(f.method) else { return false; };
+    cells(out, &f.slots);
+    emit(out, 20, 0);
+    cells(out, &f.vals);
+    emit(out, tag, f.pc as u64);
+    true
+}
+
+fn frames(out: &mut Vec<[u8; 9]>, fs: &[Frame]) -> bool
+    requires { specs.clean (specs.trace out.old) }
+    ensures { result ≡ true → specs.trace out.new ≡ specs.more (specs.trace out.old) fs.now }
+{
+    for f in fs {
+        if !frame(out, f) { return false; }
+    }
+    true
+}
+
+/// Reading a successful save restores the full Julia state.
+pub fn save(s: &Machine) -> Option<Vec<[u8; 9]>>
+    ensures { (rs : _) → result ≡ Some rs → specs.decoded rs ≡ s.now }
+{
+    if s.deep { return None; }
+    let mut out = Vec::new();
+    emit(&mut out, 20, 0x013230454e524556); // Separator and VERNE02 version 1.
+    match &s.mode {
+        Mode::Going => (),
+        Mode::First(false, Word::Sum, Word::Int(n)) => emit(&mut out, 32, *n),
+        _ => return None,
+    }
+    if let Some(v) = s.over {
+        let Word::Int(n) = v else { return None; };
+        emit(&mut out, 33, n);
+    }
+    if !frames(&mut out, &s.stack) { return None; }
+    Some(out)
+}
+
+/// All complete nine-byte rows, in order. Partial rows are refused.
+pub fn unpack(bytes: &[u8]) -> Option<Machine>
+    ensures { result ≡ cond (eqb (length bytes.now % 9) 0) (Some (specs.decoded (specs.blocks bytes.now))) None }
+{
+    if bytes.len() % 9 != 0 {
+        return None;
+    }
+    let (rows, _) = bytes.as_chunks::<9>();
+    Some(restore(rows))
+}
+
+fn pack(rows: &[[u8; 9]]) -> Option<Vec<u8>>
+    ensures { (bs : _) → result ≡ Some bs → (length bs % 9 ≡ 0) × (specs.blocks bs ≡ rows.now) }
+{
+    if rows.len() > usize::MAX / 9 { return None; }
+    let mut bytes = Vec::new();
+    bytes.extend_from_bytes(rows.as_flattened());
+    Some(bytes)
+}
+
+pub fn snapshot(s: &Machine) -> Option<Vec<u8>>
+    ensures { (bs : _) → result ≡ Some bs → (length bs % 9 ≡ 0) × (specs.decoded (specs.blocks bs) ≡ s.now) }
+{
+    pack(&save(s)?)
+}
+
+#[cfg(test)]
+mod tests;

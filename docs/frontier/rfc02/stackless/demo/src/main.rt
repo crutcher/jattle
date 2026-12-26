@@ -1,0 +1,208 @@
+#![targets("x86_64-linux")]
+#![never_panics]
+
+use nat::Nat;
+use show::bytes::same;
+use base::print::{print_int, push_decimal, push_decimal_wide};
+use stackless::{first, pair, run, Input, Reason};
+use stackless::data::{Machine, Word};
+use std::{env, io};
+use std::io::Read;
+use checkpoint::{snapshot, unpack};
+use std::time::Instant;
+
+ghost { from native.List use get_or };
+ghost { use basis.Prefix as P };
+
+#[derive(Drop)]
+struct Job {
+    machine: Option<Machine>,
+    event: bool,
+    save: bool,
+}
+
+#[total]
+fn number(s: &[u8]) -> Option<u64>
+    ensures { result ≡ specs.number s.now }
+{
+    Nat::from_text(s, 10)?.to_u64()
+}
+
+#[total]
+fn integer(s: &[u8]) -> Option<Word>
+    ensures { result ≡ specs.integer s.now }
+{
+    let (head, rest) = s.split_first()?;
+    if *head == b'-' {
+        let n = number(rest)?;
+        if n > 1 << 63 { return None; }
+        return Some(Word::Int(0u64.wrapping_sub(n)));
+    }
+    Some(Word::Int(number(s)?))
+}
+
+#[total]
+fn arg(a: &[Vec<u8>], i: usize) -> &[u8]
+    requires { i < length a.now }
+    ensures { result.now ≡ get_or a.now i [] }
+{
+    &a[i]
+}
+
+#[total]
+fn unary(name: &[u8], x: Word) -> Option<Job>
+    ensures { result ≡ specs.unary name.now x }
+{
+    if same(name, b"f") { return Some(Job { machine: Some(first(false, Word::F, x)), event: false, save: false }); }
+    if same(name, b"s") { return Some(Job { machine: Some(first(false, Word::Sum, x)), event: false, save: false }); }
+    if same(name, b"save") { return Some(Job { machine: Some(first(false, Word::Sum, x)), event: false, save: true }); }
+    if same(name, b"event") { return Some(Job { machine: Some(first(false, Word::Sum, x)), event: true, save: false }); }
+    if same(name, b"down") { return Some(Job { machine: Some(first(true, Word::F, x)), event: false, save: false }); }
+    if same(name, b"gap") { return Some(Job { machine: Some(first(false, Word::Plus, x)), event: false, save: false }); }
+    None
+}
+
+#[total]
+fn binary(name: &[u8], x: Word, y: Word) -> Option<Job>
+    ensures { result ≡ specs.binary name.now x y }
+{
+    if same(name, b"gcds") { return Some(Job { machine: Some(pair(false, Word::Gcds, x, y)), event: false, save: false }); }
+    if same(name, b"add") { return Some(Job { machine: Some(pair(false, Word::Plus, x, y)), event: false, save: false }); }
+    None
+}
+
+#[total]
+fn resume(a: &[Vec<u8>]) -> bool
+    ensures size { result ≡ true → length a.now ≡ 3 }
+    ensures { result ≡ specs.resume a.now }
+{
+    a.len() == 3 && same(arg(a, 2), b"resume")
+}
+
+#[total]
+fn call(a: &[Vec<u8>]) -> Option<Job>
+    ensures { result ≡ specs.call a.now }
+{
+    if resume(a) { return Some(Job { machine: None, event: false, save: false }); }
+    if a.len() < 4 { return None; }
+    let x = integer(arg(a, 3))?;
+    let name = arg(a, 2);
+    if a.len() == 4 { return unary(name, x); }
+    if a.len() == 5 { return binary(name, x, integer(arg(a, 4))?); }
+    None
+}
+
+#[total]
+fn parse(a: &[Vec<u8>]) -> Option<(usize, Job)>
+    ensures { result ≡ specs.parse a.now }
+{
+    if a.len() < 3 { return None; }
+    Some((number(arg(a, 1))? as usize, call(a)?))
+}
+
+#[total]
+fn returned_word(s: &Machine) -> Option<u64>
+    ensures { result ≡ specs.returned_word s.now.over }
+{
+    if let Some(Word::Int(w)) = s.over { return Some(w); }
+    None
+}
+
+#[total]
+fn label(why: Reason) -> Vec<u8>
+    ensures { result ≡ specs.label why }
+{
+    match why {
+        Reason::Over => b"over".to_vec(),
+        Reason::Budget => b"budget".to_vec(),
+        Reason::NotCovered => b"not-covered".to_vec(),
+        Reason::Waiting => b"waiting".to_vec(),
+    }
+}
+
+#[total]
+fn summary(s: &Machine, n: usize, why: Reason, ns: u128) -> Vec<u8>
+    ensures { result ≡ specs.line s.now n why ns }
+{
+    let mut t = label(why);
+    t.extend_from_bytes(b" moves ");
+    push_decimal(&mut t, n as u64);
+    t.extend_from_bytes(b" frames ");
+    push_decimal(&mut t, s.stack.len() as u64);
+    if let Some(w) = returned_word(s) {
+        t.extend_from_bytes(b" result ");
+        print_int(&mut t, w);
+    }
+    t.extend_from_bytes(b" ns ");
+    push_decimal_wide(&mut t, ns);
+    t.push(b'\n');
+    t
+}
+
+#[total]
+fn initial(machine: Option<Machine>, file: &[u8]) -> Option<Machine>
+    ensures { (s : _) → result ≡ Some s → specs.Started machine file.now s }
+{
+    if let Some(s) = machine { return Some(s); }
+    let loaded = unpack(file)?;
+    if !same(file, &snapshot(&loaded)?) { return None; }
+    Some(loaded)
+}
+
+#[total]
+fn perform(s: &mut Machine, budget: usize, event: bool) -> (usize, Reason)
+    ensures { P.Report s.old (specs.inputs event) budget s.new result }
+{
+    if event {
+        run(s, &[(0, Input::Quiet), (0, Input::Event(1))], budget)
+    } else {
+        run(s, &[], budget)
+    }
+}
+
+#[total]
+fn render(s: &Machine, r: (usize, Reason), ns: u128, save: bool) -> Option<Vec<u8>>
+    ensures { (out : _) → result ≡ Some out → specs.Output save s.now r ns out }
+{
+    if save { return snapshot(s); }
+    Some(summary(s, r.0, r.1, ns))
+}
+
+#[unconfined]
+fn reply(a: &[Vec<u8>], file: &[u8]) -> Option<Vec<u8>>
+    ensures { (out : _) → result ≡ Some out → specs.Reply a.now file.now out }
+{
+    let (budget, job) = parse(a)?;
+    let mut s = initial(job.machine, file)?;
+    let begin = Instant::try_now().ok()?;
+    let r = perform(&mut s, budget, job.event);
+    let end = Instant::try_now().ok()?;
+    render(&s, r, end.duration_since(begin).as_nanos(), job.save)
+}
+
+#[unconfined]
+fn command(a: &[Vec<u8>]) -> Option<u8> {
+    let mut file = Vec::new();
+    if resume(a) {
+        number(arg(a, 1))?;
+        io::stdin().read_to_end(&mut file).ok()?;
+    }
+    let bytes = reply(a, &file)?;
+    Some(if io::write_all(1, &bytes).is_ok() { 0 } else { 1 })
+}
+
+#[unconfined]
+fn main() -> u8 {
+    let mut a = Vec::new();
+    let mut args = env::args();
+    while let Some(arg) = args.next_bytes() {
+        a.push(arg.to_vec());
+    }
+    match command(&a) {
+        Some(status) => status,
+        None => {
+            io::write_all(2, b"usage: demo MOVES {f|s|down|gap|event|save} N or demo MOVES {gcds|add} A B or demo MOVES resume < FILE\n");
+            2
+        }
+    }
+}

@@ -1,0 +1,116 @@
+//! A suspended caller still points at its call. A return writes there.
+use crate::data::{Change, Frame, Method, Op, Word};
+use crate::execute::{execute, fetch};
+ghost { use basis.Frames as B };
+ghost { use basis.Effect as E };
+ghost { use julia.Step as stepper };
+ghost { use julia.State as S };
+ghost { use julia.Lists as L };
+ghost { from std.List use reverse };
+
+fn pop(xs: &mut Vec<Frame>) -> Option<Frame>
+    ensures { reverse xs.old ≡ elim result [ None ↦ [] | Some f ↦ f ∷ reverse xs.new ] }
+    ensures empty { result ≡ None → reverse xs.new ≡ [] }
+{
+    xs.pop()
+}
+
+fn ready(d: bool, m: Method) -> bool
+    ensures { result ≡ true → (m.world ≡ B.world d) × (m.afterwards ≡ None) }
+{
+    match m {
+        Method::Down => return d,
+        _ => return !d,
+    }
+}
+
+fn write(xs: &mut [Option<Word>], n: usize, v: Word)
+    ensures { xs.new ≡ L.set1 xs.old n (Some v) }
+{
+    if n == 0 { return; }
+    if n <= xs.len() {
+        xs[n - 1] = Some(v);
+        return;
+    }
+}
+
+fn put(f: &mut Frame, v: Word) -> bool
+    ensures { f.new ≡ cond result (stepper.put_value v f.old) f.old }
+{
+    if f.pc == usize::MAX {
+        return false;
+    }
+    match fetch(f) {
+        Some(Op::Eval(_)) => {
+            write(&mut f.vals, f.pc, v);
+            f.pc += 1;
+            return true;
+        }
+        Some(Op::Assign(n, _)) => {
+            write(&mut f.slots, n, v);
+            f.pc += 1;
+            return true;
+        }
+        _ => false,
+    }
+}
+
+fn apply(d: bool, xs: &mut Vec<Frame>, mut f: Frame, c: Change, over: &mut Option<Word>) -> bool
+    requires { over.old ≡ None }
+    ensures {
+        B.state d S.statement (reverse xs.new) over.new ≡
+          cond result (E.effect d f (reverse xs.old) c) (E.active d (f ∷ reverse xs.old))
+    }
+{
+    match c {
+        Change::Answer(v) => {
+            let ok = put(&mut f, v);
+            xs.push(f);
+            return ok;
+        }
+        Change::Push(g) => {
+            xs.push(f);
+            xs.push(g);
+            return true;
+        }
+        Change::Branch(n) => {
+            f.pc = n;
+            xs.push(f);
+            return true;
+        }
+        Change::Back(v) => match pop(xs) {
+            None => {
+                // Even when the program ends the definition retains its last frame.
+                xs.push(f);
+                *over = Some(v);
+                return true;
+            }
+            Some(mut caller) => {
+                if !put(&mut caller, v) {
+                    xs.push(caller);
+                    xs.push(f);
+                    return false;
+                }
+                xs.push(caller);
+                return true;
+            }
+        },
+    }
+}
+
+pub fn statement(d: bool, xs: &mut Vec<Frame>, over: &mut Option<Word>) -> bool
+    requires { over.old ≡ None }
+    ensures { specs.Move (E.active d (reverse xs.old)) (B.state d S.statement (reverse xs.new) over.new) result }
+{
+    if let Some(f) = pop(xs) {
+        if ready(d, f.method) {
+            if let Some(op) = fetch(&f) {
+                if let Some(c) = execute(d, &f, op) {
+                    return apply(d, xs, f, c, over);
+                }
+            }
+        }
+        xs.push(f);
+    }
+    false
+}
