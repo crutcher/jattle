@@ -113,3 +113,27 @@ for. In all of the first 1,090 programs each intrinsic that the counter saw is i
 
 Found on the way, not repaired: **mistake 4.** `struct A{T,N}; a::Union{Nothing,A{T,1}}; end` is a valid type in rc1, and here a TypeError: `resolved` in `src/Define.antt` takes no parameter
 that is a number where a type of the group is applied. None of the 1,241 programs has one.
+
+## The grader, corrected after an outside review
+
+The review named three loose places in `table`. Checked on the records, without running the definition again:
+- **Any `0x` with 16 digits counted as equal to any other**, though Julia writes an ordinary `UInt64` that way. Of the 697 that were *right* none needed it: in each the bytes are rc1's own.
+- **"Writes otherwise" (verdict 4) could become *right*** if only stream 2 differed. None of the 697 had it.
+- **Both runs of rc1 used one folder.** Of the 199 programs that mention a file or a command one was spoiled by that: `file-0` looked like chance, and it is a stop (`uv_fs_mkdir`).
+  `cmd-0`, a stop, writes its lines in either order, by chance.
+
+And one that the review only came near: `table` didn't compare stream 2 with the untouched run. **In 15 programs that counted as *right* the untouched file also prints a warning there**
+("Assignment to `x` in soft scope is ambiguous"). rc1's lowerer prints it, and the lowering is done before the definition begins, so the definition never says it. They are *wrapping* now:
+`C142 C144 C188 D0245 D0258 D0260 D0305 D0502 D0737 D0740 D0786 D0787 D0817 D0828 D0884`.
+
+Now every byte of both streams counts, and the exit status. The text that rc1 prints for an error that nobody caught is still left out: the exception itself is compared, field by field.
+Ten altered or unaltered records show it: a digit of a hex number, a byte, a word on stream 2, another status, a verdict of 4 are all refused.
+
+| | tried | right | stops | no answer | differs | on purpose | wrapping | chance | not wrapped | **right of those that ended or stopped** |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `run` | 189 | 168 | 7 | 3 | 1 | 0 | 4 | 0 | 6 | 95.5% |
+| `unsupported` | 44 | 37 | 1 | 0 | 0 | 4 | 0 | 0 | 2 | 97.4% |
+| documentation | 1008 | 477 | 441 | 6 | 0 | 0 | 14 | 5 | 65 | 52.0% |
+| **all** | 1241 | 682 | 449 | 9 | 1 | 4 | 18 | 5 | 73 | **60.2%** (682 of 1,132) |
+
+Without the 349 programs that stop at printing a type: 682 of 783, 87.1%. If the 15 counted as wrong and not as *wrapping*, it would be 682 of 1,147, 59.5%.

@@ -100,7 +100,10 @@ def rc1(name="rc1"):
         if (out / f"{i}.json").exists(): return
         room = W / "room" / name / i; room.mkdir(parents=True, exist_ok=True)       # an example may write files
         cmd = JULIA + ([str(HERE / "show_inputs.jl")] if i[0] == "D" else []) + [str(W / "in" / f"{i}.in")]
-        a, b = (run(cmd, room, 60) for _ in range(2))
+        def in_a_clean_folder():        # the same path each time, since a program may print it, but nothing of the first run is there for the second
+            shutil.rmtree(room); room.mkdir()
+            return run(cmd, room, 60)
+        a, b = in_a_clean_folder(), in_a_clean_folder()
         (out / f"{i}.json").write_text(json.dumps([dict(status=r[0], out=list(r[1]), err=r[2].decode(errors="replace")) for r in (a, b)]))
     each(one, ids("in", ".in"))
 
@@ -475,7 +478,6 @@ def reached():           # of the written primitives and of the step's cases, ho
 
 # ---- The table
 
-ADDRESS = re.compile(rb"0x[0-9a-f]{16}")       # an address is chance
 def read_answer(text):       # what the checker printed: its verdict, the moves left, the ending, and the two texts
     t = re.sub(r"\s+", " ", re.sub(r"\b(?:julia\.State|std\.Option|std\.List)\.", "", text)).strip()
     m = re.fullmatch(r"\((\d+), (\d+), (.*), ((?:\d+ ∷ )*\[\]), ((?:\d+ ∷ )*\[\])\)", t)
@@ -495,10 +497,8 @@ def sort_one(i):         # its class, why, and its moves
 
 def by_comparison(i):
     a, b = json.loads((W / "rc1" / f"{i}.json").read_text())
-    clean = lambda x: ADDRESS.sub(b"0x..", x)
-    want = clean(bytes(a["out"]))
-    log = (W / "logs" / f"{i}.export").read_text().split("\n")[0]
-    if a["out"] != b["out"] and want != clean(bytes(b["out"])): return "chance", "rc1 itself prints something else each time", ""
+    want, log = bytes(a["out"]), (W / "logs" / f"{i}.export").read_text().split("\n")[0]
+    if (a["out"], a["status"]) != (b["out"], b["status"]): return "chance", "rc1 itself prints something else each time", ""
     if log.startswith("CANT over"): return "too long", log[5:] + " of the exporter's", ""
     if log.startswith("CANT"): return "not wrapped", log[5:], ""
     f = W / "said" / f"{i}.json"
@@ -510,14 +510,21 @@ def by_comparison(i):
     got = read_answer(json.loads(f.read_text())["out"])
     if got is None: return "not read", "", ""
     verdict, left, ending, out, err = got
-    out, moves = clean(out), MOVES - left
+    moves = MOVES - left
     if verdict == 3: return "too long", f"not over after {MOVES} moves", moves
     m = re.match(r"some \(*stops \(?(\w+)(.*)", ending)
     if m:           # what it had written has to be a beginning of what rc1 wrote
         return ("stops" if want.startswith(out) else "differs"), f"{m.group(1)}: {m.group(2).strip(' ()')[:300]}" + ("" if want.startswith(out) else f"; after writing {out[-80:]!r}"), moves
+    # Every byte counts, also of what looks like an address: Julia writes any `UInt64` that way. What an uncaught error prints is rc1's own doing after the program:
+    # here the exception is compared, field by field, and the untouched run has to end with status 1.
+    uncaught, printed = re.match(r"some \(*uncaught", ending) is not None, a["err"]
+    if uncaught and "ERROR: LoadError: " in printed: printed = printed[:printed.index("ERROR: LoadError: ")]
+    if verdict == 1 and out == want and a["status"] != (1 if uncaught else 0): return "wrapping", f"the untouched run ends with status {a['status']}", moves
+    if verdict == 1 and out == want and err.decode(errors="replace") != printed:
+        return "wrapping", f"as the wrapped program in rc1, but the untouched one writes {printed[:160]!r} to stream 2, not {err[:160]!r}", moves
     if verdict == 1 and out == want: return "right", "", moves
     if verdict == 1: return "wrapping", f"as the wrapped program in rc1, but the untouched one writes {want[-80:]!r}, not {out[-80:]!r}", moves
-    if verdict == 4 and out == want: return "right", "an address, or stream 2", moves
+    if verdict == 4 and out == want: return "differs", f"on stream 2 only: {err[-160:]!r}", moves
     k = next((k for k in range(min(len(out), len(want))) if out[k] != want[k]), min(len(out), len(want)))
     return "differs", (f"at byte {k}: {out[max(0, k-30):k+60]!r}, rc1 {want[max(0, k-30):k+60]!r}" if out != want else f"writes the same, and ends otherwise: {ending[:200]}"), moves
 
