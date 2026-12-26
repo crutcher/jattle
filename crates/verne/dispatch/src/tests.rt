@@ -1,29 +1,46 @@
-//! `dispatch` on the cases the survey picked out (docs/design/dispatch.md), each as Julia 1.14.0-rc1
-//! answers it.
+//! `dispatch` on the cases the survey picked out (docs/design/dispatch.md), and on `where` signatures
+//! (#1234), each as Julia 1.14.0-rc1 answers it.
 
-use super::{dispatch, dispatch_cached, new_cache, probe, Cache, Dispatched, Entry};
-use types::builtins::{FLOAT64, INT64, INTEGER, NOTHING};
+use super::{dispatch, dispatch_cached, new_cache, probe, static_params, Cache, Dispatched, Entry};
+use base::values::TyRef;
+use types::builtins::{ABSTRACTFLOAT, BOOL, FLOAT64, INT64, INTEGER, NOTHING, TYPENAME_ABSTRACTARRAY, UNITRANGE_INT64};
+use types::gstore::{GArg, GNode};
 use types::normal::tuple_of;
 use types::{intern, well_formed, Decl, Node};
 use expect::{verify_true_pure};
 use testkit::{Env, Failure, Log, Rng};
-use types_testing::{check_types, put, tup};
+use types_testing::{all_g, check_types, closed, gput, put, tup};
 
 /// An entry live from world `min` on.
 fn entry(sig: u32, method: u32, min: u64) -> Entry {
-    Entry { sig, method, min, max: None }
+    Entry { sig: TyRef::TyA(sig), method, min, max: None }
+}
+
+/// An entry of a `where` signature, a handle of the open store, live from world `min` on.
+fn open_entry(sig: u32, method: u32, min: u64) -> Entry {
+    Entry { sig: TyRef::TyG(sig), method, min, max: None }
 }
 
 fn run(s: &[Node], ds: &[Decl], table: &[Entry], w: u64, ct: u32) -> Result<Dispatched, Failure> {
+    run_g(s, ds, &[], table, w, ct)
+}
+
+fn run_g(s: &[Node], ds: &[Decl], g: &[GNode], table: &[Entry], w: u64, ct: u32) -> Result<Dispatched, Failure> {
     verify_true_pure!(s.len() <= 4294967296)?;
     verify_true_pure!(well_formed(s))?;
-    Ok(dispatch(s, ds, table, w, ct))
+    Ok(dispatch(s, ds, g, table, w, ct))
+}
+
+/// The static parameters entry `e` runs with, in a well-formed store.
+fn params(s: &[Node], ds: &[Decl], g: &[GNode], w: u64, ct: u32, e: &Entry) -> Result<Vec<u32>, Failure> {
+    verify_true_pure!(well_formed(s))?;
+    Ok(static_params(s, ds, g, w, ct, e))
 }
 
 /// A call through the cache, which must give what `dispatch` gives.
 fn cached(s: &[Node], ds: &[Decl], table: &[Entry], w: u64, ct: u32, cache: &mut Cache) -> Result<Dispatched, Failure> {
     verify_true_pure!(s.len() <= 4294967296)?;
-    let Some(d) = dispatch_cached(s, ds, table, w, ct, cache) else {
+    let Some(d) = dispatch_cached(s, ds, &[], table, w, ct, cache) else {
         return Err(Failure::message(b"the store isn't well formed"))
     };
     let e = run(s, ds, table, w, ct)?;
@@ -36,6 +53,7 @@ fn same(a: &Dispatched, b: &Dispatched) -> bool {
         (Dispatched::Runs(i), Dispatched::Runs(j)) => *i == *j,
         (Dispatched::NoMethod, Dispatched::NoMethod) => true,
         (Dispatched::Ambiguous(x), Dispatched::Ambiguous(y)) => x.as_slice() == y.as_slice(),
+        (Dispatched::GaveUp, Dispatched::GaveUp) => true,
         _ => false,
     }
 }
@@ -50,6 +68,13 @@ fn runs(d: &Dispatched) -> Option<usize> {
 fn ambiguous_between(d: &Dispatched, a: usize, b: usize) -> bool {
     match d {
         Dispatched::Ambiguous(app) => (app.len() == 2) && (app[0] == a) && (app[1] == b),
+        _ => false,
+    }
+}
+
+fn gave_up(d: &Dispatched) -> bool {
+    match d {
+        Dispatched::GaveUp => true,
         _ => false,
     }
 }
@@ -168,6 +193,86 @@ fn cache_answers_as_search() -> u8
         verify_true_pure!(probe(&cache, 1, call_int) == None)?;
         verify_true_pure!(no_method(&cached(s, ds, &table, 0, call_float, &mut cache)?))?;
         verify_true_pure!(probe(&cache, 0, call_float) == None)?;
+        Ok(())
+    }).finish()
+}
+
+/// `where` signatures (#1234), as rc1 dispatches them:
+/// `q(x::Integer) = :a; q(x::AbstractVector{T}) where T = T`: `q(1:2)` runs the second with `T = Int64`,
+/// `q(1)` the first (`Tuple{Int64}` is refuted by shape: `Int64` is no `AbstractArray`), `q(1.0)` none.
+/// `r(x::Int64) = :a; r(x::T) where T<:Integer = T`: `r(true)` runs the second with `T = Bool`.
+/// `u(x::AbstractVector{T}) where T<:AbstractFloat`: `u(1:2)` is a `MethodError` in Julia, which
+/// Verne can't yet show (the search gives up, and the shape can't refute it): a give-up, not a method.
+#[test]
+#[partial]
+fn where_signatures_dispatch_as_julia() -> u8
+    always io { ⊤ }
+{
+    check_types(Env::new(), |_log: &mut Log, _rng: &mut Rng, s: &mut Vec<Node>, ds: &[Decl]| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let any = put(s, Node::Any)?;
+        let bottom = put(s, Node::Bottom)?;
+        let int = put(s, Node::Nominal(INT64))?;
+        let boolean = put(s, Node::Nominal(BOOL))?;
+        let float = put(s, Node::Nominal(FLOAT64))?;
+        let afloat = put(s, Node::Nominal(ABSTRACTFLOAT))?;
+        let integer = put(s, Node::Nominal(INTEGER))?;
+        let range = put(s, Node::Nominal(UNITRANGE_INT64))?;
+        let sig_integer = tup(s, &[integer], None)?;
+        let sig_int = tup(s, &[int], None)?;
+        let call_int = tup(s, &[int], None)?;
+        let call_bool = tup(s, &[boolean], None)?;
+        let call_float = tup(s, &[float], None)?;
+        let call_range = tup(s, &[range], None)?;
+        let mut g: Vec<GNode> = Vec::new();
+        let g_any = closed(&mut g, any)?;
+        let g_bottom = closed(&mut g, bottom)?;
+        let g_integer = closed(&mut g, integer)?;
+        let g_afloat = closed(&mut g, afloat)?;
+        let t = gput(&mut g, GNode::BVar(0))?;
+        let vec_t = gput(&mut g, GNode::App(TYPENAME_ABSTRACTARRAY, vec![GArg::GTy(t), GArg::GInt(1)]))?;
+        let tup_vec_t = gput(&mut g, GNode::GTuple(vec![vec_t]))?;
+        let tup_t = gput(&mut g, GNode::GTuple(vec![t]))?;
+        let sig_vec = all_g(&mut g, b"T", g_bottom, g_any, tup_vec_t)?;
+        let sig_t_integer = all_g(&mut g, b"T", g_bottom, g_integer, tup_t)?;
+        let sig_vec_float = all_g(&mut g, b"T", g_bottom, g_afloat, tup_vec_t)?;
+
+        let q = vec![entry(sig_integer, 0, 1), open_entry(sig_vec, 1, 1)];
+        verify_true_pure!(runs(&run_g(s, ds, &g, &q, 1, call_range)?) == Some(1))?;
+        verify_true_pure!(params(s, ds, &g, 1, call_range, &q[1])?.as_slice() == [int].as_slice())?;
+        verify_true_pure!(runs(&run_g(s, ds, &g, &q, 1, call_int)?) == Some(0))?;
+        verify_true_pure!(params(s, ds, &g, 1, call_int, &q[0])?.len() == 0)?;
+        verify_true_pure!(no_method(&run_g(s, ds, &g, &q, 1, call_float)?))?;
+        // Before the methods were defined, none is live.
+        verify_true_pure!(no_method(&run_g(s, ds, &g, &q, 0, call_range)?))?;
+
+        let r = vec![entry(sig_int, 0, 1), open_entry(sig_t_integer, 1, 1)];
+        verify_true_pure!(runs(&run_g(s, ds, &g, &r, 1, call_bool)?) == Some(1))?;
+        verify_true_pure!(params(s, ds, &g, 1, call_bool, &r[1])?.as_slice() == [boolean].as_slice())?;
+        // `r(1)`: both apply, and `Tuple{Int64}` is the more specific (`Base.morespecific`).
+        verify_true_pure!(runs(&run_g(s, ds, &g, &r, 1, call_int)?) == Some(0))?;
+        // The same in the other order of definition: the one that beats wins, not the later.
+        let r2 = vec![open_entry(sig_t_integer, 0, 1), entry(sig_int, 1, 2)];
+        verify_true_pure!(runs(&run_g(s, ds, &g, &r2, 2, call_int)?) == Some(1))?;
+
+        // `v(x::T, y::T) where T = :a; v(x::Int64, y) = :b`: `v(2.0, 2.0)` runs `a`, as in rc1. rc1 finds
+        // `v(1, 2)` ambiguous and runs `b` for `v(1, 2.0)`; Verne gives up on both, never a wrong method:
+        // the comparison of the two signatures gives up, and so does whether `Tuple{Int64, Float64}` is
+        // under `Tuple{T, T} where T` (a diagonal `T`, which neither the search nor the shape decides).
+        let any_int = tup(s, &[int, any], None)?;
+        let call_int_int = tup(s, &[int, int], None)?;
+        let call_int_float = tup(s, &[int, float], None)?;
+        let call_float_float = tup(s, &[float, float], None)?;
+        let tup_tt = gput(&mut g, GNode::GTuple(vec![t, t]))?;
+        let sig_tt = all_g(&mut g, b"T", g_bottom, g_any, tup_tt)?;
+        let v = vec![open_entry(sig_tt, 0, 1), entry(any_int, 1, 1)];
+        verify_true_pure!(gave_up(&run_g(s, ds, &g, &v, 1, call_int_int)?))?;
+        verify_true_pure!(gave_up(&run_g(s, ds, &g, &v, 1, call_int_float)?))?;
+        verify_true_pure!(runs(&run_g(s, ds, &g, &v, 1, call_float_float)?) == Some(0))?;
+
+        let u = vec![open_entry(sig_vec_float, 0, 1)];
+        verify_true_pure!(gave_up(&run_g(s, ds, &g, &u, 1, call_range)?))?;
         Ok(())
     }).finish()
 }

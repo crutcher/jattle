@@ -240,6 +240,9 @@ other applicable one. Julia's specificity isn't transitive, so the claims don't 
   specific than every other applicable method.
 - If it reports no method, none is applicable. If it reports an ambiguity, some method is
   applicable, and none of them is more specific than every other.
+- With `where` signatures (#1234), it may give up instead: when whether a method applies, or which
+  of two applicable ones is more specific, can't be decided. It never returns a wrong method. A
+  table without `where` signatures never gives up.
 - A method cache, when added, returns what the uncached search returns.
 
 ### Heap and garbage collection

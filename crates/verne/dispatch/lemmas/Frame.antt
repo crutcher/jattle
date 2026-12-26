@@ -4,10 +4,11 @@
 -- proved in world `w`, survives the definitions that come after it.
 --   - `world-frame`: one later entry, appended as `define` appends it.
 --   - `world-frame-all`: any number of them.
--- The proof: such an entry isn't live in `w`, so it isn't applicable (`late-not-applicable`). The
--- applicable indices are then the old table's (`apps-snoc`), and each is below its length
--- (`apps-below`). `decide` reads the table only at those indices, where the longer table agrees with the
--- old one (`decide-snoc`).
+-- The proof: such an entry isn't live in `w`, so its verdict is `No` (`late-no`): it isn't
+-- applicable (`late-not-applicable`) and didn't give up (`gave-snoc`). The applicable indices are then
+-- the old table's (`apps-snoc`), and each is below its length (`apps-below`). `decide` and `settled`
+-- read the table only at those indices, where the longer table agrees with the old one
+-- (`decide-snoc`, `settled-snoc`).
 from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌+◌
 from native.Bool use eqb, leb
 from native.List use length, get_elem?
@@ -17,9 +18,12 @@ from std.Option use Option, some, none
 from std.Logic use ◌⊎◌, inl, inr
 from std.Path use refl, sym, ap, subst, ◌≡◌, ◌∙◌
 from Rattle.facts.specs.Lemmas.Cases use dec
-from Rattle.types.types use Node, Decl
+from Rattle.types.types use Node, Decl, gstore-GNode
 from Rattle.dispatch.types use Entry, Dispatched
-from Rattle.dispatch.specs use live, applicable, beats_at, applicables, wins, first_winner, decide, dispatch
+from Rattle.dispatch.specs use live, applicable, beats_at, beats3_at, applicables, wins, first_winner, decide, dispatch,
+    verdict, gave_up, any_gave_up, decided, settled, settled_from
+from Rattle.facts.specs.Lemmas.Lists use every
+from Rattle.types.types use gsets-Verdict, No
 
 -- ---- Lists
 
@@ -36,35 +40,50 @@ Below n (i ∷ is) = (i < n) × Below n is
 -- ---- The applicable entries
 
 -- An entry born after `w` isn't applicable in `w`.
-pub late-not-applicable : (store : List Node) (ds : List Decl) (w ct : ℕ) (e : Entry) → w < Entry.min e
-    → applicable store ds w ct e ≡ false
-late-not-applicable store ds w ct e lt =
+pub late-not-applicable : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (w ct : ℕ) (e : Entry) → w < Entry.min e
+    → applicable store ds g w ct e ≡ false
+late-not-applicable store ds g w ct e lt =
   let l : leb (Entry.min e) w ≡ false = grind (lt) in
   grind (l)
 
+-- Its verdict is `No`.
+pub late-no : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (w ct : ℕ) (e : Entry) → w < Entry.min e
+    → verdict store ds g w ct e ≡ No
+late-no store ds g w ct e lt =
+  let l : leb (Entry.min e) w ≡ false = grind (lt) in
+  grind (l)
+
+-- An entry that didn't give up, appended, adds no give-up.
+pub gave-snoc : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (w ct : ℕ) (e : Entry) → gave_up (verdict store ds g w ct e) ≡ false
+    → (es : List Entry) → any_gave_up store ds g w ct (es ++ (e ∷ [])) ≡ any_gave_up store ds g w ct es
+gave-snoc store ds g w ct e ng [] = grind (ng)
+gave-snoc store ds g w ct e ng (x ∷ xs) =
+  let r = gave-snoc store ds g w ct e ng xs in
+  grind (r)
+
 -- An entry that isn't applicable, appended, adds no index.
-pub apps-snoc : (store : List Node) (ds : List Decl) (w ct : ℕ) (e : Entry) → applicable store ds w ct e ≡ false
-    → (es : List Entry) (i : ℕ) → applicables store ds w ct (es ++ (e ∷ [])) i ≡ applicables store ds w ct es i
-apps-snoc store ds w ct e na [] i = grind (na)
-apps-snoc store ds w ct e na (x ∷ xs) i =
-  let r = apps-snoc store ds w ct e na xs (suc i) in
-  elim (dec (applicable store ds w ct x)) [
+pub apps-snoc : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (w ct : ℕ) (e : Entry) → applicable store ds g w ct e ≡ false
+    → (es : List Entry) (i : ℕ) → applicables store ds g w ct (es ++ (e ∷ [])) i ≡ applicables store ds g w ct es i
+apps-snoc store ds g w ct e na [] i = grind (na)
+apps-snoc store ds g w ct e na (x ∷ xs) i =
+  let r = apps-snoc store ds g w ct e na xs (suc i) in
+  elim (dec (applicable store ds g w ct x)) [
     | inl t ↦ grind (t, r)
     | inr f ↦ grind (f, r)
   ]
 
 -- The indices, counted from `i`, are below `i` plus the table's length.
-pub apps-below : (store : List Node) (ds : List Decl) (w ct : ℕ) (es : List Entry) (i : ℕ)
-    → Below (i + length es) (applicables store ds w ct es i)
-apps-below store ds w ct [] i = tt
-apps-below store ds w ct (x ∷ xs) i =
+pub apps-below : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (w ct : ℕ) (es : List Entry) (i : ℕ)
+    → Below (i + length es) (applicables store ds g w ct es i)
+apps-below store ds g w ct [] i = tt
+apps-below store ds g w ct (x ∷ xs) i =
   let n : suc i + length xs ≡ i + length (x ∷ xs) = omega in
-  let r : Below (i + length (x ∷ xs)) (applicables store ds w ct xs (suc i)) =
-    subst (λ m. Below m (applicables store ds w ct xs (suc i))) n (apps-below store ds w ct xs (suc i)) in
+  let r : Below (i + length (x ∷ xs)) (applicables store ds g w ct xs (suc i)) =
+    subst (λ m. Below m (applicables store ds g w ct xs (suc i))) n (apps-below store ds g w ct xs (suc i)) in
   let N = i + length (x ∷ xs) in
-  let A = i ∷ applicables store ds w ct xs (suc i) in
-  let B = applicables store ds w ct xs (suc i) in
-  elim (dec (applicable store ds w ct x)) [
+  let A = i ∷ applicables store ds g w ct xs (suc i) in
+  let B = applicables store ds g w ct xs (suc i) in
+  elim (dec (applicable store ds g w ct x)) [
     | inl t ↦ subst (λ c. Below N (cond c A B)) (sym t) (omega, r)
     | inr f ↦ subst (λ c. Below N (cond c A B)) (sym f) r
   ]
@@ -72,49 +91,84 @@ apps-below store ds w ct (x ∷ xs) i =
 -- ---- What `decide` reads
 
 -- Below the old length, the longer table compares as the old one.
-pub beats-snoc : (store : List Node) (ds : List Decl) (t : List Entry) (e : Entry) (i j : ℕ) → i < length t → j < length t
-    → beats_at store ds (t ++ (e ∷ [])) i j ≡ beats_at store ds t i j
-beats-snoc store ds t e i j li lj =
+pub beats-snoc : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (t : List Entry) (e : Entry) (i j : ℕ) → i < length t → j < length t
+    → beats_at store ds g (t ++ (e ∷ [])) i j ≡ beats_at store ds g t i j
+beats-snoc store ds g t e i j li lj =
   let gi = get-snoc t e i li in
   let gj = get-snoc t e j lj in
   grind (gi, gj)
 
-pub wins-snoc : (store : List Node) (ds : List Decl) (t : List Entry) (e : Entry) (i : ℕ) → i < length t
-    → (app : List ℕ) → Below (length t) app → wins store ds (t ++ (e ∷ [])) app i ≡ wins store ds t app i
-wins-snoc store ds t e i li [] b = refl
-wins-snoc store ds t e i li (j ∷ js) b =
-  let h = beats-snoc store ds t e i j li b.0 in
-  let r = wins-snoc store ds t e i li js b.1 in
+pub beats3-snoc : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (t : List Entry) (e : Entry) (i j : ℕ) → i < length t → j < length t
+    → beats3_at store ds g (t ++ (e ∷ [])) i j ≡ beats3_at store ds g t i j
+beats3-snoc store ds g t e i j li lj =
+  let gi = get-snoc t e i li in
+  let gj = get-snoc t e j lj in
+  grind (gi, gj)
+
+pub settled_from-snoc : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (t : List Entry) (e : Entry) (app : List ℕ) (i : ℕ) → i < length t
+    → (js : List ℕ) → Below (length t) js
+    → every (λ j. eqb i j || decided (beats3_at store ds g (t ++ (e ∷ [])) i j)) js
+      ≡ every (λ j. eqb i j || decided (beats3_at store ds g t i j)) js
+settled_from-snoc store ds g t e app i li [] b = refl
+settled_from-snoc store ds g t e app i li (j ∷ js) b =
+  let h = beats3-snoc store ds g t e i j li b.0 in
+  let r = settled_from-snoc store ds g t e app i li js b.1 in
   grind (h, r)
 
-pub fw-snoc : (store : List Node) (ds : List Decl) (t : List Entry) (e : Entry) (app : List ℕ) → Below (length t) app
-    → (is : List ℕ) → Below (length t) is → first_winner store ds (t ++ (e ∷ [])) app is ≡ first_winner store ds t app is
-fw-snoc store ds t e app ba [] bi = refl
-fw-snoc store ds t e app ba (i ∷ is) bi =
-  let h = wins-snoc store ds t e i bi.0 app ba in
-  let r = fw-snoc store ds t e app ba is bi.1 in
+pub settled-snoc-is : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (t : List Entry) (e : Entry) (app : List ℕ) → Below (length t) app
+    → (is : List ℕ) → Below (length t) is
+    → every (settled_from store ds g (t ++ (e ∷ [])) app) is ≡ every (settled_from store ds g t app) is
+settled-snoc-is store ds g t e app ba [] bi = refl
+settled-snoc-is store ds g t e app ba (i ∷ is) bi =
+  let h = settled_from-snoc store ds g t e app i bi.0 app ba in
+  let r = settled-snoc-is store ds g t e app ba is bi.1 in
   grind (h, r)
 
-pub decide-snoc : (store : List Node) (ds : List Decl) (t : List Entry) (e : Entry) (app : List ℕ) → Below (length t) app
-    → decide store ds (t ++ (e ∷ [])) app ≡ decide store ds t app
-decide-snoc store ds t e [] b = refl
-decide-snoc store ds t e (i ∷ is) b =
-  let f = fw-snoc store ds t e (i ∷ is) b (i ∷ is) b in
+pub settled-snoc : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (t : List Entry) (e : Entry) (app : List ℕ) → Below (length t) app
+    → settled store ds g (t ++ (e ∷ [])) app ≡ settled store ds g t app
+settled-snoc store ds g t e app b = settled-snoc-is store ds g t e app b app b
+
+pub wins-snoc : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (t : List Entry) (e : Entry) (i : ℕ) → i < length t
+    → (app : List ℕ) → Below (length t) app → wins store ds g (t ++ (e ∷ [])) app i ≡ wins store ds g t app i
+wins-snoc store ds g t e i li [] b = refl
+wins-snoc store ds g t e i li (j ∷ js) b =
+  let h = beats-snoc store ds g t e i j li b.0 in
+  let r = wins-snoc store ds g t e i li js b.1 in
+  grind (h, r)
+
+pub fw-snoc : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (t : List Entry) (e : Entry) (app : List ℕ) → Below (length t) app
+    → (is : List ℕ) → Below (length t) is → first_winner store ds g (t ++ (e ∷ [])) app is ≡ first_winner store ds g t app is
+fw-snoc store ds g t e app ba [] bi = refl
+fw-snoc store ds g t e app ba (i ∷ is) bi =
+  let h = wins-snoc store ds g t e i bi.0 app ba in
+  let r = fw-snoc store ds g t e app ba is bi.1 in
+  grind (h, r)
+
+pub decide-snoc : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (t : List Entry) (e : Entry) (app : List ℕ) → Below (length t) app
+    → decide store ds g (t ++ (e ∷ [])) app ≡ decide store ds g t app
+decide-snoc store ds g t e [] b = refl
+decide-snoc store ds g t e (i ∷ is) b =
+  let f = fw-snoc store ds g t e (i ∷ is) b (i ∷ is) b in
   grind (f)
 
 -- ---- The frame
 
 -- **The world frame:** an entry whose first world is after `w`, appended to the table, changes no
 -- dispatch in `w`.
-pub world-frame : (store : List Node) (ds : List Decl) (table : List Entry) (e : Entry) (w ct : ℕ)
+pub world-frame : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (table : List Entry) (e : Entry) (w ct : ℕ)
     → w < Entry.min e
-    → dispatch store ds (table ++ (e ∷ [])) w ct ≡ dispatch store ds table w ct
-world-frame store ds table e w ct lt =
-  let a = apps-snoc store ds w ct e (late-not-applicable store ds w ct e lt) table 0 in
+    → dispatch store ds g (table ++ (e ∷ [])) w ct ≡ dispatch store ds g table w ct
+world-frame store ds g table e w ct lt =
+  let a = apps-snoc store ds g w ct e (late-not-applicable store ds g w ct e lt) table 0 in
+  let ln = late-no store ds g w ct e lt in
+  let gv = gave-snoc store ds g w ct e (grind (ln)) table in
   let z : 0 + length table ≡ length table = omega in
-  let b : Below (length table) (applicables store ds w ct table 0) =
-    subst (λ m. Below m (applicables store ds w ct table 0)) z (apps-below store ds w ct table 0) in
-  ap (decide store ds (table ++ (e ∷ []))) a ∙ decide-snoc store ds table e (applicables store ds w ct table 0) b
+  let app = applicables store ds g w ct table 0 in
+  let b : Below (length table) app =
+    subst (λ m. Below m app) z (apps-below store ds g w ct table 0) in
+  let st = settled-snoc store ds g table e app b in
+  let dc = decide-snoc store ds g table e app b in
+  grind (a, gv, st, dc)
 
 -- Entries all born after `w`.
 abbrev pub AllLate : ℕ → List Entry → Type 0
@@ -122,10 +176,10 @@ AllLate w [] = Unit {0}
 AllLate w (e ∷ es) = (w < Entry.min e) × AllLate w es
 
 -- Any number of them, appended one by one.
-pub world-frame-all : (store : List Node) (ds : List Decl) (w ct : ℕ) (new : List Entry) → AllLate w new
-    → (table : List Entry) → dispatch store ds (table ++ new) w ct ≡ dispatch store ds table w ct
-world-frame-all store ds w ct [] al table = ap (λ t. dispatch store ds t w ct) (append-nil table)
-world-frame-all store ds w ct (e ∷ es) al table =
-  let r = world-frame-all store ds w ct es al.1 (table ++ (e ∷ [])) in
+pub world-frame-all : (store : List Node) (ds : List Decl) (g : List gstore-GNode) (w ct : ℕ) (new : List Entry) → AllLate w new
+    → (table : List Entry) → dispatch store ds g (table ++ new) w ct ≡ dispatch store ds g table w ct
+world-frame-all store ds g w ct [] al table = ap (λ t. dispatch store ds g t w ct) (append-nil table)
+world-frame-all store ds g w ct (e ∷ es) al table =
+  let r = world-frame-all store ds g w ct es al.1 (table ++ (e ∷ [])) in
   let s : (table ++ (e ∷ [])) ++ es ≡ table ++ (e ∷ es) = append_assoc table (e ∷ []) es in
-  sym (ap (λ t. dispatch store ds t w ct) s) ∙ r ∙ world-frame store ds table e w ct al.0
+  sym (ap (λ t. dispatch store ds g t w ct) s) ∙ r ∙ world-frame store ds g table e w ct al.0

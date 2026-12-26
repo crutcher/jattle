@@ -1,7 +1,8 @@
 //! Method tables and dispatch (#640, M7; `docs/design/dispatch.md`). A method table is a list of
 //! entries, each a signature's handle in `types`' store and the worlds it is live in; `dispatch`
 //! gives the entry a call runs, as Julia 1.14 picks it, or says that none applies, or that the call
-//! is ambiguous. Each function is its spec's (`specs/Lib.antt`); `lemmas/Dispatch.antt` proves the
+//! is ambiguous, or gives up where a `where` signature's question can't be decided (#1234). Each
+//! function is its spec's (`specs/Lib.antt`); `lemmas/Dispatch.antt` proves the
 //! three claims of `docs/SPEC.md`'s Dispatch section of the spec. A leaf cache of its answers, by the
 //! call's type and world (#352), gives exactly what it gives (`lemmas/Cache.antt`). See README.md.
 
@@ -9,34 +10,45 @@
 #![total]
 #![never_panics]
 
+use base::values::TyRef;
 use types::fast::is_subtype_fast_bd;
+use types::grefute::{sub_closed, sub_open};
+use types::gsets::Verdict;
+use types::gspecific::more_specific_g;
+use types::gstore::{copy_store, put_g, GNode};
+use types::meet::copy_node;
 use types::subtype::bound;
 use types::specific::more_specific;
 use types::{well_formed, Decl, Node};
 
-ghost { from native.List use length, get_elem?, drop };
+ghost { from native.List use length, get_elem?, drop, take };
 ghost { from Prim.Native.Nat use ◌^◌ };
 ghost { from Rattle.types.specs.Sets use WellFormed };
 ghost { use Rattle.types.specs.Atoms as sa };
 ghost { use Rattle.types.specs.Order as so };
+ghost { use Rattle.types.specs.GStore as sg };
+ghost { use Rattle.types.specs.GEnv as se };
 
-/// A method table's entry: its signature's handle in the type store, its method (an index the
-/// caller keeps), and the worlds it is live in, from `min` to `max` (`None`: every later one).
+/// A method table's entry: its signature (a Stage A handle, or a handle of the open store for a `where`
+/// signature, #1234), its method (an index the caller keeps), and the worlds it is live in, from `min`
+/// to `max` (`None`: every later one).
 #[derive(Drop)]
 pub struct Entry {
-    pub sig: u32,
+    pub sig: TyRef,
     pub method: u32,
     pub min: u64,
     pub max: Option<u64>,
 }
 
-/// What a call runs: the entry at an index of the table; no applicable entry; or the applicable
-/// entries, in order, when none of them beats every other.
+/// What a call runs: the entry at an index of the table; no applicable entry; the applicable entries,
+/// in order, when none of them beats every other; or a give-up (RFC 01), where an entry's applicability
+/// or a comparison of two applicable entries can't be decided (#1234). A give-up is never a wrong method.
 #[derive(Drop)]
 pub enum Dispatched {
     Runs(usize),
     NoMethod,
     Ambiguous(Vec<usize>),
+    GaveUp,
 }
 
 /// `a <: b`, by the faster decision, which is `is_sub` in a well-formed store (`fast-is_sub`). `bd` is
@@ -47,6 +59,20 @@ fn sub(store: &[Node], ds: &[Decl], a: u32, b: u32, bd: usize) -> bool
     ensures { result ≡ sa.is_sub store.now ds.now a b }
 {
     is_subtype_fast_bd(store, ds, a, b, bd)
+}
+
+/// A copy of the store, for a question about open types that interns into it: dispatch's answers are a
+/// function of the store as it is.
+fn copy_nodes(store: &[Node]) -> Vec<Node>
+    ensures { result ≡ store.now }
+{
+    let mut out: Vec<Node> = Vec::new();
+    let mut i: usize = 0;
+    while i < store.len() {
+        out.push(copy_node(&store[i]));
+        i += 1;
+    }
+    out
 }
 
 /// Whether entry `e` is live in world `w` (`specs.live`).
@@ -61,56 +87,256 @@ pub fn live(w: u64, e: &Entry) -> bool
     after & before
 }
 
-/// Whether a call of type `ct` in world `w` can run entry `e` (`specs.applicable`).
-pub fn applicable(store: &[Node], ds: &[Decl], w: u64, ct: u32, e: &Entry, bd: usize) -> bool
+/// Whether a call of type `ct` is under signature `s` (`specs.sig_verdict`): a Stage A one by `<:`; an
+/// open one by `grefute::sub_closed`, on a copy of the store.
+fn sig_verdict(store: &[Node], ds: &[Decl], g: &[GNode], ct: u32, s: &TyRef, bd: usize) -> Verdict
     requires wf { WellFormed store.now }
     requires bound { bd ≡ sa.bound store.now }
-    ensures { result ≡ specs.applicable store.now ds.now w ct e.now }
+    ensures { result ≡ specs.sig_verdict store.now ds.now g.now ct s.now }
 {
-    if !live(w, e) {
-        return false;
+    match s {
+        TyRef::TyA(h) => {
+            if sub(store, ds, ct, *h, bd) {
+                Verdict::Yes(Vec::new())
+            } else {
+                Verdict::No
+            }
+        }
+        TyRef::TyG(h) => {
+            let mut s2 = copy_nodes(store);
+            sub_closed(&mut s2, ds, g, ct, *h)
+        }
     }
-    sub(store, ds, ct, e.sig, bd)
 }
 
-/// Whether entry `e` beats entry `f` (`specs.beats`, Julia's `jl_method_morespecific`): more
-/// specific, or, between type-equal signatures, the later.
-pub fn beats(store: &[Node], ds: &[Decl], e: &Entry, f: &Entry, bd: usize) -> bool
+/// Entry `e`'s verdict for a call of type `ct` in world `w` (`specs.verdict`): `Yes` with the static
+/// parameters, `No` (also where it isn't live), or `GaveUp`.
+pub fn verdict(store: &[Node], ds: &[Decl], g: &[GNode], w: u64, ct: u32, e: &Entry, bd: usize) -> Verdict
+    requires wf { WellFormed store.now }
+    requires bound { bd ≡ sa.bound store.now }
+    ensures { result ≡ specs.verdict store.now ds.now g.now w ct e.now }
+{
+    if !live(w, e) {
+        return Verdict::No;
+    }
+    sig_verdict(store, ds, g, ct, &e.sig, bd)
+}
+
+/// Whether a call of type `ct` in world `w` can run entry `e` (`specs.applicable`): its verdict is `Yes`.
+pub fn applicable(store: &[Node], ds: &[Decl], g: &[GNode], w: u64, ct: u32, e: &Entry, bd: usize) -> bool
+    requires wf { WellFormed store.now }
+    requires bound { bd ≡ sa.bound store.now }
+    ensures { result ≡ specs.applicable store.now ds.now g.now w ct e.now }
+{
+    match verdict(store, ds, g, w, ct, e, bd) {
+        Verdict::Yes(_) => true,
+        _ => false,
+    }
+}
+
+/// The static parameters entry `e` runs with, for a call of type `ct` in world `w`
+/// (`specs.static_params`): its verdict's, outermost first; none for a Stage A signature.
+pub fn static_params(store: &[Node], ds: &[Decl], g: &[GNode], w: u64, ct: u32, e: &Entry) -> Vec<u32>
+    requires wf { WellFormed store.now }
+    ensures { result ≡ specs.static_params store.now ds.now g.now w ct e.now }
+{
+    let bd = bound(store);
+    match verdict(store, ds, g, w, ct, e, bd) {
+        Verdict::Yes(env) => env,
+        _ => Vec::new(),
+    }
+}
+
+/// `<:` from a verdict (`specs.sub3`): `None` where it gave up.
+fn sub3(v: Verdict) -> Option<bool>
+    ensures { result ≡ specs.sub3 v }
+{
+    match v {
+        Verdict::Yes(_) => Some(true),
+        Verdict::No => Some(false),
+        Verdict::GaveUp => None,
+    }
+}
+
+/// `&&` on yes, no and don't know (`se.and3`): no wins.
+fn and3(x: Option<bool>, y: Option<bool>) -> Option<bool>
+    ensures { result ≡ se.and3 x y }
+{
+    match x {
+        Some(false) => Some(false),
+        Some(true) => y,
+        None => match y {
+            Some(false) => Some(false),
+            _ => None,
+        },
+    }
+}
+
+/// A signature's handle in the open store `g` (`specs.g_of`): a Stage A one as its `Closed` node.
+fn g_of(g: &mut Vec<GNode>, s: &TyRef) -> Option<u32>
+    ensures { (sg.as_step result, g.new) ≡ specs.g_of s.now g.old }
+{
+    match s {
+        TyRef::TyG(h) => Some(*h),
+        TyRef::TyA(h) => put_g(g, GNode::Closed(*h)),
+    }
+}
+
+/// Two signatures at handles `x` and `y` of the open store (`specs.open_beats`): type-equal, `later`;
+/// else `gspecific::more_specific_g`; `None` where either gives up. Each question on a copy of the store.
+fn open_beats(store: &[Node], ds: &[Decl], g: &[GNode], later: bool, x: u32, y: u32) -> Option<bool>
+    requires addressable { length store.now ≤ 2 ^ 32 }
+    requires wf { WellFormed store.now }
+    ensures { result ≡ specs.open_beats store.now ds.now g.now later x y }
+{
+    let mut s1 = copy_nodes(store);
+    let a = sub3(sub_open(&mut s1, ds, g, x, y));
+    let mut s2 = copy_nodes(store);
+    let b = sub3(sub_open(&mut s2, ds, g, y, x));
+    match and3(a, b) {
+        Some(true) => Some(later),
+        Some(false) => {
+            if g.len() < 4294967296 {
+                let mut s3 = copy_nodes(store);
+                more_specific_g(&mut s3, ds, g, x, y)
+            } else {
+                None
+            }
+        }
+        None => None,
+    }
+}
+
+/// Whether entry `e` beats entry `f` (`specs.beats3`, Julia's `jl_method_morespecific`): more specific,
+/// or, between type-equal signatures, the later. Two Stage A signatures as before; else on a copy of the
+/// open store, which takes a Stage A one as its `Closed` node. `None` where it gives up.
+pub fn beats3(store: &[Node], ds: &[Decl], g: &[GNode], e: &Entry, f: &Entry, bd: usize) -> Option<bool>
     requires addressable { length store.now ≤ 2 ^ 32 }
     requires wf { WellFormed store.now }
     requires bound { bd ≡ sa.bound store.now }
-    ensures { result ≡ specs.beats store.now ds.now e.now f.now }
+    ensures { result ≡ specs.beats3 store.now ds.now g.now e.now f.now }
 {
-    if sub(store, ds, e.sig, f.sig, bd) & sub(store, ds, f.sig, e.sig, bd) {
-        return f.min < e.min;
+    let later = f.min < e.min;
+    match (&e.sig, &f.sig) {
+        (TyRef::TyA(x), TyRef::TyA(y)) => {
+            if sub(store, ds, *x, *y, bd) & sub(store, ds, *y, *x, bd) {
+                return Some(later);
+            }
+            Some(more_specific(store, ds, *x, *y))
+        }
+        _ => {
+            let mut g2 = copy_store(g);
+            let Some(x) = g_of(&mut g2, &e.sig) else {
+                return None
+            };
+            let Some(y) = g_of(&mut g2, &f.sig) else {
+                return None
+            };
+            open_beats(store, ds, &g2, later, x, y)
+        }
     }
-    more_specific(store, ds, e.sig, f.sig)
 }
 
-/// The indices of the entries a call of type `ct` in world `w` can run, in order
-/// (`specs.applicables … 0`).
-fn applicables(store: &[Node], ds: &[Decl], table: &[Entry], w: u64, ct: u32, bd: usize) -> Vec<usize>
+/// Whether entry `e` beats entry `f` (`specs.beats`): `beats3`, a give-up as `false`. Dispatch asks it
+/// only where no comparison gave up (`settled`).
+pub fn beats(store: &[Node], ds: &[Decl], g: &[GNode], e: &Entry, f: &Entry, bd: usize) -> bool
+    requires addressable { length store.now ≤ 2 ^ 32 }
     requires wf { WellFormed store.now }
     requires bound { bd ≡ sa.bound store.now }
-    ensures { result ≡ specs.applicables store.now ds.now w ct table.now 0 }
+    ensures { result ≡ specs.beats store.now ds.now g.now e.now f.now }
+{
+    match beats3(store, ds, g, e, f, bd) {
+        Some(b) => b,
+        None => false,
+    }
+}
+
+/// The indices of the entries a call of type `ct` in world `w` can run, in order, or `None` where an
+/// entry's verdict gives up (`specs.any_gave_up`, `specs.applicables … 0`): one verdict per entry.
+fn scan(store: &[Node], ds: &[Decl], g: &[GNode], table: &[Entry], w: u64, ct: u32, bd: usize) -> Option<Vec<usize>>
+    requires wf { WellFormed store.now }
+    requires bound { bd ≡ sa.bound store.now }
+    ensures {
+        result ≡ cond (specs.any_gave_up store.now ds.now g.now w ct table.now) None
+          (Some (specs.applicables store.now ds.now g.now w ct table.now 0))
+    }
 {
     let mut out: Vec<usize> = Vec::new();
     let mut i: usize = 0;
     while i < table.len() {
-        if applicable(store, ds, w, ct, &table[i], bd) {
-            out.push(i);
+        match verdict(store, ds, g, w, ct, &table[i], bd) {
+            Verdict::Yes(_) => out.push(i),
+            Verdict::No => {}
+            Verdict::GaveUp => return None,
         }
         i += 1;
     }
-    out
+    Some(out)
 }
 
-/// Whether entry `i` beats every other of `app` (`specs.wins`).
-fn wins(store: &[Node], ds: &[Decl], table: &[Entry], app: &[usize], i: usize, bd: usize) -> bool
+/// Whether the comparison of entries `i` and `k` is known (`specs.decided (specs.beats3_at …)`): two
+/// Stage A signatures always are, so only a pair with an open one is compared.
+fn decided_at(store: &[Node], ds: &[Decl], g: &[GNode], table: &[Entry], i: usize, k: usize, bd: usize) -> bool
     requires addressable { length store.now ≤ 2 ^ 32 }
     requires wf { WellFormed store.now }
     requires bound { bd ≡ sa.bound store.now }
-    ensures { result ≡ specs.wins store.now ds.now table.now app.now i }
+    ensures { result ≡ specs.decided (specs.beats3_at store.now ds.now g.now table.now i k) }
+{
+    if (i >= table.len()) | (k >= table.len()) {
+        return true;
+    }
+    match (&table[i].sig, &table[k].sig) {
+        (TyRef::TyA(_), TyRef::TyA(_)) => true,
+        _ => match beats3(store, ds, g, &table[i], &table[k], bd) {
+            Some(_) => true,
+            None => false,
+        },
+    }
+}
+
+/// Whether no comparison of entry `i` with another of `app` gave up (`specs.settled_from`).
+fn settled_from(store: &[Node], ds: &[Decl], g: &[GNode], table: &[Entry], app: &[usize], i: usize, bd: usize) -> bool
+    requires addressable { length store.now ≤ 2 ^ 32 }
+    requires wf { WellFormed store.now }
+    requires bound { bd ≡ sa.bound store.now }
+    ensures { result ≡ specs.settled_from store.now ds.now g.now table.now app.now i }
+{
+    let mut j: usize = 0;
+    while j < app.len() {
+        let k = app[j];
+        if k != i {
+            if !decided_at(store, ds, g, table, i, k, bd) {
+                return false;
+            }
+        }
+        j += 1;
+    }
+    true
+}
+
+/// Whether no comparison of two of `app` gave up (`specs.settled`).
+fn settled(store: &[Node], ds: &[Decl], g: &[GNode], table: &[Entry], app: &[usize], bd: usize) -> bool
+    requires addressable { length store.now ≤ 2 ^ 32 }
+    requires wf { WellFormed store.now }
+    requires bound { bd ≡ sa.bound store.now }
+    ensures { result ≡ specs.settled store.now ds.now g.now table.now app.now }
+{
+    let mut j: usize = 0;
+    while j < app.len() {
+        if !settled_from(store, ds, g, table, app, app[j], bd) {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+/// Whether entry `i` beats every other of `app` (`specs.wins`).
+fn wins(store: &[Node], ds: &[Decl], g: &[GNode], table: &[Entry], app: &[usize], i: usize, bd: usize) -> bool
+    requires addressable { length store.now ≤ 2 ^ 32 }
+    requires wf { WellFormed store.now }
+    requires bound { bd ≡ sa.bound store.now }
+    ensures { result ≡ specs.wins store.now ds.now g.now table.now app.now i }
 {
     let mut j: usize = 0;
     while j < app.len() {
@@ -119,7 +345,7 @@ fn wins(store: &[Node], ds: &[Decl], table: &[Entry], app: &[usize], i: usize, b
             if (i >= table.len()) | (k >= table.len()) {
                 return false;
             }
-            if !beats(store, ds, &table[i], &table[k], bd) {
+            if !beats(store, ds, g, &table[i], &table[k], bd) {
                 return false;
             }
         }
@@ -129,15 +355,15 @@ fn wins(store: &[Node], ds: &[Decl], table: &[Entry], app: &[usize], i: usize, b
 }
 
 /// The first of `app` that beats every other of it (`specs.first_winner`).
-fn first_winner(store: &[Node], ds: &[Decl], table: &[Entry], app: &[usize], bd: usize) -> Option<usize>
+fn first_winner(store: &[Node], ds: &[Decl], g: &[GNode], table: &[Entry], app: &[usize], bd: usize) -> Option<usize>
     requires addressable { length store.now ≤ 2 ^ 32 }
     requires wf { WellFormed store.now }
     requires bound { bd ≡ sa.bound store.now }
-    ensures { result ≡ specs.first_winner store.now ds.now table.now app.now app.now }
+    ensures { result ≡ specs.first_winner store.now ds.now g.now table.now app.now app.now }
 {
     let mut j: usize = 0;
     while j < app.len() {
-        if wins(store, ds, table, app, app[j], bd) {
+        if wins(store, ds, g, table, app, app[j], bd) {
             return Some(app[j]);
         }
         j += 1;
@@ -147,20 +373,26 @@ fn first_winner(store: &[Node], ds: &[Decl], table: &[Entry], app: &[usize], bd:
 
 /// What a call of type `ct` in world `w` runs (`specs.dispatch`): the applicable entry that beats
 /// every other applicable one; `NoMethod` if none applies; `Ambiguous`, with the applicable ones,
-/// if none beats all the others. Specificity isn't transitive, so an ambiguity needn't be between
-/// two entries that each beat the rest: `lemmas/Dispatch.antt` states each case exactly.
-pub fn dispatch(store: &[Node], ds: &[Decl], table: &[Entry], w: u64, ct: u32) -> Dispatched
+/// if none beats all the others; `GaveUp` where an entry's verdict, or a comparison of two applicable
+/// entries, gives up. Specificity isn't transitive, so an ambiguity needn't be between two entries that
+/// each beat the rest: `lemmas/Dispatch.antt` states each case exactly.
+pub fn dispatch(store: &[Node], ds: &[Decl], g: &[GNode], table: &[Entry], w: u64, ct: u32) -> Dispatched
     requires addressable { length store.now ≤ 2 ^ 32 }
     requires wf { WellFormed store.now }
-    ensures { result ≡ specs.dispatch store.now ds.now table.now w ct }
+    ensures { result ≡ specs.dispatch store.now ds.now g.now table.now w ct }
 {
     // The store's bound once per call, not once for each entry's `<:` (`sa.bound` reads every node).
     let bd = bound(store);
-    let app = applicables(store, ds, table, w, ct, bd);
+    let Some(app) = scan(store, ds, g, table, w, ct, bd) else {
+        return Dispatched::GaveUp
+    };
+    if !settled(store, ds, g, table, &app, bd) {
+        return Dispatched::GaveUp;
+    }
     if app.len() == 0 {
         return Dispatched::NoMethod;
     }
-    match first_winner(store, ds, table, &app, bd) {
+    match first_winner(store, ds, g, table, &app, bd) {
         Some(k) => Dispatched::Runs(k),
         None => Dispatched::Ambiguous(app),
     }
@@ -239,9 +471,9 @@ pub fn remember(cache: &mut Cache, w: u64, ct: u32, k: usize)
 /// in a well-formed store. `lemmas/Cache.antt` proves that this is `dispatch`'s answer, for a cache
 /// that holds for the store, the declarations and the table (`through-search`), and that it still holds
 /// after (`keeps-through`).
-pub fn dispatch_cached(store: &[Node], ds: &[Decl], table: &[Entry], w: u64, ct: u32, cache: &mut Cache) -> Option<Dispatched>
+pub fn dispatch_cached(store: &[Node], ds: &[Decl], g: &[GNode], table: &[Entry], w: u64, ct: u32, cache: &mut Cache) -> Option<Dispatched>
     requires addressable { length store.now ≤ 2 ^ 32 }
-    ensures { (result, cache.new) ≡ specs.through store.now ds.now table.now w ct cache.old }
+    ensures { (result, cache.new) ≡ specs.through store.now ds.now g.now table.now w ct cache.old }
 {
     match probe(cache, w, ct) {
         Some(k) => return Some(Dispatched::Runs(k)),
@@ -250,7 +482,7 @@ pub fn dispatch_cached(store: &[Node], ds: &[Decl], table: &[Entry], w: u64, ct:
     if !well_formed(store) {
         return None;
     }
-    let d = dispatch(store, ds, table, w, ct);
+    let d = dispatch(store, ds, g, table, w, ct);
     match &d {
         Dispatched::Runs(k) => remember(cache, w, ct, *k),
         _ => {}
