@@ -111,8 +111,8 @@ def gen_type_run_program(c):
             stmts.append(b"println(%s(%s))" % call)
     if c.draw(4) == 0:
         # A curly called (#2089): a tuple type of one or two element types called with a tuple, each
-        # element converted to its type or the conversion's error. With no definition before it, Verne
-        # refuses it (#2435).
+        # element converted to its type or the conversion's error, with a definition before it or none
+        # (#2435).
         el = [b"Int", b"Float64", b"Bool", b"Real", b"Integer", b"Any", b"Union{Nothing, Int}"]
         ev = [b"1", b"0", b"2.0", b"2.5", b"true", b"nothing", b"-3"]
         k = 1 + c.draw(1)
