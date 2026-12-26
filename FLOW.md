@@ -170,7 +170,7 @@ with `tools/shell/ship.sh` instead; a batch is for others' handed-off layers, or
    built on the old head onto the new one, whose tree is the same; `start` refuses otherwise, since
    the mutant sample reads the crates changed since the merge base. On a failure, the fix goes into
    the PR that caused it, as a commit of its own, or that PR leaves the batch with a comment saying why.
-4. **Land**: `merge_queue.ts land HEAD PR=SHA,...`, in tested order. Each PR's branch is rebuilt from
+4. **Land**: `merge_queue.ts land HEAD PR=SHA,...`, in tested order. A PR's top commit alone is enough: `land` fills in its lower commits and the batch's fixups on them, says so, and stops when a list given in full differs (#2427). Each PR's branch is rebuilt from
    exactly the tested commits, and it ends only when `main`'s tree equals the tested head.
 5. **Chase** each PR until GitHub shows it merged, and comment on #39 with the batch.
 
