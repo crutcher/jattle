@@ -13,6 +13,8 @@ pub mod run;
 pub mod scopes;
 
 use ast::{literal_power, negative, spine, Expr, Lit, Span};
+use nat::Nat;
+use syntax::literal::IntLiteral;
 use base::print::push_decimal;
 use core::marker::Model;
 use lexer::scan::same;
@@ -153,7 +155,7 @@ pub enum Core {
     TypeDecl(Vec<u8>, Option<Vec<u8>>),
     /// `struct t <: s … end` (#740): where it starts, the type's name, its supertype's, whether it is
     /// mutable, its fields' names and types.
-    StructDecl(usize, Vec<u8>, Option<Vec<u8>>, bool, Vec<Vec<u8>>, Vec<Option<PType>>),
+    StructDecl(usize, Vec<u8>, Option<Vec<u8>>, bool, Vec<Vec<u8>>, Vec<Option<PType>>, bool),
     /// `const x = v` (#1867): `x` declared constant to the value bound to `#const`.
     ConstDecl(Vec<u8>),
     Bad,
@@ -1644,7 +1646,7 @@ pub fn has_def(c: &Core) -> bool
         Core::Lambda(_, _, _) => true,
         Core::FnDecl(_) => true,
         Core::TypeDecl(_, _) => true,
-        Core::StructDecl(_, _, _, _, _, _) => true,
+        Core::StructDecl(_, _, _, _, _, _, _) => true,
         Core::App(p) => has_def(&p.0) | has_def(&p.1),
         Core::Assign(_, _, v) => has_def(v),
         Core::Seq(p) => has_def(&p.0) | has_def(&p.1),
@@ -2226,56 +2228,216 @@ fn field_of(e: Expr) -> Option<(Vec<u8>, Option<PType>)>
     field_shape(h, rev)
 }
 
-/// A struct's fields, given the latest first (`ds.fields_of [] []`, #740).
-fn fields_of(rev: Vec<Expr>) -> Option<(Vec<Vec<u8>>, Vec<Option<PType>>)>
-    ensures { result ≡ ds.fields_of [] [] (reverse rev) }
+/// `(#ctor-self#::Type{t})` at `sp` (`ds.ctor_self`, #1700).
+fn ctor_self(t: Vec<u8>, sp: Span) -> Expr
+    ensures { result ≡ ds.ctor_self t sp }
+{
+    let mut ty: Vec<Expr> = Vec::new();
+    ty.push(Expr::Sym(t, sp));
+    ty.push(Expr::Sym(b"Type".to_vec(), sp));
+    let mut rev: Vec<Expr> = Vec::new();
+    rev.push(ast::fold(Expr::Head(Head::Curly, sp), ty));
+    rev.push(Expr::Sym(b"#ctor-self#".to_vec(), sp));
+    ast::fold(Expr::Head(Head::Token(TokenKind::ColonColon), sp), rev)
+}
+
+/// A constructor's signature by its spine, its arguments the latest first (`ds.ctor_spine`, #1700).
+fn ctor_spine(t: &[u8], h: Expr, rev: Vec<Expr>) -> Option<Expr>
+    ensures { result ≡ ds.ctor_spine t.now h (reverse rev) }
+{
+    let Expr::Head(g, sp) = h else { return None };
+    let mut rest = rev;
+    match rest.pop() {
+        Some(Expr::Sym(f, fs)) => {
+            if same_head(g, Head::Call) & same(&f, t) {
+                rest.push(ctor_self(t.to_vec(), fs));
+                Some(ast::fold(Expr::Head(g, sp), rest))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// A constructor's signature (`ds.ctor_call`, #1700).
+fn ctor_call(t: &[u8], e: Expr) -> Option<Expr>
+    ensures { result ≡ ds.ctor_call t.now e }
+{
+    let (h, rev) = spine(e);
+    ctor_spine(t, h, rev)
+}
+
+/// A struct body's item as a constructor of `t` (`ds.ctor_def`, #1700).
+fn ctor_def(t: &[u8], e: Expr) -> Option<Expr>
+    ensures { result ≡ ds.ctor_def t.now e }
+{
+    let Expr::App(p) = e else { return None };
+    let (f, r) = *p;
+    let Expr::App(q) = f else { return None };
+    let (g, l) = *q;
+    let Expr::Head(hd, sp) = g else { return None };
+    if !(same_head(hd, Head::Token(TokenKind::Eq)) | same_head(hd, Head::Token(TokenKind::KwFunction))) {
+        return None;
+    }
+    match ctor_call(t, l) {
+        Some(l2) => Some(Expr::App(Box::new((Expr::App(Box::new((Expr::Head(hd, sp), l2))), r)))),
+        None => None,
+    }
+}
+
+/// A struct's items, given the latest first (`ds.items_of t [] [] []`, #740, #1700).
+fn items_of(t: &[u8], rev: Vec<Expr>) -> Option<(Vec<Vec<u8>>, Vec<Option<PType>>, Vec<Expr>)>
+    ensures { result ≡ ds.items_of t.now [] [] [] (reverse rev) }
 {
     let mut ns: Vec<Vec<u8>> = Vec::new();
     let mut ts: Vec<Option<PType>> = Vec::new();
+    let mut cs: Vec<Expr> = Vec::new();
     let mut rest = rev;
     while rest.len() > 0 {
         match rest.pop() {
-            Some(e) => match field_of(e) {
-                Some((x, t)) => {
-                    ns.push(x);
-                    ts.push(t);
+            Some(e) => {
+                match field_of(ast::copy_expr(&e)) {
+                    Some((x, ty)) => {
+                        ns.push(x);
+                        ts.push(ty);
+                    }
+                    None => match ctor_def(t, e) {
+                        Some(c) => cs.push(c),
+                        None => return None,
+                    },
                 }
-                None => return None,
-            },
+            }
             None => {}
         }
     }
-    Some((ns, ts))
+    Some((ns, ts, cs))
 }
 
-/// A struct's body by its spine (`ds.struct_body`, #740): a block of fields.
-fn struct_body(h: Expr, rev: Vec<Expr>) -> Option<(Vec<Vec<u8>>, Vec<Option<PType>>)>
-    ensures { result ≡ ds.struct_body h (reverse rev) }
+/// A struct's body by its spine (`ds.struct_body`, #740): a block of fields and constructors.
+fn struct_body(t: &[u8], h: Expr, rev: Vec<Expr>) -> Option<(Vec<Vec<u8>>, Vec<Option<PType>>, Vec<Expr>)>
+    ensures { result ≡ ds.struct_body t.now h (reverse rev) }
 {
     match h {
         Expr::Head(g, _) => {
-            if same_head(g, Head::Block) { fields_of(rev) } else { None }
+            if same_head(g, Head::Block) { items_of(t, rev) } else { None }
         }
         _ => None,
     }
 }
 
 /// A struct's body (`ds.struct_fields`, #740).
-fn struct_fields(body: Expr) -> Option<(Vec<Vec<u8>>, Vec<Option<PType>>)>
-    ensures { result ≡ ds.struct_fields body }
+fn struct_fields(t: &[u8], body: Expr) -> Option<(Vec<Vec<u8>>, Vec<Option<PType>>, Vec<Expr>)>
+    ensures { result ≡ ds.struct_fields t.now body }
 {
     let (h, items) = spine(body);
-    struct_body(h, items)
+    struct_body(t, h, items)
 }
 
-/// A struct from its parts (`ds.struct_parts`, #740).
-fn struct_parts(at: usize, m: bool, p: Option<(Vec<u8>, Option<Vec<u8>>)>, f: Option<(Vec<Vec<u8>>, Vec<Option<PType>>)>) -> Core
-    ensures { result ≡ ds.struct_parts at m p f }
+/// `new`'s callee in a constructor of `k` fields (`ds.new_head`, #1700).
+fn new_head(k: usize) -> Core
+    ensures { result ≡ ds.new_head k }
+{
+    let n = Lit::Int(false, IntLiteral { value: Nat::from_u64(k as u64), base: 10, digits: 1 });
+    app(app(app(Core::Head(Head::Call), Core::CoreRef(b"#new".to_vec())), Core::Lit(n)), Core::Ref(b"#ctor-self#".to_vec()))
+}
+
+/// Whether an application is `new(…)`'s bottom (`ds.is_new`, #1700).
+fn is_new(f: &Core, a: &Core) -> bool
+    ensures { result ≡ ds.is_new f.now a.now }
+{
+    match f {
+        Core::Head(h) => match a {
+            Core::Ref(x) => same_head(*h, Head::Call) & same(x, b"new"),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// A constructor's tree, each `new(…)` given its callee (`ds.renew`, #1700).
+fn renew(k: usize, c: Core) -> Core
+    ensures { result ≡ ds.renew k c }
+{
+    match c {
+        Core::App(p) => {
+            if is_new(&p.0, &p.1) {
+                return new_head(k);
+            }
+            let (f, a) = *p;
+            app(renew(k, f), renew(k, a))
+        }
+        Core::SsaLet(x, p) => {
+            let (v, b) = *p;
+            Core::SsaLet(x, Box::new((renew(k, v), renew(k, b))))
+        }
+        Core::Assign(x, sp, v) => Core::Assign(x, sp, Box::new(renew(k, *v))),
+        Core::Scope(q, b) => Core::Scope(q, Box::new(renew(k, *b))),
+        Core::LetIn(q, x, p) => {
+            let (v, b) = *p;
+            Core::LetIn(q, x, Box::new((renew(k, v), renew(k, b))))
+        }
+        Core::LoopFor(o, p) => {
+            let (i, b) = *p;
+            Core::LoopFor(o, Box::new((renew(k, i), renew(k, b))))
+        }
+        Core::Seq(p) => {
+            let (a, b) = *p;
+            Core::Seq(Box::new((renew(k, a), renew(k, b))))
+        }
+        Core::Destructure(p, sp) => {
+            let (q, v) = *p;
+            Core::Destructure(Box::new((renew(k, q), renew(k, v))), sp)
+        }
+        Core::Method(f, at, p) => {
+            let (ps, b) = *p;
+            Core::Method(f, at, Box::new((ps, renew(k, b))))
+        }
+        Core::Lambda(f, at, p) => {
+            let (ps, b) = *p;
+            Core::Lambda(f, at, Box::new((ps, renew(k, b))))
+        }
+        other => other,
+    }
+}
+
+/// The constructors' methods before `acc`, those of `cs` taken from the end (`ds.ctors_acc`, #1700).
+fn ctors_acc(n: u64, k: usize, acc: Core, cs: Vec<Expr>) -> Core
+    ensures { result ≡ ds.ctors_acc (ds.dsg n) k acc (reverse cs) }
+{
+    let mut rest = cs;
+    match rest.pop() {
+        Some(c) => ctors_acc(n, k, Core::Seq(Box::new((renew(k, dsg(n, c)), acc))), rest),
+        None => acc,
+    }
+}
+
+/// The constructors' methods, in the order written (`ds.ctors_rev`, #1700).
+fn ctors_core(n: u64, k: usize, cs: Vec<Expr>) -> Core
+    ensures { result ≡ ds.ctors_rev (ds.dsg n) k (reverse cs) }
+{
+    let mut rest = cs;
+    match rest.pop() {
+        Some(c) => ctors_acc(n, k, renew(k, dsg(n, c)), rest),
+        None => Core::Bad,
+    }
+}
+
+/// A struct from its parts (`ds.struct_parts`, #740, #1700).
+fn struct_parts(n: u64, at: usize, m: bool, p: Option<(Vec<u8>, Option<Vec<u8>>)>, f: Option<(Vec<Vec<u8>>, Vec<Option<PType>>, Vec<Expr>)>) -> Core
+    ensures { result ≡ ds.struct_parts (ds.dsg n) at m p f }
 {
     match p {
         Some((t, s)) => match f {
-            Some((ns, ts)) => {
-                if has_dup(&ns) { Core::Bad } else { Core::StructDecl(at, t, s, m, ns, ts) }
+            Some((ns, ts, cs)) => {
+                if has_dup(&ns) {
+                    Core::Bad
+                } else if cs.len() == 0 {
+                    Core::StructDecl(at, t, s, m, ns, ts, true)
+                } else {
+                    let k = ns.len();
+                    Core::Seq(Box::new((Core::StructDecl(at, t, s, m, ns, ts, false), ctors_core(n, k, cs))))
+                }
             }
             None => Core::Bad,
         },
@@ -2283,9 +2445,19 @@ fn struct_parts(at: usize, m: bool, p: Option<(Vec<u8>, Option<Vec<u8>>)>, f: Op
     }
 }
 
+/// The struct's name, for its body's constructors (`ds.sig_name`, #1700).
+fn sig_name(p: &Option<(Vec<u8>, Option<Vec<u8>>)>) -> Vec<u8>
+    ensures { result ≡ ds.sig_name p.now }
+{
+    match p {
+        Some((t, _)) => t.to_vec(),
+        None => Vec::new(),
+    }
+}
+
 /// `struct t <: s … end` and `mutable struct …`, given the latest first (`ds.struct_of`, #740).
-fn struct_of(at: usize, rev: Vec<Expr>) -> Core
-    ensures { result ≡ ds.struct_of at (reverse rev) }
+fn struct_of(n: u64, at: usize, rev: Vec<Expr>) -> Core
+    ensures { result ≡ ds.struct_of (ds.dsg n) at (reverse rev) }
 {
     let mut rest = rev;
     if rest.len() != 3 {
@@ -2295,7 +2467,11 @@ fn struct_of(at: usize, rev: Vec<Expr>) -> Core
     let Some(m) = mutable_of(&f) else { return Core::Bad };
     match rest.pop() {
         Some(sig) => match rest.pop() {
-            Some(body) => struct_parts(at, m, type_sig(sig), struct_fields(body)),
+            Some(body) => {
+                let p = type_sig(sig);
+                let t = sig_name(&p);
+                struct_parts(n, at, m, p, struct_fields(&t, body))
+            }
             None => Core::Bad,
         },
         None => Core::Bad,
@@ -2949,7 +3125,7 @@ fn by_head(n: u64, hd: Head, sp: Span, rev: Vec<Expr>) -> Core
     }
     // `struct t … end` (#740).
     if same_head(hd, Head::Token(TokenKind::KwStruct)) {
-        return struct_of(sp.start, rev);
+        return struct_of(n, sp.start, rev);
     }
     // `x -> body` (#1578).
     if same_head(hd, Head::Token(TokenKind::Arrow)) {

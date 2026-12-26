@@ -119,7 +119,7 @@ Verne does: copies Julia, differs on purpose with its ADR 0001 case, or hasn't r
 | #951 | a closure in the value of a labelled `break` fails | new syntax | ready | not reached: M7 | upstream bug |
 | #961 | `continue` with a label fails in a macro, with the older lowerer only | new syntax | none yet | not reached: macros | upstream bug |
 | #968 | `continue` in a `while` condition is rejected | yes | none yet | RFC 11 has Verne's rule | upstream bug |
-| #971 | invalid definitions are accepted, and `new(a; b=1)` drops `b` | yes | none yet | not reached: inner constructors | upstream bug |
+| #971 | invalid definitions are accepted, and `new(a; b=1)` drops `b` | yes | none yet | Verne refuses `new` with keywords (#1700) | upstream bug |
 | #972 | the last line number in a quoted loop is its first line | yes | none yet | not reached: `Expr` | upstream bug |
 | #974 | declaring the same `typegroup` again makes new types | new syntax | none yet | not reached | upstream bug |
 | #970 | a top-level `catch` can't see what its `try` defined | since 1.12 | none yet | RFC 07 has Verne's rule | upstream bug |

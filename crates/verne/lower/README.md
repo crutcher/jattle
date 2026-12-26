@@ -49,7 +49,7 @@ that scopes don't care about. It adds forms for what they do care about:
 | `destructure p v` | `a, (b, c) = v` (#378): the pattern (a `tuple` head over names and patterns, `pat`), then the value; `local a, b = v` and `global a, b = v` declare each of the pattern's names (`pnames`) first. A left side that is no pattern (`t[1] = v`) stays `=` over its arguments |
 | `fn_decl f` | `function f end` (#656) |
 | `type_decl t s` | `abstract type t end` and `abstract type t <: s end` (#740): the type's name and its supertype's (none: `Any`), read by `type_sig`. Not yet: parametric types and other supertype expressions (`bad`) |
-| `struct_decl t s m ns ts` | `struct t <: s … end` and `mutable struct` (#740): the name and supertype (`type_sig`), whether mutable, the fields' names and types (`fields_of`: `a`, or `a::T` with `T` a parameter's type, `ptype_of`). Not yet: inner constructors, docstrings, parametric types, and a field named twice (Julia's syntax error) (`bad`) |
+| `struct_decl t s m ns ts dc` | `struct t <: s … end` and `mutable struct` (#740): the name and supertype (`type_sig`), whether mutable, the fields' names and types (`items_of`: `a`, or `a::T` with `T` a parameter's type, `ptype_of`), and whether it has the default constructors: with a constructor in its body (`ctor_def`, #1700), `seq` of it and those. Not yet: an inner function that isn't a constructor, `new` with fewer fields or a constructor with `where`, docstrings, parametric types, and a field named twice (Julia's syntax error) (`bad`) |
 | `method f at params body` | `function f(x::T, y) … end` and `f(x) = …` (#656): the name, where the definition starts (`at`, its first byte, which the body's `CodeInfo` keeps as its `site`, #642), a `tuple` head over `param x T`s (`T` a `PType`: a name, `tname`; a curly, `Type{T}`, `Union{…}` or `Tuple{…}`, nested as deep as the parser admits (`CURLY_DEPTH`, its depth; RFC 12, #1248), as its nodes head first, each a name or a head's close of `k`, `tcurly`, #655, #739, #764, which lowering reads each head before its parameters and makes `Core.apply_type` calls innermost first, as Julia does (`curly_ops`, #1925); or a vararg, `tva_any` and `tva`, #739; or a type only Core's path names, `Core.IntrinsicFunction` or `Core.Builtin`, `tcore` (`core_type_expr`, #1650), which lowering reads as Core's global; none for `Any`), the body. An unnamed parameter, `::T` or `::T...` (#2078), is a `param` with `unused_name`, `#unused#` and where its `::` starts: no program can write it, so nothing reads it, and each is a local of its own (Julia's slot has no name). Not yet: defaults, keywords, other computed types (`bad` parameters), a return type, `where` (`bad`) |
 | `bad` | what isn't supported, or no parse gives |
 
@@ -467,8 +467,15 @@ as a method's parameters' (`type_ops`), `declare_struct` and `latestworld`, then
 field's type isn't `Any` (`conv_flags`, `any_flag`) the converting `T(x…)`, its parameters `Any`
 (`any_types`): each typed field is `Base.convert(Core.fieldtype(Main.T, i), x)` before `new`
 (`new_fields`; Julia tests `isa` first, but `convert` gives a value of its type unchanged), both as
-`_defaultctors` defines them (`struct_decl_node`, #740). The callees are qualified, so a program's own
-`convert` can't capture them; `function f end` to `declare_function f`,
+`_defaultctors` defines them (`struct_decl_node`, `default_ctors`, #740). A struct whose body has a
+constructor has none of those (#1700): desugar gives it as the struct (`struct_decl … false`) followed by
+each constructor, `t(x) = …` written as the call method `(#ctor-self#::Type{t})(x) = …` (`ctor_def`) and
+desugared as one (#1850; eval defines it as one of `t`'s), its `new(a…)` calls made `Core.#new(k,
+#ctor-self#, a…)`, `k` the field count (`renew`, `new_head`), which `core_call` lowers by `new_node`: with
+`k` values, each `Base.convert(Core.fieldtype(#ctor-self#, i), a)` (`conv_ops`; Julia converts only a
+typed field's, and `convert(Any, x)` is `x`), then `new_struct` (`new_ops`); another count, unsupported.
+`reval` has no program types, so `Refine`'s `Supp` leaves `Core.#new` out. The callees are qualified, so a
+program's own `convert` can't capture them; `function f end` to `declare_function f`,
 `latestworld`, and `f`'s value (`fn_decl_node`), and a method to those, then `define_method f types k` and `latestworld`
 again, as 1.14 does (`method_node`): its types are `Main`'s names, the value of
 `Core.apply_type(Main.Type, Main.T)` for `Type{T}` (a statement before `define_method`, #655), and
