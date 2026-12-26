@@ -558,6 +558,97 @@ export function strayFiles(run: Runner, cwd: string, base: string): Finding[] {
 
 export interface Finding { check: string; detail: string }
 
+// ---- Stale ports (#2015)
+
+/**
+ * What matches a batch commit to the PR commit it was picked from: its author time and subject, which a
+ * pick keeps, and a hand-resolved pick and a rebase of the batch keep too (its SHA and parent change).
+ */
+export function commitKey(run: Runner, cwd: string, sha: string): string {
+  return git(run, cwd, "log", "-1", "--format=%at%x09%s", sha);
+}
+
+/** A file's blob at a revision, or null if it has none there. */
+function blobAt(run: Runner, cwd: string, rev: string, path: string): string | null {
+  const r = run(["git", "rev-parse", "--verify", "-q", `${rev}:${path}`], cwd);
+  return r.status === 0 ? r.stdout.trim() : null;
+}
+
+/** A commit's changes against its parent, renames found: `D path`, `M path`, `R path new`, and the like. */
+function changesOf(run: Runner, cwd: string, sha: string): { status: string; path: string; to: string | null }[] {
+  return git(run, cwd, "diff", "--name-status", "-M", "--no-color", `${sha}~1`, sha).split("\n").filter(Boolean).map(l => {
+    const [s, a, b] = l.split("\t");
+    return { status: s![0]!, path: a!, to: b ?? null };
+  });
+}
+
+/** The files a batch's commits name as repaired by hand: a line `Repaired: PATH` in any message of `base..HEAD`. */
+export function repairedPaths(run: Runner, cwd: string, base: string): Set<string> {
+  const text = git(run, cwd, "log", "--format=%B", `${base}..HEAD`);
+  return new Set([...text.matchAll(/^Repaired: (\S+)/gm)].map(m => m[1]!));
+}
+
+const short = (run: Runner, cwd: string, revs: string[], path: string) =>
+  git(run, cwd, "log", "--format=%h %s", ...revs, "--", path).split("\n").filter(Boolean).join("; ");
+
+/**
+ * Changes that git merges without a conflict, or a hand repair resolves the wrong way, when a layer
+ * deletes, moves or edits a file that the rest of the batch or `main` treated otherwise (#2015; 12-25):
+ * - **stale port**: a layer deletes a file, or moves or ports it, that `main` or an earlier layer
+ *   changed after the layer's base, so the deletion drops those commits' changes (#1907 deleted
+ *   `binary_check.py` for its TypeScript port after main's file gained the `ENDLESS` check). A move whose
+ *   new file differs from the layer's own carried the change over, and isn't one;
+ * - **edit to a moved or deleted file**: a layer edits a file that `main` or an earlier layer deleted or
+ *   moved, named with where it went (#1931 changed `crate_size_test.py`, which another layer had deleted
+ *   for `crate_dirs_test.py`);
+ * - **moved two ways**: two layers move or delete one file differently (`convert_unsigned.jl`, moved to
+ *   `run/` by #1895).
+ * Each batch commit in `base..HEAD` is matched to its PR commit by `commitKey` in `origins` (key → SHA,
+ * `range --record`'s); one with none (a batch fixup) is left out. The layer's base is that commit's
+ * parent. A file named by a `Repaired: PATH` line in a batch commit's message (`repairedPaths`) is left
+ * out: the lane has made the repair.
+ */
+export function stalePorts(run: Runner, cwd: string, base: string, origins: Map<string, string>): Finding[] {
+  const out: Finding[] = [];
+  const repaired = repairedPaths(run, cwd, base);
+  const moves = new Map<string, { layer: string; to: string | null }[]>();
+  for (const c of git(run, cwd, "rev-list", "--reverse", "--no-merges", `${base}..HEAD`).split("\n").filter(Boolean)) {
+    const o = origins.get(commitKey(run, cwd, c));
+    if (o === undefined) continue;
+    const layer = git(run, cwd, "log", "-1", "--format=%h (%s)", c);
+    for (const { status, path, to } of changesOf(run, cwd, o)) {
+      if (status === "D" || status === "R") {
+        moves.set(path, [...(moves.get(path) ?? []), { layer, to }]);
+        const seen = blobAt(run, cwd, `${o}~1`, path), before = blobAt(run, cwd, `${c}~1`, path);
+        if (repaired.has(path) || before === null || seen === before) continue;
+        // A move whose new file isn't the layer's own took the other side's change with it.
+        if (status === "R" && blobAt(run, cwd, c, to!) !== blobAt(run, cwd, o, to!)) continue;
+        out.push({
+          check: "stale port",
+          detail: `${layer} ${status === "D" ? "deletes" : `moves to ${to}`} ${path}, which changed after the layer's base; ` +
+            `the ${status === "D" ? "deletion" : "move"} drops ${short(run, cwd, [`${c}~1`, "--not", `${o}~1`], path) || "a change"}`,
+        });
+      } else if (status === "M" && !repaired.has(path) && blobAt(run, cwd, `${c}~1`, path) === null) {
+        const gone = git(run, cwd, "log", "--format=%H", "--diff-filter=D", "-1", `${c}~1`, "--not", `${o}~1`, "--", path);
+        const moved = gone === "" ? undefined : changesOf(run, cwd, gone).find(x => x.status === "R" && x.path === path);
+        const by = gone === "" ? "before this layer" : `by ${git(run, cwd, "log", "-1", "--format=%h (%s)", gone)}`;
+        out.push({
+          check: "edit to a moved or deleted file",
+          detail: `${layer} edits ${path}, which was ${moved ? `moved to ${moved.to}` : "deleted"} ${by}: port the edit there`,
+        });
+      }
+    }
+  }
+  for (const [path, ms] of moves) {
+    if (repaired.has(path) || new Set(ms.map(m => m.to ?? "")).size < 2) continue;
+    out.push({
+      check: "moved two ways",
+      detail: `${path}: ${ms.map(m => `${m.layer} ${m.to === null ? "deletes it" : `moves it to ${m.to}`}`).join("; ")}`,
+    });
+  }
+  return out;
+}
+
 /**
  * The top-level AnTT definitions whose brackets don't balance: each one's first line, its name and how
  * many more `(`, `[` or `{` it opens than it closes. A definition runs from a line at column 1 to the
