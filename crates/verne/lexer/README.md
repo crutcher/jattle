@@ -50,8 +50,8 @@ Each function's contract is that it returns what its namesake in the spec return
 lexer that meets the spec: each token takes its first byte and no more than there is (`*-fits`),
 `lex-total` (the lengths add up to the source's: lossless), and `tokens-nonempty`. `End.antt` has
 `lex-no_end`: no token is `EndMarker` (`no_end`), with a lemma `*-real` for each function that makes a
-token. The parser still takes `no_end` as a premise (`parse_all`'s `ends`); using `lex-no_end` there to
-drop it is what #702 has left. The others
+token. `parse_all`, which takes any tokens, keeps `no_end` as a premise of its `ends`; `parse_validated`,
+which lexes for itself, discharges it with `lex-no_end` (#702). The others
 (`Unicode`, `Scan`, `Numbers`, `Literals`, `Stack`, `Kinds`, `Members`) serve the proofs of
 the module of the same name. [`proofs/`](proofs) holds the crate's own answers and loop invariants.
 
