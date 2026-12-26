@@ -519,7 +519,7 @@ def by_comparison(i):
         n = W / "said" / f"{i}.not"
         if not n.exists(): return "not run", "", ""
         n = json.loads(n.read_text())
-        return "too long", f"no answer in {n['limit']} s and {n['room']} GB", ""
+        return "too long", f"no answer in {n['took']:.0f} s, with {n.get('gb') or n['room']} GB", ""
     got = read_answer(json.loads(f.read_text())["out"])
     if got is None: return "not read", "", ""
     verdict, left, ending, out, err = got
@@ -543,10 +543,19 @@ def by_comparison(i):
     k = next((k for k in range(min(len(out), len(want))) if out[k] != want[k]), min(len(out), len(want)))
     return "differs", (f"at byte {k}: {out[max(0, k-30):k+60]!r}, rc1 {want[max(0, k-30):k+60]!r}" if out != want else f"writes the same, and ends otherwise: {ending[:200]}"), moves
 
-def table():
+def table():            # with REPAIRED, another work folder that has some of the programs with a repaired definition: those come from there
+    global W
     from collections import Counter
     names = json.loads((W / "names.json").read_text()); rows = {i: sort_one(i) for i in names if (W / "logs" / f"{i}.export").exists()}
-    (W / "table.tsv").write_text("".join(f"{i}\t{names[i]}\t{c}\t{m}\t{w}\n" for i, (c, w, m) in rows.items()))
+    if "REPAIRED" in os.environ:
+        here, W = W, pathlib.Path(os.environ["REPAIRED"]).resolve()
+        again = {i: sort_one(i) for i in names if (W / "said" / f"{i}.json").exists()}
+        W = here
+        for i in again:
+            if again[i][:2] != rows[i][:2]: print(i, names[i], "|", *rows[i][:2], "->", *again[i][:2])
+        print(len(again), "judged again")
+        rows |= again
+    (W / ("table-repaired.tsv" if "REPAIRED" in os.environ else "table.tsv")).write_text("".join(f"{i}\t{names[i]}\t{c}\t{m}\t{w}\n" for i, (c, w, m) in rows.items()))
     kinds = ["right", "stops", "too long", "differs", "on purpose", "wrapping", "chance", "not wrapped", "not run", "not read"]
     print("| | tried | " + " | ".join(kinds) + " |")
     for part, letters in (("run", "C"), ("unsupported", "U"), ("documentation", "D"), ("all", "CUD")):

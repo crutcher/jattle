@@ -140,14 +140,14 @@ Without the 349 programs that stop at printing a type: 682 of 783, 87.1%. If the
 
 ## What they reach, all of them
 
-**The 1158 programs that the checker answered, 56,295,561 moves**, the same definition as in the counts. In each the notes add up to the moves that the checker counted.
+**The 1163 programs that the checker answered, 56,876,083 moves**, the same definition as in the counts. In each the notes add up to the moves that the checker counted.
 
-- **Written primitives reached: 213 of 310.** `reach.tsv` has each with how often it ran and in how many programs; the 97 with a 0 are the rules that no program reaches: the fast-math
+- **Written primitives reached: 215 of 310.** `reach.tsv` has each with how often it ran and in how many programs; the 95 with a 0 are the rules that no program reaches: the fast-math
   operations, atomic operations on pointers and on fields, the collector's switches, clocks, threads, `ios_*` streams, an `exit`, and single ones such as `udiv_int`, `srem_int` and `ne_int`.
 - **Cases of the step reached: 40 of 45.** The cases are the constructors that `Step.antt` splits on: 12 statements, 2 other things that a task does (a call that comes next, a wait) and 2
   inputs from outside; 12 right sides; 12 outcomes; 5 operands. Not reached: an exception or an event from outside, `cfunction`, an opaque closure, and a program that leaves with `exit`.
   The host here never sends the first two.
-- The thirty that run most (runs, and programs): getfield 1328663 (1138), isa 1005588 (1158), egal 782157 (1138), tuple 594040 (1132), bitcast 505680 (1134), typeassert 476451 (1158), and_int 416542 (1123), typeof 370836 (1133), getglobal 305075 (1140), apply_type 269455 (1144), add_int 261387 (1129), sle_int 238011 (1080), _apply_iterate 227308 (1128), slt_int 163333 (1135), sub_int 160685 (1065), not_int 160648 (1133), fieldtype 142989 (1137), sizeof 128504 (1124), ult_int 102574 (1020), memoryrefnew 80212 (1004), ifelse 78190 (1034), zext_int 77753 (1043), nfields 58791 (1016), neg_int 56809 (1020), shl_int 51251 (1016), lshr_int 44312 (879), or_int 43602 (787), trunc_int 38542 (1158), sext_int 37576 (1158), xor_int 32962 (1031).
+- The thirty that run most (runs, and programs): getfield 1341612 (1143), isa 1017870 (1163), egal 789898 (1143), tuple 599942 (1137), bitcast 509660 (1139), typeassert 481064 (1163), and_int 421636 (1128), typeof 375383 (1138), getglobal 308038 (1145), apply_type 272770 (1149), add_int 263847 (1134), sle_int 239834 (1085), _apply_iterate 229560 (1133), slt_int 164832 (1140), sub_int 162274 (1070), not_int 161944 (1138), fieldtype 144438 (1142), sizeof 129760 (1128), ult_int 103291 (1025), memoryrefnew 80862 (1009), ifelse 78705 (1038), zext_int 78459 (1048), nfields 59119 (1021), neg_int 57360 (1024), shl_int 51692 (1020), lshr_int 44761 (882), or_int 43732 (790), trunc_int 39520 (1163), sext_int 38069 (1163), xor_int 33320 (1035).
 
 ## The attacker's part, and the count after it
 
@@ -163,3 +163,26 @@ A fresh agent got the claims and the files. Each point below was checked again b
   stopped there.
 - Older than the repairs, in `src/Define.antt`, and not repaired: rc1 checks a struct's supertype before its fields; a field of type `Vararg` is a TypeError in rc1 and accepted here; a supertype that is no type is
   told with other words. An image says of a name that `Base` hasn't got that it is a constant without a value, so the hint for it differs.
+
+## The final numbers
+
+**Before the repairs** (definition sha256 `78fee701bdd0`…, `table.tsv`) and **after** them (`2ef5da5941b0`…, `table-repaired.tsv`). After them 214 programs were judged again, on the same images: all that define a struct,
+show an `UndefVarError`, throw anything, or have a statement that is only `nothing`. The others keep their answers.
+
+| | tried | right | stops | no answer | differs | on purpose | wrapping | chance | not wrapped | **right of those that ended or stopped** |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `run`, before | 189 | 154 | 7 | 3 | 16 | 1 | 3 | 0 | 5 | 87.0% |
+| `unsupported`, before | 44 | 37 | 1 | 0 | 0 | 5 | 0 | 0 | 1 | 97.4% |
+| documentation, before | 1008 | 490 | 446 | 6 | 0 | 1 | 1 | 1 | 63 | 52.4% |
+| **all, before** | 1241 | 681 | 454 | 9 | 16 | 7 | 4 | 1 | 69 | **59.2%** (681 of 1,151) |
+| `run`, after | 189 | 170 | 6 | 3 | 0 | 1 | 4 | 0 | 5 | 96.6% |
+| `unsupported`, after | 44 | 37 | 1 | 0 | 0 | 5 | 0 | 0 | 1 | 97.4% |
+| documentation, after | 1008 | 492 | 444 | 6 | 0 | 1 | 1 | 1 | 63 | 52.6% |
+| **all, after** | 1241 | 699 | 451 | 9 | 0 | 7 | 5 | 1 | 69 | **60.8%** (699 of 1,150) |
+
+31 of the 214 changed, each touched by one of the three mistakes: 18 are right now (`run/blocks`, `run/struct_field_type_error`, 14 that end with an `UndefVarError`, and `docs_basedocs-51` and `logging_logging-0`), a warning about
+scope puts `run/undef_local` into *wrapping*, and 12 stop later, at `jl_module_exports_p`. Of the definition's own 220 programs in three files none changed, on the same images.
+
+An error that nobody caught is now also refused if one of its fields hasn't the type that its struct declares, whether the expected value has that field or not (`all_typed` in `definition/tools/running.py`).
+
+**Against the forecast:** `run` 87% (forecast 75%), documentation 52% (50%), all 59% (55%), differ 1.4% (2%), without the stop at printing types 85% (75%), not wrapped 6% (10%), primitives reached 215 (230), cases of the step 89% (85%).
