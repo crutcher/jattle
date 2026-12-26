@@ -6,13 +6,13 @@ from std.Bool use Bool, false, true
 from std.List use List, append-nil, [], ◌++◌, ◌∷◌
 from std.Option use Option, none, some
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
-from julia.State use Cell, Image, Map, Obj, Ref, State, Maker, Ty, Val, undefined, made, start
+from julia.State use Cell, Image, Map, Obj, Ref, State, Ty, Val, undefined, made, start
 use julia.Lists as L
 from julia.Memory use put_cell
 from julia.Rows use unit
 from text.TextBytes use bytes
 from julia.Lists use nth
-from julia.Run use LOW, HIGH, booted
+from julia.Run use booted
 use julia.Verbs as verbs
 from julia.Maps use after, before, get, put, side, side_self
 from julia.Verbs use find_cell, obj_set, stored, Got, got, stopped, perform
@@ -110,43 +110,21 @@ set_is (x ∷ xs) zero c = refl
 set_is (x ∷ xs) (suc i) c = ap (λ l. x ∷ l) (set_is xs i c)
 
 
--- The main task has a single maker and no children. Its count is the
--- vector length, so there is no second copy of that number to keep in sync.
-pub record Space : Type 0 where
-  pub low : ℕ
-  pub high : ℕ
-  pub room : ℕ
+-- The main task has a single maker. Its count is the vector length, so
+-- there is no second copy of that number to keep in sync.
+abbrev pub context : Map Obj → List Obj → State → State
+context p xs s = record (install p xs s) { makers = [ (start 0, record { made = length xs }) ] }
 
-abbrev pub boot : Space
-boot = record { low = LOW; high = HIGH; room = HIGH }
+-- A new object has no address. The definition gives one when a program asks.
+abbrev pub object : Ty → ℕ → List Cell → Obj
+object t n cs = record { type = t; bytes = n; cells = cs; at = none }
 
-abbrev pub maker : Space → ℕ → Maker
-maker sp count = record { made = count; low = sp.low; high = sp.high; children = 0 }
-
-abbrev pub context : Map Obj → List Obj → Space → State → State
-context p xs sp s = record (install p xs s) {
-  makers = [ (start 0, maker sp (length xs)) ]; room = sp.room }
-
-abbrev pub Reserved : Space → ℕ → Space → Option ℕ → Type 0
-Reserved a n b at = (k : ℕ) →
-    let (m, room) = verbs.stretched (maker a k) n a.room in
-    ◌≡◌ {A = Option ℕ × Maker × ℕ} (at, maker b (suc k), b.room) (verbs.address m n, verbs.one_more m n, room)
-
-abbrev pub object : Ty → ℕ → List Cell → Option ℕ → Obj
-object t n cs at = record { type = t; bytes = n; cells = cs; at = at }
-
-pub made_here : (p : Map Obj) (xs : List Obj) (a b : Space) (t : Ty) (n : ℕ) (cs : List Cell)
-    (at : Option ℕ) (s : State) → initial p → Reserved a n b at →
-    (got (name (length xs)), context p (xs ++ [ object t n cs at ]) b s) ≡
-    perform (start 0) (verbs.new t n cs) (context p xs a s)
-made_here p xs a b t n cs at s ok eq =
-    let k = length xs in
-    let next : length (xs ++ [ object t n cs at ]) ≡ suc k = omega (length-append xs [ object t n cs at ]) in
-    let update : (Option ℕ × Maker × ℕ) → State = λ r. record s {
-        heap = put (name k) (object t n cs r.0) (materialize p xs);
-        makers = [ (start 0, r.1) ]; room = r.2 } in
-    rw (next, appended p xs (object t n cs at) ok)
-       (ap (λ r. (got (name k), update r)) (eq k))
+pub made_here : (p : Map Obj) (xs : List Obj) (t : Ty) (n : ℕ) (cs : List Cell) (s : State) → initial p →
+    (got (name (length xs)), context p (xs ++ [ object t n cs ]) s) ≡
+    perform (start 0) (verbs.new t n cs) (context p xs s)
+made_here p xs t n cs s ok =
+    let next : length (xs ++ [ object t n cs ]) ≡ suc (length xs) = omega (length-append xs [ object t n cs ]) in
+    rw (next, appended p xs (object t n cs) ok) refl
 
 -- The boot task is itself a start reference. The first allocation
 -- therefore needs no conversion or sorting of the program's objects.
@@ -157,12 +135,18 @@ add_task ((start (suc n), o) ∷ p) u ok =
   let earlier : side (start 0) (start (suc n)) ≡ before = grind in rw earlier ok
 add_task ((made r n, o) ∷ p) u bad = absurd bad
 
+-- Boot clears the image's addresses and keeps every name.
+no_addresses : (p : Map Obj) → initial p → initial (L.each (λ q. (q.0, record q.1 { at = none })) p)
+no_addresses [] ok = tt
+no_addresses ((start n, o) ∷ p) ok = no_addresses p ok
+no_addresses ((made r n, o) ∷ p) bad = absurd bad
+
 pub boot_prefix : (im : Image) (f : Val) (args : List Val) →
     initial im.heap → initial (booted im f args).heap
-boot_prefix im f args ok = add_task im.heap _ ok
+boot_prefix im f args ok = add_task (L.each (λ q. (q.0, record q.1 { at = none })) im.heap) _ (no_addresses im.heap ok)
 
 pub at_boot : (im : Image) (f : Val) (args : List Val) →
-    let s = booted im f args in context s.heap [] boot s ≡ s
+    let s = booted im f args in context s.heap [] s ≡ s
 at_boot im f args =
   let s = booted im f args in
   ap (λ h. record s { heap = h }) (append-nil s.heap)

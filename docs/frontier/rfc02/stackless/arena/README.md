@@ -7,12 +7,12 @@ number are the two indices for a read or write. Neither lookup walks the
 previous objects. The vectors hold the types from
 [transcribe](../../transcribe/README.md).
 
-Start with `Heap::new()` and `Space::boot()`. Call `make` with the type,
+Start with `Heap::new()`. Call `make` with the type,
 number of simulated bytes and cells. Keep the returned index. Use `read` to
 borrow a cell, `load` to copy its value and `put_cell` to replace one cell.
 A load can also throw for an uninitialized cell or stop at a missing cell.
-Allocation reserves the definition's header and rounds the size up to 16
-bytes. An object can still have a name when there is no address for it.
+A new object has no address. The definition gives one when a program first
+asks (`Verbs.publish`), and so far this library has no such operation.
 
 For Int64 fields, `new_int` makes a one-field object, `read_int` accepts
 only an initialized Int64 that fits a word and `write_int` checks bounds
@@ -49,11 +49,11 @@ nice -n 19 bazel test --jobs=2 //docs/frontier/rfc02/stackless/arena/...
 nice -n 19 bazel run --jobs=2 //docs/frontier/rfc02/stackless/arena/bench:arena_bench
 ```
 
-The tests cover address gaps, stretch rollover, invalid indices,
-uninitialized cells, separate objects and arrays. The benchmark uses
+The tests cover names, invalid indices, uninitialized cells, separate
+objects and arrays. The benchmark uses
 [bench](../../../../../crates/rattle/bench/README.md). Both heaps load the
 same last Int64 at two sizes. `read` only borrows a cell. `read_int` also
 checks its type and extracts the bits. The last timing includes creating
 and dropping 1,024 single-cell objects. Its name gives the inline byte
-sizes of an object, a cell, a map entry, the heap and its address state.
+sizes of an object, a cell, a map entry and the heap.
 Those sizes exclude spare capacity and allocations behind the values.

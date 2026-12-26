@@ -9,9 +9,10 @@ from julia.Rows use bool
 from julia.State use Arg, Rhs, arg, call, return, gotoifnot, Thread, Task, Doing, Frame, State, Stmt, Val, calling, quiet, start, statement
 from julia.Choice use ours
 from julia.Lists use at1
+from julia.Moves use on_end_is
 from julia.Calls use Here, Next, becomes, enters, gives, returns, run_call
-from julia.Step use operand, evaluated, does, outcome, settled, done, here, move, put_value
-from julia.Verbs use give, got, perform
+from julia.Step use attempt, complete, operand, evaluated, outcome, settled, done, here, move, put_value
+from julia.Verbs use Do, give, got, on_end, perform
 from basis.Frames use state, task, world
 
 pub data Change : Type 0 where
@@ -44,21 +45,38 @@ Executes d f op c = (fs : List Frame) →
   perform (start 0) (done (context statement (f ∷ fs) f.world) fs f op) (active d (f ∷ fs))
     ≡ (got (next f fs c), active d (f ∷ fs))
 
+-- A move completes what it attempted. None of these four ends asks for more.
+completed : (T : Task) (d : Do Next) (f : Frame) (fs : List Frame) (c : Change) (s : State) →
+    perform (start 0) d s ≡ (got (next f fs c), s) →
+    perform (start 0) (on_end d (complete (start 0) T)) s ≡ (got (next f fs c), s)
+completed T d f fs c s e = on_end_is (start 0) d (complete (start 0) T) s
+    ∙ ap (λ p. perform (start 0) (complete (start 0) T p.0) p.1) e ∙ plain c
+  where
+    plain : (c : Change) → perform (start 0) (complete (start 0) T (got (next f fs c))) s ≡ (got (next f fs c), s)
+    plain (answer v) = refl
+    plain (push g) = refl
+    plain (branch n) = refl
+    plain (back v) = refl
+
 pub whole : (d : Bool) (f : Frame) (fs : List Frame) (op : Stmt) (c : Change) →
     at1 f.body.code f.pc ≡ some op → f.afterwards ≡ none → Executes d f op c →
     move ours 0 quiet (active d (f ∷ fs)) ≡ effect d f fs c
-whole d f fs op (answer v) h a p = ap (λ z. settled 0 th (outcome (start 0) t z.0) z.1) e
+whole d f fs op c h a p = ap (λ z. settled 0 th (outcome (start 0) t z.0) z.1)
+    (completed t (attempt ours th t statement quiet) f fs c (active d (f ∷ fs)) e) ∙ after fs c
   where
     th : Thread
     th = record { number = 0; runs = start 0; next = none }
     t : Task
     t = task statement (f ∷ fs)
-    e : perform (start 0) (does ours th t statement quiet) (active d (f ∷ fs)) ≡ (got (gives v), active d (f ∷ fs))
+    e : perform (start 0) (attempt ours th t statement quiet) (active d (f ∷ fs)) ≡ (got (next f fs c), active d (f ∷ fs))
     e = rw h (p fs)
-whole d f fs op (push g) h a p = rw (h, p fs) refl
-whole d f fs op (branch n) h a p = rw (h, p fs) refl
-whole d f [] op (back v) h a p = rw (h, p [], a) refl
-whole d f (g ∷ gs) op (back v) h a p = rw (h, p (g ∷ gs), a) refl
+    after : (fs : List Frame) (c : Change) →
+      settled 0 th (outcome (start 0) (task statement (f ∷ fs)) (got (next f fs c))) (active d (f ∷ fs)) ≡ effect d f fs c
+    after fs (answer v) = refl
+    after fs (push g) = refl
+    after fs (branch n) = refl
+    after [] (back v) = rw a refl
+    after (g ∷ gs) (back v) = rw a refl
 
 -- Reusable by the initial call and by statements. The same world is checked
 -- at both uses, and the stack and running task are arbitrary.
@@ -98,4 +116,11 @@ test d f a true n h fs = rw h refl
 
 pub initial : (d : Bool) (v : Val) (vs : List Val) (f : Frame) → Calls d v vs (push f) →
     move ours 0 quiet (state d (calling v vs (world d)) [] none) ≡ active d [ f ]
-initial d v vs f p = rw (p (calling v vs (world d)) f [] []) refl
+initial d v vs f p = ap (λ z. settled 0 th (outcome (start 0) t z.0) z.1)
+    (completed t (run_call (context (calling v vs (world d)) [] (world d)) v vs) f [] (push f) (state d (calling v vs (world d)) [] none)
+      (p (calling v vs (world d)) f [] []))
+  where
+    th : Thread
+    th = record { number = 0; runs = start 0; next = none }
+    t : Task
+    t = task (calling v vs (world d)) []
