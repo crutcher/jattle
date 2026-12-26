@@ -687,6 +687,62 @@ fn typed_set(n: &[u8], h: u32, v: &Value, p: &mut Process) -> Outcome
     }
 }
 
+/// `v` as a value of the type with handle `h`, for `setglobal!` of Main's typed global `n` (`rf.isa_h`,
+/// #2352): `v` if it is one, else 1.14's `TypeError`.
+fn isa_h(n: &[u8], h: u32, v: &Value, ds: &mut Defs) -> Outcome
+    ensures { result ≡ (rf.isa_h n.now h v.now ds.old).0 }
+    ensures defs { ds.new ≡ (rf.isa_h n.now h v.now ds.old).1 }
+{
+    let before = ds.store.len();
+    let found = lookup_type(&mut ds.store, v);
+    if ds.store.len() != before {
+        ds.cache = new_cache();
+    }
+    match found {
+        Some(k) => {
+            if k >= 4294967296 {
+                return Outcome::Thrown(Exception::Unsupported);
+            }
+            if is_subtype(&ds.store, &ds.decls, k as u32, h) {
+                Outcome::Ok(v.clone())
+            } else {
+                let mut place: Vec<u8> = Vec::new();
+                base::print::append(&mut place, b"setglobal! of global binding `Main.");
+                base::print::append(&mut place, n);
+                base::print::append(&mut place, b"`");
+                let mut shown: Vec<u8> = Vec::new();
+                show_type(&ds.store, &ds.decls, h, &mut shown);
+                Outcome::Thrown(Exception::TypeErrorIn(Box::new(place), Box::new(Vec::new()), Box::new(shown), Box::new(v.clone())))
+            }
+        }
+        None => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+/// `setglobal!` of Main's typed global (`rf.checked_set`, #2352): as `typed_set`, by `isa_h`.
+fn checked_set(n: &[u8], h: u32, v: &Value, p: &mut Process) -> Outcome
+    ensures { result ≡ (rf.checked_set n.now h v.now p.old).0 }
+    ensures { p.new ≡ (rf.checked_set n.now h v.now p.old).1 }
+{
+    match isa_h(n, h, v, &mut p.defs) {
+        Outcome::Ok(w) => {
+            process::set_kind(&mut p.globals, n, process::BindingKind::Typed(h, Some(w.clone())));
+            Outcome::Ok(w)
+        }
+        Outcome::Thrown(e) => Outcome::Thrown(e),
+    }
+}
+
+/// A typed global of Main assigned through the module (`rf.typed_store_p`, #2352): `setproperty!`
+/// converts, `setglobal!` checks.
+fn typed_store_p(a: (bool, Vec<u8>, u32, Value), p: &mut Process) -> Outcome
+    ensures { result ≡ (rf.typed_store_p a p.old).0 }
+    ensures { p.new ≡ (rf.typed_store_p a p.old).1 }
+{
+    let (cv, n, h, v) = a;
+    if cv { typed_set(&n, h, &v, p) } else { checked_set(&n, h, &v, p) }
+}
+
 /// An assignment to a global of Main that `assignable` refused (`rf.store_typed`, #2351): a typed one's,
 /// converted; any other, `assign_error`'s exception.
 pub fn store_typed(n: &[u8], v: &Value, p: &mut Process) -> Outcome
@@ -1081,6 +1137,10 @@ pub fn run_builtin(n: &[u8], vs: &[Value], p: &mut Process) -> Outcome
     if builtins::proc_op(builtins::op_of(n)) {
         // A call on a module (#2352), on Main's bindings.
         if crate::modules::is_module_call(builtins::op_of(n), vs) {
+            // A typed global, stored through the definitions (`rf.typed_store_p`).
+            if let Some(a) = crate::modules::typed_target(builtins::op_of(n), vs, &p.globals) {
+                return typed_store_p(a, p);
+            }
             let r = crate::modules::module_call(builtins::op_of(n), vs, &p.globals);
             // The global it assigns, if any (`rf.main_assign`).
             if let Some((x, v)) = crate::modules::module_store(builtins::op_of(n), vs, &p.globals) {

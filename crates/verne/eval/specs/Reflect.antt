@@ -373,6 +373,26 @@ typed_set n h v p = elim (convert_h h v (Process.defs p)).0 [
   | thrown e ↦ (thrown e, set_defs (convert_h h v (Process.defs p)).1 p)
 ]
 
+-- `v` as a value of the type whose handle is `h`, for `setglobal!` of Main's typed global `n` (#2352): `v`
+-- itself if it is one (its type, interned, a subtype), else 1.14's `TypeError` ("in setglobal! of global
+-- binding `Main.n`, expected T, got a value of type U"). No conversion.
+abbrev pub isa_h : List ℕ → ℕ → Value → Defs → Outcome × Defs
+isa_h n h v ds = with_type (λ st k. cond (sa.is_sub st (Defs.decls ds) k h) (ok v)
+    (thrown (type_error_in (bytes "setglobal! of global binding `Main." ++ n ++ bytes "`") [] (show_type st (Defs.decls ds) h) v)))
+  (t.lookup_v (Defs.store ds) v) ds
+
+-- `setglobal!` of Main's typed global (#2352): as `typed_set`, by `isa_h` in place of `convert_h`.
+abbrev pub checked_set : List ℕ → ℕ → Value → Process → Outcome × Process
+checked_set n h v p = elim (isa_h n h v (Process.defs p)).0 [
+  | ok w ↦ (ok w, set_globals (set_kind n (typed h (some w)) (Process.globals p)) (set_defs (isa_h n h v (Process.defs p)).1 p))
+  | thrown e ↦ (thrown e, set_defs (isa_h n h v (Process.defs p)).1 p)
+]
+
+-- A typed global of Main assigned through the module (`md.typed_target`, #2352): `setproperty!`
+-- converts (`typed_set`), `setglobal!` checks (`checked_set`).
+abbrev pub typed_store_p : Bool × List ℕ × ℕ × Value → Process → Outcome × Process
+typed_store_p a p = cond a.0 (typed_set a.1 a.2 a.3 p) (checked_set a.1 a.2 a.3 p)
+
 abbrev pub store_typed : List ℕ → Value → Process → Outcome × Process
 store_typed n v p = elim (type_held (find n (Process.globals p))) [
   | some h ↦ typed_set n h v p
@@ -632,15 +652,19 @@ heap_args ds h n vs = cond (ops.is_println (b.op_of n) || ops.is_print (b.op_of 
 
 -- A builtin in any state whose definitions and heap the lens `dh` sees (#864), and whose Main bindings
 -- `gl` reads: a call on a module (`Modules.is_module_call`, #2352) on those bindings, the state kept but
--- for the global it assigns (`Modules.module_store`), which `wr` sets;
+-- for the global it assigns (`Modules.module_store`), which `wr` sets, or the typed global it assigns
+-- (`Modules.typed_target`), which `ts` stores through the definitions;
 -- any other process operation zoomed onto the definitions and heap; any other a read of the heap through
 -- `magnify` (`print`'s arguments, `heap_args`), then the call on what it gives, with what it prints
 -- written by `pr`. `run_builtin` (a process) and `eval`'s `named_call` (the tree evaluator's state) are
 -- its instances.
-abbrev pub run_builtin_at : {S : Type 0} → Lens S (Defs × List Cell) → (S → List Global) → (List ℕ → Value → S → S) → (List ℕ → S → S) → List ℕ → List Value → S → Outcome × S
-run_builtin_at dh gl wr pr n vs s = cond (b.proc_op (b.op_of n))
+abbrev pub run_builtin_at : {S : Type 0} → Lens S (Defs × List Cell) → (S → List Global) → (List ℕ → Value → S → S) → (Bool × List ℕ × ℕ × Value → S → Outcome × S) → (List ℕ → S → S) → List ℕ → List Value → S → Outcome × S
+run_builtin_at dh gl wr ts pr n vs s = cond (b.proc_op (b.op_of n))
   (cond (md.is_module_call (b.op_of n) vs)
-    (md.module_call (b.op_of n) vs (gl s), elim (md.module_store (b.op_of n) vs (gl s)) [ | some a ↦ wr a.0 a.1 s | none ↦ s ])
+    (elim (md.typed_target (b.op_of n) vs (gl s)) [
+      | some a ↦ ts a s
+      | none ↦ (md.module_call (b.op_of n) vs (gl s), elim (md.module_store (b.op_of n) vs (gl s)) [ | some a ↦ wr a.0 a.1 s | none ↦ s ])
+    ])
     (zoom dh (λ q. call_process n vs q.0 q.1) s))
   (elim (magnify dh (λ q. heap_args (Defs.decls q.0) q.1 n vs) s) [
     | some ws ↦ (b.call_full n ws, pr (b.printed n ws) s)
@@ -655,7 +679,7 @@ main_assign n v p = set_globals (assign n v (Process.globals p)) p
 -- other on its values alone (`b.call_full`, `print`'s arguments read from the heap), with what it
 -- prints written.
 abbrev pub run_builtin : List ℕ → List Value → Process → Outcome × Process
-run_builtin n vs p = run_builtin_at process_dh Process.globals main_assign printed n vs p
+run_builtin n vs p = run_builtin_at process_dh Process.globals main_assign typed_store_p printed n vs p
 
 -- ---- `Core.apply_type` (#655, #739), on the definitions: `eval_ir`'s `apply_type_m`, and a curly
 -- value's (#740, layer 4)
