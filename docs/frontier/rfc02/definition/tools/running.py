@@ -10,11 +10,11 @@ from julia.State use
     Cell, Datum, Ending, Request, State, Text, Ty, Val, Vals, answers, bytes, clock, empty, entropy, event, every, exits, gap, more, named, number, only, quiet, read,
     ref, returned, struct, system, type, typ, uncaught, write
 from julia.Known use String
-from julia.Types use alike, given, same_ty, same_val
+from julia.Types use alike, field_types, given, isa_type, same_ty, same_val
 from julia.Lists use all_of, join, len, nth, same
 from julia.Maps use get, same_ref
 from julia.Choice use ours
-from julia.Rows use Choice, Judge, nobody, unsettled
+from julia.Rows use Choice, Judge, Verdict, holds, nobody, unsettled
 from julia.Run use booted
 from julia.Step use move
 from julia.Meaning use view
@@ -136,8 +136,20 @@ abbrev right : State → Ending → Val → Bool
 right s (returned v) w = as_expected s v w
 right s _ w = false
 
+-- An expected exception leaves out what can't be compared, such as a world. So whatever it leaves out, each field has to have the type that its struct declares.
+abbrev is_yes : Verdict → Bool
+is_yes holds = true
+is_yes v = false
+
+abbrev all_typed : State → List Ty → Vals → Bool
+all_typed s (t ∷ ts) (more v vs) = is_yes (ours.sub s.defs (isa_type v) t) && all_typed s ts vs
+all_typed s (t ∷ ts) (gap vs) = all_typed s ts vs
+all_typed s [] (more v vs) = false
+all_typed s ts vs = true
+
 abbrev thrown : State → Ending → Val → Bool
-thrown s (uncaught (ref t r)) (struct u ws) = same_ty t u && elim (get r s.heap) [ some o ↦ all_expected s (from_cells o.cells) ws | none ↦ false ]
+thrown s (uncaught (ref t r)) (struct u ws) = same_ty t u && elim (get r s.heap) [ some o ↦ all_typed s (field_types s.defs t) (from_cells o.cells) && all_expected s (from_cells o.cells) ws | none ↦ false ]
+thrown s (uncaught (struct t vs)) (struct u ws) = same_type s t u && all_typed s (field_types s.defs t) vs && all_expected s vs ws
 thrown s (uncaught v) w = as_expected s v w
 thrown s _ w = false
 

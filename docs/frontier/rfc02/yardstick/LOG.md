@@ -148,3 +148,18 @@ Without the 349 programs that stop at printing a type: 682 of 783, 87.1%. If the
   inputs from outside; 12 right sides; 12 outcomes; 5 operands. Not reached: an exception or an event from outside, `cfunction`, an opaque closure, and a program that leaves with `exit`.
   The host here never sends the first two.
 - The thirty that run most (runs, and programs): getfield 1328663 (1138), isa 1005588 (1158), egal 782157 (1138), tuple 594040 (1132), bitcast 505680 (1134), typeassert 476451 (1158), and_int 416542 (1123), typeof 370836 (1133), getglobal 305075 (1140), apply_type 269455 (1144), add_int 261387 (1129), sle_int 238011 (1080), _apply_iterate 227308 (1128), slt_int 163333 (1135), sub_int 160685 (1065), not_int 160648 (1133), fieldtype 142989 (1137), sizeof 128504 (1124), ult_int 102574 (1020), memoryrefnew 80212 (1004), ifelse 78190 (1034), zext_int 77753 (1043), nfields 58791 (1016), neg_int 56809 (1020), shl_int 51251 (1016), lshr_int 44312 (879), or_int 43602 (787), trunc_int 38542 (1158), sext_int 37576 (1158), xor_int 32962 (1031).
+
+## The attacker's part, and the count after it
+
+A fresh agent got the claims and the files. Each point below was checked again before it went in.
+- **12 of the 15 programs with a warning on stream 2 are right after all.** `show_inputs.jl` itself assigned a plain `x` in a `try` at top level, which warns once an example has made a global `x`. With
+  names that no example has, rc1 prints no warning, and `channels-1` prints what the definition says. Only `C142`, `C144` and `C188` warn by themselves.
+- **15 programs carried mistake 3 unseen.** They end with an `UndefVarError` that nobody caught, and an expected exception leaves its world out, since rc1's worlds have other numbers. Now its type counts.
+- **"Chance" hid 4 stops.** A stop is one whatever rc1 prints each time.
+- **"Can't be wrapped" hid 5 programs** that the exporter dropped when its own answer wasn't rc1's (`JUDGE_ANYWAY=1` keeps them, since rc1's own answer is compared anyway): a stop, two or three deliberate
+  differences (`@boundscheck`, `Base.return_types`, one NaN), and one chance.
+- Not compared, in 90 programs that end with an error nobody caught: the text that rc1 prints for it. In `C119` and `C120` the message isn't compared either, since rc1 builds it lazily.
+- The primitives and cases that programs reach: recomputed from the notes, the same numbers. "Reached" means called: `jl_toplevel_eval_in` and `jl_get_module_of_binding` were only reached by programs that
+  stopped there.
+- Older than the repairs, in `src/Define.antt`, and not repaired: rc1 checks a struct's supertype before its fields; a field of type `Vararg` is a TypeError in rc1 and accepted here; a supertype that is no type is
+  told with other words. An image says of a name that `Base` hasn't got that it is a constant without a value, so the hint for it differs.

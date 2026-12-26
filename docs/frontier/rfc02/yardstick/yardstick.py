@@ -182,14 +182,14 @@ def judge():
     # ROUNDS: gigabytes, seconds, at once
     rounds = [tuple(map(int, r.split(":"))) for r in os.environ.get("ROUNDS", "5:1000:6,10:1000:3,20:1000:1").split(",")]
     todo = [i[3:] for i in images if i.startswith("Run") and wanted(i[3:])]
-    known = {}
+    known, called = {}, json.loads((W / "names.json").read_text()) if (W / "names.json").exists() else {}
     if (HERE / "needs.tsv").exists():
         for r in (HERE / "needs.tsv").read_text().split("\n")[1:]:
-            if r: known[r.split("\t")[0]] = float(r.split("\t")[5])
+            if r: known[r.split("\t")[1]] = float(r.split("\t")[5])       # by name: a new program shifts the numbers
     most = max(r for r, _, _ in rounds)
     for room, limit, at_once in rounds:
         def one(i):
-            if room < min(known.get(i, 0), most): return       # it's known to need more than this round gives
+            if room < min(known.get(called.get(i), 0), most): return       # it's known to need more than this round gives
             f = said / f"{i}.json"
             tried = json.loads((said / f"{i}.not").read_text()) if (said / f"{i}.not").exists() else dict(room=0, limit=0)
             if f.exists() or tried["room"] >= room and (tried["limit"] >= limit or "ResourceLimit" in tried.get("err", "")): return     # more time gives no more room
@@ -495,17 +495,23 @@ def read_answer(text):       # what the checker printed: its verdict, the moves 
 
 # Read by hand, each against what rc1 prints. The class that a comparison gives them would be wrong.
 FUSED, ONE_NAN = "`muladd` rounds once here (DECISIONS.md, 3), so another number is printed", "there is one NaN here, without a sign or a payload (DECISIONS.md, 3)"
-BY_HAND = dict(U020=("on purpose", FUSED), U022=("on purpose", FUSED), U021=("on purpose", ONE_NAN), U023=("on purpose", ONE_NAN),
-    C177=("right", "rc1's own message is this one; the expected value in the image is the exporter's mistake"))
+BOUNDS, INFERRED = "`@boundscheck` always runs here (DECISIONS.md, 10)", "`Base.return_types` and what asks it says `Any` about something that the program made (DECISIONS.md)"
+# By name, since a new program shifts the numbers.
+BY_HAND = {"unsupported/boundscheck": ("on purpose", BOUNDS), "array-13": ("on purpose", INFERRED), "run/intrinsics": ("on purpose", ONE_NAN),
+    "unsupported/intrinsic_top_level_muladd": ("on purpose", FUSED), "unsupported/intrinsic_value_muladd": ("on purpose", FUSED), "unsupported/intrinsic_top_level_profile": ("on purpose", ONE_NAN), "unsupported/intrinsic_value_profile": ("on purpose", ONE_NAN),
+    "cmd-0": ("stops", 'unsupported: "jl_global_event_loop" (it writes two lines in either order, by chance, and this is the beginning of one)'),
+    "run/type_error": ("right", "rc1's own message is this one; the expected value in the image is the exporter's mistake")}
 
+CALLED = json.loads((W / "names.json").read_text()) if (W / "names.json").exists() else {}
 def sort_one(i):         # its class, why, and its moves
     c, why, moves = by_comparison(i)
-    return (*BY_HAND[i], moves) if i in BY_HAND and "AS_COMPARED" not in os.environ and c in ("differs", "stops") else (c, why, moves)
+    name = CALLED[i]
+    return (*BY_HAND[name], moves) if name in BY_HAND and "AS_COMPARED" not in os.environ and c in ("differs", "stops", "wrapping") else (c, why, moves)
 
 def by_comparison(i):
     a, b = json.loads((W / "rc1" / f"{i}.json").read_text())
     want, log = bytes(a["out"]), (W / "logs" / f"{i}.export").read_text().split("\n")[0]
-    if (a["out"], a["status"]) != (b["out"], b["status"]): return "chance", "rc1 itself prints something else each time", ""
+    same_twice = (a["out"], a["status"], a["err"]) == (b["out"], b["status"], b["err"])
     if log.startswith("CANT over"): return "too long", log[5:] + " of the exporter's", ""
     if log.startswith("CANT"): return "not wrapped", log[5:], ""
     f = W / "said" / f"{i}.json"
@@ -521,7 +527,9 @@ def by_comparison(i):
     if verdict == 3: return "too long", f"not over after {MOVES} moves", moves
     m = re.match(r"some \(*stops \(?(\w+)(.*)", ending)
     if m:           # what it had written has to be a beginning of what rc1 wrote
-        return ("stops" if want.startswith(out) else "differs"), f"{m.group(1)}: {m.group(2).strip(' ()')[:300]}" + ("" if want.startswith(out) else f"; after writing {out[-80:]!r}"), moves
+        begins = want.startswith(out) or bytes(b["out"]).startswith(out)
+        return ("stops" if begins else "differs"), f"{m.group(1)}: {m.group(2).strip(' ()')[:300]}" + ("" if begins else f"; after writing {out[-80:]!r}"), moves
+    if not same_twice: return "chance", "rc1 itself prints something else each time", moves
     # Every byte counts, also of what looks like an address: Julia writes any `UInt64` that way. What an uncaught error prints is rc1's own doing after the program:
     # here the exception is compared, field by field, and the untouched run has to end with status 1.
     uncaught, printed = re.match(r"some \(*uncaught", ending) is not None, a["err"]

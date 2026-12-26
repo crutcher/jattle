@@ -1240,7 +1240,10 @@ function batch(file, outdir)
         endings = alone(file)
         for p in programs
             said = get(endings, string(nameof(p.f)), "doesn't end")
-            p.defines && p.stops_at == "" && p.why == "" && said != ending(p.ended, p.wrote) && (p.why = string("not judged: the toy ", ending(p.ended, p.wrote), ", and rc1 ", said))
+            p.defines && p.stops_at == "" && p.why == "" && said != ending(p.ended, p.wrote) && begin
+                note = string("the toy ", ending(p.ended, p.wrote), ", and rc1 ", said)
+                haskey(ENV, "JUDGE_ANYWAY") ? (p.note = note) : (p.why = "not judged: " * note)      # for a caller that has rc1's own answer
+            end
         end
     end
     settle!(programs)
