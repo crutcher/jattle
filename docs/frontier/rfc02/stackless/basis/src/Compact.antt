@@ -1,0 +1,147 @@
+-- A compact, monomorphic image. One ordinary function type per entry.
+-- Its position is its identity. Metadata unused by these instructions is empty.
+from Prim.Native.Nat use ℕ, suc, ◌+◌
+from std.Bool use Bool, cond, false
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+use julia.Known as K
+use julia.Names as N
+use julia.State as S
+from julia.State use Body, Decl, Event, Image, Stmt, Ty, Val, bits, empty, named, plain, primitive, start, struct, typ
+from julia.Types use pack
+from julia.Run use HIGH, LOW
+from julia.Fields use memory_of
+from text.TextBytes use bytes
+from julia.Lists use all_of, each, join, len
+
+pub data Profile : Type 0 where
+  nullary : Profile
+  integer : Profile
+  integers : Profile
+  boolean : Profile
+  narrow : Profile
+  identity32 : Profile
+  boxed : Profile
+  vector : Profile
+  filling : Profile
+  vectors : Profile
+
+abbrev pub box_type : Ty
+box_type = named 115 empty
+
+abbrev pub memory : Ty
+memory = memory_of K.Int64
+
+abbrev pub params : Profile → List Ty
+params nullary = []
+params integer = [ K.Int64 ]
+params integers = [ K.Int64, K.Int64 ]
+params boolean = [ K.Bool ]
+params narrow = [ S.only (typ K.Int32), K.Int64 ]
+params identity32 = [ S.only (typ K.Int32), K.Int32 ]
+params boxed = [ box_type, K.Int64 ]
+params vector = [ memory ]
+params filling = [ memory, K.Int64 ]
+params vectors = [ memory, memory ]
+
+pub record Routine : Type 0 where
+  pub kind : Profile
+  pub slots : List ℕ
+  pub code : List Stmt
+
+pub record Notice : Type 0 where
+  pub symbol : ℕ
+  pub cell : ℕ
+  pub strong : Bool
+
+abbrev pub notice : Notice → Event
+notice x = let r = S.made (start 0) x.cell in
+  S.means 2 [ x.symbol ] (cond x.strong (S.variable r K.Any) (S.declared r))
+
+-- Newest first. A fresh binding extends the history without replacing
+-- names or methods visible to older frames.
+abbrev pub history : List Notice → List Event → List Event
+history [] es = es
+history (x ∷ xs) es = join (history xs es) [ notice x ]
+
+pub record Table : Type 0 where
+  pub methods : List Routine
+  pub globals : List Val
+  pub objects : S.Map S.Obj
+  pub maker : S.Maker
+  pub room : ℕ
+  pub delta : List Notice
+
+abbrev pub table : List Routine → List Val → Table
+table ms vs = record { methods = ms; globals = vs; objects = []; delta = []; room = HIGH;
+  maker = record { made = 0; low = LOW; high = HIGH; children = 0 } }
+
+-- The primitive widths and builtin tags used by this fragment. Other
+-- declarations reserve numbers only. User functions follow the builtins.
+abbrev decl : S.Kind → Option N.Builtin → Decl
+decl k b = record { name = []; home = 0; params = []; super = some K.Any; fields = []; types = [];
+  consts = []; atomics = []; kind = k; builtin = b }
+
+abbrev pub ordinary : Decl
+ordinary = decl (plain 0) none
+
+abbrev single : Decl
+single = record ordinary { kind = S.mutable 1; fields = [ bytes "value" ]; types = [ K.Int64 ] }
+
+abbrev buffer : Decl
+buffer = record ordinary { kind = S.mutable 2; fields = [ bytes "length", bytes "ptr" ]; types = [ K.Int64, K.Any ] }
+
+abbrev pub declarations : ℕ → List Decl
+declarations n = join (all_of 12 ordinary) (
+  decl (primitive 8) none ∷ ordinary ∷ ordinary ∷ decl (primitive 32) none ∷ decl (primitive 64) none ∷
+  join (all_of 15 ordinary) (buffer ∷ join (all_of 79 ordinary) (
+    decl (plain 0) (some N.egal) ∷ decl (plain 0) (some N.isa) ∷ decl (plain 0) (some N.typeassert) ∷
+    single ∷ decl (plain 0) (some N.getfield) ∷ decl (plain 0) (some N.setfield) ∷
+    decl (plain 0) (some N.memorynew) ∷ decl (plain 0) (some N.memoryrefnew) ∷
+    decl (plain 0) (some N.memoryrefget) ∷ decl (plain 0) (some N.memoryrefset) ∷
+    decl (plain 0) (some N.declare_global) ∷ decl (plain 0) (some N.get_binding_type) ∷
+    decl (plain 0) (some N.setglobal) ∷ decl (plain 0) (some N.tuple) ∷ all_of n ordinary)))
+
+abbrev pub number : ℕ → ℕ
+number i = 126 + i
+
+abbrev pub object : ℕ → Val
+object i = struct (named i empty) empty
+
+abbrev pub fn : ℕ → Val
+fn i = object (number i)
+
+abbrev pub intr : ℕ → Val
+intr i = bits K.IntrinsicFunction i
+
+abbrev pub body : Routine → Body
+body r = record { name = []; home = 0; file = []; nargs = suc (len (params r.kind)); isva = false; statics = [];
+  slots = all_of (len r.slots) []; lines = []; code = r.code }
+
+abbrev pub types : ℕ → Profile → List Ty
+types i p = named (number i) empty ∷ params p
+
+abbrev pub tuple : List Ty → Ty
+tuple ts = named K.Tuple′ (pack (each typ ts))
+
+abbrev pub method : ℕ → Routine → S.Method
+method i r = record { sig = tuple (types i r.kind); name = []; home = 0; body = some (body r);
+  generator = none; object = start (suc i); table = none }
+
+abbrev pub constants : ℕ → List Val → List Event
+constants j [] = []
+constants j (v ∷ vs) = S.means j [] (S.constant (some v)) ∷ constants (suc j) vs
+
+abbrev pub events : ℕ → List Routine → List Val → List Event
+events i [] vs = constants 0 vs
+events i (r ∷ rs) vs = S.adds (method i r) ∷ events (suc i) rs vs
+
+abbrev pub program : Table → Image
+program d = record { heap = []; defs = record {
+    types = declarations (len d.methods); modules = []; events = events 0 d.methods d.globals } }
+
+abbrev pub live : Table → S.Defs
+live d = record (program d).defs { events = history d.delta (program d).defs.events }
+
+abbrev pub world : Table → ℕ
+world d = len (program d).defs.events

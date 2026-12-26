@@ -1,18 +1,17 @@
 //! Fetch and evaluate one instruction, without changing any frame.
-use crate::data::{Change, Frame, Method, Name, Op, Rhs, Source, Word};
+use crate::data::{Change, Frame, Table, Op, Rhs, Source, Word};
 use crate::data::Op::{Eval, Ret};
 use crate::data::Rhs::{Global, Two};
 use crate::data::Source::{Slot, Ssa};
-use crate::code::code;
-use transcribe::bits::{add64, slt64};
+use crate::choose::{Args, call};
 ghost { use julia.State as S };
-ghost { use basis.Frames as B };
+ghost { use basis.Compact as B };
 ghost { use julia.Lists as L };
 
 pub fn fetch(f: &Frame) -> Option<Op>
     ensures { (op : _) → result ≡ Some op → L.at1 f.now.body.code f.now.pc ≡ Some op }
 {
-    let xs = code(f.method);
+    let xs = &f.routine.code;
     if f.pc == 0 || f.pc > xs.len() {
         return None;
     }
@@ -28,7 +27,7 @@ fn cell(xs: &[Option<Word>], n: usize) -> Option<Word>
     xs[n - 1]
 }
 
-fn read(f: &Frame, a: Source) -> Option<Word>
+pub fn read(f: &Frame, a: Source) -> Option<Word>
     ensures { specs.Fetched f.now a result }
 {
     match a {
@@ -38,142 +37,51 @@ fn read(f: &Frame, a: Source) -> Option<Word>
     }
 }
 
-/// Each arm is a constant binding at the checked world of this image.
-fn global(d: bool, f: &Frame, name: Name) -> Option<Change>
-    requires { f.now.world ≡ B.world d }
-    ensures { specs.Evaluated d f.now (S.arg name) result }
-{
-    if d {
-        match name {
-            Name::Lt => return Some(Change::Answer(Word::SltInt)),
-            Name::Down => return Some(Change::Answer(Word::F)),
-            Name::DownMinus => return Some(Change::Answer(Word::SubInt)),
-            _ => return None,
-        }
-    }
-    match name {
-        Name::Greater => return Some(Change::Answer(Word::Greater)),
-        Name::Less => return Some(Change::Answer(Word::Less)),
-        Name::Plus => return Some(Change::Answer(Word::Plus)),
-        Name::Minus => return Some(Change::Answer(Word::Minus)),
-        Name::Equal => return Some(Change::Answer(Word::Equal)),
-        Name::Different => return Some(Change::Answer(Word::Different)),
-        Name::Negate => return Some(Change::Answer(Word::Negate)),
-        Name::G => return Some(Change::Answer(Word::G)),
-        Name::Egal => return Some(Change::Answer(Word::Egal)),
-        Name::AddInt => return Some(Change::Answer(Word::AddInt)),
-        Name::SubInt => return Some(Change::Answer(Word::SubInt)),
-        Name::SltInt => return Some(Change::Answer(Word::SltInt)),
-        Name::NotInt => return Some(Change::Answer(Word::NotInt)),
-        _ => None,
-    }
-}
-
-fn binary(m: Method, v: Word, x: Word, y: Word) -> Frame
-    ensures { result ≡ B.binary m v x y }
-{
-    Frame { method: m, pc: 1, slots: vec![Some(v), Some(x), Some(y)], vals: vec![None, None, None] }
-}
-
-fn blank(n: usize) -> Vec<Option<Word>>
-    ensures { result ≡ L.all_of n None }
-{
-    let mut xs = Vec::with_capacity(n);
-    for i in 0..n {
-        xs.push(None);
-    }
-    xs
-}
-
-/// Match both the callee and the argument types. The proof reduces the
-/// original judge at those types with both integer values still unknown.
-pub fn call2(d: bool, v: Word, x: Word, y: Word) -> Option<Change>
-    ensures { specs.Chosen d v [ x, y ] result }
-{
-    let Word::Int(a) = x else { return None; };
-    let Word::Int(b) = y else { return None; };
-    match v {
-        Word::SltInt => return Some(Change::Answer(Word::Bool(slt64(a, b)))),
-        Word::SubInt => return Some(Change::Answer(Word::Int(a.wrapping_sub(b)))),
-        _ => (),
-    }
-    if d { return None; }
-    match v {
-        Word::AddInt => return Some(Change::Answer(Word::Int(add64(a, b)))),
-        Word::Egal => return Some(Change::Answer(Word::Bool(a == b))),
-        Word::Plus => return Some(Change::Push(binary(Method::Plus, v, x, y))),
-        Word::Minus => return Some(Change::Push(binary(Method::Minus, v, x, y))),
-        Word::Greater => return Some(Change::Push(binary(Method::Greater, v, x, y))),
-        Word::Less => return Some(Change::Push(binary(Method::Less, v, x, y))),
-        Word::Equal => return Some(Change::Push(binary(Method::Equal, v, x, y))),
-        Word::Different => return Some(Change::Push(Frame {
-            method: Method::Different, pc: 1, slots: vec![Some(v), Some(x), Some(y)], vals: blank(5),
-        })),
-        Word::Gcds => return Some(Change::Push(Frame {
-            method: Method::Gcds, pc: 1, slots: vec![Some(v), Some(x), Some(y), None, None], vals: blank(24),
-        })),
-        _ => None,
-    }
-}
-
-pub fn call1(d: bool, v: Word, x: Word) -> Option<Change>
-    ensures { specs.Chosen d v [ x ] result }
-{
-    if d {
-        match (v, x) {
-            (Word::F, Word::Int(_)) => return Some(Change::Push(Frame {
-                method: Method::Down, pc: 1, slots: vec![Some(v), Some(x)], vals: blank(10),
-            })),
-            _ => return None,
-        }
-    }
-    match (v, x) {
-        (Word::NotInt, Word::Bool(b)) => return Some(Change::Answer(Word::Bool(!b))),
-        (Word::Negate, Word::Bool(_)) => return Some(Change::Push(Frame {
-            method: Method::Negate, pc: 1, slots: vec![Some(v), Some(x)], vals: blank(3),
-        })),
-        (Word::G, Word::Int(_)) => return Some(Change::Push(Frame {
-            method: Method::G, pc: 1, slots: vec![Some(v), Some(x)], vals: blank(3),
-        })),
-        (Word::F, Word::Int(_)) => return Some(Change::Push(Frame {
-            method: Method::F, pc: 1, slots: vec![Some(v), Some(x)], vals: blank(9),
-        })),
-        (Word::Sum, Word::Int(_)) => return Some(Change::Push(Frame {
-            method: Method::Sum, pc: 1, slots: vec![Some(v), Some(x), None, None], vals: blank(16),
-        })),
-        _ => None,
-    }
-}
-
-fn eval(d: bool, f: &Frame, r: Rhs) -> Option<Change>
-    requires { f.now.world ≡ B.world d }
-    ensures { specs.Evaluated d f.now r result }
+fn eval(d: &Table, f: &Frame, r: Rhs) -> Option<Change>
+    requires { B.world d.now ≤ f.now.world }
+    ensures { specs.Evaluated d.now f.now r result }
 {
     match r {
-        Global(name) => return global(d, f, name),
+        Rhs::Object(_) => return None,
+        Global(i) => {
+            if i >= d.globals.len() { return None; }
+            return Some(Change::Answer(d.globals[i]));
+        }
+        Rhs::Zero(a) => return call(d, f.world, read(f, a)?, Args::Zero),
         Rhs::Read(a) => match read(f, a) {
             Some(x) => return Some(Change::Answer(x)),
             None => return None,
         },
         Two(a, b, e) => match (read(f, a), read(f, b), read(f, e)) {
-            (Some(v), Some(x), Some(y)) => return call2(d, v, x, y),
+            (Some(v), Some(x), Some(y)) => return call(d, f.world, v, Args::Two(x, y)),
             _ => return None,
         },
         Rhs::One(a, b) => match (read(f, a), read(f, b)) {
-            (Some(v), Some(x)) => return call1(d, v, x),
+            (Some(v), Some(x)) => return call(d, f.world, v, Args::One(x)),
             _ => return None,
         },
     }
 }
 
-pub fn execute(d: bool, f: &Frame, op: Op) -> Option<Change>
-    requires { f.now.world ≡ B.world d }
-    ensures { specs.Done d f.now op result }
+pub fn execute(d: &Table, f: &Frame, op: Op) -> Option<Change>
+    requires { B.world d.now ≤ f.now.world }
+    ensures { specs.Done d.now f.now op result }
 {
     match op {
         Eval(r) => return eval(d, f, r),
         Op::Assign(_, r) => return eval(d, f, r),
         Op::Goto(n) => return Some(Change::Branch(n)),
+        Op::Enter(n) => return Some(Change::Guard(n)),
+        Op::Latest => return Some(Change::Refresh(crate::choose::latest(d)?)),
+        Op::Leave => {
+            if f.handlers.is_empty() { return None; }
+            return Some(Change::Unguard);
+        }
+        Op::Skip => {
+            if f.pc == usize::MAX { return None; }
+            return Some(Change::Branch(f.pc + 1));
+        }
+        Op::Stop => return None,
         Op::Test(a, n) => match read(f, a) {
             Some(Word::Bool(b)) => {
                 if f.pc == usize::MAX { return None; }

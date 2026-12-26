@@ -1,0 +1,158 @@
+-- New global names are interned as one-element texts. Existing image
+-- constants have empty names. Only fresh declarations succeed here.
+from Prim.Native.Nat use ℕ, suc
+from native.Bool use eqb
+from std.Bool use true, false, Bool, cond, ◌&&◌
+from std.List use List, [], ◌∷◌, reverse, reverse-cons, ◌++◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+use julia.State as S
+use julia.Known as K
+use julia.Verbs as V
+use julia.Globals as G
+use basis.Compact as C
+from julia.State use Event, Frame, Val, start, lit
+from julia.Lists use join, len, upto
+from julia.Rows use bool, unit, int
+from julia.Calls use gives, Next
+from julia.Globals use own
+from basis.Compact use Notice, Routine, Table, constants, events, history, live, notice, object
+from basis.Effect use active, Read
+from basis.Objects use Before, name
+
+abbrev pub Clear : ℕ → List Notice → Type 0
+Clear n [] = Unit {0}
+Clear n (x ∷ xs) = (eqb n x.symbol ≡ false) × Clear n xs
+
+old : (n i : ℕ) (vs : List Val) → own 2 [ n ] (constants i vs) ≡ none
+old n i [] = refl
+old n i (v ∷ vs) = rw (old n (suc i) vs, by_index (eqb 2 i)) refl
+  where
+    by_index : (k : Bool) → (k && false) ≡ false
+    by_index true = refl
+    by_index false = refl
+
+missing : (n i : ℕ) (rs : List Routine) (vs : List Val) → own 2 [ n ] (events i rs vs) ≡ none
+missing n i [] vs = old n 0 vs
+missing n i (r ∷ rs) vs = missing n (suc i) rs vs
+
+later : (n : ℕ) (es : List Event) (x : Notice) → eqb n x.symbol ≡ false →
+  own 2 [ n ] (join es [ notice x ]) ≡ own 2 [ n ] es
+later n [] x p = rw p refl
+later n (S.means i y a ∷ es) x p = rw (later n es x p) refl
+later n (_ ∷ es) x p = later n es x p
+
+fresh : (n : ℕ) (xs : List Notice) (es : List Event) → Clear n xs → own 2 [ n ] (history xs es) ≡ own 2 [ n ] es
+fresh n [] es p = refl
+fresh n (x ∷ xs) es p = rw (later n (history xs es) x p.0) (fresh n xs es p.1)
+
+same_types : (ts : List S.Decl) → join ts [] ≡ ts
+same_types [] = refl
+same_types (t ∷ ts) = ap (λ xs. t ∷ xs) (same_types ts)
+
+abbrev pub declare : ℕ → Bool → S.Rhs
+declare n b = S.call [ S.lit (object 122), S.lit (S.def K.Module 2), S.lit (S.sym [ n ]), S.lit (bool b) ]
+
+abbrev pub added : Table → ℕ → ℕ → Bool → Table
+added d n i b = record d { delta = record { symbol = n; cell = i; strong = b } ∷ d.delta }
+
+pub rule : (d t : Table) (f : Frame) (n i : ℕ) (b : Bool) → Clear n d.delta →
+    ((fs : List Frame) → V.perform (start 0) (V.new K.Binding 0 [ none ]) (active d (f ∷ fs))
+      ≡ (V.got (name i), active t (f ∷ fs))) →
+    Before d f (declare n b) (added t n i b) unit
+rule d t f n i b clear alloc fs =
+  let h : own 2 [ n ] (live d).events ≡ none = rw (fresh n d.delta (events 0 d.methods d.globals) clear) (missing n 0 d.methods d.globals) in
+  rw (h, weak b, strong b) (go b)
+  where
+    weak : (s : Bool) → (eqb (cond s 1 0) 0 && false) ≡ false
+    weak true = refl
+    weak false = refl
+    strong : (s : Bool) → eqb (cond s 1 0) 1 ≡ s
+    strong true = refl
+    strong false = refl
+    projection : Bool → V.Got S.Ref × S.State → V.Got Next × S.State
+    projection s z = elim z.0 [
+      V.got r ↦ (V.got (gives unit), V.with_defs [] [] [ S.means 2 [ n ] (cond s (S.variable r K.Any) (S.declared r)) ] z.1)
+      | V.threw e ↦ (V.threw e, z.1)
+      | V.stopped e ↦ (V.stopped e, z.1) ]
+    go : (s : Bool) → projection s (V.perform (start 0) (V.new K.Binding 0 [ none ]) (active d (f ∷ fs)))
+        ≡ (V.got (gives unit), active (added t n i s) (f ∷ fs))
+    go s = ap (projection s) (alloc fs) ∙ (rw (same_types (live t).types) refl)
+
+-- Scan in allocation order. The last matching event wins, just as it
+-- does for own. Only use this lookup at the most recent world.
+abbrev pub scan : ℕ → List Notice → Option Notice → Option Notice
+scan n [] old = old
+scan n (x ∷ xs) old = scan n xs (cond (eqb n x.symbol) (some x) old)
+
+last-event : (n : ℕ) (xs : List Notice) (x : Notice) (old : Option Notice) →
+  scan n (xs ++ [ x ]) old ≡ cond (eqb n x.symbol) (some x) (scan n xs old)
+last-event n [] x old = refl
+last-event n (y ∷ ys) x old = last-event n ys x (cond (eqb n y.symbol) (some y) old)
+
+abbrev pub meaning : Notice → S.Meaning
+meaning x = cond x.strong (S.variable (name x.cell) K.Any) (S.declared (name x.cell))
+
+recent : (n : ℕ) (es : List Event) (x : Notice) → eqb n x.symbol ≡ true →
+  own 2 [ n ] (join es [ notice x ]) ≡ some (meaning x)
+recent n [] x p = rw p (yes x.strong (name x.cell))
+  where
+    yes : (b : Bool) (r : S.Ref) →
+      G.a_meaning (cond b (S.variable r K.Any) (S.declared r)) ≡ some (cond b (S.variable r K.Any) (S.declared r))
+    yes false r = refl
+    yes true r = refl
+recent n (S.means m y a ∷ es) x p = rw (recent n es x p) refl
+recent n (_ ∷ es) x p = recent n es x p
+
+lookup : (n : ℕ) (ns : List Notice) (es : List Event) (x : Notice) → scan n (reverse ns) none ≡ some x →
+  own 2 [ n ] (history ns es) ≡ some (meaning x)
+lookup n [] es x h = absurd (grind only h)
+lookup n (y ∷ ys) es x h =
+  let k = rw (reverse-cons y ys, last-event n (reverse ys) y none) at h in
+  go (eqb n y.symbol) refl k (lookup n ys es x)
+  where
+    go : (b : Bool) → eqb n y.symbol ≡ b → cond b (some y) (scan n (reverse ys) none) ≡ some x →
+      (scan n (reverse ys) none ≡ some x → own 2 [ n ] (history ys es) ≡ some (meaning x)) →
+      own 2 [ n ] (history (y ∷ ys) es) ≡ some (meaning x)
+    go true p h rest =
+      let q : x ≡ y = grind only h in
+      rw q (recent n (history ys es) y p)
+    go false p h rest = later n (history ys es) y p ∙ rest h
+
+at-end : (es : List Event) → upto (len es) es ≡ es
+at-end [] = refl
+at-end (x ∷ xs) = ap (λ ys. x ∷ ys) (at-end xs)
+
+abbrev pub Found : Table → Frame → ℕ → Notice → Type 0
+Found d f n x = own 2 [ n ] (upto f.world (live d).events) ≡ some (meaning x)
+
+pub found : (d : Table) (f : Frame) (n : ℕ) (x : Notice) → f.world ≡ len (live d).events →
+  scan n (reverse d.delta) none ≡ some x → Found d f n x
+found d f n x w h = rw (w, at-end (live d).events) (lookup n d.delta (C.program d).defs.events x h)
+
+abbrev pub query : ℕ → S.Rhs
+query n = S.call [ lit (object 123), lit (S.def K.Module 2), lit (S.sym [ n ]) ]
+abbrev pub store : ℕ → S.Arg → S.Rhs
+store n a = S.call [ lit (object 124), lit (S.def K.Module 2), lit (S.sym [ n ]), a ]
+abbrev pub fetch : ℕ → S.Rhs
+fetch n = S.arg (S.global 2 [ n ])
+
+pub ask : (d : Table) (f : Frame) (n i : ℕ) (b : Bool) →
+    Found d f n (record { symbol = n; cell = i; strong = b }) →
+    Before d f (query n) d (S.typ K.Any)
+ask d f n i true h fs = rw h refl
+ask d f n i false h fs = rw h refl
+
+pub set : (d t : Table) (f : Frame) (n i : ℕ) (b : Bool) (a : S.Arg) (x : ℕ) →
+    Found d f n (record { symbol = n; cell = i; strong = b }) → Read f a (int x) →
+    ((fs : List Frame) → V.stored (name i) 0 (some (int x)) (active d (f ∷ fs)) ≡ active t (f ∷ fs)) →
+    Before d f (store n a) t (int x)
+set d t f n i true a x h g p fs = rw (g, h, p fs) refl
+set d t f n i false a x h g p fs = rw (g, h, p fs) refl
+
+pub get : (d : Table) (f : Frame) (n i : ℕ) (b : Bool) (x : ℕ) →
+    Found d f n (record { symbol = n; cell = i; strong = b }) →
+    ((fs : List Frame) → V.find_cell (name i) 0 (active d (f ∷ fs)) ≡ some (some (int x))) →
+    Before d f (fetch n) d (int x)
+get d f n i true x h p fs = rw (h, p fs) refl
+get d f n i false x h p fs = rw (h, p fs) refl

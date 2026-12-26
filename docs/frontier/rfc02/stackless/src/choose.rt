@@ -1,0 +1,116 @@
+//! The table is filled by the image loader. Each entry names one exact
+//! argument profile. Select.antt proves the direct lookup against all events.
+use crate::data::{Change, Frame, Profile, Routine, Table, Word};
+use crate::data::Word::{Bool, I32, Int, Type};
+use core::marker::Model;
+use std::rc::Rc;
+ghost { use basis.Compact as C };
+ghost { use basis.Dispatch as D };
+ghost { use julia.Lists as L };
+ghost { from julia.Calls use padded };
+ghost { from julia.Types use looked_up };
+ghost { from julia.State use Val };
+
+#[derive(Clone, Copy)]
+pub enum Args { Zero, One(Word), Two(Word, Word) }
+
+impl Model for Args {
+    ghost Value = { List Val };
+    ghost Zero = { [] };
+    ghost One = { λ x. [ x ] };
+    ghost Two = { λ x y. [ x, y ] };
+}
+
+pub fn args(xs: &[Word]) -> Option<Args>
+    ensures { (vs : _) → result ≡ Some vs → xs.now ≡ vs }
+{
+    if xs.is_empty() { return Some(Args::Zero); }
+    if xs.len() == 1 { return Some(Args::One(xs[0])); }
+    if xs.len() == 2 { return Some(Args::Two(xs[0], xs[1])); }
+    None
+}
+
+pub fn world_of(d: &Table) -> Option<usize>
+    ensures { result ≡ cond (ltb (C.world d.now) (2 ^ 64)) (Some (C.world d.now)) None }
+{
+    d.methods.len().checked_add(d.globals.len())
+}
+
+fn accepts(p: Profile, vs: Args) -> bool
+    ensures { result ≡ true → L.each looked_up vs ≡ C.params p }
+{
+    match (p, vs) {
+        (Profile::Nullary, Args::Zero) => return true,
+        (Profile::Integer, Args::One(Int(_))) => return true,
+        (Profile::Integers, Args::Two(Int(_), Int(_))) => return true,
+        (Profile::Boolean, Args::One(Bool(_))) => return true,
+        (Profile::Narrow, Args::Two(Type(15), Int(_))) => return true,
+        (Profile::Identity32, Args::Two(Type(15), I32(_))) => return true,
+        (Profile::BoxInt, Args::Two(Word::Boxed(_, false), Int(_))) => return true,
+        (Profile::Vector, Args::One(Word::Memory(_))) => return true,
+        (Profile::Filling, Args::Two(Word::Memory(_), Int(_))) => return true,
+        (Profile::Vectors, Args::Two(Word::Memory(_), Word::Memory(_))) => return true,
+        _ => false,
+    }
+}
+
+fn blank(n: usize) -> Vec<Option<Word>>
+    ensures { result ≡ L.all_of n None }
+{
+    let mut xs = Vec::with_capacity(n);
+    for i in 0..n { xs.push(None); }
+    xs
+}
+
+fn pad(mut xs: Vec<Option<Word>>, n: usize) -> Vec<Option<Word>>
+    ensures { result ≡ padded n xs }
+{
+    while xs.len() < n { xs.push(None); }
+    xs
+}
+
+fn slots(f: Word, args: Args) -> Vec<Option<Word>>
+    ensures { result ≡ Some f ∷ L.each Some args }
+{
+    match args {
+        Args::Zero => return vec![Some(f)],
+        Args::One(x) => return vec![Some(f), Some(x)],
+        Args::Two(x, y) => return vec![Some(f), Some(x), Some(y)],
+    }
+}
+
+fn enter(r: &Rc<Routine>, i: usize, w: usize, vs: Args) -> Frame
+    ensures { result ≡ D.fresh r.now i w vs }
+{
+    Frame {
+        routine: r.clone(), method: i, world: w, pc: 1,
+        slots: pad(slots(Word::Fn(i), vs), r.slots.len()),
+        vals: blank(r.code.len()), handlers: Vec::new(),
+    }
+}
+
+pub fn call(d: &Table, w: usize, v: Word, vs: Args) -> Option<Change>
+    requires { C.world d.now ≤ w }
+    ensures { specs.Chosen d.now w v vs result }
+{
+    if let Word::Fn(i) = v {
+        if i >= d.methods.len() { return None; }
+        let r = &d.methods[i];
+        if !accepts(r.kind, vs) { return None; }
+        return Some(Change::Push(enter(r, i, w, vs)));
+    }
+    None
+}
+
+pub fn valid_world(d: &Table, w: usize) -> bool
+    ensures { result ≡ true → C.world d.now ≤ w }
+{
+    let Some(first) = world_of(d) else { return false; };
+    first <= w
+}
+
+pub fn latest(d: &Table) -> Option<usize>
+    ensures { (w : _) → result ≡ Some w → w ≡ L.len (C.live d.now).events }
+{
+    world_of(d)?.checked_add(d.delta.len())
+}

@@ -4,9 +4,10 @@
 
 pub mod data;
 mod execute;
-mod code;
+mod choose;
 mod stack;
-pub use stack::apply;
+mod objects;
+mod primitive;
 
 use data::{Change, Machine, Mode};
 use core::marker::Model;
@@ -15,7 +16,7 @@ use transcribe::data::Val;
 
 ghost { use basis.Prefix as P };
 ghost { use julia.Run as start };
-ghost { from basis.Frames use program };
+ghost { from basis.Compact use program, world, table };
 ghost { use julia.State as S };
 
 #[derive(Drop)]
@@ -79,8 +80,7 @@ fn quiet(log: &[(usize, Input)], n: usize) -> bool
     }
 }
 
-/// Try one logged move. Other drivers can share the same refusal and stopping rules.
-pub fn tick(s: &mut Machine, log: &[(usize, Input)], n: usize, b: usize) -> Option<Reason>
+fn tick(s: &mut Machine, log: &[(usize, Input)], n: usize, b: usize) -> Option<Reason>
     ensures { specs.Tick s.old log.now n b s.new result }
 {
     if s.over.is_some() {
@@ -103,19 +103,11 @@ fn step(s: &mut Machine) -> bool
 {
     if s.over.is_some() { return false; }
     match &s.mode {
-        Mode::Going => return stack::statement(s.deep, &mut s.stack, &mut s.over),
-        Mode::First(d, v, x) => {
-            if s.deep != *d || !s.stack.is_empty() { return false; }
-            if let Some(Change::Push(f)) = execute::call1(*d, *v, *x) {
-                s.stack.push(f);
-                s.mode = Mode::Going;
-                return true;
-            }
-            false
-        }
-        Mode::Pair(d, v, x, y) => {
-            if s.deep != *d || !s.stack.is_empty() { return false; }
-            if let Some(Change::Push(f)) = execute::call2(*d, *v, *x, *y) {
+        Mode::Going => return stack::statement(&mut s.table, &mut s.stack, &mut s.over),
+        Mode::First(v, xs, w) => {
+            if !s.stack.is_empty() || choose::world_of(&s.table) != Some(*w) { return false; }
+            let Some(vs) = choose::args(xs) else { return false; };
+            if let Some(Change::Push(f)) = choose::call(&s.table, *w, *v, vs) {
                 s.stack.push(f);
                 s.mode = Mode::Going;
                 return true;
@@ -126,16 +118,11 @@ fn step(s: &mut Machine) -> bool
     }
 }
 
-
-/// Julia begins by calling the entry point in the last world of the selected image.
-pub fn pair(deep: bool, v: data::Word, x: data::Word, y: data::Word) -> Machine
-    ensures { result ≡ start.booted (program deep) v [ x, y ] }
+/// Start a new call in the final world of this table.
+pub fn boot(methods: Vec<std::rc::Rc<data::Routine>>, globals: Vec<data::Word>, v: data::Word, args: Vec<data::Word>) -> Option<Machine>
+    ensures { let d = table methods globals in result ≡ cond (ltb (world d) (2 ^ 64)) (Some (start.booted (program d) v args)) None }
 {
-    Machine { deep, mode: Mode::Pair(deep, v, x, y), stack: Vec::new(), over: None }
-}
-
-pub fn first(deep: bool, v: data::Word, x: data::Word) -> Machine
-    ensures { result ≡ start.booted (program deep) v [ x ] }
-{
-    Machine { deep, mode: Mode::First(deep, v, x), stack: Vec::new(), over: None }
+    let d = data::Table { methods, globals, heap: arena::Heap::new(), space: arena::Space::boot(), delta: Vec::new() };
+    let w = choose::world_of(&d)?;
+    Some(Machine { table: d, mode: Mode::First(v, args, w), stack: Vec::new(), over: None })
 }

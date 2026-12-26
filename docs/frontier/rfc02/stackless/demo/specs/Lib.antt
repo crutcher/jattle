@@ -1,79 +1,31 @@
-from RattleGenerated.Prelude use ℕ, Bool, cond, eqb, ltb, leb, true, false, Option, Some, None, List, [], ◌∷◌, ◌++◌, ◌≡◌
-from Prim.Native.Nat use ◌^◌, ◌-◌, ◌%◌
-from native.List use get_or, length
+from RattleGenerated.Prelude use ℕ, Bool, true, false, cond, eqb, ltb, Option, Some, None, List, [], ◌∷◌, ◌++◌, ◌≡◌
+from Prim.Native.Nat use ◌^◌, ◌-◌
+from native.List use length
 from text.TextBytes use bytes
 from Rattle.nat.specs use read
-from Rattle.facts.specs.Lemmas.Bytes use same_bytes
-from Rattle.demo.types use Job
-from julia.State use Text, State, Val, Ending, returned, bits, named, empty, start, quiet, happens
+from julia.State use Text, State, Frame, Ending, returned, struct, bits, named, empty, start
 from julia.Maps use get
 from Rattle.base.specs.Print use decimal, decimal_wide, print_int
 from basis.Prefix use Reason, over, waiting, budget, uncovered, Report
-from julia.Meaning use Log
-from Rattle.checkpoint.specs use decoded, blocks
-from julia.Run use booted
-from julia.Rows use int
-from basis.Frames use program, fn
+from Rattle.checkpoint.specs use decoded
 
--- A budget or a nonnegative word fits in 64 bits. A minus sign introduces
--- an Int64 magnitude, including the one at the signed minimum.
 abbrev pub number : Text → Option ℕ
-number s = elim (read 10 s) [
-    Some n ↦ cond (ltb n (2 ^ 64)) (Some n) None
-  | None ↦ None ]
+number s = elim (read 10 s) [ Some n ↦ cond (ltb n (2 ^ 64)) (Some n) None | None ↦ None ]
 
-abbrev pub integer : Text → Option Val
-integer [] = None
-integer (c ∷ cs) = cond (eqb c 45)
-  (elim (number cs) [
-      Some n ↦ cond (leb n (2 ^ 63)) (Some (int ((2 ^ 64 - n) % 2 ^ 64))) None
-    | None ↦ None ])
-  (elim (number (c ∷ cs)) [ Some n ↦ Some (int n) | None ↦ None ])
-
-abbrev pub job : State → Bool → Bool → Option Job
-job s e w = Some (record { machine = Some s; event = e; save = w })
-
-abbrev pub unary : Text → Val → Option Job
-unary name x =
-  let sum = booted (program false) (fn 172) [ x ] in
-  cond (same_bytes name (bytes "f")) (job (booted (program false) (fn 113) [ x ]) false false)
-  (cond (same_bytes name (bytes "s")) (job sum false false)
-  (cond (same_bytes name (bytes "save")) (job sum false true)
-  (cond (same_bytes name (bytes "event")) (job sum true false)
-  (cond (same_bytes name (bytes "down")) (job (booted (program true) (fn 113) [ x ]) false false)
-  (cond (same_bytes name (bytes "gap")) (job (booted (program false) (fn 116) [ x ]) false false) None)))))
-
-abbrev pub binary : Text → Val → Val → Option Job
-binary name x y =
-  cond (same_bytes name (bytes "gcds")) (job (booted (program false) (fn 189) [ x, y ]) false false)
-  (cond (same_bytes name (bytes "add")) (job (booted (program false) (fn 116) [ x, y ]) false false) None)
-
-abbrev pub resume : List Text → Bool
-resume a = cond (eqb (length a) 3) (same_bytes (get_or a 2 []) (bytes "resume")) false
-
-abbrev pub call : List Text → Option Job
-call a = let name = get_or a 2 [] in
-  cond (resume a) (Some (record { machine = None; event = false; save = false }))
-  (cond (ltb (length a) 4) None
-    (elim (integer (get_or a 3 [])) [
-        None ↦ None
-      | Some x ↦ cond (eqb (length a) 4) (unary name x)
-        (cond (eqb (length a) 5)
-          (elim (integer (get_or a 4 [])) [ None ↦ None | Some y ↦ binary name x y ]) None) ]))
-
--- argv includes the program name at index zero.
-abbrev pub parse : List Text → Option (ℕ × Job)
-parse a = cond (ltb (length a) 3) None (elim (number (get_or a 1 [])) [
-    None ↦ None
-  | Some n ↦ elim (call a) [ None ↦ None | Some j ↦ Some (n, j) ] ])
-
--- Only integer endings have a result field in this binary.
 abbrev pub returned_word : Option Ending → Option ℕ
 returned_word (Some (returned (bits (named i empty) n))) = cond (eqb i 16) (Some n) None
 returned_word _ = None
 
-abbrev pub frames : State → ℕ
-frames s = elim (get (start 0) s.tasks) [ Some t ↦ length t.stack | None ↦ 0 ]
+abbrev pub is_unit : Option Ending → Bool
+is_unit (Some (returned (struct (named i empty) empty))) = eqb i 11
+is_unit _ = false
+
+abbrev pub frames : State → List Frame
+frames s = elim (get (start 0) s.tasks) [ Some t ↦ t.stack | None ↦ [] ]
+
+abbrev pub position : List Frame → ℕ × ℕ
+position [] = (0, 0)
+position (f ∷ fs) = (elim f.method [ Some (start n) ↦ n - 1 | _ ↦ 0 ], f.pc)
 
 abbrev pub label : Reason → Text
 label over = bytes "over"
@@ -85,29 +37,17 @@ abbrev pub with_result : Text → Option ℕ → Text
 with_result line None = line
 with_result line (Some w) = (line ++ bytes " result ") ++ print_int w
 
-abbrev pub line : State → ℕ → Reason → ℕ → Text
-line s n r ns =
+abbrev pub line : State → ℕ → Reason → ℕ → ℕ → Text
+line s n r load ns =
   let moves = (label r ++ bytes " moves ") ++ decimal n in
-  let count = (moves ++ bytes " frames ") ++ decimal (frames s) in
-  let answer = with_result count (returned_word s.over) in
-  ((answer ++ bytes " ns ") ++ decimal_wide ns) ++ [ 10 ]
+  let count = (moves ++ bytes " frames ") ++ decimal (length (frames s)) in
+  let here = (count ++ bytes " method ") ++ decimal (position (frames s)).0 in
+  let pc = (here ++ bytes " pc ") ++ decimal (position (frames s)).1 in
+  let answer = cond (is_unit s.over) (pc ++ bytes " result unit") (with_result pc (returned_word s.over)) in
+  let pre = (answer ++ bytes " load_ns ") ++ decimal_wide load in
+  ((pre ++ bytes " ns ") ++ decimal_wide ns) ++ [ 10 ]
 
--- The host supplies any checkpoint bytes and the clock readings. The
--- successful response must describe one run from the parsed request.
-abbrev pub Started : Option State → Text → State → Type 0
-Started (Some initial) file s = s ≡ initial
-Started None file s = (length file % 9 ≡ 0) × (s ≡ decoded (blocks file))
-
-abbrev pub inputs : Bool → Log
-inputs false = []
-inputs true = [ (0, quiet), (0, happens 1) ]
-
-abbrev pub Output : Bool → State → ℕ × Reason → ℕ → Text → Type 0
-Output false s r ns out = out ≡ line s r.0 r.1 ns
-Output true s r ns out = (length out % 9 ≡ 0) × (decoded (blocks out) ≡ s)
-
-abbrev pub Reply : List Text → Text → Text → Type 0
-Reply a file out =
-  (b : ℕ) × (j : Job) × (s : State) × (t : State) × (r : ℕ × Reason) × (ns : ℕ) ×
-  (parse a ≡ Some (b, j)) × Started j.machine file s ×
-  Report s (inputs j.event) b t r × Output j.save t r ns out
+abbrev pub Reply : ℕ → Text → Text → Type 0
+Reply b file out =
+  (s : State) × (t : State) × (r : ℕ × Reason) × (load : ℕ) × (ns : ℕ) ×
+  (decoded file ≡ Some s) × Report s [] b t r × (out ≡ line t r.0 r.1 load ns)

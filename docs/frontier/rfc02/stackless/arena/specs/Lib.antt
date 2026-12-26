@@ -1,0 +1,213 @@
+-- Each index names an object made by the main task. The image and
+-- the boot task stay in a separate prefix. No sorting premise on them.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from native.List use get_elem?, get_elem?-eq-none, length-append, length, set, length-set
+from std.Bool use Bool, false, true
+from std.List use List, append-nil, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from julia.State use Cell, Image, Map, Obj, Ref, State, Maker, Ty, Val, undefined, made, start
+use julia.Lists as L
+from julia.Memory use put_cell
+from julia.Rows use unit
+from text.TextBytes use bytes
+from julia.Lists use nth
+from julia.Run use LOW, HIGH, booted
+use julia.Verbs as verbs
+from julia.Maps use after, before, get, put, side, side_self
+from julia.Verbs use find_cell, obj_set, stored, Got, got, stopped, perform
+
+abbrev pub name : ℕ → Ref
+name n = made (start 0) n
+
+abbrev pub initial : Map Obj → Type 0
+initial [] = Unit {0}
+initial ((start n, o) ∷ p) = initial p
+initial ((made r n, o) ∷ p) = ⊥
+
+abbrev pub indexed : ℕ → List Obj → Map Obj
+indexed k [] = []
+indexed k (o ∷ xs) = (name k, o) ∷ indexed (suc k) xs
+
+abbrev pub materialize : Map Obj → List Obj → Map Obj
+materialize p xs = p ++ indexed 0 xs
+
+-- Every index, even one past the end, answers just as the full map does.
+past : (j k : ℕ) → k < j → side (name j) (name k) ≡ after
+past j k lt = grind
+
+lookup : (k j i : ℕ) (xs : List Obj) → j ≡ k + i → get (name j) (indexed k xs) ≡ nth xs i
+lookup k j i [] at = refl
+lookup k j zero (x ∷ xs) at =
+  let same : j ≡ k = omega in rw (same, side_self (name k)) refl
+lookup k j (suc i) (x ∷ xs) at = rw (past j k omega) (lookup (suc k) j i xs omega)
+
+pub from_heap : (p : Map Obj) (xs : List Obj) (i : ℕ) → initial p →
+    get (name i) (materialize p xs) ≡ nth xs i
+from_heap [] xs i ok = lookup zero i i xs omega
+from_heap ((start n, o) ∷ p) xs i ok = from_heap p xs i ok
+from_heap ((made r n, o) ∷ p) xs i bad = absurd bad
+
+-- The effect of writing one object or creating the next one.
+replace : (k j i : ℕ) (xs : List Obj) (u : Obj) → j ≡ k + i → i < length xs →
+    indexed k (set xs i u) ≡ put (name j) u (indexed k xs)
+replace k j i [] u at lt = absurd omega
+replace k j zero (x ∷ xs) u at lt =
+  let same : j ≡ k = omega in rw (same, side_self (name k)) refl
+replace k j (suc i) (x ∷ xs) u at lt = rw (past j k omega)
+    (ap (λ m. (name k, x) ∷ m) (replace (suc k) j i xs u omega omega))
+
+pub written : (p : Map Obj) (xs : List Obj) (i : ℕ) (u : Obj) → initial p → i < length xs →
+    materialize p (set xs i u) ≡ put (name i) u (materialize p xs)
+written [] xs i u ok lt = replace zero i i xs u omega lt
+written ((start n, o) ∷ p) xs i u ok lt = ap (λ m. (start n, o) ∷ m) (written p xs i u ok lt)
+written ((made r n, o) ∷ p) xs i u bad lt = absurd bad
+
+extend : (k j : ℕ) (xs : List Obj) (u : Obj) → j ≡ k + length xs →
+    indexed k (xs ++ [ u ]) ≡ put (name j) u (indexed k xs)
+extend k j [] u at = let same : j ≡ k = omega in rw same refl
+extend k j (x ∷ xs) u at = rw (past j k omega)
+    (ap (λ m. (name k, x) ∷ m) (extend (suc k) j xs u omega))
+
+pub appended : (p : Map Obj) (xs : List Obj) (u : Obj) → initial p →
+    materialize p (xs ++ [ u ]) ≡ put (name (length xs)) u (materialize p xs)
+appended [] xs u ok = extend zero (length xs) xs u omega
+appended ((start n, o) ∷ p) xs u ok = ap (λ m. (start n, o) ∷ m) (appended p xs u ok)
+appended ((made r n, o) ∷ p) xs u bad = absurd bad
+
+abbrev pub install : Map Obj → List Obj → State → State
+install p xs s = record s { heap = materialize p xs }
+
+abbrev pub read : List Obj → ℕ → ℕ → Option Cell
+read xs id i = elim (nth xs id) [ none ↦ none | some o ↦ nth o.cells i ]
+
+pub read_is : (p : Map Obj) (xs : List Obj) (id i : ℕ) (s : State) → initial p →
+    find_cell (name id) i (install p xs s) ≡ read xs id i
+read_is p xs id i s ok = rw (from_heap p xs id ok) refl
+
+-- A failed bounds check skips the store, as in Memory.put_cell.
+abbrev pub write : List Obj → ℕ → ℕ → Cell → List Obj × Bool
+write xs id i c = elim (get_elem? xs id) [
+    none ↦ (xs, false)
+  | some o ↦ elim (get_elem? o.cells i) [
+        none ↦ (xs, false)
+      | some old ↦ (set xs id (record o { cells = set o.cells i c }), true)
+    ]
+  ]
+
+abbrev pub answer : Bool → Got Val
+answer true = got unit
+answer false = stopped (undefined (bytes "a write past the end of an object"))
+
+nth_is : {A : Type 0} (xs : List A) (i : ℕ) → nth xs i ≡ get_elem? xs i
+nth_is [] i = refl
+nth_is (x ∷ xs) zero = refl
+nth_is (x ∷ xs) (suc i) = nth_is xs i
+
+set_is : {A : Type 0} (xs : List A) (i : ℕ) (c : A) → L.set xs i c ≡ set xs i c
+set_is [] i c = refl
+set_is (x ∷ xs) zero c = refl
+set_is (x ∷ xs) (suc i) c = ap (λ l. x ∷ l) (set_is xs i c)
+
+
+-- The main task has a single maker and no children. Its count is the
+-- vector length, so there is no second copy of that number to keep in sync.
+pub record Space : Type 0 where
+  pub low : ℕ
+  pub high : ℕ
+  pub room : ℕ
+
+abbrev pub boot : Space
+boot = record { low = LOW; high = HIGH; room = HIGH }
+
+abbrev pub maker : Space → ℕ → Maker
+maker sp count = record { made = count; low = sp.low; high = sp.high; children = 0 }
+
+abbrev pub context : Map Obj → List Obj → Space → State → State
+context p xs sp s = record (install p xs s) {
+  makers = [ (start 0, maker sp (length xs)) ]; room = sp.room }
+
+abbrev pub Reserved : Space → ℕ → Space → Option ℕ → Type 0
+Reserved a n b at = (k : ℕ) →
+    let (m, room) = verbs.stretched (maker a k) n a.room in
+    ◌≡◌ {A = Option ℕ × Maker × ℕ} (at, maker b (suc k), b.room) (verbs.address m n, verbs.one_more m n, room)
+
+abbrev pub object : Ty → ℕ → List Cell → Option ℕ → Obj
+object t n cs at = record { type = t; bytes = n; cells = cs; at = at }
+
+pub made_here : (p : Map Obj) (xs : List Obj) (a b : Space) (t : Ty) (n : ℕ) (cs : List Cell)
+    (at : Option ℕ) (s : State) → initial p → Reserved a n b at →
+    (got (name (length xs)), context p (xs ++ [ object t n cs at ]) b s) ≡
+    perform (start 0) (verbs.new t n cs) (context p xs a s)
+made_here p xs a b t n cs at s ok eq =
+    let k = length xs in
+    let next : length (xs ++ [ object t n cs at ]) ≡ suc k = omega (length-append xs [ object t n cs at ]) in
+    let update : (Option ℕ × Maker × ℕ) → State = λ r. record s {
+        heap = put (name k) (object t n cs r.0) (materialize p xs);
+        makers = [ (start 0, r.1) ]; room = r.2 } in
+    rw (next, appended p xs (object t n cs at) ok)
+       (ap (λ r. (got (name k), update r)) (eq k))
+
+-- The boot task is itself a start reference. The first allocation
+-- therefore needs no conversion or sorting of the program's objects.
+add_task : (p : Map Obj) (u : Obj) → initial p → initial (put (start 0) u p)
+add_task [] u ok = tt
+add_task ((start zero, o) ∷ p) u ok = ok
+add_task ((start (suc n), o) ∷ p) u ok =
+  let earlier : side (start 0) (start (suc n)) ≡ before = grind in rw earlier ok
+add_task ((made r n, o) ∷ p) u bad = absurd bad
+
+pub boot_prefix : (im : Image) (f : Val) (args : List Val) →
+    initial im.heap → initial (booted im f args).heap
+boot_prefix im f args ok = add_task im.heap _ ok
+
+pub at_boot : (im : Image) (f : Val) (args : List Val) →
+    let s = booted im f args in context s.heap [] boot s ≡ s
+at_boot im f args =
+  let s = booted im f args in
+  ap (λ h. record s { heap = h }) (append-nil s.heap)
+
+-- The same write supplies the interpreter with either a refusal that
+-- changed nothing, or the old cell and the exact change in the map.
+abbrev pub Applied : List Obj → List Obj → ℕ → ℕ → Cell → Bool → Type 0
+Applied xs ys id i c false = (read xs id i ≡ none) × (ys ≡ xs)
+Applied xs ys id i c true = (old : Cell) × (read xs id i ≡ some old) × (length ys ≡ length xs) ×
+  ((p : Map Obj) (s : State) → initial p → install p ys s ≡ stored (name id) i c (install p xs s))
+
+pub applied : (xs ys : List Obj) (id i : ℕ) (c : Cell) (b : Bool) → (ys, b) ≡ write xs id i c →
+    Applied xs ys id i c b
+applied xs ys id i c b eq = by_object (get_elem? xs id) refl
+  where
+    goal : Type 0
+    goal = Applied xs ys id i c b
+    by_cell : (o : Obj) → get_elem? xs id ≡ some o → (v : Option Cell) → get_elem? o.cells i ≡ v → goal
+    by_cell o found none gone =
+      let pair = rw (found, gone) at eq in
+      let u : ys ≡ xs = grind only pair in
+      let v : b ≡ false = grind only pair in
+      rw v (rw (nth_is xs id, found, nth_is o.cells i, gone) refl, u)
+    by_cell o found (some old) cell =
+      let pair = rw (found, cell) at eq in
+      let t = record o { cells = set o.cells i c } in
+      let u : ys ≡ set xs id t = grind only pair in
+      let v : b ≡ true = grind only pair in
+      let lt : id < length xs = grind (get_elem?-eq-none) in
+      rw v (old, rw (nth_is xs id, found, nth_is o.cells i, cell) refl,
+        rw u (length-set xs id t), λ p s ok.
+          rw (u, from_heap p xs id ok, nth_is xs id, found, set_is o.cells i c)
+            (ap (λ m. record s { heap = m }) (written p xs id t ok lt)))
+    by_object : (v : Option Obj) → get_elem? xs id ≡ v → goal
+    by_object none gone =
+      let pair = rw gone at eq in
+      let u : ys ≡ xs = grind only pair in
+      let v : b ≡ false = grind only pair in
+      rw v (rw (nth_is xs id, gone) refl, u)
+    by_object (some o) found = by_cell o found (get_elem? o.cells i) refl
+
+pub agrees : (xs ys : List Obj) (id i : ℕ) (c : Cell) (b : Bool) → (ys, b) ≡ write xs id i c →
+    (p : Map Obj) (s : State) (me : Ref) → initial p →
+    (answer b, install p ys s) ≡ perform me (put_cell (name id) i c) (install p xs s)
+agrees xs ys id i c false eq p s me ok =
+    let h = applied xs ys id i c false eq in rw (read_is p xs id i s ok, h.0, h.1) refl
+agrees xs ys id i c true eq p s me ok =
+    let h = applied xs ys id i c true eq in rw (read_is p xs id i s ok, h.1, h.3 p s ok) refl

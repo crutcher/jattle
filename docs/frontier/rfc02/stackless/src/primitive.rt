@@ -1,0 +1,63 @@
+//! One entry for primitive expressions. The row carries the operand
+//! locations, the frame supplies values, and the table holds the heap.
+//! A missing row or argument leaves the machine intact. An extracted
+//! row can use the transcribed objects through arena's proved operations.
+use crate::choose::Args;
+use crate::data::{Change, Frame, Rhs, Table, Word};
+use crate::data::Word::{Bool, I32, Int, Intrinsic, Type};
+use crate::execute::read;
+use transcribe::bits::{add64, slt64};
+
+pub fn primitive(row: Rhs, f: &Frame, d: &mut Table) -> Option<Word>
+    ensures { specs.Acted d.old f.now row d.new result }
+{
+    match row {
+        Rhs::Object(a) => return crate::objects::perform(d, f, a),
+        Rhs::Two(a, b, c) => {
+            let v = read(f, a)?;
+            let args = Args::Two(read(f, b)?, read(f, c)?);
+            if let Some(Change::Answer(out)) = scalar(d, f.world, v, args) { return Some(out); }
+            None
+        }
+        Rhs::One(a, b) => {
+            let v = read(f, a)?;
+            let args = Args::One(read(f, b)?);
+            if let Some(Change::Answer(out)) = scalar(d, f.world, v, args) { return Some(out); }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn scalar(d: &Table, w: usize, row: Word, args: Args) -> Option<Change>
+    ensures { specs.Chosen d.now w row args result }
+{
+    use Change::Answer;
+    match (row, args) {
+        (Intrinsic(43), Args::One(Bool(b))) => return Some(Answer(Bool(!b))),
+        (Intrinsic(40), Args::Two(Int(a), Int(b))) => return Some(Answer(Int(a & b))),
+        (Intrinsic(2), Args::Two(Int(a), Int(b))) => return Some(Answer(Int(add64(a, b)))),
+        (Intrinsic(3), Args::Two(Int(a), Int(b))) => return Some(Answer(Int(a.wrapping_sub(b)))),
+        (Intrinsic(27), Args::Two(Int(a), Int(b))) => return Some(Answer(Bool(slt64(a, b)))),
+        (Intrinsic(29), Args::Two(Int(a), Int(b))) => return Some(Answer(Bool(!slt64(b, a)))),
+        (Intrinsic(4), Args::Two(Int(a), Int(b))) => return Some(Answer(Int(a.wrapping_mul(b)))),
+        (Intrinsic(25), Args::Two(Int(a), Int(b))) => return Some(Answer(Bool(a == b))),
+        (Word::Egal, Args::Two(Int(a), Int(b))) => return Some(Answer(Bool(a == b))),
+        (Word::Tuple, Args::Two(Int(a), Int(b))) => return Some(Answer(Word::Pair(a, b))),
+        (Word::Isa, Args::Two(Int(_), Type(0))) => return Some(Answer(Bool(true))),
+        (Word::Isa, Args::Two(Word::Pair(_, _), Type(0))) => return Some(Answer(Bool(true))),
+        (Word::Isa, Args::Two(Word::Memory(_), Type(0))) => return Some(Answer(Bool(true))),
+        (Word::Egal, Args::Two(Word::Unit, Word::Unit)) => return Some(Answer(Bool(true))),
+        (Word::Egal, Args::Two(Int(_), Word::Unit)) => return Some(Answer(Bool(false))),
+        (Word::Egal, Args::Two(Bool(_), Word::Unit)) => return Some(Answer(Bool(false))),
+        (Word::Isa, Args::Two(Int(_), Type(15))) => return Some(Answer(Bool(false))),
+        (Word::Typeassert, Args::Two(I32(a), Type(15))) => return Some(Answer(I32(a))),
+        (Intrinsic(53), Args::Two(Type(15), Int(a))) => return Some(Answer(I32((a % (1 << 32)) as u32))),
+        (Intrinsic(51), Args::Two(Type(16), I32(a))) => {
+            let x = a as u64;
+            if x >= 1 << 31 { return Some(Answer(Int(0xffff_ffff_0000_0000 + x))); }
+            return Some(Answer(Int(x)));
+        }
+        _ => None,
+    }
+}

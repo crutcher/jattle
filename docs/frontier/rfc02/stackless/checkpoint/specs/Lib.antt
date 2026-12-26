@@ -1,78 +1,102 @@
--- A file consists of rows. A row has a tag and one little-endian u64.
--- A frame is the rows of its slots, a separator, the rows of its SSA
--- values and a final row naming the method and the program counter.
-from RattleGenerated.Prelude use List, None, Option, Some, [], false, true, ℕ, ◌++◌, ◌∷◌, ◌≡◌
+-- Every whole row is an instruction to the loader. The description
+-- starts with empty vectors, a zero word, and an empty expression.
+from RattleGenerated.Prelude use List, None, Option, Some, [], cond, eqb, false, ltb, true, ℕ, ◌++◌, ◌∷◌, ◌≡◌
 from Rattle.core.specs.Numbers.Bits use of_little_endian
 from native.List use get_elem?, length, take
-from Prim.Native.Nat use ◌/◌, ◌*◌
+from Prim.Native.Nat use ◌/◌, ◌*◌, ◌^◌, ◌%◌
 from Rattle.core.specs.Sequences.Slice.Nested use rows
-from std.List use reverse
-from julia.State use Cell, Doing, Frame, State, Val, calling, statement
-from julia.Rows use int, bool
+use julia.State as S
+use julia.Known as K
+use basis.Compact as C
+use basis.Objects as O
+use basis.Binding as G
+from julia.State use Arg, Rhs, State, Val, Stmt
+from julia.Rows use int, bool, unit
+from julia.Run use booted
 from julia.Lists use or_else
-from basis.Frames use fn, frame, intr, plus, state, world
-use basis.Dispatch as M
-
-pub data Row : Type 0 where
-  cell : Cell → Row
-  split : Row
-  save : Frame → ℕ → Row
-  first : ℕ → Row
-  result : ℕ → Row
-
-abbrev pub tags : ℕ → List Row
-tags n = [
-  cell None, cell (Some (int n)), cell (Some (bool false)), cell (Some (bool true)),
-  cell (Some (fn 113)), cell (Some (fn 170)), cell (Some (fn 172)), cell (Some (fn 189)),
-  cell (Some (fn 114)), cell (Some (fn 115)), cell (Some (fn 116)), cell (Some (fn 147)),
-  cell (Some (fn 141)), cell (Some (fn 190)), cell (Some (fn 191)),
-  cell (Some (intr 2)), cell (Some (intr 3)), cell (Some (intr 27)), cell (Some (intr 43)), cell (Some (fn 201)),
-  split, save M.fun_f n, save M.fun_g n, save M.fun_s n, save M.fun_gcds n,
-  save M.greater n, save M.less n, save plus n, save M.minus n, save M.equal n, save M.different n, save M.negate n,
-  first n, result n ]
-
-abbrev pub row : ℕ → ℕ → Row
-row k n = or_else (get_elem? (tags n) k) split
+from basis.Prefix use Reason, Report
+from julia.Meaning use Log
 
 pub record Build : Type 0 where
-  pub mode : Doing
-  pub stack : List Frame
-  pub over : Option Val
-  pub slots : List Cell
-  pub pending : List Cell
+  pub methods : List C.Routine
+  pub globals : List Val
+  pub entry : ℕ
+  pub args : List Val
+  pub slots : List ℕ
+  pub code : List Stmt
+  pub word : Val
+  pub a : Arg
+  pub b : Arg
+  pub c : Arg
+  pub rhs : Rhs
 
-abbrev pub ready : Doing → List Frame → Option Val → Build
-ready k fs o = record { mode = k; stack = fs; over = o; slots = []; pending = [] }
 abbrev pub empty : Build
-empty = ready statement [] None
-abbrev pub finish : Build → State
-finish b = state false b.mode (reverse b.stack) b.over
+empty = record { methods = []; globals = []; entry = 0; args = []; slots = []; code = [];
+  word = int 0; a = S.slot 0; b = S.slot 0; c = S.slot 0; rhs = S.arg (S.slot 0) }
 
-abbrev pub add : Build → List Cell → Build
-add b xs = record b { pending = b.pending ++ xs }
-abbrev pub more : Build → List Frame → Build
-more b fs = record b { stack = b.stack ++ fs }
+pub data Row : Type 0 where
+  word : Val → Row
+  bind : Row
+  entry : ℕ → Row
+  argument : Row
+  slot : Row
+  source : Arg → Row
+  rhs : Rhs → Row
+  emit : Stmt → Row
+  close : C.Profile → Row
+
+abbrev pub profile : ℕ → C.Profile
+profile n = or_else (get_elem? [ C.nullary, C.integer, C.integers, C.boolean, C.narrow, C.identity32, C.boxed, C.vector, C.filling, C.vectors ] n) C.nullary
+
+abbrev pub stop : Stmt
+stop = S.eval S.the_exception
+
+abbrev pub tags : Build → ℕ → List Row
+tags s n = [
+  word (int n), word (bool false), word (bool true), word (C.fn n), word (C.intr n), word (C.object 112),
+  word (S.typ (S.named n S.empty)), word (C.object 113), word (C.object 114), word unit,
+  word (S.def K.Module n), word (S.bits K.Int32 (n % 2 ^ 32)), bind, entry n, argument, slot,
+  source (S.lit s.word), source (S.slot n), source (S.ssa n),
+  rhs (S.arg s.c), rhs (S.arg (S.global n [])), rhs (S.call [ s.c ]), rhs (S.call [ s.b, s.c ]),
+  rhs (S.call [ s.a, s.b, s.c ]), emit (S.eval s.rhs), emit (S.assign n s.rhs), emit (S.goto n),
+  emit (S.gotoifnot s.c n), emit (S.return s.c), emit (S.enter n None), emit S.skip, emit stop, close (profile n),
+  rhs (O.create s.c), rhs (O.field s.c), rhs (O.update s.b s.c), rhs (O.allocate s.c),
+  rhs (O.locate s.b s.c), rhs (O.get s.c), rhs (O.set s.b s.c),
+  rhs (G.declare (n % 256) false), rhs (G.declare (n % 256) true), emit S.latestworld,
+  word (C.object 125), rhs (G.query (n % 256)), rhs (G.store (n % 256) s.c), rhs (G.fetch (n % 256)), emit (S.leave 1),
+  rhs (O.field s.c), rhs (O.create s.c), rhs (O.field s.c), rhs (O.update s.b s.c) ]
+
+abbrev pub row : Build → ℕ → ℕ → Row
+row s k n = or_else (get_elem? (tags s n) k) (emit stop)
 
 abbrev pub put : Build → Row → Build
-put b (cell c) = add b [ c ]
-put b split = record b { slots = b.pending; pending = [] }
-put b (save m n) = ready b.mode (b.stack ++ [ frame m n b.slots b.pending ]) b.over
-put b (first n) = record b { mode = calling (fn 172) [ int n ] (world false) }
-put b (result n) = record b { over = Some (int n) }
+put s (word v) = record s { word = v }
+put s bind = record s { globals = s.globals ++ [ s.word ] }
+put s (entry n) = record s { entry = n }
+put s argument = record s { args = s.args ++ [ s.word ] }
+put s slot = record s { slots = s.slots ++ [ 0 ] }
+put s (source a) = record s { a = s.b; b = s.c; c = a }
+put s (rhs r) = record s { rhs = r }
+put s (emit op) = record s { code = s.code ++ [ op ] }
+put s (close p) = record s {
+  methods = s.methods ++ [ record { kind = p; slots = s.slots; code = s.code } ];
+  slots = []; code = [] }
 
 abbrev pub play : Build → List (List ℕ) → Build
-play b [] = b
-play b ([] ∷ rs) = play b rs
-play b ((k ∷ bs) ∷ rs) = play (put b (row k (of_little_endian bs))) rs
-
-abbrev pub trace : List (List ℕ) → Build
-trace = play empty
-
-abbrev pub decoded : List (List ℕ) → State
-decoded rs = finish (trace rs)
-
-abbrev pub clean : Build → Type 0
-clean b = (b.pending ≡ []) × (b.slots ≡ [])
+play s [] = s
+play s ([] ∷ rs) = play s rs
+play s ((k ∷ bs) ∷ rs) = play (put s (row s k (of_little_endian bs))) rs
 
 abbrev pub blocks : List ℕ → List (List ℕ)
 blocks bs = let n = length bs / 9 in rows 9 n (take (n * 9) bs)
+
+abbrev pub finish : Build → Option State
+finish s = let d = C.table s.methods s.globals in
+  cond (ltb (C.world d) (2 ^ 64)) (Some (booted (C.program d) (C.fn s.entry) s.args)) None
+
+abbrev pub decoded : List ℕ → Option State
+decoded bs = cond (eqb (length bs % 9) 0) (finish (play empty (blocks bs))) None
+
+abbrev pub Execution : List ℕ → Log → ℕ → Option (State × (ℕ × Reason)) → Type 0
+Execution bs l n None = decoded bs ≡ None
+Execution bs l n (Some t) = (s : State) × (decoded bs ≡ Some s) × Report s l n t.0 t.1

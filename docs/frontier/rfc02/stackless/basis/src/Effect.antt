@@ -4,47 +4,58 @@ from Prim.Native.Nat use ℕ, suc
 from std.Bool use Bool, cond, false, true
 from std.List use List, [], ◌∷◌
 from std.Option use none, some
-from std.Path use ap, refl, ◌∙◌, ◌≡◌
-from julia.Rows use bool
-from julia.State use Arg, Rhs, arg, call, return, gotoifnot, Thread, Task, Doing, Frame, State, Stmt, Val, calling, quiet, start, statement
+from std.Path use ap, refl, ◌≡◌
+from julia.Rows use bool, unit
+from julia.State use leave, Arg, Rhs, arg, call, return, gotoifnot, Thread, Task, Doing, Frame, State, Stmt, Val, calling, quiet, start, statement
 from julia.Choice use ours
 from julia.Lists use at1
+use julia.Lists as L
 from julia.Calls use Here, Next, becomes, enters, gives, returns, run_call
-from julia.Step use operand, evaluated, does, outcome, settled, done, here, move, put_value
+from julia.Step use scope_of, operand, evaluated, does, outcome, settled, done, here, move, put_value
 from julia.Verbs use give, got, perform
-from basis.Frames use state, task, world
+from basis.Frames use state, task, mark
+from basis.Compact use Table
 
 pub data Change : Type 0 where
   answer : Val → Change
   push : Frame → Change
   branch : ℕ → Change
+  guard : ℕ → Change
+  refresh : ℕ → Change
+  unguard : Change
   back : Val → Change
 
 abbrev pub next : Frame → List Frame → Change → Next
 next f fs (answer v) = gives v
 next f fs (push g) = enters g
 next f fs (branch n) = becomes (task statement (record f { pc = n } ∷ fs))
+next f fs (guard n) = becomes (task statement (mark f n ∷ fs))
+next f fs (refresh w) = becomes (task statement (record f { pc = suc f.pc; world = w } ∷ fs))
+next f fs unguard = becomes (task statement (record f { pc = suc f.pc; handlers = L.from 1 f.handlers } ∷ fs))
 next f fs (back v) = returns v
 
-abbrev pub active : Bool → List Frame → State
+abbrev pub active : Table → List Frame → State
 active d fs = state d statement fs none
 
-abbrev pub effect : Bool → Frame → List Frame → Change → State
+abbrev pub effect : Table → Frame → List Frame → Change → State
 effect d f fs (answer v) = active d (put_value v f ∷ fs)
 effect d f fs (push g) = active d (g ∷ f ∷ fs)
 effect d f fs (branch n) = active d (record f { pc = n } ∷ fs)
+effect d f fs (guard n) = active d (mark f n ∷ fs)
+effect d f fs (refresh w) = active d (record f { pc = suc f.pc; world = w } ∷ fs)
+effect d f fs unguard = active d (record f { pc = suc f.pc; handlers = L.from 1 f.handlers } ∷ fs)
 effect d f [] (back v) = state d statement [ f ] (some v)
 effect d f (g ∷ gs) (back v) = active d (put_value v g ∷ gs)
 
 abbrev pub context : Doing → List Frame → ℕ → Here
 context k fs w = here ours (record { number = 0; runs = start 0; next = none }) (task k fs) w none
 
-abbrev pub Executes : Bool → Frame → Stmt → Change → Type 0
+abbrev pub Executes : Table → Frame → Stmt → Change → Type 0
 Executes d f op c = (fs : List Frame) →
   perform (start 0) (done (context statement (f ∷ fs) f.world) fs f op) (active d (f ∷ fs))
     ≡ (got (next f fs c), active d (f ∷ fs))
 
-pub whole : (d : Bool) (f : Frame) (fs : List Frame) (op : Stmt) (c : Change) →
+pub whole : (d : Table) (f : Frame) (fs : List Frame) (op : Stmt) (c : Change) →
     at1 f.body.code f.pc ≡ some op → f.afterwards ≡ none → Executes d f op c →
     move ours 0 quiet (active d (f ∷ fs)) ≡ effect d f fs c
 whole d f fs op (answer v) h a p = ap (λ z. settled 0 th (outcome (start 0) t z.0) z.1) e
@@ -57,45 +68,56 @@ whole d f fs op (answer v) h a p = ap (λ z. settled 0 th (outcome (start 0) t z
     e = rw h (p fs)
 whole d f fs op (push g) h a p = rw (h, p fs) refl
 whole d f fs op (branch n) h a p = rw (h, p fs) refl
+whole d f fs op (guard n) h a p = rw (h, p fs) refl
+whole d f fs op (refresh n) h a p = rw (h, p fs) refl
+whole d f fs op unguard h a p = rw (h, p fs) refl
 whole d f [] op (back v) h a p = rw (h, p [], a) refl
 whole d f (g ∷ gs) op (back v) h a p = rw (h, p (g ∷ gs), a) refl
 
 -- Reusable by the initial call and by statements. The same world is checked
 -- at both uses, and the stack and running task are arbitrary.
-abbrev pub Calls : Bool → Val → List Val → Change → Type 0
-Calls d v vs c = (k : Doing) (f : Frame) (stack fs : List Frame) →
-  perform (start 0) (run_call (context k stack (world d)) v vs) (state d k stack none)
+abbrev pub Calls : Table → ℕ → Val → List Val → Change → Type 0
+Calls d w v vs c = (k : Doing) (f : Frame) (stack fs : List Frame) →
+  perform (start 0) (run_call (context k stack w) v vs) (state d k stack none)
     ≡ (got (next f fs c), state d k stack none)
 
 abbrev pub Read : Frame → Arg → Val → Type 0
 Read f a v = operand f a ≡ give v
 
-abbrev pub RhsOk : Bool → Frame → Rhs → Change → Type 0
+abbrev pub RhsOk : Table → Frame → Rhs → Change → Type 0
 RhsOk d f r c = (fs : List Frame) →
   perform (start 0) (evaluated (context statement (f ∷ fs) f.world) f r) (active d (f ∷ fs))
     ≡ (got (next f fs c), active d (f ∷ fs))
 
-pub read_ok : (d : Bool) (f : Frame) (a : Arg) (v : Val) → Read f a v → RhsOk d f (arg a) (answer v)
+pub read_ok : (d : Table) (f : Frame) (a : Arg) (v : Val) → Read f a v → RhsOk d f (arg a) (answer v)
 read_ok d f a v p fs = rw p refl
 
-pub two : (d : Bool) (f : Frame) (a b e : Arg) (v x y : Val) (c : Change) →
-    f.world ≡ world d → Read f a v → Read f b x → Read f e y → Calls d v [ x, y ] c →
+pub two : (d : Table) (f : Frame) (a b e : Arg) (v x y : Val) (c : Change) →
+    Read f a v → Read f b x → Read f e y → Calls d f.world v [ x, y ] c →
     RhsOk d f (call [ a, b, e ]) c
-two d f a b e v x y c w h i j p fs = rw (h, i, j) (ap (λ z. perform (start 0) (run_call (context statement (f ∷ fs) z) v [ x, y ]) (active d (f ∷ fs))) w ∙ p statement f (f ∷ fs) fs)
+two d f a b e v x y c h i j p fs = rw (h, i, j) (p statement f (f ∷ fs) fs)
 
-pub one : (d : Bool) (f : Frame) (a b : Arg) (v x : Val) (c : Change) →
-    f.world ≡ world d → Read f a v → Read f b x → Calls d v [ x ] c →
+pub one : (d : Table) (f : Frame) (a b : Arg) (v x : Val) (c : Change) →
+    Read f a v → Read f b x → Calls d f.world v [ x ] c →
     RhsOk d f (call [ a, b ]) c
-one d f a b v x c w h i p fs = rw (h, i) (ap (λ z. perform (start 0) (run_call (context statement (f ∷ fs) z) v [ x ]) (active d (f ∷ fs))) w ∙ p statement f (f ∷ fs) fs)
+one d f a b v x c h i p fs = rw (h, i) (p statement f (f ∷ fs) fs)
 
-pub ret : (d : Bool) (f : Frame) (a : Arg) (v : Val) → Read f a v → Executes d f (return a) (back v)
+pub ret : (d : Table) (f : Frame) (a : Arg) (v : Val) → Read f a v → Executes d f (return a) (back v)
 ret d f a v h fs = rw h refl
 
-pub test : (d : Bool) (f : Frame) (a : Arg) (b : Bool) (n : ℕ) → Read f a (bool b) →
+pub test : (d : Table) (f : Frame) (a : Arg) (b : Bool) (n : ℕ) → Read f a (bool b) →
     Executes d f (gotoifnot a n) (branch (cond b (suc f.pc) n))
 test d f a false n h fs = rw h refl
 test d f a true n h fs = rw h refl
 
-pub initial : (d : Bool) (v : Val) (vs : List Val) (f : Frame) → Calls d v vs (push f) →
-    move ours 0 quiet (state d (calling v vs (world d)) [] none) ≡ active d [ f ]
-initial d v vs f p = rw (p (calling v vs (world d)) f [] []) refl
+pub initial : (d : Table) (w : ℕ) (v : Val) (vs : List Val) (f : Frame) → Calls d w v vs (push f) →
+    move ours 0 quiet (state d (calling v vs w) [] none) ≡ active d [ f ]
+initial d w v vs f p = rw (p (calling v vs w) f [] []) refl
+
+pub zero_args : (d : Table) (f : Frame) (a : Arg) (v : Val) (c : Change) →
+    Read f a v → Calls d f.world v [] c → RhsOk d f (call [ a ]) c
+zero_args d f a v c h p fs = rw h (p statement f (f ∷ fs) fs)
+
+pub leave_one : (d : Table) (f : Frame) → scope_of f.handlers 1 unit ≡ unit →
+    Executes d f (leave 1) unguard
+leave_one d f h fs = rw h refl

@@ -1,45 +1,132 @@
-use super::{snapshot, unpack};
-use stackless::{first, pair, run, Input, Reason};
-use stackless::data::{Machine, Mode, Word};
+use super::{execute, unpack};
+use stackless::{run, Input, Reason};
+use stackless::data::Word;
 use testkit::{Env, Failure, Log, Rng};
-use transcribe::state::Request;
+
+// Build bytes at run time. The first register value is also the result
+// of this little nullary function.
+fn constant(n: u64) -> Vec<u8> {
+    let mut b = Vec::new();
+    for tag in [0u8, 16, 28, 32] {
+        b.push(tag);
+        let x = if tag == 0 { n } else { 0 };
+        b.extend_from_bytes(&x.to_le_bytes());
+    }
+    b
+}
 
 #[test]
 #[partial]
-fn pause_inside_a_comparison_pure() -> u8
+fn pause_pure() -> u8
     always io { ⊤ }
 {
     Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
         total_if { ⊤ }
     {
-        let mut s = first(false, Word::Sum, Word::Int(3));
-        log.expect(matches!(run(&mut s, &[], 8), (8, Reason::Budget)), b"stopped before slt_int");
-        log.expect(s.stack.len() == 3, b"sum, greater, less");
-        let Some(bytes) = snapshot(&s) else { return Err(Failure::message(b"save")); };
-        let Some(mut t) = unpack(&bytes) else { return Err(Failure::message(b"restore")); };
-        log.expect(matches!(run(&mut t, &[], 79), (79, Reason::Over)), b"ends on the last move");
-        log.expect(matches!(t.over, Some(Word::Int(6))), b"the same sum");
-        log.expect(matches!(run(&mut t, &[], 5), (0, Reason::Over)), b"over stays over");
+        let bytes = constant(u64::MAX);
+        let Some((mut s, status)) = execute(&bytes, &[], 1) else { return Err(Failure::message(b"load")); };
+        log.expect(matches!(status, (1, Reason::Budget)), b"before return");
+        log.expect(s.stack.len() == 1, b"one frame");
+        log.expect(matches!(run(&mut s, &[(0, Input::Event(1))], 1), (0, Reason::NotCovered)), b"no event consumed");
+        log.expect(matches!(run(&mut s, &[], 1), (1, Reason::Over)), b"return");
+        log.expect(matches!(s.over, Some(Word::Int(u64::MAX))), b"all eight bytes");
+        log.expect(matches!(run(&mut s, &[], 1), (0, Reason::Over)), b"stays over");
         Ok(())
     }).finish()
 }
 
 #[test]
 #[partial]
-fn host_boundary_pure() -> u8
+fn boundary_pure() -> u8
     always io { ⊤ }
 {
     Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
         total_if { ⊤ }
     {
-        let mut s = pair(false, Word::Plus, Word::Int(u64::MAX), Word::Int(2));
-        let l = [(0, Input::Quiet), (0, Input::Event(4))];
-        log.expect(matches!(run(&mut s, &l, 10), (1, Reason::NotCovered)), b"event is not consumed");
-        log.expect(matches!(run(&mut s, &[(1, Input::Quiet)], 3), (0, Reason::NotCovered)), b"other thread");
-        log.expect(matches!(run(&mut s, &[], 3), (3, Reason::Over)), b"finish with quiet instead");
-        log.expect(matches!(s.over, Some(Word::Int(1))), b"wrapping add");
-        let mut w = Machine { deep: false, mode: Mode::Wait(Request::Clock), stack: Vec::new(), over: None };
-        log.expect(matches!(run(&mut w, &[], 10), (0, Reason::Waiting)), b"request remains pending");
+        log.expect(unpack(&[7]).is_none(), b"partial row");
+        log.expect(matches!(execute(&[], &[], 8), Some((_, (0, Reason::NotCovered)))), b"missing method");
+        let mut bytes = constant(42);
+        bytes.push(14);
+        bytes.extend_from_bytes(&[0; 8]);
+        log.expect(matches!(execute(&bytes, &[], 8), Some((_, (0, Reason::NotCovered)))), b"wrong argument profile");
+        Ok(())
+    }).finish()
+}
+
+// Two fresh globals change the newest world. The caller must still
+// see the same method and constant before and after latestworld.
+#[test]
+#[partial]
+fn world_pure() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut bytes = Vec::new();
+        for (tag, value) in [
+            (0u8, 42u64), (12, 0),
+            (40, 0), (24, 0), (41, 1), (24, 0), (3, 1), (16, 0), (21, 0), (24, 0),
+            (29, 7), (42, 0), (3, 1), (16, 0), (21, 0), (24, 0), (18, 6), (28, 0), (32, 0),
+            (20, 0), (24, 0), (18, 1), (28, 0), (32, 0),
+        ] {
+            bytes.push(tag);
+            bytes.extend_from_bytes(&value.to_le_bytes());
+        }
+        let Some((s, status)) = execute(&bytes, &[], 20) else { return Err(Failure::message(b"load")); };
+        log.expect(matches!(status, (12, Reason::Over)), b"returned across worlds");
+        log.expect(matches!(s.over, Some(Word::Int(42))), b"old global");
+        log.expect(s.table.heap.len() == 2, b"fresh binding cells");
+        if let Some(f) = s.stack.last() {
+            log.expect(f.world == 5, b"two later events");
+            log.expect(matches!(f.handlers.last(), Some(&(3, 7))), b"saved handler world");
+        }
+        Ok(())
+    }).finish()
+}
+
+#[test]
+#[partial]
+fn bindings_pure() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut bytes = Vec::new();
+        for (tag, value) in [
+            (41u8, 5u64), (24, 0), (40, 9), (24, 0), (42, 0), (44, 5), (24, 0),
+            (0, 89), (16, 0), (45, 5), (24, 0), (46, 5), (24, 0), (18, 6), (28, 0), (32, 0),
+        ] {
+            bytes.push(tag);
+            bytes.extend_from_bytes(&value.to_le_bytes());
+        }
+        let Some((s, status)) = execute(&bytes, &[], 20) else { return Err(Failure::message(b"load")); };
+        log.expect(matches!(status, (8, Reason::Over)), b"two globals");
+        log.expect(matches!(s.over, Some(Word::Int(89))), b"read the earlier cell");
+        Ok(())
+    }).finish()
+}
+
+#[test]
+#[partial]
+fn leave_pure() -> u8
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        let mut bytes = Vec::new();
+        for tag in [29u8, 47, 9, 16, 28, 32] {
+            bytes.push(tag);
+            bytes.extend_from_bytes(&[0; 8]);
+        }
+        let Some((s, status)) = execute(&bytes, &[], 5) else { return Err(Failure::message(b"load")); };
+        log.expect(matches!(status, (4, Reason::Over)), b"leave and return");
+        log.expect(matches!(s.over, Some(Word::Unit)), b"unit");
+        if let Some(f) = s.stack.last() {
+            log.expect(f.handlers.is_empty(), b"left the handler");
+        }
         Ok(())
     }).finish()
 }

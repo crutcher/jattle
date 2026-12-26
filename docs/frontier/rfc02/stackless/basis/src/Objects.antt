@@ -1,0 +1,127 @@
+-- Heap expressions have their own success condition. Only an Eval or
+-- Assign can perform one. The proof includes the new heap and maker.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌<◌, ◌^◌
+from native.Bool use ltb
+from std.Bool use true
+from std.List use List, [], ◌∷◌
+from std.Option use some, none
+from std.Path use ap, refl, ◌≡◌
+from text.TextBytes use bytes
+use julia.State as S
+use julia.Verbs as V
+use julia.Memory as M
+from julia.State use Arg, Frame, Rhs, Stmt, Val, call, lit, ref, made, start, statement, typ
+from julia.Calls use gives, value, Next
+from julia.Choice use ours
+from julia.Step use does, evaluated, move, put_value, settled, outcome
+from julia.Lists use all_of, at1
+from julia.Rows use int, bool
+from julia.Fields use memory_field, ref_type
+from basis.Compact use Table, box_type, memory, object
+from basis.Effect use active, context, Read
+from basis.Frames use task
+
+abbrev pub name : ℕ → S.Ref
+name i = made (start 0) i
+
+abbrev pub box : ℕ → Val
+box i = ref box_type (name i)
+
+abbrev pub buffer : ℕ → Val
+buffer i = ref memory (name i)
+
+abbrev pub item : ℕ → ℕ → Val
+item i k = S.item (ref_type memory) (name i) k
+
+abbrev pub order : Arg
+order = lit (S.sym (bytes "not_atomic"))
+
+abbrev pub create : Arg → Rhs
+create x = S.new [ lit (typ box_type), x ]
+abbrev pub field : Arg → Rhs
+field a = call [ lit (object 116), a, lit (int 1) ]
+abbrev pub update : Arg → Arg → Rhs
+update a b = call [ lit (object 117), a, lit (int 1), b ]
+abbrev pub allocate : Arg → Rhs
+allocate a = call [ lit (object 118), lit (typ memory), a ]
+abbrev pub locate : Arg → Arg → Rhs
+locate a b = call [ lit (object 119), a, b, lit (bool true) ]
+abbrev pub get : Arg → Rhs
+get a = call [ lit (object 120), a, order, lit (bool true) ]
+abbrev pub set : Arg → Arg → Rhs
+set a b = call [ lit (object 121), a, b, order, lit (bool true) ]
+
+abbrev pub Before : Table → Frame → Rhs → Table → Val → Type 0
+Before d f r t v = (fs : List Frame) →
+  V.perform (start 0) (evaluated (context statement (f ∷ fs) f.world) f r) (active d (f ∷ fs))
+    ≡ (V.got (gives v), active t (f ∷ fs))
+
+abbrev pub Has : Stmt → Rhs → Type 0
+Has (S.eval r) a = r ≡ a
+Has (S.assign n r) a = r ≡ a
+Has _ a = ⊥
+
+settles : (d t : Table) (f : Frame) (fs : List Frame) (v : Val) →
+    let th : S.Thread = record { number = 0; runs = start 0; next = none } in
+    let k = task statement (f ∷ fs) in
+    V.perform (start 0) (does ours th k statement S.quiet) (active d (f ∷ fs)) ≡ (V.got (gives v), active t (f ∷ fs)) →
+    move ours 0 S.quiet (active d (f ∷ fs)) ≡ active t (put_value v f ∷ fs)
+settles d t f fs v h = ap (λ z. settled 0 (record { number = 0; runs = start 0; next = none }) (outcome (start 0) (task statement (f ∷ fs)) z.0) z.1) h
+
+pub writes : (d t : Table) (f : Frame) (fs : List Frame) (op : Stmt) (r : Rhs) (v : Val) →
+  at1 f.body.code f.pc ≡ some op → Has op r → Before d f r t v →
+  move ours 0 S.quiet (active d (f ∷ fs)) ≡ active t (put_value v f ∷ fs)
+writes d t f fs (S.eval a) r v h p q = settles d t f fs v (rw (h, p) (q fs))
+writes d t f fs (S.assign n a) r v h p q = settles d t f fs v (rw (h, p) (q fs))
+writes d t f fs _ r v h p q = absurd p
+
+pub fresh : (d t : Table) (f : Frame) (a : Arg) (x i : ℕ) → Read f a (int x) →
+    ((fs : List Frame) → V.perform (start 0) (V.new box_type 8 [ some (int x) ]) (active d (f ∷ fs))
+      ≡ (V.got (name i), active t (f ∷ fs))) →
+    Before d f (create a) t (box i)
+fresh d t f a x i h p fs = rw h (ap project (p fs))
+  where
+    project : V.Got S.Ref × S.State → V.Got Next × S.State
+    project z = (elim z.0 [ V.got r ↦ V.got (gives (ref box_type r)) | V.threw e ↦ V.threw e | V.stopped e ↦ V.stopped e ], z.1)
+
+pub read : (d : Table) (f : Frame) (a : Arg) (i x : ℕ) → Read f a (box i) →
+    ((fs : List Frame) → V.find_cell (name i) 0 (active d (f ∷ fs)) ≡ some (some (int x))) →
+    Before d f (field a) d (int x)
+read d f a i x h p fs = rw (h, p fs) refl
+
+pub write : (d t : Table) (f : Frame) (a b : Arg) (i x : ℕ) → Read f a (box i) → Read f b (int x) →
+    ((fs : List Frame) → V.stored (name i) 0 (some (int x)) (active d (f ∷ fs)) ≡ active t (f ∷ fs)) →
+    Before d f (update a b) t (int x)
+write d t f a b i x h g p fs = rw (h, g, p fs) refl
+
+pub new_array : (d t : Table) (f : Frame) (a : Arg) (n i : ℕ) → Read f a (int n) → n * 9 < 2 ^ 63 →
+    ((fs : List Frame) → V.perform (start 0) (V.new memory (n * 8) (all_of n (some (int 0)))) (active d (f ∷ fs))
+      ≡ (V.got (name i), active t (f ∷ fs))) →
+    Before d f (allocate a) t (buffer i)
+new_array d t f a n i h fits p fs =
+  let good : ltb (n * 9) (2 ^ 63) ≡ true = grind in
+  rw (h, good) (ap project (p fs))
+  where
+    project : V.Got S.Ref × S.State → V.Got Next × S.State
+    project z = (elim z.0 [ V.got r ↦ V.got (gives (ref memory r)) | V.threw e ↦ V.threw e | V.stopped e ↦ V.stopped e ], z.1)
+
+abbrev pub Performed : Table → Table → Frame → V.Do Val → Val → Type 0
+Performed d t f row v = (fs : List Frame) →
+  V.perform (start 0) (value row) (active d (f ∷ fs)) ≡ (V.got (gives v), active t (f ∷ fs))
+
+pub length : (d : Table) (f : Frame) (a : Arg) (i n : ℕ) → Read f a (buffer i) →
+  Performed d d f (memory_field (name i) 0) (int n) → Before d f (field a) d (int n)
+length d f a i n h p fs = rw h (p fs)
+
+pub position : (d : Table) (f : Frame) (a b : Arg) (i j k : ℕ) → Read f a (buffer i) → Read f b (int j) →
+  Performed d d f (M.memoryrefnew_row [ buffer i, int j, bool true ]) (item i k) → Before d f (locate a b) d (item i k)
+position d f a b i j k h g p fs = rw (h, g) (p fs)
+
+pub element : (d : Table) (f : Frame) (a : Arg) (i k x : ℕ) → Read f a (item i k) →
+  Performed d d f (M.memoryrefget_row (item i k) (S.sym (bytes "not_atomic")) (bool true)) (int x) → Before d f (get a) d (int x)
+element d f a i k x h p fs = rw h (p fs)
+
+pub replace : (d t : Table) (f : Frame) (a b : Arg) (i k x : ℕ) → Read f a (item i k) → Read f b (int x) →
+  Performed d t f (M.memoryrefset_row ours (item i k) (int x) (S.sym (bytes "not_atomic")) (bool true)) (int x) →
+  Before d f (set a b) t (int x)
+replace d t f a b i k x h g p fs = rw (h, g) (p fs)

@@ -1,90 +1,63 @@
-//! A word, a decoded instruction and a stack frame have the models of the definition.
+//! A compact word and a shared routine. Only the stack, slots, handler
+//! targets and SSA values belong to an activation.
 use core::marker::Model;
+use arena::{Heap, Space};
+ghost { use basis.Objects as O };
+ghost { use basis.Binding as G };
+use std::rc::Rc;
 use transcribe::state::Request;
 ghost { use basis.Frames as B };
+ghost { use basis.Compact as C };
 ghost { use basis.Effect as E };
+ghost { from julia.TypeRows use tuple_row };
 ghost { use julia.Rows as R };
 ghost { use julia.State as S };
+ghost { use julia.Known as K };
 ghost { from std.List use reverse };
-ghost { from text.TextBytes use bytes };
-ghost { use basis.Dispatch as M };
 
 #[derive(Clone, Copy)]
-/// Function names refer to types in the image. Type 113 denotes f in the
-/// export and down in the separate depth test.
 pub enum Word {
-    Int(u64), Bool(bool),
-    F, G, Sum, Gcds, Greater, Less, Plus, Minus, Equal, Different, Negate,
-    AddInt, SubInt, SltInt, NotInt, Egal,
+    Int(u64), Bool(bool), Fn(usize), Intrinsic(usize), Egal,
+    Type(usize), Isa, Typeassert, Unit, Module(usize), I32(u32), Depth,
+    Tuple, Pair(u64, u64), Boxed(usize, bool), Memory(usize), Item(usize, usize),
 }
 
 impl Model for Word {
     ghost Value = { S.Val };
     ghost Int = { R.int };
     ghost Bool = { R.bool };
-    ghost F = { B.fn 113 };
-    ghost G = { B.fn 170 };
-    ghost Sum = { B.fn 172 };
-    ghost Gcds = { B.fn 189 };
-    ghost Greater = { B.fn 114 };
-    ghost Less = { B.fn 115 };
-    ghost Plus = { B.fn 116 };
-    ghost Minus = { B.fn 147 };
-    ghost Equal = { B.fn 141 };
-    ghost Different = { B.fn 190 };
-    ghost Negate = { B.fn 191 };
-    ghost AddInt = { B.intr 2 };
-    ghost SubInt = { B.intr 3 };
-    ghost SltInt = { B.intr 27 };
-    ghost NotInt = { B.intr 43 };
-    ghost Egal = { B.fn 201 };
+    ghost Fn = { C.fn };
+    ghost Intrinsic = { C.intr };
+    ghost Egal = { C.object 112 };
+    ghost Type = { λ n. S.typ (S.named n S.empty) };
+    ghost Isa = { C.object 113 };
+    ghost Typeassert = { C.object 114 };
+    ghost Unit = { R.unit };
+    ghost Module = { S.def K.Module };
+    ghost I32 = { S.bits K.Int32 };
+    ghost Depth = { S.bits K.UInt64 0 };
+    ghost Tuple = { C.object 125 };
+    ghost Pair = { λ a b. tuple_row [ R.int a, R.int b ] };
+    ghost Boxed = { λ i _b. O.box i };
+    ghost Memory = { O.buffer };
+    ghost Item = { O.item };
 }
 
 #[derive(Clone, Copy)]
-pub enum Method {
-    F, G, Sum, Gcds, Greater, Less, Plus, Minus, Equal, Different, Negate, Down,
-}
+pub enum Profile { Nullary, Integer, Integers, Boolean, Narrow, Identity32, BoxInt, Vector, Filling, Vectors }
 
-impl Model for Method {
-    ghost Value = { S.Frame };
-    ghost F = { M.fun_f };
-    ghost G = { M.fun_g };
-    ghost Sum = { M.fun_s };
-    ghost Gcds = { M.fun_gcds };
-    ghost Greater = { M.greater };
-    ghost Less = { M.less };
-    ghost Plus = { B.plus };
-    ghost Minus = { M.minus };
-    ghost Equal = { M.equal };
-    ghost Different = { M.different };
-    ghost Negate = { M.negate };
-    ghost Down = { M.fun_down };
-}
-
-#[derive(Clone, Copy)]
-pub enum Name {
-    Greater, Less, Plus, Minus, Equal, Different, Negate, G, Egal,
-    AddInt, SubInt, SltInt, NotInt, Lt, Down, DownMinus,
-}
-
-impl Model for Name {
-    ghost Value = { S.Arg };
-    ghost Greater = { S.global 2 (bytes ">") };
-    ghost Less = { S.global 1 (bytes "<") };
-    ghost Plus = { S.global 2 (bytes "+") };
-    ghost Minus = { S.global 2 (bytes "-") };
-    ghost Equal = { S.global 1 (bytes "==") };
-    ghost Different = { S.global 2 (bytes "!=") };
-    ghost Negate = { S.global 1 (bytes "!") };
-    ghost G = { S.global 2 (bytes "g") };
-    ghost Egal = { S.global 1 (bytes "===") };
-    ghost AddInt = { S.global 1 (bytes "add_int") };
-    ghost SubInt = { S.global 1 (bytes "sub_int") };
-    ghost SltInt = { S.global 1 (bytes "slt_int") };
-    ghost NotInt = { S.global 1 (bytes "not_int") };
-    ghost Lt = { S.global 2 (bytes "lt") };
-    ghost Down = { S.global 2 (bytes "down") };
-    ghost DownMinus = { S.global 2 (bytes "minus") };
+impl Model for Profile {
+    ghost Value = { C.Profile };
+    ghost Nullary = { C.nullary };
+    ghost Integer = { C.integer };
+    ghost Integers = { C.integers };
+    ghost Boolean = { C.boolean };
+    ghost Narrow = { C.narrow };
+    ghost Identity32 = { C.identity32 };
+    ghost BoxInt = { C.boxed };
+    ghost Vector = { C.vector };
+    ghost Filling = { C.filling };
+    ghost Vectors = { C.vectors };
 }
 
 #[derive(Clone, Copy)]
@@ -100,17 +73,21 @@ impl Model for Source {
 #[derive(Clone, Copy)]
 pub enum Rhs {
     Read(Source),
-    Global(Name),
+    Global(usize),
+    Zero(Source),
     One(Source, Source),
     Two(Source, Source, Source),
+    Object(Action),
 }
 
 impl Model for Rhs {
     ghost Value = { S.Rhs };
     ghost Read = { S.arg };
-    ghost Global = { S.arg };
+    ghost Global = { λ i. S.arg (S.global i []) };
+    ghost Zero = { λ a. S.call [ a ] };
     ghost One = { λ a b. S.call [ a, b ] };
     ghost Two = { λ a b c. S.call [ a, b, c ] };
+    ghost Object = { λ r. r };
 }
 
 #[derive(Clone, Copy)]
@@ -120,6 +97,11 @@ pub enum Op {
     Goto(usize),
     Test(Source, usize),
     Ret(Source),
+    Enter(usize),
+    Latest,
+    Leave,
+    Skip,
+    Stop,
 }
 
 impl Model for Op {
@@ -129,19 +111,53 @@ impl Model for Op {
     ghost Goto = { S.goto };
     ghost Test = { S.gotoifnot };
     ghost Ret = { S.return };
+    ghost Enter = { λ n. S.enter n None };
+    ghost Latest = { S.latestworld };
+    ghost Leave = { S.leave 1 };
+    ghost Skip = { S.skip };
+    ghost Stop = { S.eval S.the_exception };
+}
+
+#[derive(Drop)]
+pub struct Routine {
+    pub kind: Profile,
+    pub slots: Vec<usize>,
+    pub code: Vec<Op>,
+}
+
+impl Model for Routine {
+    ghost Value = { C.Routine };
+    ghost Routine = { λ kind slots code. record { kind = kind; slots = slots; code = code } };
+}
+
+#[derive(Drop)]
+pub struct Table {
+    pub methods: Vec<Rc<Routine>>,
+    pub globals: Vec<Word>,
+    pub heap: Heap,
+    pub space: Space,
+    pub delta: Vec<Notice>,
+}
+
+impl Model for Table {
+    ghost Value = { C.Table };
+    ghost Table = { λ methods globals heap space delta. specs.runtime methods globals heap space delta };
 }
 
 #[derive(Drop)]
 pub struct Frame {
-    pub method: Method,
+    pub routine: Rc<Routine>,
+    pub method: usize,
+    pub world: usize,
     pub pc: usize,
     pub slots: Vec<Option<Word>>,
     pub vals: Vec<Option<Word>>,
+    pub handlers: Vec<(usize, usize)>,
 }
 
 impl Model for Frame {
     ghost Value = { S.Frame };
-    ghost Frame = { λ method pc slots vals. B.frame method pc slots vals };
+    ghost Frame = { λ routine method world pc slots vals handlers. B.frame routine method world pc slots vals handlers };
 }
 
 #[derive(Drop)]
@@ -150,6 +166,9 @@ pub enum Change {
     Push(Frame),
     Branch(usize),
     Back(Word),
+    Guard(usize),
+    Refresh(usize),
+    Unguard,
 }
 
 impl Model for Change {
@@ -158,29 +177,28 @@ impl Model for Change {
     ghost Push = { E.push };
     ghost Branch = { E.branch };
     ghost Back = { E.back };
+    ghost Guard = { E.guard };
+    ghost Refresh = { E.refresh };
+    ghost Unguard = { E.unguard };
 }
 
 #[derive(Drop)]
 pub enum Mode {
-    First(bool, Word, Word),
-    Pair(bool, Word, Word, Word),
+    First(Word, Vec<Word>, usize),
     Going,
     Wait(Request),
 }
 
 impl Model for Mode {
     ghost Value = { S.Doing };
-    ghost First = { λ d v x. S.calling v [ x ] (B.world d) };
-    ghost Pair = { λ d v x y. S.calling v [ x, y ] (B.world d) };
+    ghost First = { S.calling };
     ghost Going = { S.statement };
     ghost Wait = { S.waiting };
 }
 
 #[derive(Drop)]
-/// The deep flag selects the countdown image. The last element of stack
-/// is the running frame. No host call survives a move.
 pub struct Machine {
-    pub deep: bool,
+    pub table: Table,
     pub mode: Mode,
     pub stack: Vec<Frame>,
     pub over: Option<Word>,
@@ -188,5 +206,51 @@ pub struct Machine {
 
 impl Model for Machine {
     ghost Value = { S.State };
-    ghost Machine = { λ deep mode stack over. B.state deep mode (reverse stack) over };
+    ghost Machine = { λ table mode stack over. B.state table mode (reverse stack) over };
+}
+
+/// Heap operations keep the definition's original new or builtin call
+/// as their model. A field index is one-based at that boundary.
+#[derive(Clone, Copy)]
+pub enum Action {
+    Create(Source, bool),
+    Field(Source, bool),
+    Update(Source, Source, bool),
+    Allocate(Source),
+    Locate(Source, Source),
+    Get(Source),
+    Set(Source, Source),
+    Declare(usize, bool),
+    Query(usize),
+    Store(usize, Source),
+    Fetch(usize),
+    Length(Source),
+}
+
+impl Model for Action {
+    ghost Value = { S.Rhs };
+    ghost Create = { λ x _b. O.create x };
+    ghost Field = { λ x _b. O.field x };
+    ghost Update = { λ x y _b. O.update x y };
+    ghost Allocate = { O.allocate };
+    ghost Locate = { O.locate };
+    ghost Get = { O.get };
+    ghost Set = { O.set };
+    ghost Declare = { G.declare };
+    ghost Query = { G.query };
+    ghost Store = { G.store };
+    ghost Fetch = { G.fetch };
+    ghost Length = { O.field };
+}
+
+#[derive(Clone, Copy)]
+pub struct Notice {
+    pub symbol: usize,
+    pub cell: usize,
+    pub strong: bool,
+}
+
+impl Model for Notice {
+    ghost Value = { C.Notice };
+    ghost Notice = { λ symbol cell strong. record { symbol = symbol; cell = cell; strong = strong } };
 }

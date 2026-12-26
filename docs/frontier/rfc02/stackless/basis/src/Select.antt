@@ -1,0 +1,208 @@
+-- A verified direct index into the definition's ordinary method table.
+-- The proof scans the events. The executable only checks a vector access
+-- and the exact argument types. This works even for a new array of bodies.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌<◌, ◌≤◌, ◌-◌
+from native.Bool use eqb, eqb-eq-true_iff
+from std.Bool use true, false, Bool, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌, reverse, reverse-cons
+from std.Option use none, some
+from std.Path use ap, refl, ◌≡◌
+use julia.Choice as C
+use julia.State as S
+from julia.State use Event, Val, Ty
+from julia.Rows use runs
+from julia.Lists use each, join, all_of, len, nth, upto
+from julia.Globals use own
+from julia.Calls use builtin_of
+from basis.Compact use
+    Profile, Routine, Table, boolean, boxed, vector, vectors, filling, constants, declarations, events, fn, identity32, integer, integers,
+    method, narrow, nullary, number, ordinary, program, Notice, history, live, notice, tuple, types, world
+
+-- The frame's world still ends before every later binding.
+history-cons : (xs : List Notice) (e : Event) (es : List Event) →
+    history xs (e ∷ es) ≡ e ∷ history xs es
+history-cons [] e es = refl
+history-cons (x ∷ xs) e es = rw (history-cons xs e es) refl
+-- The new events contain bindings only. Use the chronological order
+-- here so that the frame can see any prefix of that history.
+mapped-last : (xs : List Notice) (x : Notice) →
+  each notice (xs ++ [ x ]) ≡ join (each notice xs) [ notice x ]
+mapped-last [] x = refl
+mapped-last (y ∷ ys) x = ap (λ rest. notice y ∷ rest) (mapped-last ys x)
+
+chronological : (xs : List Notice) → history xs [] ≡ each notice (reverse xs)
+chronological [] = refl
+chronological (x ∷ xs) = rw (reverse-cons x xs, mapped-last (reverse xs) x, chronological xs) refl
+
+take-mapped : (n : ℕ) (xs : List Notice) → upto n (each notice xs) ≡ each notice (upto n xs)
+take-mapped zero xs = refl
+take-mapped (suc n) [] = refl
+take-mapped (suc n) (x ∷ xs) = ap (λ rest. notice x ∷ rest) (take-mapped n xs)
+
+pub visible : (xs : List Notice) (es : List Event) (w : ℕ) → len es ≤ w →
+    upto w (history xs es) ≡ join es (each notice (upto (w - len es) (reverse xs)))
+visible xs [] w h =
+  let diff : w - 0 ≡ w = omega in
+  rw (chronological xs, take-mapped w (reverse xs), diff) refl
+visible xs (e ∷ es) zero h = absurd omega
+visible xs (e ∷ es) (suc w) h =
+  let diff : suc w - len (e ∷ es) ≡ w - len es = omega in
+  rw (history-cons xs e es, diff) (ap (λ rest. e ∷ rest) (visible xs es w (omega)))
+
+one-more : (es : List Event) (e : Event) → len (join es [ e ]) ≡ suc (len es)
+one-more [] e = refl
+one-more (x ∷ xs) e = ap suc (one-more xs e)
+
+pub latest : (xs : List Notice) (es : List Event) → len (history xs es) ≡ len es + len xs
+latest [] es = omega
+latest (x ∷ xs) es = omega (one-more (history xs es) (notice x), latest xs es)
+
+pub still : (xs : List Notice) (es : List Event) (k : ℕ) (e : Event) →
+    nth es k ≡ some e → nth (history xs es) k ≡ some e
+still xs [] k e p = absurd (grind only p)
+still xs (x ∷ es) zero e p = rw (history-cons xs x es) p
+still xs (x ∷ es) (suc k) e p = rw (history-cons xs x es) (still xs es k e p)
+
+constant_count : (j : ℕ) (vs : List Val) → len (constants j vs) ≡ len vs
+constant_count j [] = refl
+constant_count j (v ∷ vs) = ap suc (constant_count (suc j) vs)
+
+event_count : (i : ℕ) (rs : List Routine) (vs : List Val) → len (events i rs vs) ≡ len rs + len vs
+event_count i [] vs = omega (constant_count 0 vs)
+event_count i (r ∷ rs) vs = omega (event_count (suc i) rs vs)
+
+pub size : (d : Table) → world d ≡ len d.methods + len d.globals
+size d = event_count 0 d.methods d.globals
+
+no_deletes : (ns : List Notice) → C.removed (each notice ns) ≡ []
+no_deletes [] = refl
+no_deletes (x ∷ xs) = no_deletes xs
+
+no_removed : (ns : List Notice) (j : ℕ) (vs : List Val) → C.removed (join (constants j vs) (each notice ns)) ≡ []
+no_removed ns j [] = no_deletes ns
+no_removed ns j (v ∷ vs) = no_removed ns (suc j) vs
+
+kept : (ns : List Notice) (i : ℕ) (rs : List Routine) (vs : List Val) → C.removed (join (events i rs vs) (each notice ns)) ≡ []
+kept ns i [] vs = no_removed ns 0 vs
+kept ns i (r ∷ rs) vs = kept ns (suc i) rs vs
+
+in_range : (n k : ℕ) → k < n → nth (all_of n ordinary) k ≡ some ordinary
+in_range zero k h = absurd omega
+in_range (suc n) zero h = refl
+in_range (suc n) (suc k) h = in_range n k (omega)
+
+abbrev shifted : ℕ → ℕ → ℕ
+shifted zero i = i
+shifted (suc n) i = suc (shifted n i)
+
+shift : (n i : ℕ) → n + i ≡ shifted n i
+shift zero i = omega
+shift (suc n) i = omega (shift n i)
+
+declared : (n k : ℕ) → k < n → nth (declarations n) (number k) ≡ some ordinary
+declared n k h = rw (shift 126 k) (in_range n k h)
+
+pub bound : (rs : List Routine) (i : ℕ) (r : Routine) → nth rs i ≡ some r → i < len rs
+bound [] i r p = absurd (grind only p)
+bound (x ∷ xs) zero r p = omega
+bound (x ∷ xs) (suc i) r p = omega (bound xs i r p)
+
+pub present : (i : ℕ) (rs : List Routine) (vs : List Val) (k f : ℕ) (r : Routine) →
+  f ≡ i + k → nth rs k ≡ some r → nth (events i rs vs) k ≡ some (S.adds (method f r))
+present i [] vs k f r h p = absurd (grind only p)
+present i (x ∷ xs) vs zero f r h p =
+  let a : f ≡ i = omega in
+  let b : x ≡ r = grind only p in rw (a, b) refl
+present i (x ∷ xs) vs (suc k) f r h p = present (suc i) xs vs k f r (omega) p
+
+mod _ (d : Table) where
+  pub ordinary_fn : (i : ℕ) → i < len d.methods → builtin_of (live d) (fn i) ≡ none
+  ordinary_fn i h = rw (declared (len d.methods) i h) refl
+
+  abbrev D : S.Defs
+  D = (live d)
+  abbrev J : C.Ask
+  J = C.ask C.PATIENCE D
+
+  -- The exact tuple shortcut in ask. No general subtype algorithm here.
+  exact : (f : ℕ) (p : Profile) → C.fit J D [] (tuple (types f p)) (tuple (types f p)) ≡ C.fits [] [] C.misses
+  exact f nullary = rw ((eqb-eq-true_iff (number f) (number f)).1 refl) refl
+  exact f integer = rw ((eqb-eq-true_iff (number f) (number f)).1 refl) refl
+  exact f integers = rw ((eqb-eq-true_iff (number f) (number f)).1 refl) refl
+  exact f boolean = rw ((eqb-eq-true_iff (number f) (number f)).1 refl) refl
+  exact f narrow = rw ((eqb-eq-true_iff (number f) (number f)).1 refl) refl
+  exact f identity32 = rw ((eqb-eq-true_iff (number f) (number f)).1 refl) refl
+  exact f boxed = rw ((eqb-eq-true_iff (number f) (number f)).1 refl) refl
+  exact f vector = rw ((eqb-eq-true_iff (number f) (number f)).1 refl) refl
+  exact f filling = rw ((eqb-eq-true_iff (number f) (number f)).1 refl) refl
+  exact f vectors = rw ((eqb-eq-true_iff (number f) (number f)).1 refl) refl
+
+  no_adds : (ns : List Notice) (a : Ty) (i : ℕ) → C.candidates J D a [] (each notice ns) i ≡ ([], none)
+  no_adds [] a i = refl
+  no_adds (x ∷ xs) a i = no_adds xs a (suc i)
+
+  no_methods : (ns : List Notice) (j : ℕ) (vs : List Val) (a : Ty) (i : ℕ) →
+    C.candidates J D a [] (join (constants j vs) (each notice ns)) i ≡ ([], none)
+  no_methods ns j [] a i = no_adds ns a i
+  no_methods ns j (v ∷ vs) a i = no_methods ns (suc j) vs a (suc i)
+
+  other : (f i : ℕ) (p q : Profile) → eqb (number f) (number i) ≡ false → i < len d.methods →
+    C.another D (tuple (types f p)) (tuple (types i q)) ≡ true
+  other f i p q diff valid = rw (diff, declared (len d.methods) i valid) refl
+
+  after : (ns : List Notice) (f i : ℕ) (p : Profile) (rs : List Routine) → f < i → i + len rs ≤ len d.methods →
+    C.candidates J D (tuple (types f p)) [] (join (events i rs d.globals) (each notice ns)) i ≡ ([], none)
+  after ns f i p [] h l = no_methods ns 0 d.globals (tuple (types f p)) i
+  after ns f i p (r ∷ rs) h l =
+    let ne : eqb (number f) (number i) ≡ false = grind in
+    rw (other f i p r.kind ne (omega)) (after ns f (suc i) p rs (omega) (omega))
+
+  hit : (ns : List Notice) (f i k : ℕ) (r : Routine) (rs : List Routine) → f ≡ i + k → i + len rs ≤ len d.methods → nth rs k ≡ some r →
+    C.candidates J D (tuple (types f r.kind)) [] (join (events i rs d.globals) (each notice ns)) i ≡
+      ([ record { place = f; sig = (method f r).sig; statics = [] } ], none)
+  hit ns f i k r [] h l p = absurd (grind only p)
+  hit ns f i zero r (x ∷ xs) h l p =
+    let a : f ≡ i = omega in
+    let b : x ≡ r = grind only p in
+    let same : C.another D (tuple (types i r.kind)) (method i r).sig ≡ false =
+          rw ((eqb-eq-true_iff (number i) (number i)).1 refl) refl in
+    rw (a, b, same, exact i r.kind, after ns i (suc i) r.kind xs (omega) (omega)) refl
+  hit ns f i (suc k) r (x ∷ xs) h l p =
+    let ne : eqb (number f) (number i) ≡ false = grind in
+    rw (other f i r.kind x.kind ne (omega)) (hit ns f (suc i) k r xs (omega) (omega) p)
+
+  pub select : (w : ℕ) → world d ≤ w → (f : ℕ) (r : Routine) → nth d.methods f ≡ some r →
+    C.ours.choose (live d) w (types f r.kind) ≡ runs f []
+  select w ok f r h =
+    let ns = upto (w - world d) (reverse d.delta) in
+    rw (visible d.delta (program d).defs.events w ok, kept ns 0 d.methods d.globals, hit ns f 0 f r d.methods (omega) (omega) h) refl
+
+-- Constants in every world from boot. A synthetic module number is a dense
+-- index. The empty name is the only binding in each such module.
+unrelated : (f : ℕ) (ns : List Notice) → own f [] (each notice ns) ≡ none
+unrelated f [] = refl
+unrelated f (x ∷ xs) = rw (unrelated f xs, never (eqb f 2)) refl
+  where
+    never : (b : Bool) → (b && false) ≡ false
+    never false = refl
+    never true = refl
+
+later : (ns : List Notice) (f j : ℕ) (vs : List Val) → f < j → own f [] (join (constants j vs) (each notice ns)) ≡ none
+later ns f j [] h = unrelated f ns
+later ns f j (v ∷ vs) h =
+  let ne : eqb f j ≡ false = grind in
+  rw (later ns f (suc j) vs (omega), ne) refl
+
+find : (ns : List Notice) (f j k : ℕ) (v : Val) (vs : List Val) → f ≡ j + k → nth vs k ≡ some v →
+  own f [] (join (constants j vs) (each notice ns)) ≡ some (S.constant (some v))
+find ns f j k v [] h p = absurd (grind only p)
+find ns f j zero v (x ∷ xs) h p =
+  let a : f ≡ j = omega in
+  let b : x ≡ v = grind only p in
+  rw (a, b, later ns j (suc j) xs (omega), (eqb-eq-true_iff j j).1 refl) refl
+find ns f j (suc k) v (x ∷ xs) h p = rw (find ns f (suc j) k v xs (omega) p) refl
+
+pub global_at : (ns : List Notice) (i : ℕ) (rs : List Routine) (vs : List Val) (k : ℕ) (v : Val) →
+  nth vs k ≡ some v → own k [] (join (events i rs vs) (each notice ns)) ≡ some (S.constant (some v))
+global_at ns i [] vs k v p = find ns k 0 k v vs (omega) p
+global_at ns i (r ∷ rs) vs k v p = global_at ns (suc i) rs vs k v p

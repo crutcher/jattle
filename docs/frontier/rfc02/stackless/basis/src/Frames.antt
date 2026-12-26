@@ -1,67 +1,28 @@
--- One task, fixed definitions, no writes to the heap in this fragment.
-from Prim.Native.Nat use ℕ
-from std.Bool use Bool, false, true
-from std.List use List, [], ◌∷◌
+-- One task, one world for method calls. A frame shares its routine with the table.
+from Prim.Native.Nat use ℕ, suc
+from std.List use List, [], ◌∷◌, reverse, ◌++◌
 from std.Option use Option, none, some
-from text.TextBytes use bytes
 use julia.Known as K
 use julia.State as S
-from julia.State use Body, Cell, Doing, Frame, Image, State, Task, Val, bits, empty, named, start, struct, typ
-from julia.Lists use len, nth, or_else
-from julia.Rows use int, unit
-from julia.Calls use frame_of
+from julia.State use Cell, Doing, Frame, State, Task, Val, bits, start
+from julia.Lists use each, set1
+from julia.Step use scope_of
+from std.Path use refl, ◌≡◌
+from julia.Rows use unit
 from julia.Run use booted
-from basis.ProgramsImage use image
+from basis.Compact use Table, Routine, body, program, live, types
 
-abbrev pub fn : ℕ → Val
-fn i = struct (named i empty) empty
+abbrev pub handler : ℕ × ℕ → S.Handler
+handler (w, n) = record { target = n; scope = unit; world = w }
 
-abbrev pub intr : ℕ → Val
-intr i = bits K.IntrinsicFunction i
+abbrev pub frame : Routine → ℕ → ℕ → ℕ → List Cell → List Cell → List (ℕ × ℕ) → Frame
+frame r i w pc slots vals hs = record { body = body r; pc = pc; slots = slots; vals = vals;
+  statics = []; handlers = each handler (reverse hs); world = w; method = some (start (suc i));
+  called = types i r.kind; afterwards = none }
 
--- A separate, small image for the depth test. Reuse the declaration and
--- object of f. Replace the events, including its body, with a countdown.
-abbrev down : Body
-down = record {
-  name = bytes "down"; home = 2; file = bytes "depth.jl"; nargs = 2; isva = false; statics = [];
-  slots = [ bytes "#self#", bytes "n" ]; lines = [ 3, 3, 3, 3, 3, 3, 3, 3, 3, 3 ];
-  code = [
-    S.eval (S.arg (S.global 2 (bytes "lt"))),
-    S.eval (S.call [ S.ssa 1, S.lit (int 0), S.slot 2 ]),
-    S.gotoifnot (S.ssa 2) 9,
-    S.eval (S.arg (S.global 2 (bytes "down"))),
-    S.eval (S.arg (S.global 2 (bytes "minus"))),
-    S.eval (S.call [ S.ssa 5, S.slot 2, S.lit (int 1) ]),
-    S.eval (S.call [ S.ssa 4, S.ssa 6 ]),
-    S.return (S.ssa 7),
-    S.eval (S.arg (S.slot 2)),
-    S.return (S.ssa 9) ] }
-
-abbrev pub depth : Image
-depth = record image { defs = record image.defs { events = [
-  S.means 2 (bytes "lt") (S.constant (some (intr 27))),
-  S.means 2 (bytes "minus") (S.constant (some (intr 3))),
-  S.means 2 (bytes "down") (S.constant (some (fn 113))),
-  S.adds (record {
-    sig = named K.Tuple′ (S.more (typ (named 113 empty)) (S.more (typ K.Any) empty));
-    name = bytes "down"; home = 2; generator = none; object = start 2; table = none; body = some down }) ] } }
-
-abbrev pub program : Bool → Image
-program false = image
-program true = depth
-
-abbrev pub world : Bool → ℕ
-world d = len (program d).defs.events
-
--- The metadata of an activation is shared by all calls at these argument types.
--- Each actual push still has to agree with dispatch, including all this metadata.
-abbrev pub template : Bool → ℕ → List Val → List Val → Frame
-template d i vs ts = elim (nth (program d).defs.events i) [
-    some (S.adds m) ↦ frame_of (some m.object) (or_else m.body down) vs ts (world d)
-  | _ ↦ frame_of none down vs ts (world d) ]
-
-abbrev pub frame : Frame → ℕ → List Cell → List Cell → Frame
-frame m pc slots vals = record m { pc = pc; slots = slots; vals = vals }
+abbrev pub mark : Frame → ℕ → Frame
+mark f n = record f { pc = suc f.pc; handlers = handler (f.world, n) ∷ f.handlers;
+  vals = set1 f.vals f.pc (some (bits K.UInt64 0)) }
 
 abbrev pub task : Doing → List Frame → Task
 task k fs = record { stack = fs; doing = k; scope = unit; caught = [] }
@@ -70,12 +31,12 @@ abbrev pub finished : Option Val → Option S.Ending
 finished none = none
 finished (some v) = some (S.returned v)
 
-abbrev pub state : Bool → Doing → List Frame → Option Val → State
+abbrev pub state : Table → Doing → List Frame → Option Val → State
 state d k fs o = record (booted (program d) unit []) {
+  defs = live d;
+  heap = (booted (program d) unit []).heap ++ d.objects; makers = [ (start 0, d.maker) ]; room = d.room;
   tasks = [ (start 0, task k fs) ]; over = finished o }
 
-abbrev pub plus : Frame
-plus = template false 236 [ fn 116, int 0, int 0 ] []
-
-abbrev pub binary : Frame → Val → Val → Val → Frame
-binary m v x y = frame m 1 [ some v, some x, some y ] [ none, none, none ]
+pub scope : (hs : List (ℕ × ℕ)) → scope_of (each handler hs) 1 unit ≡ unit
+scope [] = refl
+scope (_ ∷ _) = refl

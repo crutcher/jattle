@@ -1,0 +1,109 @@
+//! A new box, an Int64 field, or an element in non-atomic Memory.
+//! Each successful operation includes the effects on Julia's state.
+use crate::data::{Action, Frame, Table, Word};
+use crate::execute::read;
+use crate::data::Word::{Boxed, Int, Item, Memory};
+use arena::memory::memory_type;
+use crate::data::Notice;
+use transcribe::data::Ty;
+ghost { use basis.Binding as G };
+ghost { from std.List use reverse };
+
+fn fresh(ns: &[Notice], n: usize) -> bool
+    ensures { result ≡ true → G.Clear n (reverse ns.now) }
+{
+    for x in ns {
+        if n == x.symbol { return false; }
+    }
+    true
+}
+
+fn scan(ns: &[Notice], n: usize) -> Option<Notice>
+    ensures { result ≡ G.scan n ns.now None }
+{
+    let mut answer = None;
+    for x in ns {
+        if n == x.symbol { answer = Some(*x); }
+    }
+    answer
+}
+
+/// Access to a new global is limited to the latest world. An older
+/// frame may still read the constants of the image.
+fn binding(d: &Table, f: &Frame, n: usize) -> Option<Notice>
+    ensures { (x : _) → result ≡ Some x → G.Found d.now f.now n x }
+{
+    if f.world != crate::choose::latest(d)? { return None; }
+    scan(&d.delta, n)
+}
+
+
+pub fn perform(d: &mut Table, f: &Frame, a: Action) -> Option<Word>
+    ensures { specs.Acted d.old f.now a d.new result }
+{
+    match a {
+        Action::Create(x, is_ref) => {
+            let Some(Int(v)) = read(f, x) else { return None; };
+            return Some(Boxed(d.heap.new_int(&mut d.space, 115, v), is_ref));
+        }
+        Action::Field(x, is_ref) => match read(f, x) {
+            Some(Boxed(i, flag)) => {
+                if flag != is_ref { return None; }
+                return Some(Int(d.heap.read_int(i, 0)?));
+            }
+            _ => None,
+        }
+        Action::Update(x, y, is_ref) => {
+            let Some(Boxed(i, flag)) = read(f, x) else { return None; };
+            if flag != is_ref { return None; }
+            let Some(Int(v)) = read(f, y) else { return None; };
+            if d.heap.write_int(i, 0, v) { return Some(Int(v)); }
+            None
+        }
+        Action::Allocate(x) => {
+            let Some(Int(n)) = read(f, x) else { return None; };
+            // A move may decline an allocation before committing its result.
+            let i = d.heap.new_memory(&mut d.space, memory_type(), n as usize, 1 << 20)?;
+            return Some(Memory(i));
+        }
+        Action::Locate(x, y) => {
+            let Some(Memory(i)) = read(f, x) else { return None; };
+            let Some(Int(j)) = read(f, y) else { return None; };
+            return Some(Item(i, elements::memoryrefnew(&d.heap, i, j)?));
+        }
+        Action::Get(x) => {
+            let Some(Item(i, k)) = read(f, x) else { return None; };
+            return Some(Int(elements::memoryrefget(&d.heap, i, k)?));
+        }
+        Action::Set(x, y) => {
+            let Some(Item(i, k)) = read(f, x) else { return None; };
+            let Some(Int(v)) = read(f, y) else { return None; };
+            if elements::memoryrefset(&mut d.heap, i, k, v) { return Some(Int(v)); }
+            None
+        }
+        Action::Declare(n, strong) => {
+            if !fresh(&d.delta, n) { return None; }
+            let cell = d.heap.make(&mut d.space, Ty::Named(50, Vec::new()), 0, vec![None]);
+            d.delta.push(Notice { symbol: n, cell, strong });
+            return Some(Word::Unit);
+        }
+        Action::Query(n) => {
+            let _x = binding(d, f, n)?;
+            return Some(Word::Type(0));
+        }
+        Action::Store(n, y) => {
+            let x = binding(d, f, n)?;
+            let Some(Int(v)) = read(f, y) else { return None; };
+            if d.heap.write_int(x.cell, 0, v) { return Some(Int(v)); }
+            None
+        }
+        Action::Fetch(n) => {
+            let x = binding(d, f, n)?;
+            return Some(Int(d.heap.read_int(x.cell, 0)?));
+        }
+        Action::Length(x) => {
+            let Some(Memory(i)) = read(f, x) else { return None; };
+            return Some(Int(elements::memory_len(&d.heap, i)? as u64));
+        }
+    }
+}

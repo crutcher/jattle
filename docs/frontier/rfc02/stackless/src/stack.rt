@@ -1,5 +1,5 @@
 //! A suspended caller still points at its call. A return writes there.
-use crate::data::{Change, Frame, Method, Op, Word};
+use crate::data::{Change, Frame, Table, Op, Word, Rhs};
 use crate::execute::{execute, fetch};
 ghost { use basis.Frames as B };
 ghost { use basis.Effect as E };
@@ -15,14 +15,6 @@ fn pop(xs: &mut Vec<Frame>) -> Option<Frame>
     xs.pop()
 }
 
-fn ready(d: bool, m: Method) -> bool
-    ensures { result ≡ true → (m.world ≡ B.world d) × (m.afterwards ≡ None) }
-{
-    match m {
-        Method::Down => return d,
-        _ => return !d,
-    }
-}
 
 fn write(xs: &mut [Option<Word>], n: usize, v: Word)
     ensures { xs.new ≡ L.set1 xs.old n (Some v) }
@@ -55,12 +47,11 @@ fn put(f: &mut Frame, v: Word) -> bool
     }
 }
 
-/// Apply a checked operation. Compiled callees can share the return path.
-pub fn apply(d: bool, xs: &mut Vec<Frame>, mut f: Frame, c: Change, over: &mut Option<Word>) -> bool
+fn apply(d: &Table, xs: &mut Vec<Frame>, mut f: Frame, c: Change, over: &mut Option<Word>) -> bool
     requires { over.old ≡ None }
     ensures {
-        B.state d S.statement (reverse xs.new) over.new ≡
-          cond result (E.effect d f (reverse xs.old) c) (E.active d (f ∷ reverse xs.old))
+        B.state d.now S.statement (reverse xs.new) over.new ≡
+          cond result (E.effect d.now f (reverse xs.old) c) (E.active d.now (f ∷ reverse xs.old))
     }
 {
     match c {
@@ -76,6 +67,28 @@ pub fn apply(d: bool, xs: &mut Vec<Frame>, mut f: Frame, c: Change, over: &mut O
         }
         Change::Branch(n) => {
             f.pc = n;
+            xs.push(f);
+            return true;
+        }
+        Change::Unguard => {
+            if f.pc == usize::MAX { xs.push(f); return false; }
+            let _ = f.handlers.pop();
+            f.pc += 1;
+            xs.push(f);
+            return true;
+        }
+        Change::Refresh(w) => {
+            if f.pc == usize::MAX { xs.push(f); return false; }
+            f.world = w;
+            f.pc += 1;
+            xs.push(f);
+            return true;
+        }
+        Change::Guard(n) => {
+            if f.pc == usize::MAX { xs.push(f); return false; }
+            f.handlers.push((f.world, n));
+            write(&mut f.vals, f.pc, Word::Depth);
+            f.pc += 1;
             xs.push(f);
             return true;
         }
@@ -99,19 +112,58 @@ pub fn apply(d: bool, xs: &mut Vec<Frame>, mut f: Frame, c: Change, over: &mut O
     }
 }
 
-pub fn statement(d: bool, xs: &mut Vec<Frame>, over: &mut Option<Word>) -> bool
+pub fn statement(d: &mut Table, xs: &mut Vec<Frame>, over: &mut Option<Word>) -> bool
     requires { over.old ≡ None }
-    ensures { specs.Move (E.active d (reverse xs.old)) (B.state d S.statement (reverse xs.new) over.new) result }
+    ensures { specs.Move (E.active d.old (reverse xs.old)) (B.state d.new S.statement (reverse xs.new) over.new) result }
 {
     if let Some(f) = pop(xs) {
-        if ready(d, f.method) {
+        if crate::choose::valid_world(d, f.world) {
             if let Some(op) = fetch(&f) {
                 if let Some(c) = execute(d, &f, op) {
                     return apply(d, xs, f, c, over);
+                }
+                if let Some(a) = action(op) {
+                    return perform(d, xs, f, op, a);
                 }
             }
         }
         xs.push(f);
     }
     false
+}
+
+ghost { use basis.Objects as O };
+
+fn action(op: Op) -> Option<Rhs>
+    ensures { (r : _) → result ≡ Some r → O.Has op r }
+{
+    match op {
+        Op::Eval(a) => Some(a),
+        Op::Assign(_, a) => Some(a),
+        _ => None,
+    }
+}
+
+/// Check the destination before allowing a write. This path cannot
+/// refuse after changing the store.
+fn perform(d: &mut Table, xs: &mut Vec<Frame>, mut f: Frame, op: Op, a: Rhs) -> bool
+    requires { L.at1 f.body.code f.pc ≡ Some op }
+    requires { O.Has op a }
+    ensures { specs.Move (E.active d.old (f ∷ reverse xs.old)) (E.active d.new (reverse xs.new)) result }
+{
+    if f.pc == usize::MAX {
+        xs.push(f);
+        return false;
+    }
+    let Some(v) = crate::primitive::primitive(a, &f, d) else {
+        xs.push(f);
+        return false;
+    };
+    match op {
+        Op::Assign(n, _) => write(&mut f.slots, n, v),
+        _ => write(&mut f.vals, f.pc, v),
+    }
+    f.pc += 1;
+    xs.push(f);
+    true
 }

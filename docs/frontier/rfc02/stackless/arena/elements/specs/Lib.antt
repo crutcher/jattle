@@ -1,0 +1,91 @@
+-- The Memory and MemoryRef values in arguments to the builtins.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from native.Bool use eqb, ltb, leb
+from native.List use length
+from std.Bool use Bool, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+from text.TextBytes use bytes
+use julia.Known as K
+use julia.Fields as F
+use julia.Memory as M
+from julia.State use Map, Obj, Ref, State, Val, item, ref, sym as symbol
+from julia.Calls use gives, value
+from julia.Choice use ours
+from julia.Rows use bool, int
+from julia.Types use alike
+from julia.Lists use len, nth
+from julia.Maps use get
+from julia.Verbs use Do, got, perform
+use Rattle.arena.specs as A
+
+abbrev pub memory : ℕ → Val
+memory id = ref (F.memory_of K.Int64) (A.name id)
+
+abbrev pub element : ℕ → ℕ → Val
+element id k = item (F.ref_type (F.memory_of K.Int64)) (A.name id) k
+
+abbrev pub order : Val
+order = symbol (bytes "not_atomic")
+
+-- The heap must have cells of its own. A Window would redirect a write
+-- to another object's bytes and a String would exclude the terminator.
+pub record Block (xs : List Obj) (id n : ℕ) : Type 0 where
+  pub object : Obj
+  pub found : nth xs id ≡ some object
+  pub direct : alike K.Window object.type ≡ false
+  pub ordinary : alike K.String object.type ≡ false
+  pub size : len object.cells ≡ n
+
+abbrev pub Performs : List Obj → List Obj → Do Val → Val → Type 0
+Performs xs ys row v = (p : Map Obj) (s : State) (me : Ref) → A.initial p →
+    (got (gives v), A.install p ys s) ≡ perform me (value row) (A.install p xs s)
+
+abbrev pub Points : List Obj → ℕ → Val → ℕ → ℕ → Type 0
+Points xs id from i k = (check : Bool) →
+    Performs xs xs (M.memoryrefnew_row [ from, int i, bool check ]) (element id k)
+
+abbrev pub Reads : List Obj → ℕ → ℕ → ℕ → Type 0
+Reads xs id k x = (check : Bool) →
+    Performs xs xs (M.memoryrefget_row (element id k) order (bool check)) (int x)
+
+abbrev pub Writes : List Obj → List Obj → ℕ → ℕ → ℕ → Type 0
+Writes xs ys id k x = (check : Bool) →
+    Performs xs ys (M.memoryrefset_row ours (element id k) (int x) order (bool check)) (int x)
+
+pub len_is : {T : Type 0} (xs : List T) → len xs ≡ length xs
+len_is [] = refl
+len_is (x ∷ xs) = ap suc (len_is xs)
+
+mod _ (xs : List Obj) (id n : ℕ) (h : Block xs id n) where
+  pub there : (p : Map Obj) → A.initial p →
+      get (A.name id) (A.materialize p xs) ≡ some h.object
+  there p ok = A.from_heap p xs id ok ∙ h.found
+
+  pub length_field : Performs xs xs (F.memory_field (A.name id) 0) (int n)
+  length_field p s me ok = rw (there p ok, h.direct, h.ordinary, h.size) refl
+
+  pub absolute : (i k : ℕ) → 1 ≤ i → i ≤ n → i - 1 ≡ k → Points xs id (memory id) i k
+  absolute i k lo hi at check p s me ok =
+    let inside : leb 1 i && leb i n ≡ true = grind in
+    rw (there p ok, h.direct, h.ordinary, h.size, inside, at) refl
+
+  pub relative : (base i k : ℕ) → (base + i + (2 ^ 64 - 1)) % 2 ^ 64 ≡ k → k < n →
+      Points xs id (element id base) i k
+  relative base i k pos lt check p s me ok =
+    let inside : ltb k n ≡ true = grind in
+    rw (there p ok, h.direct, h.ordinary, h.size, pos, inside) refl
+
+  pub fetch : (k x : ℕ) → k < n → A.read xs id k ≡ some (some (int x)) → Reads xs id k x
+  fetch k x lt cell check p s me ok =
+    let nz : eqb n 0 ≡ false = grind in
+    let old : nth h.object.cells k ≡ some (some (int x)) = rw h.found at cell in
+    rw (there p ok, h.direct, h.ordinary, h.size, nz, perform, there p ok, old) refl
+
+  pub save : (ys : List Obj) (k x : ℕ) → k < n → A.Applied xs ys id k (some (int x)) true →
+      Writes xs ys id k x
+  save ys k x lt done check p s me ok =
+    let nz : eqb n 0 ≡ false = grind in
+    let old : nth h.object.cells k ≡ some done.0 = rw h.found at done.1 in
+    rw (there p ok, h.direct, h.ordinary, h.size, nz, perform, there p ok, old, perform, done.3 p s ok, there p ok) refl
