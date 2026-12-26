@@ -1724,6 +1724,123 @@ fn self_and(ns: &[Vec<u8>]) -> Vec<Vec<u8>>
     out
 }
 
+/// `#t`, the global a struct's reserved type is kept in while its field types are read (`lw.self_name`,
+/// #1008).
+fn self_name(t: &[u8]) -> Vec<u8>
+    ensures { result ≡ lw.self_name t.now }
+{
+    let mut out: Vec<u8> = Vec::new();
+    out.push(35);
+    base::print::append(&mut out, t);
+    out
+}
+
+/// The name `x`, or `#t` for `t` (`lw.ren`, #1008).
+fn ren(t: &[u8], x: &[u8]) -> Vec<u8>
+    ensures { result ≡ lw.ren t.now x.now }
+{
+    if lexer::scan::same(x, t) { self_name(t) } else { copy(x) }
+}
+
+/// A curly's nodes with `#t` for `t` (`lw.ren_curly`, #1008).
+fn ren_curly(t: &[u8], ns: &[(Vec<u8>, Option<usize>)]) -> Vec<(Vec<u8>, Option<usize>)>
+    ensures { result ≡ lw.ren_curly t.now ns.now }
+{
+    match ns.split_first() {
+        None => Vec::new(),
+        Some(((x, k), rest)) => {
+            let more = ren_curly(t, rest);
+            let mut out: Vec<(Vec<u8>, Option<usize>)> = Vec::new();
+            out.push((ren(t, x), *k));
+            for o in more {
+                out.push(o);
+            }
+            out
+        }
+    }
+}
+
+/// A field's type with `#t` for `t` (`lw.ren_type`, #1008).
+fn ren_type(t: &[u8], p: &Option<PType>) -> Option<PType>
+    ensures { result ≡ lw.ren_type t.now p.now }
+{
+    match p {
+        Some(PType::Name(x)) => Some(PType::Name(ren(t, x))),
+        Some(PType::Curly(ns)) => Some(PType::Curly(ren_curly(t, ns))),
+        Some(PType::Va(x)) => Some(PType::Va(ren(t, x))),
+        Some(PType::VaAny) => Some(PType::VaAny),
+        Some(PType::CoreType(x)) => Some(PType::CoreType(copy(x))),
+        None => None,
+    }
+}
+
+/// The fields' types with `#t` for `t` (`lw.ren_types`, #1008).
+fn ren_types(t: &[u8], ts: &[Option<PType>]) -> Vec<Option<PType>>
+    ensures { result ≡ lw.ren_types t.now ts.now }
+{
+    match ts.split_first() {
+        None => Vec::new(),
+        Some((p, rest)) => {
+            let more = ren_types(t, rest);
+            let mut out: Vec<Option<PType>> = Vec::new();
+            out.push(ren_type(t, p));
+            for o in more {
+                out.push(o);
+            }
+            out
+        }
+    }
+}
+
+/// Whether a curly's nodes name `t` (`lw.in_curly`, #1008).
+fn in_curly(t: &[u8], ns: &[(Vec<u8>, Option<usize>)]) -> bool
+    ensures { result ≡ lw.in_curly t.now ns.now }
+{
+    match ns.split_first() {
+        None => false,
+        Some(((x, _), rest)) => lexer::scan::same(x, t) | in_curly(t, rest),
+    }
+}
+
+/// Whether a field's type names `t` (`lw.names_it`, #1008).
+fn names_it(t: &[u8], p: &Option<PType>) -> bool
+    ensures { result ≡ lw.names_it t.now p.now }
+{
+    match p {
+        Some(PType::Name(x)) => lexer::scan::same(x, t),
+        Some(PType::Curly(ns)) => in_curly(t, ns),
+        Some(PType::Va(x)) => lexer::scan::same(x, t),
+        _ => false,
+    }
+}
+
+/// Whether any field's type names `t` (`lw.any_names`, #1008).
+fn any_names(t: &[u8], ts: &[Option<PType>]) -> bool
+    ensures { result ≡ lw.any_names t.now ts.now }
+{
+    match ts.split_first() {
+        None => false,
+        Some((p, rest)) => names_it(t, p) | any_names(t, rest),
+    }
+}
+
+/// The struct `t` under `s`, declared (`lw.struct_def`, #1008): reserved, kept as `#t` and filled when a
+/// field's type names it; else at once.
+fn struct_def(t: &[u8], s: LOperand, m: bool, ns: &[Vec<u8>], ts: &[Option<PType>], b: &mut Build)
+    ensures { b.new ≡ lw.struct_def t.now s m ns.now ts.now b.old }
+{
+    if any_names(t, ts) {
+        let r = emit(LStmt::ReserveStruct(copy(t), s, m, ir::copy_names(ns)), b);
+        emit_(LStmt::Assign(LTarget::ToGlobal(Module::Main, self_name(t)), LRhs::Atom(dup(&r))), b);
+        let rts = ren_types(t, ts);
+        let ops = type_ops(&rts, b);
+        emit_(LStmt::FillStruct(r, ops), b);
+    } else {
+        let ops = type_ops(ts, b);
+        emit_(LStmt::DeclareStruct(copy(t), s, m, ir::copy_names(ns), ops, Vec::new()), b);
+    }
+}
+
 /// `struct t <: s … end` (`lw.struct_decl_node`, #740): declared, then its default constructors, the
 /// converting one when a field's type isn't `Any`.
 fn struct_decl_node(at: usize, t: Vec<u8>, s: Option<Vec<u8>>, m: bool, ns: Vec<Vec<u8>>, ts: Vec<Option<PType>>, dc: bool, b: &mut Build) -> LOperand
@@ -1731,8 +1848,7 @@ fn struct_decl_node(at: usize, t: Vec<u8>, s: Option<Vec<u8>>, m: bool, ns: Vec<
     ensures { b.new ≡ (lw.struct_decl_node at t s m ns ts dc b.old).1 }
 {
     let so = sup_operand(s, b);
-    let ops = type_ops(&ts, b);
-    emit_(LStmt::DeclareStruct(copy(&t), so, m, ir::copy_names(&ns), ops, Vec::new()), b);
+    struct_def(&t, so, m, &ns, &ts, b);
     emit_(LStmt::LatestWorld, b);
     if dc {
         default_ctors(at, t, ns, ts, b);

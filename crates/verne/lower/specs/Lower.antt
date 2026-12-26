@@ -41,7 +41,7 @@ from Rattle.ir.specs use main, base, core
 from Rattle.ir.specs.Linear use
     LOperand, l_slot, l_temp, l_global, l_literal, l_to_slot, l_to_global, LTarget, l_rhs_atom, LStmt, l_call, l_atom,
     l_assign, l_goto, l_gotoifnot, l_ret, l_unreachable, l_newvar, Item, item, label, Linear, l_declare_function,
-    l_define_method, l_latestworld, l_declare_type, l_declare_struct, l_new_struct, l_declare_const
+    l_define_method, l_latestworld, l_declare_type, l_declare_struct, l_new_struct, l_declare_const, l_reserve_struct, l_fill_struct
 from Rattle.lower.specs.Scopes use
     Res, r_lit, r_quoted, r_head, r_app, r_kw, slot, global, set_slot, set_global, block, init, r_seq, void, r_destructure, loop,
     take_slot, take_global, r_elem, r_fn_decl, r_method, r_type_decl, r_struct_decl, r_new
@@ -812,16 +812,69 @@ default_ctors at t ns ts b1 =
   let b2 = method_def t at (bytes "#self#" ∷ ns) ts (r_new t ns []) b1 in
   cond (any_flag (conv_flags ts)) (method_def t at (bytes "#self#" ∷ ns) (replicate (length ts) none) (r_new t ns (conv_flags ts)) b2) b2
 
+-- ---- A struct whose field types name it (#1008)
+--
+-- 1.14 evaluates a struct's field types with its name bound to a placeholder, which `resolve_typegroup`
+-- then makes the new type: the struct's declaration is the binder its field types refer to. Lowering
+-- reserves the struct first (`reserve_struct`, the new type its value), keeps that type in a global no
+-- program can name, `#t` (`self_name`; a closure's type is named `#1#2` the same way), reads it there for
+-- the struct's name in the field types (`ren_types`), and then fills the struct (`fill_struct`).
+
+abbrev pub self_name : List ℕ → List ℕ
+self_name t = bytes "#" ++ t
+
+-- The name `x`, or `#t` for `t`.
+abbrev pub ren : List ℕ → List ℕ → List ℕ
+ren t x = cond (same x t) (self_name t) x
+
+abbrev pub ren_curly : List ℕ → List (List ℕ × Option ℕ) → List (List ℕ × Option ℕ)
+ren_curly t [] = []
+ren_curly t ((x, k) ∷ r) = (ren t x, k) ∷ ren_curly t r
+
+abbrev pub ren_type : List ℕ → Option PType → Option PType
+ren_type t (some (tname x)) = some (tname (ren t x))
+ren_type t (some (tcurly ns)) = some (tcurly (ren_curly t ns))
+ren_type t (some (tva x)) = some (tva (ren t x))
+ren_type t other = other
+
+abbrev pub ren_types : List ℕ → List (Option PType) → List (Option PType)
+ren_types t [] = []
+ren_types t (x ∷ xs) = ren_type t x ∷ ren_types t xs
+
+-- Whether a field's type names the struct `t`.
+abbrev pub in_curly : List ℕ → List (List ℕ × Option ℕ) → Bool
+in_curly t [] = false
+in_curly t ((x, k) ∷ r) = same x t || in_curly t r
+
+abbrev pub names_it : List ℕ → Option PType → Bool
+names_it t (some (tname x)) = same x t
+names_it t (some (tcurly ns)) = in_curly t ns
+names_it t (some (tva x)) = same x t
+names_it t other = false
+
+abbrev pub any_names : List ℕ → List (Option PType) → Bool
+any_names t [] = false
+any_names t (x ∷ xs) = names_it t x || any_names t xs
+
+-- The struct `t` under the operand `s`, declared: when a field's type names it, reserved, kept as `#t`,
+-- its field types read with `#t` for `t`, and filled; else declared at once (`declare_struct`).
+abbrev pub struct_def : List ℕ → LOperand → Bool → List (List ℕ) → List (Option PType) → Build → Build
+struct_def t s m ns ts b = cond (any_names t ts)
+  (let r = emit (l_reserve_struct t s m ns) b in
+   let a = emit_ (l_assign (l_to_global main (self_name t)) (l_rhs_atom r.0)) r.1 in
+   let to = type_ops (ren_types t ts) a in
+   emit_ (l_fill_struct r.0 to.0) to.1)
+  (let to = type_ops ts b in emit_ (l_declare_struct t s m ns to.0 []) to.1)
+
 -- `struct t <: s … end` (#740): its fields' types as a method's parameters' (`type_ops`), then the
--- struct declared, as `resolve_typegroup` and `declare_const` do, the world advanced; then, unless its body
+-- struct declared, as `resolve_typegroup` and `declare_const` do (`struct_def`), the world advanced; then, unless its body
 -- has a constructor (`dc` false, #1700), its default constructors (`default_ctors`), each typed field of
 -- the converting one `convert`ed to its `fieldtype` (Julia's tests `isa` first, but `convert` gives a value
 -- of its type unchanged); the value `nothing`.
 abbrev pub struct_decl_node : ℕ → List ℕ → Option (List ℕ) → Bool → List (List ℕ) → List (Option PType) → Bool → Build → LOperand × Build
 struct_decl_node at t s m ns ts dc b =
   let so = sup_operand s b in
-  let to = type_ops ts so.1 in
-  let b1 = emit_ l_latestworld (emit_ (l_declare_struct t so.0 m ns to.0 []) to.1) in
+  let b1 = emit_ l_latestworld (struct_def t so.0 m ns ts so.1) in
   (nothing_op, cond dc (default_ctors at t ns ts b1) b1)
 
 -- ---- Closures (#1578)
