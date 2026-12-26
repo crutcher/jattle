@@ -54,7 +54,7 @@ Rattle.normalize.specs.comp_index
 def programs(count, seed):
     """`count` programs from eval's M4 generator, each from its own stream (seed, seed + 1, ...)."""
     import difftest
-    from difftest_gens.eval import gen_m4_program
+    from difftest_gens.common import gen_m4_program
     out = []
     for i in range(count):
         v = gen_m4_program(difftest.Choices(rng=random.Random(seed + i)))

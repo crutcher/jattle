@@ -9,7 +9,6 @@ MODULES = [
     "common",
     "ast",
     "lower",
-    "eval",
 ]
 
 GENERATORS = {}

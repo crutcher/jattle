@@ -657,7 +657,7 @@ export const GENERATORS: Record<string, Generator> = {
   esctext: genEscapeText,
   charlit: genCharLiteral,
   chartext: genCharText,
-  // Also eval.py's (through gen_f64_print and gen_int_near), so registered here, where the `gen` check reaches them.
+  // Also eval's (through genF64Print and genIntNear); registered here while Python's copies stay, where the `gen` check reaches them.
   f64bits: genF64Bits,
   intnear: genIntNear,
   f64print: genF64Print,
