@@ -2324,7 +2324,7 @@ pub fn print_value(out: &mut Vec<u8>, v: &Value)
         Value::Instance(d, n, t) => match t.as_ref() {
             Value::Tuple(xs) => {
                 if xs.len() == 1 {
-                    if *d as u64 == INTRINSIC_DECL {
+                    if is_intrinsic_decl(*d) {
                         print_value(out, &xs[0]);
                     } else {
                         out.extend_from_slice(n);
@@ -2399,7 +2399,7 @@ pub fn show_value(out: &mut Vec<u8>, v: &Value)
         }
         // An intrinsic's value: its path (#1607).
         Value::Instance(d, _, _) => {
-            if *d as u64 == INTRINSIC_DECL {
+            if is_intrinsic_decl(*d) {
                 out.extend_from_slice(b"Core.Intrinsics.");
             }
             print_value(out, v);
@@ -3700,10 +3700,76 @@ fn call_inner(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
     if o == 41 {
         return index_end(true, name, vs);
     }
+    if ops::is_literal_pow(o) {
+        return literal_pow_of(name, vs);
+    }
     if o >= 100 {
         return intrinsic_named(name, o, vs);
     }
     apply(o, name, vs)
+}
+
+/// `inv(x)`, `1/x` (`b.inv_of`, #940).
+fn inv_of(name: &[u8], x: &Value) -> Outcome
+    ensures { result ≡ b.inv_of name.now x.now }
+{
+    apply(ops::OP_DIVIDE, name, &[Value::Int(1), x.clone()])
+}
+
+/// `inv(x)` squared, `i*i` (`b.inv_sq`, #940).
+fn inv_sq(name: &[u8], x: &Value) -> Outcome
+    ensures { result ≡ b.inv_sq name.now x.now }
+{
+    match inv_of(name, x) {
+        Outcome::Ok(i) => apply(ops::OP_TIMES, name, &[i.clone(), i]),
+        Outcome::Thrown(e) => Outcome::Thrown(e),
+    }
+}
+
+/// Base's `^` by the literal word `p` (`b.lit_pow`, #940): -1 and -2 on an `Int64` or a `Float64`, any negative
+/// power of a `Bool`; the rest isn't supported yet.
+fn lit_pow(name: &[u8], x: &Value, p: u64) -> Outcome
+    ensures { result ≡ b.lit_pow name.now x.now p }
+{
+    match x {
+        Value::Int(_) | Value::Float(_) => {
+            if p == u64::MAX {
+                inv_of(name, x)
+            } else if p == u64::MAX - 1 {
+                inv_sq(name, x)
+            } else {
+                Outcome::Thrown(Exception::Unsupported)
+            }
+        }
+        Value::Bool(_) => {
+            if p >= (1u64 << 63) {
+                inv_of(name, x)
+            } else {
+                Outcome::Thrown(Exception::Unsupported)
+            }
+        }
+        _ => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+/// `Base.literal_pow(^, x, Val(p))` (`b.literal_pow_of`, #940): what Julia lowers `x^p` to for a literal
+/// integer `p`. Base's `^` only, so far: another is `f(x, p)` in Julia.
+fn literal_pow_of(name: &[u8], vs: &[Value]) -> Outcome
+    ensures { result ≡ b.literal_pow_of name.now vs.now }
+{
+    if vs.len() != 3 {
+        return Outcome::Thrown(Exception::Unsupported);
+    }
+    match &vs[2] {
+        Value::Int(p) => {
+            if ops::is_pow(value_op(&vs[0])) {
+                lit_pow(name, &vs[1], *p)
+            } else {
+                Outcome::Thrown(Exception::Unsupported)
+            }
+        }
+        _ => Outcome::Thrown(Exception::Unsupported),
+    }
 }
 
 // ---- The float intrinsics (#1539): `Core.Intrinsics`' float functions, `base::float64`'s on bits.

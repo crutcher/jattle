@@ -41,7 +41,12 @@ the conformance run (#292) will use it.
   - `^` (#940) is base's `int_power`: an `Int64`'s power wraps, a `Bool`'s is a `Bool`, and a negative power of
     anything but 1, -1 and `true` is a `DomainError`. Not yet: a power of a float or by one (#793), and a literal
     negative exponent, however written (`2^-1`, `x ^= -1`), which is `Base.literal_pow`'s in Julia (`2^-1` is `0.5`):
-    both evaluators refuse it (`ast::literal_power`).
+    both evaluators refuse it (`ast::literal_power`) until lowering calls the builtin below.
+  - `literal_pow(f, x, p)` (#940) is `Base.literal_pow(^, x, Val(p))` for Base's `^` (`literal_pow_of`): -1 is
+    `inv(x)` (`1/x`) and -2 its square on an `Int64` or a `Float64`; any negative power of a `Bool` is `inv(x)`,
+    1.0 or Inf (`false^-1` is Inf). `/` and `*` run under the name it was called by, so a `MethodError` keeps
+    it (`literal_pow_of-named`). Not yet: other negative powers (`Float64 ^ Integer`, #793), another `^` (Julia
+    calls `f(x, p)`), and a power of 0 or more, which lowering never sends; a program can't name it (`nofn`).
   - `false * x` is a zero with `x`'s sign, even for NaN and the infinities (Julia's strong zero), and
     `false + x` is `x` itself, `-0.0` too (`ifelse(b, 1 + x, x)`).
 - **Keyword arguments:** no builtin takes one, so a call with a keyword argument is a `MethodError`,
