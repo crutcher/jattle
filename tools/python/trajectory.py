@@ -12,7 +12,12 @@ its packing (`derive`), run for the cone's edges at the room the interquartile r
 week's days would give (`budget_forecast`). Now, Next and Later are the project's Day iterations: today's,
 tomorrow's, and the rest (`bands_by_day`).
 
-    python3 tools/python/trajectory.py build/trajectory/trajectory.json
+    python3 tools/python/trajectory.py build/trajectory/trajectory.json \
+        --coverage docs/design/inventory-coverage.json
+
+`--coverage FILE` adds the coverage map (#2541): the inventory's per-file counts of the statements of
+Julia's `base/` and `stdlib/` that lower (`tools/python/inventory.py coverage` writes FILE), grouped
+for the console's treemap, with the measurement's commit, date and Julia version.
 """
 
 import datetime
@@ -597,11 +602,74 @@ def build(today=None):
     }
 
 
+ROOT_NAMES = {"base": "Base", "stdlib": "stdlib"}
+
+
+def issue_ref(text):
+    """A gap's issue as the inventory writes it ("#2076", "#1998 (survey)", "—", "none filed"): its
+    number, or None, and whether it is a needs-survey issue."""
+    m = re.match(r"#(\d+)", text or "")
+    return (int(m.group(1)) if m else None), "survey" in (text or "")
+
+
+def coverage_view(cov, today):
+    """The coverage map's data from the inventory's export: each root (Base, stdlib), its groups (a
+    Base folder, a stdlib package) and their files, each with its statements and the statements that
+    lower, the files' top gaps as indices into `gaps`, and the age of the measurement in days."""
+    for k in ("measured", "verne", "julia", "roots", "gaps", "files"):
+        if k not in cov:
+            raise ValueError(f"coverage: no {k!r}")
+    roots = {}
+    for root, group, path, n, low, gaps in cov["files"]:
+        if root not in cov["roots"]:
+            raise ValueError(f"coverage: {path}'s root {root!r} isn't in roots")
+        if not 0 <= low <= n or any(not 0 <= g < len(cov["gaps"]) for g, _ in gaps):
+            raise ValueError(f"coverage: {path}'s counts or gaps are out of range")
+        groups = roots.setdefault(root, {})
+        groups.setdefault(group, []).append({"path": path, "name": path.rsplit("/", 1)[-1], "statements": n,
+                                             "lower": low, "gaps": [list(g) for g in gaps]})
+
+    def total(xs):
+        return sum(x["statements"] for x in xs), sum(x["lower"] for x in xs)
+
+    out_roots = []
+    for root, meta in cov["roots"].items():
+        groups = []
+        for name, files in sorted(roots.get(root, {}).items(), key=lambda kv: kv[0].lower()):
+            files.sort(key=lambda f: (-f["statements"], f["path"]))
+            n, low = total(files)
+            groups.append({"name": name, "statements": n, "lower": low, "files": files})
+        groups.sort(key=lambda g: (-g["statements"], g["name"]))
+        n, low = total(groups)
+        out_roots.append({"id": root, "name": ROOT_NAMES.get(root, root), "module": meta.get("module"),
+                          "statements": n, "lower": low, "groups": groups,
+                          "not_measured": meta.get("not_measured") or {}})
+    gaps = []
+    for name, issue, *code in cov["gaps"]:  # a third item is the gap's refusal code (#2544), when it has one
+        number, survey = issue_ref(issue)
+        gaps.append({"name": name, "issue": number, "survey": survey, "code": code[0] if code else None})
+    measured = datetime.date.fromisoformat(cov["measured"])
+    return {"measured": cov["measured"], "age_days": (today - measured).days, "verne": cov["verne"],
+            "julia": cov["julia"], "julia_commit": cov.get("julia_commit"), "gaps": gaps, "roots": out_roots,
+            "issues_url": f"https://github.com/{OWNER}/{REPO}/issues/"}
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    cov_path = None
+    if "--coverage" in argv:
+        k = argv.index("--coverage")
+        cov_path = argv[k + 1]
+        argv = argv[:k] + argv[k + 2:]
     path = argv[0] if argv else "build/trajectory/trajectory.json"
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    cov = None
+    if cov_path:  # read first, so that a bad file stops the build before its GitHub calls
+        with open(cov_path) as f:
+            cov = coverage_view(json.load(f), schedule.local_today())
     data = build()
+    if cov is not None:
+        data["coverage"] = cov
     with open(path, "w") as f:
         json.dump(data, f, indent=None, separators=(",", ":"))
     e = data["estimate"]
@@ -611,6 +679,10 @@ def main(argv=None):
           f"{len(data['steps'])} plan steps, room {room}, cone x{e['factors'][1]}..x{e['factors'][0]}, "
           f"queue clears day {e['clears'] and e['clears']['days_mid']}; estimates on "
           f"{e['coverage']['hours']}/{e['coverage']['tasks']} tasks (hours), {e['coverage']['layers']} (layers)")
+    if cov is not None:
+        print("coverage: " + "; ".join(f"{r['name']} {r['lower']}/{r['statements']} statements lower"
+                                       for r in data["coverage"]["roots"])
+              + f", measured {data['coverage']['measured']} at {data['coverage']['verne']}")
 
 
 if __name__ == "__main__":

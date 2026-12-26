@@ -127,6 +127,12 @@ export function generators(): Generator[] {
       outputs: [`${lexer}/proofs/LexerUnfolded.antt`, `${lexer}/proofs/LiteralsUnfolded.antt`, `${lexer}/proofs/OpsUnfolded.antt`],
       needs: "answers the goals `lexer.dev` reports open, so a rerun needs the three files emptied and a Bazel run",
     },
+    {
+      gen: "tools/python/inventory.py",
+      command: null,
+      outputs: ["docs/design/inventory-coverage.json"],
+      needs: "a measurement: the Julia checkout, the built drivers and an hour or more of lowering (`inventory.py all base stdlib`, then `coverage base stdlib`)",
+    },
   ];
 }
 
