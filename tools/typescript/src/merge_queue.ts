@@ -44,7 +44,7 @@
  *
  * State lives in `build/merge_queue/` (git-ignored): the ledger, the recorded picks, the presubmit logs.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, appendFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, appendFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
@@ -75,8 +75,24 @@ function withJulia(): NodeJS.ProcessEnv {
   return hit ? { ...process.env, PATH: `${join(dir, hit, "bin")}:${process.env.PATH}` } : process.env;
 }
 
+/**
+ * The checkout the shell is in, when it isn't this tool's own: every command acts on `ROOT`, the
+ * checkout the script lives in, so running the main checkout's copy from a merge worktree picked a
+ * whole batch onto the main checkout's branch (B58).
+ */
+export function otherCheckout(cwd: string, root: string): string | null {
+  const top = spawnSync("git", ["rev-parse", "--show-toplevel"], { cwd, encoding: "utf8" }).stdout.trim();
+  const real = (p: string) => { try { return realpathSync(p); } catch { return p; } };
+  return top !== "" && real(top) !== real(root) ? top : null;
+}
+
 function main(argv: string[]): number {
   const [cmd, ...args] = argv;
+  const other = otherCheckout(process.cwd(), ROOT);
+  if (other !== null) {
+    console.error(`merge_queue.ts acts on its own checkout, ${ROOT}, but the shell is in ${other}: run that checkout's copy, bun tools/typescript/src/merge_queue.ts, from its root`);
+    return 2;
+  }
   mkdirSync(STATE, { recursive: true });
   git(run, ROOT, "fetch", "-q", "origin");
   if (cmd === "range") {
