@@ -33,7 +33,8 @@ pub data Kind : Type 0 where
 
 pub data PType : Type 0 where
   tname : List ℕ → PType
-  -- A curly type, `Type{T}` (#655), `Union{…}` or `Tuple{…}` (#739), nested (#764): its nodes in the
+  -- A curly type, `Type{T}` (#655), `Union{…}` or `Tuple{…}` (#739), nested (#764), any name its head
+  -- (#2088): its nodes in the
   -- order 1.14 reads them (#1925), each a name (`none`), or a head's close (`some k`), which applies the
   -- type `k + 1` nodes back, the head's name, to the last `k`. A curly is its head's name, its
   -- parameters' nodes, then its close: `Union{Int, Tuple{}}` is `Union`, `Int`, `Tuple`, `Tuple` of 0,
@@ -331,11 +332,6 @@ let_of d args = bad
 
 -- ---- Definitions (#656)
 
--- A curly a signature can use, by its head and how many parameters it has: `Type{T}` (#655),
--- `Union{…}` and `Tuple{…}` (#739).
-abbrev pub curly_ok : List ℕ → ℕ → Bool
-curly_ok c n = (same c (bytes "Type") && eqb n 1) || same c (bytes "Union") || same c (bytes "Tuple")
-
 -- How deep a signature's curly may nest (#764): the profile's type depth (RFC 12, #1251), which is at least
 -- its parse depth (`semantics`' `layered`), so that what parses also lowers.
 unfoldable pub curly_depth : ℕ
@@ -346,10 +342,13 @@ abbrev pub curly_args : (Expr → Option (List (List ℕ × Option ℕ))) → Li
 curly_args f [] acc = some acc
 curly_args f (t ∷ ts) acc = elim (f t) [ | some ns ↦ curly_args f ts (acc ++ ns) | none ↦ none ]
 
--- A curly `c{T…}`'s nodes, when `curly_ok`: its head's name, its parameters' nodes by `f`, then its close.
+-- A curly `c{T…}`'s nodes, its head any name (#2088; `Type{T}` #655, `Union{…}` and `Tuple{…}` #739 came
+-- first): its head's name, its parameters' nodes by `f`, then its close. Lowering reads the head and applies
+-- `Core.apply_type` as 1.14 does, so a head that takes no such parameters is the run's error, and one eval
+-- lacks (`Vector`, #2061) is refused when the method is defined.
 abbrev pub curly_shape : (Expr → Option (List (List ℕ × Option ℕ))) → Expr → List Expr → Option (List (List ℕ × Option ℕ))
 curly_shape f (e_head h sp) (e_sym c s1 ∷ ts) =
-  cond (same_head h Curly && curly_ok c (length ts))
+  cond (same_head h Curly)
     (elim (curly_args f ts []) [ | some ns ↦ some ((c, none) ∷ (ns ++ ((c, some (length ts)) ∷ []))) | none ↦ none ])
     none
 curly_shape f other args = none
@@ -372,13 +371,20 @@ core_type_expr (e_app (e_app (e_head h sp) (e_sym m s1)) (e_quoted (e_sym x s2))
   cond (same_head h (HeadToken Dot) && same m (bytes "Core") && core_type_name x) (some x) none
 core_type_expr other = none
 
--- A parameter's type: a name, a type only Core's path names (`Core.Builtin`, #1650), or a curly
--- (`Type{T}`, `Union{…}`, `Tuple{…}`), nested up to `curly_depth`.
+-- Whether a type's nodes are a `Vararg{…}` as a whole (#2088): lowering decides a method's `isva` by its
+-- parameters' forms (`ys...`, `ys::T...`), so a `Vararg` curly as the whole type is refused, not read as
+-- one argument's type. Inside another curly (`Tuple{Vararg{Int}}`) it is a type like any other.
+abbrev pub va_curly : List (List ℕ × Option ℕ) → Bool
+va_curly [] = false
+va_curly ((x, k) ∷ rest) = same x (bytes "Vararg")
+
+-- A parameter's type: a name, a type only Core's path names (`Core.Builtin`, #1650), or a curly with
+-- a name as its head, nested up to `curly_depth` (#2088), but not a `Vararg{…}` as a whole.
 abbrev pub ptype_of : Expr → Option PType
 ptype_of (e_sym t sp) = some (tname t)
 ptype_of other = elim (core_type_expr other) [
   | some x ↦ some (tcore x)
-  | none ↦ elim (curly_nodes curly_depth other) [ | some ns ↦ some (tcurly ns) | none ↦ none ]
+  | none ↦ elim (curly_nodes curly_depth other) [ | some ns ↦ cond (va_curly ns) none (some (tcurly ns)) | none ↦ none ]
 ]
 
 -- A macro's name: `@m`, or `Base.@m` (#2077; the annotation macros are read below, with docstrings).
