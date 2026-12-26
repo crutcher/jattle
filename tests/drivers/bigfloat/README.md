@@ -43,7 +43,7 @@ printf 'frombig 3 2 0\nsqrt -4 35 0 35 0\n' | bazel-bin/tests/drivers/bigfloat/b
 
 ## How it is checked
 
-- **Proofs** (#1883, #1954), listed in [`PROOFS.md`](PROOFS.md): `respond`, the driver's answer to its whole
+- **Proofs** (#1883, #1954, #2418), listed in [`PROOFS.md`](PROOFS.md): `respond`, the driver's answer to its whole
   input, is total and never panics. Every slice of a line is in bounds (`testfiles`' `Spans`), and every
   `requires` of `BigFloat` and `numtext` is met by a check that writes `error` or `toolarge`. Before the
   proof, a precision of 0 to `toint` or `cmp`, a malformed operand, or a shift past a word broke a
@@ -58,8 +58,13 @@ printf 'frombig 3 2 0\nsqrt -4 35 0 35 0\n' | bazel-bin/tests/drivers/bigfloat/b
     `parse_result`, `dec_exp`, `scale_round`). Where a call's contract allows two answers (`numtext`'s
     `to_text` and `parse`, which may stop early, or `from_decimal_ziv`, whose rounds may not decide),
     the spec allows both. A NaN's sign isn't read, since a value has none.
-- **Not proved:** which line and words an answer is for (`Spans` only); `bigint_driver` shows how,
-  with `testfiles`' `line_spans` and `word_spans` (#1944).
+  - `respond`'s whole output is [`specs/Respond.antt`](specs/Respond.antt)'s `Respond` (#2418): for each
+    line of the input, in order, the reply to that line and a `\n`, and nothing for a line of fewer than
+    four words. Another line's reply is read from its words: the first is the operation, and the others
+    are operands in signed hex; `malformed` if one doesn't read, and otherwise `Answer` of all of them.
+    The lines and words are `testfiles`' `line_spans` and `word_spans`, so this says which line each
+    answer is for. `Respond` is [`driver`](../../driver)'s, given bigfloat's reply; the proofs, in
+    `proofs/Respond.antt`, match each loop's facts to driver's lemmas, as bigint's do.
 - **The ledger** ([`PROOFS.md`](PROOFS.md)) is in the usual format, but `proof_ledger.py` reads only the
   crates under `crates/` today (#1096).
 - **Tests** (`src/tests.rt`, #1189): the tests check `respond` on cases from the regression file,
