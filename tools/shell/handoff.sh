@@ -15,13 +15,19 @@
 # to retry later, and exits 75. A second run repeats nothing and does the rest. What REST can't do: set
 # the project's Status, and say which issues a PR closes.
 #
-#   tools/shell/handoff.sh [--agent REF] PR [PR...]
+#   tools/shell/handoff.sh [--agent REF] [--yes] PR [PR...]
 #
 # REF is the agent, `<login>/<ref>` or a ref alone (the account's), as for `schedule.py claim`; default
 # $VERNE_AGENT. With neither, the comment names no agent, and it ends whichever claim holds the issue.
 # An account that can't write project #4 (a contributor's: #1459 gives them no project access) gets
 # the label alone, with a note: the coordinator's `schedule.py sync` sets Status Handoff from the label.
 # Options are looked up by name, so renaming or reordering the project's Status options is safe.
+#
+# Before it writes anything, it reads every PR, and stops (exit 1, nothing posted) when one closes an
+# issue that its title doesn't name and that isn't a sub-issue of one the title names (#2340). GitHub
+# reads a closing keyword with a colon too: a body line "listed to close: #122 #843 …" in #2337 closed
+# 11 issues, and the hand-off posted on 15 and rewrote their actuals. It prints the issues; fix the
+# body (or name the issue in the title), or give `--yes` when each is meant to close.
 #
 # It works with any `gh` from 2.46 (the version Ubuntu ships) on: a PR's closing issues come from the
 # GraphQL API, since `gh pr view --json closingIssuesReferences` needs a newer `gh` (#1526).
@@ -41,10 +47,12 @@ REPO=crutcher/verne OWNER=crutcher NUMBER=4
 SCHEDULE_DIR="$(cd "$(dirname "$0")/../python" && pwd)"
 PAUSE=${HANDOFF_PAUSE:-1}
 AGENT=${VERNE_AGENT:-}
+YES=no
 while [ $# -gt 0 ]; do
   case "$1" in
     --agent) [ $# -ge 2 ] || usage; AGENT=$2; shift 2 ;;
     --agent=*) AGENT=${1#--agent=}; shift ;;
+    --yes) YES=yes; shift ;;
     -h|--help) usage ;;
     -*) echo "handoff.sh: unknown option $1" >&2; usage ;;
     *) break ;;
@@ -144,18 +152,54 @@ pr_graphql() {
       | "\(.number) \(.url) \(.mergeable) \(.baseRefName)\n\([.closingIssuesReferences.nodes[].number] | map(tostring) | join(" "))\n\(.title)"'
 }
 
-# "issue pr" lines: each open issue a PR closes or names in its title, for the comments.
-TARGETS=""
+# An issue's parent (GitHub's sub-issues), or nothing: also when GitHub can't say.
+parent_of() {
+  gh api graphql -F n="$1" -f owner="${REPO%/*}" -f name="${REPO#*/}" \
+    -f query='query($owner: String!, $name: String!, $n: Int!) { repository(owner: $owner, name: $name) {
+      issue(number: $n) { parent { number } } } }' \
+    --jq '.data.repository.issue.parent.number // empty' 2> /dev/null || true
+}
+# The issues a title names, one a line.
+named_in() { grep -oE '#[0-9]+' <<< "$1" | tr -d '#' || true; }
+
+# Every PR read first; each issue a PR closes that its title doesn't name (nor a parent of it) stops
+# the run before any write (#2340).
+INFOS=() CODES=() STRAY=""
 for PR in "$@"; do
   INFO=$(pr_info "$PR") && CODE=0 || CODE=$?
   if [ $CODE = 75 ] && [ -z "$INFO" ]; then
     exit 75
-  elif [ $CODE = 75 ]; then
+  elif [ $CODE != 0 ] && [ $CODE != 75 ]; then
+    exit $CODE
+  fi
+  INFOS+=("$INFO") CODES+=("$CODE")
+  N=$(sed -n 1p <<< "$INFO" | cut -d' ' -f1)
+  NAMED=$(named_in "$(sed -n '3,$p' <<< "$INFO")")
+  for I in $(sed -n 2p <<< "$INFO"); do
+    grep -qxF "$I" <<< "$NAMED" && continue
+    P=$(parent_of "$I")
+    [ -n "$P" ] && grep -qxF "$P" <<< "$NAMED" && continue
+    STRAY+="#$N closes #$I, which its title doesn't name"$'\n'
+  done
+done
+if [ -n "$STRAY" ] && [ $YES = no ]; then
+  echo "handoff.sh: a PR closes issues that its title doesn't name, nor a parent of them; nothing was posted:" >&2
+  sed 's/^/  - /' <<< "${STRAY%$'\n'}" >&2
+  echo "handoff.sh: GitHub reads close, closes, closed, fix, fixes, fixed, resolve, resolves or resolved before" \
+       "an issue number as closing it, with or without a colon (#2340: \"close: #122\" closed 11 issues). Edit the" \
+       "PR body so that it closes only what it means to, or name the issue in the title; or, if each is meant to" \
+       "close, run again with --yes." >&2
+  exit 1
+fi
+
+# "issue pr" lines: each open issue a PR closes or names in its title, for the comments.
+TARGETS=""
+for K in "${!INFOS[@]}"; do
+  PR=${@:K+1:1} INFO=${INFOS[$K]} CODE=${CODES[$K]}
+  if [ $CODE = 75 ]; then
     echo "handoff.sh: GitHub answered the query for $PR with a rate limit; read it through the REST API," \
          "which doesn't say which issues it closes." >&2
     UNDONE+="the **Handed off** comment on the issues $PR closes (its title's issues have theirs)"$'\n'
-  elif [ $CODE != 0 ]; then
-    exit $CODE
   fi
   N=$(sed -n 1p <<< "$INFO" | cut -d' ' -f1)
   URL=$(sed -n 1p <<< "$INFO" | cut -d' ' -f2)
@@ -170,7 +214,7 @@ for PR in "$@"; do
     *) CAN="mergeable state not known yet; check \`gh pr view $N --json mergeable\`" ;;
   esac
   CLOSES=$(sed -n 2p <<< "$INFO")
-  NAMED=$(sed -n '3,$p' <<< "$INFO" | grep -oE '#[0-9]+' | tr -d '#' || true)
+  NAMED=$(named_in "$(sed -n '3,$p' <<< "$INFO")")
   rest -X POST "repos/$REPO/issues/$N/labels" -f 'labels[]=handoff' > /dev/null
   sleep "$PAUSE"
   if [ $PROJECT_OK = yes ]; then
