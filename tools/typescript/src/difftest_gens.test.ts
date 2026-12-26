@@ -71,7 +71,7 @@ describe("draws", () => {
     // Through the case server's `gen`, for each generator Python still has.
     const names = Object.keys(COMMON);
     const requests = names.flatMap((n) => [`gen ${n} 300 1`, `gen ${n} 300 7`]);
-    const server = Bun.spawn(["python3", join(ROOT, "tools/python/difftest_cases.py"), "types"], { stdin: "pipe", stdout: "pipe" });
+    const server = Bun.spawn(["python3", join(ROOT, "tools/python/difftest_cases.py"), "ast"], { stdin: "pipe", stdout: "pipe" });
     server.stdin.write(`${requests.join("\n")}\nend\n`);
     void server.stdin.end();
     const out = (await new Response(server.stdout).text()).trimEnd().split("\n");
