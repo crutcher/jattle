@@ -1,0 +1,47 @@
+-- What an engine may omit here is storage. Advancing the maker is a
+-- separate obligation, including when the object would have no address.
+from Prim.Native.Nat use ℕ
+from std.List use List
+from std.Option use none, some
+from std.Path use refl, ◌≡◌, ◌∙◌, sym
+from julia.State use State, Ref, Ty, Cell, Obj
+from julia.Maps use get, put, get-put_other
+from julia.Verbs use maker, next_name, stretched, address, one_more, with_new, Do, make, perform
+from safe.Support use PVerbs_Do
+from safe.Relation use SetOfNames, Closed, Same, extra, same
+from safe.Heap use insert
+from safe.Perform use Agree, perform_same
+
+abbrev pub charge : Ref → ℕ → State → State
+charge me n s =
+  let (m, room) = stretched (maker me s) n s.room in
+  record s { makers = put me (one_more m n) s.makers; room = room }
+
+pub record Disposable (L : SetOfNames) (me : Ref) (n : ℕ) (s : State) : Type 0 where
+  pub closed : Closed L (charge me n s)
+  pub dead : L (next_name me s) → ⊥
+  pub fresh : get (next_name me s) s.heap ≡ none
+  pub no_address : address (stretched (maker me s) n s.room).0 n ≡ none
+
+mod _ (L : SetOfNames) (me : Ref) (T : Ty) (n : ℕ) (h : List Cell) (s : State) where
+  pub omitted : Disposable L me n s → Same L (with_new me T n h s) (charge me n s)
+  omitted d =
+    let c = d.closed in
+    let r = next_name me s in
+    let o : Obj = record { type = T; at = address (stretched (maker me s) n s.room).0 n; bytes = n; cells = h } in
+    record {
+      closed = record {
+        threads = c.threads; tasks = c.tasks; defs = c.defs; over = c.over; future = c.future;
+        edges = λ x l v e. c.edges x l v (sym (get-put_other x r o s.heap (λ p. d.dead (rw p at l))) ∙ e);
+        pinned = insert r o s.heap (λ p. (a : ℕ) → p.1.at ≡ some a → L p.0)
+          (λ a e. absurd (cc (d.no_address, e))) c.pinned;
+      };
+      heap = extra r o s.heap s.heap d.dead d.no_address d.fresh (same s.heap);
+      rest = refl;
+    }
+
+  -- The continuation ignores the new reference and may otherwise
+  -- be any program obeying the same name discipline.
+  pub ignore_box : {A : Type 0} (P : A → Type 0) (k : Do A) → Disposable L me n s → PVerbs_Do L P k →
+      Agree L P (perform me (make T n h (λ _. k)) s) (perform me k (charge me n s))
+  ignore_box P k d p = perform_same L P me k _ _ p (omitted d)

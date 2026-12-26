@@ -1,0 +1,101 @@
+-- The only contact with the row table is through Programs. The generated
+-- proofs supply both fields for the actual judge and every statement.
+from Prim.Native.Nat use ℕ
+from std.Option use Option, some, none
+from std.Path use refl, ap, sym, subst, ◌≡◌
+from text.TextBytes use bytes
+from julia.State use Ref, State, Task, Thread, Input, Ending, stops, impossible
+from julia.Lists use nth
+from julia.Maps use get
+from julia.Verbs use Got, perform
+from julia.Calls use Next
+from julia.Step use move, does, outcome, settled, Deed, goes_on, gives_way, picks, finishes, with_thread
+from julia.Choice use ours
+from julia.Meaning use view
+from safe.Support use PTask, PThread, PEnding, PInput, PStep_Deed, PVerbs_Do, PVerbs_Got, PCalls_Next, Maybe
+from safe.Relation use Statement, SetOfNames, Same
+from safe.Heap use lookup, at_index, update
+from safe.Effects use replace_task
+from safe.Perform use perform_same
+
+pub record Programs (L : SetOfNames) : Type 0 where
+  pub program : (th : Thread) (T : Task) (u : Input) → PThread L th → PTask L T → PInput L u →
+    PVerbs_Do L (PCalls_Next L) (does ours th T T.doing u)
+  pub result : (r : Ref) (T : Task) (g : Got Next) → L r → PTask L T → PVerbs_Got L (PCalls_Next L) g →
+    PStep_Deed L (outcome r T g)
+
+mod _ (L : SetOfNames) where
+  pub sight : (s t : State) → Same L s t → view s ≡ view t
+  sight s t d = sym (ap view d.rest)
+
+  end : (e : Ending) (s t : State) → PEnding L e → Same L s t →
+      Same L (record s { over = some e }) (record t { over = some e })
+  end e s t p d =
+    let c = d.closed in
+    record {
+      closed = record {
+        threads = c.threads; tasks = c.tasks; over = p; defs = c.defs;
+        pinned = c.pinned; edges = c.edges; future = c.future;
+      };
+      heap = d.heap; rest = ap (λ z. record z { over = some e }) d.rest;
+    }
+
+  thread : (i : ℕ) (th : Thread) (s t : State) → PThread L th → Same L s t →
+      Same L (with_thread i th s) (with_thread i th t)
+  thread i th s t p d =
+    let c = d.closed in
+    record {
+      closed = record {
+        threads = update (PThread L) s.threads i th c.threads p;
+        tasks = c.tasks; over = c.over; defs = c.defs; pinned = c.pinned; edges = c.edges; future = c.future;
+      };
+      heap = d.heap; rest = ap (with_thread i th) d.rest;
+    }
+
+  settle : (i : ℕ) (th : Thread) (v : Deed) (s t : State) → PThread L th → PStep_Deed L v → Same L s t →
+      Same L (settled i th v s) (settled i th v t)
+  settle i th (goes_on T) s t p a d = replace_task L th.runs T s t p.1 a d
+  settle i th (picks r T) s t p a d = thread i (record th { next = some r }) _ _ (tt, p.1, a.0)
+    (replace_task L th.runs T s t p.1 a.1 d)
+  settle i th (finishes e) s t p a d = end e s t a d
+  settle i th (gives_way T) s t p a d = go th.next refl p.2
+    where
+      go : (o : Option Ref) → th.next ≡ o → Maybe L o →
+        Same L (settled i th (gives_way T) s) (settled i th (gives_way T) t)
+      go none e q = rw e (replace_task L th.runs T s t p.1 a d)
+      go (some r) e q = rw e (thread i (record th { runs = r; next = none }) _ _ (tt, q, tt)
+        (replace_task L th.runs T s t p.1 a d))
+
+  -- Split both moves at the same lookup, carrying the evidence on the result.
+  both : {A : Type 0} (P : A → Type 0) (x : Option A) {s t : State} {f g : A → State} →
+      Maybe P x → Same L s t → ((a : A) → P a → Same L (f a) (g a)) →
+      Same L (elim x [ none ↦ s | some a ↦ f a ]) (elim x [ none ↦ t | some a ↦ g a ])
+  both P none h d k = d
+  both P (some a) h d k = k a h
+
+  mod _ (laws : Programs L) (i : ℕ) (u : Input) (hu : PInput L u) where
+    run_task : (s t : State) (th : Thread) (T : Task) → Same L s t → PThread L th → PTask L T →
+      let f = λ (w : State). perform th.runs (does ours th T T.doing u) w in
+      let g = λ (w : State). settled i th (outcome th.runs T (f w).0) (f w).1 in
+      Same L (g s) (g t)
+    run_task s t th T d p a =
+      let f = λ (w : State). perform th.runs (does ours th T T.doing u) w in
+      let h = perform_same L (PCalls_Next L) th.runs (does ours th T T.doing u) s t (laws.program th T u p a hu) d in
+      let v = outcome th.runs T (f s).0 in
+      subst (λ z. Same L (settled i th v (f s).1) (settled i th (outcome th.runs T z) (f t).1)) h.1
+        (settle i th v (f s).1 (f t).1 p (laws.result th.runs T (f s).0 p.1 a h.0) h.2)
+
+    step : (s t : State) → Same L s t → Same L (move ours i u s) (move ours i u t)
+    step s t d = rw d.rest (go s.over refl (record { closed = d.closed; heap = d.heap; rest = refl }))
+      where
+        go : (o : Option Ending) → s.over ≡ o → Same L s (record s { heap = t.heap }) →
+          Same L (move ours i u s) (move ours i u (record s { heap = t.heap }))
+        go (some e) eq h = rw eq (rw eq at h)
+        go none eq h =
+          let z = record s { heap = t.heap } in
+          rw eq (rw eq at (both (PThread L) (nth s.threads i) (at_index (PThread L) s.threads i d.closed.threads) h
+            (λ th p. both (PTask L) (get th.runs s.tasks) (lookup (PTask L) L th.runs s.tasks d.closed.tasks)
+              (end (stops (impossible (bytes "a thread that runs no task"))) s z tt h) (λ T a. run_task s z th T h p a))))
+
+  pub simulation : Programs L → Statement L
+  simulation laws s t d i u p = (sight s t d, step laws i u p s t d)

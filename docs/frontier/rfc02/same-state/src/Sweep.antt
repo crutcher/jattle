@@ -1,0 +1,55 @@
+-- Connect the relation to the definition's executable sweep. A mask
+-- admits future names too. It is tested only on actual entries.
+from std.Bool use Bool, true, false, cond
+from std.List use [], ◌∷◌
+from std.Option use none
+from std.Path use refl, ◌≡◌
+from julia.State use Ref, Map, Obj, State
+from julia.Maps use side, before, get, put
+from julia.Collect use passing, sweep
+from safe.Support use All
+from safe.Relation use SetOfNames, Pinned, Closed, Same, Extras, same, extra
+from safe.Heap use edit
+
+abbrev Later : Ref → Map Obj → Type 0
+Later r = All (λ p. side r p.0 ≡ before)
+
+abbrev pub Ordered : Map Obj → Type 0
+Ordered [] = Unit {0}
+Ordered ((r, o) ∷ m) = Later r m × Ordered m
+
+absent : (r : Ref) (m : Map Obj) → Later r m → get r m ≡ none
+absent r [] h = refl
+absent r ((k, v) ∷ m) h = rw h.0 (absent r m h.1)
+
+front : (r : Ref) (o : Obj) (m : Map Obj) → Later r m → put r o m ≡ (r, o) ∷ m
+front r o [] h = refl
+front r o ((k, v) ∷ m) h = rw h.0 refl
+
+abbrev pub Live : (Ref → Bool) → SetOfNames
+Live keep r = keep r ≡ true
+
+mod _ (keep : Ref → Bool) where
+  later : (r : Ref) (m : Map Obj) → Later r m → Later r (passing keep m)
+  later r [] h = tt
+  later r ((k, v) ∷ m) h =
+    let tail = later r m h.1 in
+    elim (keep k) as (λ b. Later r (cond b ((k, v) ∷ passing keep m) (passing keep m))) [
+      true ↦ (h.0, tail) | false ↦ tail ]
+
+  trim : (m : Map Obj) → Ordered m → Pinned (Live keep) m → Extras (Live keep) m (passing keep m)
+  trim [] order pins = same []
+  trim ((r, o) ∷ m) order pins = go (keep r) refl (trim m order.1 pins.1)
+    where
+      go : (b : Bool) → keep r ≡ b → Extras (Live keep) m (passing keep m) →
+        Extras (Live keep) ((r, o) ∷ m) (cond b ((r, o) ∷ passing keep m) (passing keep m))
+      go true e d =
+        rw (front r o m order.0, front r o (passing keep m) (later r m order.0))
+          at (edit (Live keep) r e o m (passing keep m) d)
+      go false e d =
+        let no : Live keep r → ⊥ = λ p. cc (p, e) in
+        let a : o.at ≡ none = grind (pins.0, e) in
+        rw (front r o m order.0) at (extra r o m (passing keep m) no a (absent r m order.0) d)
+
+  pub swept : (s : State) → Ordered s.heap → Closed (Live keep) s → Same (Live keep) s (sweep keep s)
+  swept s order c = record { closed = c; heap = trim s.heap order c.pinned; rest = refl }

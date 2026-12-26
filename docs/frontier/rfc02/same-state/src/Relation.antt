@@ -1,0 +1,54 @@
+-- When removing garbage preserves what a program sees.
+from Prim.Native.Nat use ℕ, ◌≤◌
+from std.List use List
+from std.Option use none, some
+from std.Path use ◌≡◌
+from julia.State use Ref, Map, State, Obj, Input, Val, made
+from julia.Maps use get, put
+from julia.Verbs use maker
+from julia.Step use move
+from julia.Choice use ours
+from julia.Meaning use view
+from safe.Support use PThread, PTask, PEnding, PDefs, PInput, PVal, PTy, All, Maybe, Both2
+
+abbrev pub SetOfNames : Type 1
+SetOfNames = Ref → Type 0
+
+-- A name with an address is a root even if only a number leads to it.
+-- Check *every* entry. The address search does, even on an unsorted map.
+abbrev pub Pinned : SetOfNames → Map Obj → Type 0
+Pinned L m = All (λ p. (a : ℕ) → p.1.at ≡ some a → L p.0) m
+
+-- L can overestimate reachability. The edges follow all value constructors,
+-- including values in types and pointers. A missing target is allowed.
+pub record Closed (L : SetOfNames) (s : State) : Type 0 where
+  pub threads : All (PThread L) s.threads
+  pub tasks : All (Both2 L (PTask L)) s.tasks
+  pub defs : PDefs L s.defs
+  pub over : Maybe (PEnding L) s.over
+  pub pinned : Pinned L s.heap
+  pub edges : (r : Ref) → L r → (o : Obj) → get r s.heap ≡ some o →
+    PTy L o.type × All (Maybe (PVal L)) o.cells
+  pub future : (r : Ref) (n : ℕ) → (maker r s).made ≤ n → L (made r n)
+
+-- The intersection of all conservative root sets, for an input and any
+-- extra values retained by the caller. This also reserves future names.
+abbrev pub Leads : State → Input → List Val → Ref → Type 1
+Leads s u held r = (L : SetOfNames) → Closed L s → PInput L u → All (PVal L) held → L r
+
+-- Restore any number of absent, unaddressed entries outside L by map insertion.
+-- Their contents need not satisfy any condition, even for a cycle of garbage.
+pub data Extras (L : SetOfNames) : Map Obj → Map Obj → Type 0 where
+  same : (h : Map Obj) → Extras L h h
+  extra : (r : Ref) (o : Obj) (h k : Map Obj) → (L r → ⊥) → o.at ≡ none →
+    get r h ≡ none → Extras L h k → Extras L (put r o h) k
+
+pub record Same (L : SetOfNames) (s t : State) : Type 0 where
+  pub closed : Closed L s
+  pub heap : Extras L s.heap t.heap
+  pub rest : t ≡ record s { heap = t.heap }
+
+-- Input is another root. In particular an interrupt can carry a reference.
+abbrev pub Statement : SetOfNames → Type 0
+Statement L = (s t : State) → Same L s t → (i : ℕ) (u : Input) → PInput L u →
+  (view s ≡ view t) × Same L (move ours i u s) (move ours i u t)

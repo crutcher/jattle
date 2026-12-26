@@ -1,0 +1,98 @@
+-- A live edit commutes with restoring garbage. There is no assumption
+-- about order, address ranges or the contents of the removed objects.
+from Prim.Native.Nat use ℕ, zero, suc
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some, none
+from std.Logic use ◌≢◌
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+from julia.State use Ref, Obj, Map, State, Input, Val
+from julia.Maps use side, before, here, after, put, get, get-put_other
+from julia.Maps use put-put
+from julia.Verbs use holder, holds, Holder, or_this, no_one, only_one, several
+from safe.Relation use SetOfNames, Pinned, Leads, Same, Extras, same, extra
+from safe.Support use All, Maybe, Both2, PVal, PInput
+from julia.Lists use nth, join, set
+
+absent : (n : ℕ) (r : Ref) (o : Obj) (h : Map Obj) → o.at ≡ none → get r h ≡ none →
+  holder n (put r o h) ≡ holder n h
+absent n r o [] a e = rw a refl
+absent n r o ((k, b) ∷ h) a e = grind (absent n r o h a, a, e)
+
+mod _ (L : SetOfNames) where
+  pub same_get : (x : Ref) → L x → (h k : Map Obj) → Extras L h k → get x h ≡ get x k
+  same_get x l h k (same m) = refl
+  same_get x l h k (extra r o m z dead a b d) =
+    get-put_other x r o m (λ p. dead (rw p at l)) ∙ same_get x l m z d
+
+  pub same_search : (n : ℕ) (h k : Map Obj) → Extras L h k → holder n h ≡ holder n k
+  same_search n h k (same m) = refl
+  same_search n h k (extra r o m z dead a b d) = absent n r o m a b ∙ same_search n m z d
+
+  pub edit : (x : Ref) → L x → (v : Obj) (h k : Map Obj) → Extras L h k → Extras L (put x v h) (put x v k)
+  edit x l v h k (same m) = same (put x v m)
+  edit x l v h k (extra r o m z dead a b d) =
+    let ne : x ≢ r = λ p. dead (rw p at l) in
+    rw (put-put x r v o m ne)
+      (extra r o (put x v m) (put x v z) dead a (get-put_other r x v m (λ p. ne (sym p)) ∙ b) (edit x l v m z d))
+
+  -- An address search cannot introduce a name outside L. Ambiguous
+  -- searches are allowed and return no name on both sides.
+  abbrev pub Found : Holder → Type 0
+  Found (only_one r i) = L r
+  Found _ = Unit {0}
+
+  another : (r : Ref) (i : ℕ) (h : Holder) → L r → Found h → Found (or_this r i h)
+  another r i no_one l m = l
+  another r i (only_one s j) l m = grind
+  another r i several l m = tt
+
+  pub pinned_search : (n : ℕ) (h : Map Obj) → Pinned L h → Found (holder n h)
+  pinned_search n [] p = tt
+  pinned_search n ((r, o) ∷ h) p = go (holds n o) refl (pinned_search n h p.1)
+    where
+      go : (d : Option ℕ) → holds n o ≡ d → Found (holder n h) →
+        Found (elim d [ none ↦ holder n h | some i ↦ or_this r i (holder n h) ])
+      go none e ih = ih
+      go (some i) e ih =
+        let q : (a : ℕ) × (o.at ≡ some a) = grind (e) in
+        another r i (holder n h) (p.0 q.0 q.1) ih
+
+mod _ {A : Type 0} (P : A → Type 0) where
+  pub at_index : (xs : List A) (n : ℕ) → All P xs → Maybe P (nth xs n)
+  at_index [] n p = tt
+  at_index (x ∷ xs) zero p = p.0
+  at_index (x ∷ xs) (suc n) p = at_index xs n p.1
+
+  pub update : (xs : List A) (n : ℕ) (x : A) → All P xs → P x → All P (set xs n x)
+  update [] n x p l = tt
+  update (y ∷ ys) zero x p l = (l, p.1)
+  update (y ∷ ys) (suc n) x p l = (p.0, update ys n x p.1 l)
+
+  pub append : (xs ys : List A) → All P xs → All P ys → All P (join xs ys)
+  append [] ys p q = q
+  append (x ∷ xs) ys p q = (p.0, append xs ys p.1 q)
+
+mod _ {A : Type 0} where
+  pub insert : (r : Ref) (x : A) (m : Map A) (Q : Ref × A → Type 0) →
+    Q (r, x) → All Q m → All Q (put r x m)
+  insert r x [] Q a b = (a, tt)
+  insert r x ((s, y) ∷ m) Q a b = elim (side r s) as (λ z. All Q
+      (elim z [ before ↦ (r, x) ∷ (s, y) ∷ m | here ↦ (r, x) ∷ m | after ↦ (s, y) ∷ put r x m ])) [
+      before ↦ (a, b)
+    | here ↦ (a, b.1)
+    | after ↦ (b.0, insert r x m Q a b.1)
+    ]
+
+mod _ {A : Type 0} (P : A → Type 0) where
+  pub lookup : (L : SetOfNames) (r : Ref) (m : Map A) → All (Both2 L P) m → Maybe P (get r m)
+  lookup L r [] a = tt
+  lookup L r ((s, y) ∷ m) a = elim (side r s) as (λ z. Maybe P
+      (elim z [ here ↦ some y | _ ↦ get r m ])) [
+      here ↦ a.0.1
+    | _ ↦ lookup L r m a.1
+    ]
+
+-- A caller who retains values must include them when choosing L.
+pub retained : (s t : State) (u : Input) (held : List Val) (r : Ref) → Leads s u held r →
+    (L : SetOfNames) → Same L s t → PInput L u → All (PVal L) held → get r s.heap ≡ get r t.heap
+retained s t u held r path L d a b = same_get L r (path L d.closed a b) s.heap t.heap d.heap

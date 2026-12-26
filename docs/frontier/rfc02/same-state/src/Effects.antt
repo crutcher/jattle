@@ -1,0 +1,164 @@
+-- Each verb has the same result on both heaps. An edit preserves closure
+-- of the original state and leaves exactly the same entries missing.
+from Prim.Native.Nat use ℕ, ◌≤◌
+from native.Nat use le_trans
+from std.List use List
+from std.Option use Option, some, none
+from std.Path use refl, sym, ap, ◌∙◌, ◌≡◌
+from julia.State use Ref, State, Obj, Map, Maker, made, Cell, Task, Ty, Text, Decl, Event
+from julia.Maps use Side, here, side, get, put, get-put, get-put_other, side_is, side_self
+from julia.Verbs use
+    maker, address, stretched, next_name, stored, obj_set, with_new, with_task, with_maker, with_defs, find_cell, find_head, find_holder, holder, only_one, Holder
+from julia.Lists use nth
+from julia.Verbs use head_of
+from safe.Support use PTask, PVal, PTy, PDecl, PEvent, PVerbs_Head, All, Maybe, Both2, Any
+from safe.Relation use SetOfNames, Closed, Same, Pinned, Extras
+from safe.Heap use Found, pinned_search, insert, append, update, at_index, edit, same_get
+
+count_new : (r me : Ref) (s : State) (T : Ty) (n : ℕ) (h : List Cell) →
+    (maker r s).made ≤ (maker r (with_new me T n h s)).made
+count_new r me s T n h = grind (side_is r me, side_self, get-put, get-put_other)
+
+count_child : (x me r : Ref) (s : State) → (maker x s).made ≤ (maker x (with_maker me r s)).made
+count_child x me r s = grind (side_is x me, side_is x r, side_self, get-put, get-put_other)
+
+mod _ (L : SetOfNames) where
+  abbrev pub Cells : List Cell → Type 0
+  Cells = All (Maybe (PVal L))
+
+  pub new_name : (r : Ref) (s : State) → Closed L s → L (next_name r s)
+  new_name r s c = c.future r (maker r s).made omega
+
+  pub read_cell : (r : Ref) (i : ℕ) (s : State) → L r → Closed L s →
+      Maybe (Maybe (PVal L)) (find_cell r i s)
+  read_cell r i s l c = go (get r s.heap) refl
+    where
+      go : (v : Option Obj) → get r s.heap ≡ v →
+        Maybe (Maybe (PVal L)) (elim v [ none ↦ none | some o ↦ nth o.cells i ])
+      go none e = tt
+      go (some o) e = at_index (Maybe (PVal L)) o.cells i (c.edges r l o e).1
+
+  pub read_head : (r : Ref) (s : State) → L r → Closed L s →
+      Maybe (PVerbs_Head L) (find_head r s)
+  read_head r s l c = go (get r s.heap) refl
+    where
+      go : (v : Option Obj) → get r s.heap ≡ v →
+        Maybe (PVerbs_Head L) (elim v [ none ↦ none | some o ↦ some (head_of o) ])
+      go none e = tt
+      go (some o) e = ((c.edges r l o e).0, elim o.at as (Maybe (Any ℕ)) [ none ↦ tt | some a ↦ tt ], tt, tt)
+
+  pub read_address : (n : ℕ) (s : State) → Closed L s →
+      Maybe (Both2 L (Any ℕ)) (find_holder n s)
+  read_address n s c = go (holder n s.heap) (pinned_search L n s.heap c.pinned)
+    where
+      go : (h : Holder) → Found L h →
+        Maybe (Both2 L (Any ℕ)) (elim h [ only_one r i ↦ some (r, i) | _ ↦ none ])
+      go (only_one r i) p = (p, tt)
+      go _ p = tt
+
+  put_edge : (r : Ref) (o : Obj) (s : State) → PTy L o.type → Cells o.cells → Closed L s →
+      (x : Ref) → L x → (v : Obj) → get x (put r o s.heap) ≡ some v → PTy L v.type × Cells v.cells
+  put_edge r o s t h c x l v e = go (side x r) refl
+    where
+      go : (k : Side) → side x r ≡ k → PTy L v.type × Cells v.cells
+      go here a = let eq : some o ≡ some v = sym (get-put r o s.heap) ∙ (rw (side_is x r a) at e) in
+        let path : o ≡ v = ap (λ z. elim z [ none ↦ o | some obj ↦ obj ]) eq in rw (← path) (t, h)
+      go _ a = c.edges x l v (grind (side_self, a, get-put_other, e))
+
+  put_pin : (r : Ref) (o : Obj) (s : State) → L r → Closed L s → Pinned L (put r o s.heap)
+  put_pin r o s l c =
+    insert r o s.heap (λ p. (a : ℕ) → p.1.at ≡ some a → L p.0) (λ _ _. l) c.pinned
+
+  pub store_same : (r : Ref) (i : ℕ) (a : Cell) (s t : State) →
+      L r → Maybe (PVal L) a → Same L s t → Same L (stored r i a s) (stored r i a t)
+  store_same r i a s t l p d = go (get r s.heap) refl
+    where
+      go : (v : Option Obj) → get r s.heap ≡ v → Same L (stored r i a s) (stored r i a t)
+      go none e = rw (← same_get L r l s.heap t.heap d.heap, e) d
+      go (some o) e =
+        let edge = d.closed.edges r l o e in
+        let u = obj_set i a o in
+        let c = d.closed in
+        rw (← same_get L r l s.heap t.heap d.heap, e)
+          (record {
+            closed = record {
+              threads = c.threads; tasks = c.tasks; defs = c.defs; over = c.over; future = c.future;
+              pinned = put_pin r u s l c;
+              edges = put_edge r u s edge.0 (update (Maybe (PVal L)) o.cells i a edge.1 p) c;
+            };
+            heap = edit L r l u s.heap t.heap d.heap;
+            rest = ap (λ v. record v { heap = put r u t.heap }) d.rest;
+          })
+
+  pub make_same : (me : Ref) (T : Ty) (n : ℕ) (h : List Cell) (s t : State) →
+      PTy L T → Cells h → Same L s t → Same L (with_new me T n h s) (with_new me T n h t)
+  make_same me T n h s t a b d = rw d.rest (go t.heap d.heap)
+    where
+      go : (k : Map Obj) → Extras L s.heap k → Same L (with_new me T n h s) (with_new me T n h (record s { heap = k }))
+      go k diff =
+        let r = next_name me s in
+        let c = d.closed in
+        let l = new_name me s c in
+        let o : Obj = record { type = T; at = address (stretched (maker me s) n s.room).0 n; bytes = n; cells = h } in
+        record {
+          closed = record {
+            threads = c.threads; tasks = c.tasks; defs = c.defs; over = c.over;
+            pinned = put_pin r o s l c; edges = put_edge r o s a b c;
+            future = λ x i e. c.future x i (le_trans (count_new x me s T n h) e);
+          };
+          heap = edit L r l o s.heap k diff; rest = refl;
+        }
+
+  pub replace_task : (r : Ref) (T : Task) (s t : State) → L r → PTask L T → Same L s t →
+      Same L (record s { tasks = put r T s.tasks }) (record t { tasks = put r T t.tasks })
+  replace_task r T s t l p d =
+    let c = d.closed in
+    record {
+      closed = record {
+        threads = c.threads; defs = c.defs; over = c.over; pinned = c.pinned; edges = c.edges; future = c.future;
+        tasks = insert r T s.tasks (Both2 L (PTask L)) (l, p) c.tasks;
+      };
+      heap = d.heap; rest = ap (λ u. record u { tasks = put r T u.tasks }) d.rest;
+    }
+
+  child_same : (me r : Ref) (s t : State) → Same L s t → Same L (with_maker me r s) (with_maker me r t)
+  child_same me r s t d = rw d.rest (go (get r s.makers) refl)
+    where
+      go : (v : Option Maker) → get r s.makers ≡ v →
+          Same L (with_maker me r s) (with_maker me r (record s { heap = t.heap }))
+      go (some m) e = rw e (record { closed = d.closed; heap = d.heap; rest = refl })
+      go none e =
+        let c = d.closed in
+        let safe : (x : Ref) (n : ℕ) → (maker x (with_maker me r s)).made ≤ n → L (made x n) =
+              λ x n b. c.future x n (le_trans (count_child x me r s) b) in
+        rw e (record {
+          closed = record {
+            threads = c.threads; defs = c.defs; over = c.over; tasks = c.tasks;
+            pinned = c.pinned; edges = c.edges; future = rw e at safe;
+          };
+          heap = d.heap; rest = refl;
+        })
+
+  pub begin_same : (me r : Ref) (T : Task) (s t : State) → L r → PTask L T → Same L s t →
+      Same L (with_task me r T s) (with_task me r T t)
+  begin_same me r T s t l p d = go (get r s.tasks) refl
+    where
+      go : (v : Option Task) → get r s.tasks ≡ v → Same L (with_task me r T s) (with_task me r T t)
+      go (some old) e = rw (e, ap (λ u. get r u.tasks) d.rest ∙ e) d
+      go none e = rw (e, ap (λ u. get r u.tasks) d.rest ∙ e)
+        (child_same me r _ _ (replace_task r T s t l p d))
+
+  pub define_same : (ts : List Decl) (ms : List (Text × ℕ)) (es : List Event) (s t : State) →
+      All (PDecl L) ts → All (Both2 (All (Any ℕ)) (Any ℕ)) ms → All (PEvent L) es → Same L s t →
+      Same L (with_defs ts ms es s) (with_defs ts ms es t)
+  define_same ts ms es s t a b h d =
+    let c = d.closed in
+    record {
+      closed = record {
+        threads = c.threads; tasks = c.tasks; over = c.over; pinned = c.pinned; edges = c.edges; future = c.future;
+        defs = (append (PDecl L) s.defs.types ts c.defs.0 a,
+          append (Both2 (All (Any ℕ)) (Any ℕ)) s.defs.modules ms c.defs.1 b,
+          append (PEvent L) s.defs.events es c.defs.2 h);
+      };
+      heap = d.heap; rest = ap (with_defs ts ms es) d.rest;
+    }

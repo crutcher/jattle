@@ -1,0 +1,65 @@
+-- Compare complete transcripts, with the view and ending at the cut.
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool
+from std.List use List, [], ◌∷◌
+from std.Option use Option
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from julia.State use State, Input, Ref, Ending, Request, Datum
+from julia.Lists use join
+from julia.Choice use ours
+from julia.Step use move
+from julia.Collect use sweep
+from julia.Meaning use Log, Sight, view, run, talk, heard, heard_at
+from safe.Relation use SetOfNames, Statement, Closed, Same
+from safe.Support use All, PInput
+from safe.Sweep use Ordered, Live, swept
+from safe.Move use sight
+
+abbrev pub Inputs : SetOfNames → Log → Type 0
+Inputs L = All (λ p. PInput L p.1)
+
+abbrev pub Report : Type 0
+Report = List (Request × Datum) × Sight × Option Ending
+
+abbrev pub plain : Log → State → Report
+plain l s = (talk ours l s, view (run ours l s), (run ours l s).over)
+
+abbrev add : State → ℕ → Input → Report → Report
+add s i u v = (join (heard s i u) v.0, v.1, v.2)
+
+-- A finite schedule chooses a new mask before each move. A mask that
+-- keeps everything represents a move with no collection.
+abbrev pub Plan : Type 0
+Plan = List ((Ref → Bool) × ℕ × Input)
+
+abbrev pub log : Plan → Log
+log [] = []
+log ((keep, i, u) ∷ tail) = (i, u) ∷ log tail
+
+abbrev pub collected : Plan → State → Report
+collected [] s = ([], view s, s.over)
+collected ((keep, i, u) ∷ tail) s =
+  let t = sweep keep s in add t i u (collected tail (move ours i u t))
+
+-- Each collection is checked against the state actually reached. Future
+-- interrupts are roots here, since a pending interrupt may carry a value.
+abbrev pub Valid : Plan → State → Type 0
+Valid [] s = Unit {0}
+Valid ((keep, i, u) ∷ tail) s =
+  Ordered s.heap × Closed (Live keep) s × Inputs (Live keep) ((i, u) ∷ log tail) ×
+  Valid tail (move ours i u (sweep keep s))
+
+mod _ (theorem : (L : SetOfNames) → Statement L) where
+  pub once : (L : SetOfNames) (l : Log) (s t : State) → Same L s t → Inputs L l → plain l s ≡ plain l t
+  once L [] s t d h = λ i. ([], sight L s t d i, (sym d.rest i).over)
+  once L ((i, u) ∷ tail) s t d h =
+    let a = theorem L s t d i u h.0 in
+    let b = once L tail (move ours i u s) (move ours i u t) a.1 h.1 in
+    λ j. (join (heard_at u i (a.0 j)) (b j).0, (b j).1, (b j).2)
+
+  pub every : (p : Plan) (s : State) → Valid p s → plain (log p) s ≡ collected p s
+  every [] s h = refl
+  every ((keep, i, u) ∷ tail) s h =
+    let t = sweep keep s in
+    once (Live keep) ((i, u) ∷ log tail) s t (swept keep s h.0 h.1) h.2 ∙
+      ap (add t i u) (every tail (move ours i u t) h.3)

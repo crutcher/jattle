@@ -1,0 +1,135 @@
+-- An address is a root, even if the program never asked for it.
+-- The code creates a mutable box, clears the only slot that held it and
+-- compares two pointers. Neither pointer is dereferenced.
+from Prim.Native.Nat use ◌+◌
+from std.List use [], ◌∷◌
+from std.Bool use false
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+from text.TextBytes use bytes
+use julia.Known as K
+from julia.State use State, Body, Decl, Stmt, Ty, Val, ptr, nowhere, entry, bits, typ, struct, named, empty, mutable,
+    assign, new, newvar, skip, eval, call, lit, slot, ssa, ccall, start, statement, made
+from julia.Names use other, jl_object_id
+from julia.Lists use join, len
+from julia.LengthImage use image
+from julia.Rows use pointer_to, unit
+from julia.Calls use frame_of
+from julia.Run use booted, quietly, LOW, HIGH
+from julia.Choice use ours
+from julia.Meaning use view, ended, left, Sight
+from julia.Verbs use find_holder, TOP
+from julia.Maps use put, get
+from safe.Omit use charge
+
+abbrev box : Decl
+box = record {
+  name = bytes "Box"; home = 0; params = []; super = some K.Any; fields = [ bytes "value" ];
+  types = [ K.Any ]; consts = []; atomics = []; kind = mutable 0; builtin = none;
+}
+
+abbrev allocate : Stmt
+allocate = assign 1 (new [ lit (typ (named (len image.defs.types) empty)) ])
+
+abbrev P : Ty
+P = pointer_to K.UInt8
+
+-- Guess the first address. A bitcast looks for its owner. Pointer
+-- arithmetic from null keeps the original place, which is nowhere.
+abbrev guess : Val
+guess = bits K.UInt64 (LOW + 16)
+
+abbrev body : Stmt → Body
+body first = record {
+  name = bytes "observe"; slots = [ bytes "tmp" ]; nargs = 0; isva = false; statics = [];
+  home = 0; file = []; lines = [];
+  code = [
+    first,
+    newvar 1,
+    eval (call [ lit (bits K.IntrinsicFunction 0), lit (typ P), lit guess ]),
+    eval (call [ lit (bits K.IntrinsicFunction 79), lit (ptr P nowhere 0), lit guess ]),
+    eval (call [ lit (struct (named 148 empty) empty), ssa 3, ssa 4 ]),
+    eval (ccall (lit (ptr P (entry (other (bytes "verne_exit"))) 0)) K.Nothing [ K.Bool ] [ ssa 5 ])
+  ];
+}
+
+abbrev initial : Stmt → State
+initial first =
+  let s = booted image unit [] in
+  record s {
+    defs = record image.defs { types = join image.defs.types [ box ] };
+    tasks = [ (start 0, record {
+      stack = [ frame_of none (body first) [] [] 0 ]; doing = statement; caught = []; scope = unit;
+    }) ];
+  }
+
+abbrev cleared : State
+cleared = quietly ours 2 (initial allocate)
+
+pub holds_guess : find_holder (LOW + 16) cleared ≡ some (made (start 0) 0, 0)
+holds_guess = refl
+
+pub with_box : view (quietly ours 4 cleared) ≡ ended (left 0)
+with_box = refl
+
+pub without_box : view (quietly ours 6 (initial skip)) ≡ ended (left 1)
+without_box = refl
+
+-- Even preserving the counters while deleting just this object fails.
+pub erased : view (quietly ours 4 (record cleared { heap = (initial allocate).heap })) ≡ ended (left 1)
+erased = refl
+
+-- The slot and every saved statement value are empty. The only change
+-- to the heap was the one insertion. The definition keeps the address.
+pub dropped_slot : cleared.tasks ≡
+    [ (start 0, record {
+      stack = [ record (frame_of none (body allocate) [] [] 0) { pc = 3 } ];
+      doing = statement; caught = []; scope = unit;
+    }) ]
+dropped_slot = refl
+
+pub one_box : cleared.heap ≡ put (made (start 0) 0)
+    (record { type = named (len image.defs.types) empty; at = some (LOW + 16); bytes = 8; cells = [ none ] })
+    (initial allocate).heap
+one_box = refl
+
+-- Exhaust the address supply. The next box still has a name. An
+-- object_id call on that next box can observe the counter increment.
+abbrev numbered : Stmt → State
+numbered first =
+  let s = initial first in
+  let code = record (body first) {
+    code = [
+      first,
+      newvar 1,
+      allocate,
+      eval (ccall (lit (ptr P (entry jl_object_id) 0)) K.UInt64 [ K.Any ] [ slot 1 ]),
+      eval (ccall (lit (ptr P (entry (other (bytes "verne_exit"))) 0)) K.Nothing [ K.UInt64 ] [ ssa 4 ])
+    ];
+  } in
+  record s {
+    room = TOP;
+    makers = [ (start 0, record { made = 0; low = HIGH; high = HIGH; children = 0 }) ];
+    tasks = [ (start 0, record {
+      stack = [ frame_of none code [] [] 0 ]; doing = statement; caught = []; scope = unit;
+    }) ];
+  }
+
+pub no_address : get (made (start 0) 0) (quietly ours 2 (numbered allocate)).heap ≡
+    some (record { type = named (len image.defs.types) empty; at = none; bytes = 8; cells = [ none ] })
+no_address = refl
+
+abbrev with_first : Sight
+with_first = view (quietly ours 5 (numbered allocate))
+
+abbrev skipped : Sight
+skipped = view (quietly ours 5 (numbered skip))
+
+pub counted : with_first ≡ ended (left 8792938824170106032)
+counted = refl
+
+pub uncounted : skipped ≡ ended (left 18369478860081452015)
+uncounted = refl
+
+pub charged : view (quietly ours 5 (charge (start 0) 8 (numbered skip))) ≡ with_first
+charged = refl
