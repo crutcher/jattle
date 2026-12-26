@@ -21,6 +21,7 @@ Where a page needs an idiom or a pitfall, it links to it rather than repeating i
 | Many goals across functions that all go through one spec function | [State each case once](state-each-case-once.md) |
 | `prove a part of the goal as a lemma of its own, with fewer hypotheses in reach` | [Cut the search](cut-the-search.md), then [Choose what unfolds](choose-what-unfolds.md) |
 | A fix in one crate breaks proofs in a crate downstream | [Choose what unfolds](choose-what-unfolds.md) |
+| A crate proves slowly though every goal passes: `proof_steps.ts` shows a high failed-tactic share (`grind_qf ✗, grind ✓`, budget-outs) | [Choose what unfolds](choose-what-unfolds.md): a shut copy, its equations in the rule set |
 | The goal is true, but a fact it needs comes from a library contract that the tactic can't see through | [Move the code toward the spec](move-the-code-toward-the-spec.md) |
 | The goal needs a fact about a recursive spec function, for all inputs | [Induction goes in lemmas](induction-goes-in-lemmas.md) |
 | Several goals with the same shape (one per clause, per branch, per function) | [Generate similar answers](generate-similar-answers.md) |

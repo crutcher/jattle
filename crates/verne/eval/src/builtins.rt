@@ -12,6 +12,7 @@ use lexer::scan::same;
 use lexer::widths::{char_count, text_width};
 use crate::text;
 use crate::chars;
+use crate::classes;
 use crate::candidates;
 use types::builtins::{BOOL, BUILTIN, CHAR, SYMBOL, COUNT, FLOAT64, FUNCTION, INT64, SIGNED, UNSIGNED, INT8, INT16, INT32, INT128, UINT8, UINT16, UINT32, UINT64, UINT128};
 use types::type_of::declare_function;
@@ -940,7 +941,7 @@ fn text_refusing(name: &[u8], vs: &[Value]) -> bool
 {
     let o = op_of(name);
     let reads = (o == 15) | (o == 16) | (o == 21) | (o == 22) | (o == 25) | (o == 26) | (o == 31) | (o == 50) | (o == 51) | (o == 57)
-        | ((28 <= o) & (o <= 30)) | ((58 <= o) & (o <= 68)) | (o == 83) | (o == 84) | ((85 <= o) & (o <= 89));
+        | ((28 <= o) & (o <= 30)) | ((58 <= o) & (o <= 68)) | (o == 83) | (o == 84) | ((85 <= o) & (o <= 89)) | class_op(o) | ops::is_textwidth(o);
     !(reads | concat_call(o, vs) | text_shape(o, vs) | text_no_method(o, vs)) & texts_in(vs)
 }
 
@@ -1058,7 +1059,7 @@ fn text_call2(o: u64, x: &Value, y: &Value) -> Outcome
                     return str_repeat(bs, *k);
                 }
                 if (o == 79) | (o == 80) {
-                    return pad(o == 79, bs, *k, b" ", true);
+                    return pad(o == 79, bs, *k, b" ", true, &Value::Char(536870912));
                 }
                 if o == 33 {
                     return str_index(bs, *k);
@@ -1149,7 +1150,7 @@ fn text_call2(o: u64, x: &Value, y: &Value) -> Outcome
                 if (o == 79) | (o == 80) {
                     let mut cb: Vec<u8> = Vec::new();
                     print::print_char(&mut cb, *c);
-                    return pad(o == 79, &cb, *k, b" ", true);
+                    return pad(o == 79, &cb, *k, b" ", true, &Value::Char(536870912));
                 }
                 char_shift_out(o == 2, false, *c, *k)
             }
@@ -1533,7 +1534,7 @@ fn cmp_of(l: bool, g: bool) -> Value
     Value::Int(0)
 }
 
-/// `s ^ r` (`b.str_repeat`, #2120): `repeat(s, r)`, refused for a negative `r` (Julia's `ArgumentError`)
+/// `s ^ r` (`b.str_repeat`, #2120): `repeat(s, r)`, refused for a negative `r` (Julia's `MethodError` for `inv`)
 /// and past `b.REPEAT_MAX` bytes.
 fn str_repeat(bs: &[u8], k: u64) -> Outcome
     ensures { result ≡ b.str_repeat bs.now k }
@@ -1595,9 +1596,28 @@ fn pad_fill(pb: &[u8], q: u64, r: u64, pchar: bool) -> Vec<u8>
     fill
 }
 
+/// `lpad` (`left`) or `rpad` with a fill of no width: Julia's `ArgumentError` (`b.zero_fill`, #2341).
+fn zero_fill(left: bool, pb: &[u8], pv: &Value) -> Outcome
+    ensures { result ≡ b.zero_fill left pb.now pv.now }
+{
+    let mut m: Vec<u8> = Vec::new();
+    show_value(&mut m, pv);
+    print::append(&mut m, b" has zero textwidth");
+    if pb.len() == 1 {
+        print::append(&mut m, b"; maybe you want ");
+        if left {
+            print::append(&mut m, b"pad^max(0, npad - ncodeunits(str)) * str");
+        } else {
+            print::append(&mut m, b"str * pad^max(0, npad - ncodeunits(str))");
+        }
+        print::append(&mut m, b" to pad by codeunits (bytes)?");
+    }
+    Outcome::Thrown(Exception::ArgumentError(m))
+}
+
 /// `lpad(s, n, p)` (`left`) and `rpad(s, n, p)` (`b.pad`, #2120).
-fn pad(left: bool, s: &[u8], n: u64, pb: &[u8], pchar: bool) -> Outcome
-    ensures { result ≡ b.pad left s.now n pb.now pchar }
+fn pad(left: bool, s: &[u8], n: u64, pb: &[u8], pchar: bool, pv: &Value) -> Outcome
+    ensures { result ≡ b.pad left s.now n pb.now pchar pv.now }
 {
     let m = int64::sub(n, text_width(s) as u64);
     if !int64::less(0, m) {
@@ -1605,7 +1625,7 @@ fn pad(left: bool, s: &[u8], n: u64, pb: &[u8], pchar: bool) -> Outcome
     }
     let l = text_width(pb) as u64;
     if l == 0 {
-        return Outcome::Thrown(Exception::Unsupported);
+        return zero_fill(left, pb, pv);
     }
     if 16777216 < (pb.len() as u128) * ((m / l) as u128) {
         return Outcome::Thrown(Exception::Unsupported);
@@ -1651,14 +1671,16 @@ fn str_slice(bs: &[u8], a: u64, z: u64) -> Outcome
     Outcome::Ok(string(bs[(a - 1) as usize..(e - 1) as usize].to_vec()))
 }
 
-/// `Symbol(s)` (`b.symbol_of`, #2120): refused for a zero byte (Julia's `ArgumentError`).
+/// `Symbol(s)` (`b.symbol_of`, #2120): a zero byte is Julia's `ArgumentError` (#2341).
 fn symbol_of(bs: &[u8]) -> Outcome
     ensures { result ≡ b.symbol_of bs.now }
 {
     if text::no_zero(bs) {
         return Outcome::Ok(Value::Symbol(Box::new(bs.to_vec())));
     }
-    Outcome::Thrown(Exception::Unsupported)
+    let mut m: Vec<u8> = Vec::new();
+    print::append(&mut m, b"Symbol name may not contain \\0");
+    Outcome::Thrown(Exception::ArgumentError(m))
 }
 
 /// `findnext`'s three arguments (`b.text_triple`, #2120): a string or a character, a string, an index.
@@ -1705,11 +1727,11 @@ fn text_call3(o: u64, x: &Value, y: &Value, z: &Value) -> Outcome
                 _ => Outcome::Thrown(Exception::Unsupported),
             },
             Value::Int(n) => match z {
-                Value::Str(q) => pad(o == 79, t, *n, q, false),
+                Value::Str(q) => pad(o == 79, t, *n, q, false, z),
                 Value::Char(q) => {
                     let mut qb: Vec<u8> = Vec::new();
                     print::print_char(&mut qb, *q);
-                    pad(o == 79, t, *n, &qb, true)
+                    pad(o == 79, t, *n, &qb, true, z)
                 }
                 _ => Outcome::Thrown(Exception::Unsupported),
             },
@@ -1724,11 +1746,11 @@ fn text_call3(o: u64, x: &Value, y: &Value, z: &Value) -> Outcome
                 let mut sb: Vec<u8> = Vec::new();
                 print::print_char(&mut sb, *c);
                 match z {
-                    Value::Str(q) => pad(o == 79, &sb, *n, q, false),
+                    Value::Str(q) => pad(o == 79, &sb, *n, q, false, z),
                     Value::Char(q) => {
                         let mut qb: Vec<u8> = Vec::new();
                         print::print_char(&mut qb, *q);
-                        pad(o == 79, &sb, *n, &qb, true)
+                        pad(o == 79, &sb, *n, &qb, true, z)
                     }
                     _ => Outcome::Thrown(Exception::Unsupported),
                 }
@@ -1835,10 +1857,7 @@ fn text_call(o: u64, vs: &[Value]) -> Outcome
                     return Outcome::Ok(string(text::escape_str(bs)));
                 }
                 if o == 82 {
-                    return match text::unescape(bs) {
-                        Some(r) => Outcome::Ok(string(r)),
-                        None => Outcome::Thrown(Exception::Unsupported),
-                    };
+                    return text::unescape(bs);
                 }
                 if o == 32 {
                     return Outcome::Ok(Value::Int(char_count(bs) as u64));
@@ -2205,6 +2224,9 @@ fn convert(o: u64, name: &[u8], a: &Value) -> Outcome
 fn unary(o: u64, name: &[u8], a: &Value) -> Outcome
     ensures { result ≡ b.unary o name.now a.now }
 {
+    if o == 21 {
+        return egal_arity(true);
+    }
     if is_fixed(a) {
         return fixed_unary(o, name, a);
     }
@@ -2246,19 +2268,46 @@ fn unary(o: u64, name: &[u8], a: &Value) -> Outcome
         }
     } else if (28 <= o) & (o <= 30) {
         convert(o, name, a)
-    } else if (15 <= o) & (o <= 21) {
+    } else if (15 <= o) & (o <= 20) {
         Outcome::Thrown(Exception::Unsupported)
     } else {
         method_error(name)
     }
 }
 
-/// The wrong number of arguments (`b.arity_error`).
-fn arity_error(o: u64, name: &[u8]) -> Outcome
-    ensures { result ≡ b.arity_error o name.now }
+/// `===` of any but two arguments, too few (`few`) or too many: Julia's `ArgumentError` (`b.egal_arity`).
+fn egal_arity(few: bool) -> Outcome
+    ensures { result ≡ b.egal_arity few }
+{
+    arity_thrown(b"===", few, 2)
+}
+
+/// A builtin `nm` of `k` arguments called with too few (`few`) or too many: Julia's `ArgumentError`
+/// (`b.arity_thrown`, #2341).
+pub(crate) fn arity_thrown(nm: &[u8], few: bool, k: u8) -> Outcome
+    requires { k < 10 }
+    ensures { result ≡ b.arity_thrown nm.now few k }
+{
+    let mut m: Vec<u8> = Vec::new();
+    print::append(&mut m, nm);
+    print::append(&mut m, b": too ");
+    if few {
+        print::append(&mut m, b"few");
+    } else {
+        print::append(&mut m, b"many");
+    }
+    print::append(&mut m, b" arguments (expected ");
+    m.push(48 + k);
+    print::append(&mut m, b")");
+    Outcome::Thrown(Exception::ArgumentError(m))
+}
+
+/// The wrong number of arguments, none (`few`) or too many (`b.arity_error`).
+fn arity_error(o: u64, name: &[u8], few: bool) -> Outcome
+    ensures { result ≡ b.arity_error o name.now few }
 {
     if o == 21 {
-        Outcome::Thrown(Exception::Unsupported)
+        egal_arity(few)
     } else {
         method_error(name)
     }
@@ -2270,14 +2319,14 @@ pub fn apply(o: u64, name: &[u8], vs: &[Value]) -> Outcome
 {
     let n = vs.len();
     if n == 0 {
-        return arity_error(o, name);
+        return arity_error(o, name, true);
     }
     if n == 1 {
         return unary(o, name, &vs[0]);
     }
     let nary = (o == 1) | (o == 3) | ((9 <= o) & (o <= 11));
     if !(nary | (n == 2)) {
-        return arity_error(o, name);
+        return arity_error(o, name, false);
     }
     let mut acc = vs[0].clone();
     let mut k: usize = 1;
@@ -2552,14 +2601,14 @@ fn index_many(name: &[u8], v: &Value, is: &[Value]) -> Outcome
             match &first[0] {
                 Value::Int(w) => {
                     if !all_int(rest) {
-                        Outcome::Thrown(Exception::Unsupported)
+                        not_index_in(rest)
                     } else if all_one(rest) {
                         rebound(Value::Range(*a, *z), words(is), range_at(*a, *z, *w))
                     } else {
                         Outcome::Thrown(Exception::BoundsError(Value::Range(*a, *z), words(is)))
                     }
                 }
-                _ => Outcome::Thrown(Exception::Unsupported),
+                x => not_index(x),
             }
         }
         Value::Tuple(_) => method_error(name),
@@ -2678,8 +2727,48 @@ fn range_index(a: u64, z: u64, i: &Value) -> Outcome
 {
     match i {
         Value::Int(k) => range_at(a, z, *k),
-        _ => Outcome::Thrown(Exception::Unsupported),
+        _ => not_index(i),
     }
+}
+
+/// Whether Julia's ranges refuse an index of this kind with `invalid index` (`b.bad_index`, #2341).
+fn bad_index(v: &Value) -> bool
+    ensures { result ≡ b.bad_index v.now }
+{
+    match v {
+        Value::Int(_) => false,
+        Value::Range(_, _) => false,
+        Value::Function(_, _) => false,
+        _ => !is_fixed(v),
+    }
+}
+
+/// An index a range doesn't take (`b.not_index`): `invalid index: 2.0 of type Float64`, or refused.
+fn not_index(v: &Value) -> Outcome
+    ensures { result ≡ b.not_index v.now }
+{
+    if !bad_index(v) {
+        return Outcome::Thrown(Exception::Unsupported);
+    }
+    let mut m: Vec<u8> = Vec::new();
+    print::append(&mut m, b"invalid index: ");
+    show_value(&mut m, v);
+    print::append(&mut m, b" of type ");
+    values::type_of(v, &mut m);
+    Outcome::Thrown(Exception::ArgumentError(m))
+}
+
+/// `not_index` of the first index that isn't an `Int64`, refused if all are (`b.not_index_in`).
+fn not_index_in(xs: &[Value]) -> Outcome
+    ensures { result ≡ b.not_index_in xs.now }
+{
+    for x in xs {
+        if let Value::Int(_) = x {
+        } else {
+            return not_index(x);
+        }
+    }
+    Outcome::Thrown(Exception::Unsupported)
 }
 
 /// `getindex` of anything but a range (`b.index_plain`).
@@ -2761,11 +2850,20 @@ fn end_two(at_last: bool, name: &[u8], v: &Value, n: &Value) -> Outcome
     ensures { result ≡ b.end_two at_last name.now v.now n.now }
 {
     match v {
-        Value::Nothing => method_error(name),
+        Value::Nothing => match as_int(n) {
+            Some(m) => {
+                if int64::less(m, 0) {
+                    take_negative(v, m)
+                } else {
+                    method_error(name)
+                }
+            }
+            None => method_error(name),
+        },
         Value::Range(a, z) => match as_int(n) {
             Some(m) => {
                 if int64::less(m, 0) {
-                    Outcome::Thrown(Exception::Unsupported)
+                    take_negative(v, m)
                 } else {
                     Outcome::Ok(cut(at_last, *a, *z, m))
                 }
@@ -2773,10 +2871,32 @@ fn end_two(at_last: bool, name: &[u8], v: &Value, n: &Value) -> Outcome
             None => method_error(name),
         },
         _ => match as_int(n) {
-            Some(_) => Outcome::Thrown(Exception::Unsupported),
+            Some(m) => {
+                if int64::less(m, 0) {
+                    take_negative(v, m)
+                } else {
+                    Outcome::Thrown(Exception::Unsupported)
+                }
+            }
             None => method_error(name),
         },
     }
+}
+
+/// `first(v, m)` and `last(v, m)` of a negative `m`: Julia's `ArgumentError` (`b.take_negative`, #2341).
+fn take_negative(v: &Value, m: u64) -> Outcome
+    ensures { result ≡ b.take_negative v.now m }
+{
+    let mut t: Vec<u8> = Vec::new();
+    match v {
+        Value::Range(_, _) => print::append(&mut t, b"Number of elements must be non-negative"),
+        Value::Str(_) | Value::Sub(_, _, _) => {
+            print::append(&mut t, b"n cannot be negative: ");
+            print::print_int(&mut t, m);
+        }
+        _ => print::append(&mut t, b"Take length must be non-negative"),
+    }
+    Outcome::Thrown(Exception::ArgumentError(t))
 }
 
 fn end_of(at_last: bool, name: &[u8], vs: &[Value]) -> Outcome
@@ -2793,7 +2913,12 @@ fn end_of(at_last: bool, name: &[u8], vs: &[Value]) -> Outcome
         Value::Tuple(xs) => {
             let n = xs.len();
             if n == 0 {
-                return if at_last { Outcome::Thrown(Exception::BoundsError(Value::Tuple(Vec::new()), one_word(0))) } else { Outcome::Thrown(Exception::Unsupported) };
+                if at_last {
+                    return Outcome::Thrown(Exception::BoundsError(Value::Tuple(Vec::new()), one_word(0)));
+                }
+                let mut t: Vec<u8> = Vec::new();
+                print::append(&mut t, b"tuple must be non-empty");
+                return Outcome::Thrown(Exception::ArgumentError(t));
             }
             Outcome::Ok(xs[if at_last { n - 1 } else { 0 }].clone())
         }
@@ -3255,6 +3380,22 @@ fn strip_with(o: u64, v: &Value, c: &Value) -> Outcome
                 Outcome::Thrown(Exception::Unsupported)
             }
         }
+        Value::Str(_) | Value::Sub(_, _, _) => both_strings(v),
+        _ => Outcome::Thrown(Exception::Unsupported),
+    }
+}
+
+/// `strip(s, chars)` with a string as `chars`: Julia's `ArgumentError` if `s` is one too
+/// (`b.both_strings`, #2341).
+fn both_strings(v: &Value) -> Outcome
+    ensures { result ≡ b.both_strings v.now }
+{
+    match v {
+        Value::Str(_) | Value::Sub(_, _, _) => {
+            let mut m: Vec<u8> = Vec::new();
+            print::append(&mut m, b"Both arguments are strings. The second argument should be a `Char` or collection of `Char`s");
+            Outcome::Thrown(Exception::ArgumentError(m))
+        }
         _ => Outcome::Thrown(Exception::Unsupported),
     }
 }
@@ -3484,7 +3625,20 @@ fn no_scalar(o: u64, vs: &[Value]) -> bool
     if vs.len() == 0 {
         return false;
     }
-    ((o == 32) | (o == 33) | (o == 35) | ((37 <= o) & (o <= 41))) & unscalar(&vs[0])
+    let neg = negative_count(vs);
+    ((o == 32) | (o == 33) | (o == 35) | ((37 <= o) & (o <= 41))) & unscalar(&vs[0]) & !(((o == 37) | (o == 38)) & neg)
+}
+
+/// Whether a call's second argument is a negative `Int64` (`b.negative_count`).
+fn negative_count(vs: &[Value]) -> bool
+    ensures { result ≡ b.negative_count vs.now }
+{
+    if vs.len() > 1 {
+        if let Value::Int(w) = &vs[1] {
+            return int64::less(*w, 0);
+        }
+    }
+    false
 }
 
 /// A value's kind, for `kind_refusing` (`b.arg_kind`, #2057).
@@ -3548,18 +3702,6 @@ fn no_range(xs: &[Value]) -> bool
     true
 }
 
-/// Whether a call's second argument is a negative `Int64` (`b.negative_count`).
-fn negative_count(vs: &[Value]) -> bool
-    ensures { result ≡ b.negative_count vs.now }
-{
-    if vs.len() > 1 {
-        if let Value::Int(w) = &vs[1] {
-            return int64::less(*w, 0);
-        }
-    }
-    false
-}
-
 /// A call Julia has a method for that the operations here lack (`b.kind_refusing`, #2057): not supported yet.
 fn kind_refusing(o: u64, vs: &[Value]) -> bool
     ensures { result ≡ b.kind_refusing o vs.now }
@@ -3568,11 +3710,9 @@ fn kind_refusing(o: u64, vs: &[Value]) -> bool
     let c = kind1(vs);
     let d = kind2(vs);
     let plain = no_range(vs);
-    let neg = negative_count(vs);
     let scalar = (o == 32) | (o == 33) | (o == 35) | ((37 <= o) & (o <= 41));
     (scalar & ((c == 5) | (d == 5)))
         | ((o == 33) & (a == 3))
-        | (((o == 37) | (o == 38)) & neg)
         | (((o == 5) | (o == 6)) & (c == 3))
         | (((o == 2) | (o == 6) | (o == 27)) & ((a == 1) | (c == 1)))
         | (((o == 1) | (o == 3)) & !plain)
@@ -3703,10 +3843,84 @@ fn call_inner(name: &[u8], vs: &[Value], out: &mut Vec<u8>) -> Outcome
     if ops::is_literal_pow(o) {
         return literal_pow_of(name, vs);
     }
-    if o >= 100 {
+    if class_op(o) {
+        return class_call(o, vs);
+    }
+    if ops::is_textwidth(o) {
+        return textwidth_call(vs);
+    }
+    if o >= ops::INTRINSIC_BASE {
         return intrinsic_named(name, o, vs);
     }
     apply(o, name, vs)
+}
+
+/// The character classes (`b.class_op`, #1757): `isspace`, `isprint`, `isletter`, `isnumeric`, `ispunct`,
+/// `isdigit`, `isxdigit`, `iscntrl` and `isascii`.
+pub(crate) fn class_op(o: u64) -> bool
+    ensures { result ≡ b.class_op o }
+{
+    ops::is_isspace(o) | ops::is_isprint(o) | ops::is_isletter(o) | ops::is_isnumeric(o) | ops::is_ispunct(o)
+        | ops::is_isdigit(o) | ops::is_isxdigit(o) | ops::is_iscntrl(o) | ops::is_isascii(o)
+}
+
+/// Class `o` of the word `w` (`b.char_class`), for an `o` that `class_op` holds of.
+fn char_class(o: u64, w: u32) -> bool
+    ensures { result ≡ b.char_class o w }
+{
+    if ops::is_isspace(o) {
+        return chars::is_space(w);
+    }
+    if ops::is_isprint(o) {
+        return classes::category_in(1, 23, w);
+    }
+    if ops::is_isletter(o) {
+        return classes::category_in(1, 5, w);
+    }
+    if ops::is_isnumeric(o) {
+        return classes::category_in(9, 11, w);
+    }
+    if ops::is_ispunct(o) {
+        return classes::category_in(12, 18, w);
+    }
+    if ops::is_isdigit(o) {
+        return classes::is_digit(w);
+    }
+    if ops::is_isxdigit(o) {
+        return classes::is_xdigit(w);
+    }
+    if ops::is_iscntrl(o) {
+        return classes::is_cntrl(w);
+    }
+    classes::is_ascii(w)
+}
+
+/// A class of one `Char` (`b.class_call`); of anything else, refused.
+fn class_call(o: u64, vs: &[Value]) -> Outcome
+    ensures { result ≡ b.class_call o vs.now }
+{
+    if vs.len() == 1 {
+        if let Value::Char(w) = &vs[0] {
+            return Outcome::Ok(Value::Bool(char_class(o, *w)));
+        }
+    }
+    Outcome::Thrown(Exception::Unsupported)
+}
+
+/// `textwidth` (`b.textwidth_call`, #1757 layer 2): of a `Char`, `classes::width`; of a `String` or a
+/// `SubString`, the sum over its characters (`text_width`); of anything else, refused.
+fn textwidth_call(vs: &[Value]) -> Outcome
+    ensures { result ≡ b.textwidth_call vs.now }
+{
+    if vs.len() == 1 {
+        match &vs[0] {
+            Value::Char(w) => return Outcome::Ok(Value::Int(classes::width(*w))),
+            Value::Str(t) => return Outcome::Ok(Value::Int(text_width(t) as u64)),
+            Value::Sub(t, o, n) => return Outcome::Ok(Value::Int(text_width(values::sub_bytes(t, *o, *n)) as u64)),
+            _ => {}
+        }
+    }
+    Outcome::Thrown(Exception::Unsupported)
 }
 
 /// `inv(x)`, `1/x` (`b.inv_of`, #940).
@@ -3772,15 +3986,16 @@ fn literal_pow_of(name: &[u8], vs: &[Value]) -> Outcome
     }
 }
 
-// ---- The float intrinsics (#1539): `Core.Intrinsics`' float functions, `base::float64`'s on bits.
+// ---- The float intrinsics (#1539): `Core.Intrinsics`' float functions, `base::float64`'s on bits. Each
+// takes the intrinsic's index, its operation less `ops::INTRINSIC_BASE` (#2376): `add_float` 0 to `le_float` 21.
 
 /// How many arguments intrinsic `o` takes (`b.intrinsic_arity`).
 fn intrinsic_arity(o: u64) -> u64
     ensures { result ≡ b.intrinsic_arity o }
 {
-    if (o == 104) | (o == 105) | ((107 <= o) & (o <= 111)) | (o == 117) {
+    if (o == 4) | (o == 5) | ((7 <= o) & (o <= 11)) | (o == 17) {
         1
-    } else if (o == 112) | (o == 113) {
+    } else if (o == 12) | (o == 13) {
         3
     } else {
         2
@@ -3791,17 +4006,17 @@ fn intrinsic_arity(o: u64) -> u64
 fn float1(o: u64, a: f64) -> f64
     ensures { result ≡ b.float1 o a }
 {
-    if o == 104 {
+    if o == 4 {
         float64::fneg(a)
-    } else if o == 105 {
+    } else if o == 5 {
         float64::fabs(a)
-    } else if o == 107 {
+    } else if o == 7 {
         float64::fsqrt(a)
-    } else if o == 108 {
+    } else if o == 8 {
         float64::fceil(a)
-    } else if o == 109 {
+    } else if o == 9 {
         float64::ffloor(a)
-    } else if o == 110 {
+    } else if o == 10 {
         float64::ftrunc(a)
     } else {
         float64::fround(a)
@@ -3812,21 +4027,21 @@ fn float1(o: u64, a: f64) -> f64
 fn float2(o: u64, a: f64, c: f64) -> Value
     ensures { result ≡ b.float2 o a c }
 {
-    if o == 100 {
+    if o == 0 {
         Value::Float(float64::fadd(a, c))
-    } else if o == 101 {
+    } else if o == 1 {
         Value::Float(float64::fsub(a, c))
-    } else if o == 102 {
+    } else if o == 2 {
         Value::Float(float64::fmul(a, c))
-    } else if o == 103 {
+    } else if o == 3 {
         Value::Float(float64::fdiv(a, c))
-    } else if o == 106 {
+    } else if o == 6 {
         Value::Float(float64::copysign(a, c))
-    } else if o == 118 {
+    } else if o == 18 {
         Value::Bool(float64::feq(a, c))
-    } else if o == 119 {
+    } else if o == 19 {
         Value::Bool(!float64::feq(a, c))
-    } else if o == 120 {
+    } else if o == 20 {
         Value::Bool(float64::flt(a, c))
     } else {
         Value::Bool(float64::fle(a, c))
@@ -3839,14 +4054,14 @@ fn intrinsic_one(o: u64, a: &Value) -> Outcome
 {
     match a {
         Value::Float(x) => {
-            if o == 117 {
+            if o == 17 {
                 Outcome::Thrown(Exception::Unsupported)
             } else {
                 Outcome::Ok(Value::Float(float1(o, *x)))
             }
         }
         Value::Type(TyRef::TyA(h), _) => {
-            if (o == 117) & (*h == FLOAT64) {
+            if (o == 17) & (*h == FLOAT64) {
                 Outcome::Ok(Value::Bool(float64::have_fma()))
             } else {
                 Outcome::Thrown(Exception::Unsupported)
@@ -3862,25 +4077,25 @@ fn intrinsic_two(o: u64, a: &Value, c: &Value) -> Outcome
 {
     match (a, c) {
         (Value::Float(x), Value::Float(y)) => {
-            if (114 <= o) & (o <= 116) {
+            if (14 <= o) & (o <= 16) {
                 Outcome::Thrown(Exception::Unsupported)
             } else {
                 Outcome::Ok(float2(o, *x, *y))
             }
         }
         (Value::Type(TyRef::TyA(h), _), Value::Float(x)) => {
-            if (*h == INT64) & (o == 114) {
+            if (*h == INT64) & (o == 14) {
                 Outcome::Ok(Value::Int(float64::fptosi(*x)))
-            } else if (*h == INT64) & (o == 116) {
+            } else if (*h == INT64) & (o == 16) {
                 Outcome::Ok(Value::Int(float64::to_word(*x)))
             } else {
                 Outcome::Thrown(Exception::Unsupported)
             }
         }
         (Value::Type(TyRef::TyA(h), _), Value::Int(w)) => {
-            if (*h == FLOAT64) & (o == 115) {
+            if (*h == FLOAT64) & (o == 15) {
                 Outcome::Ok(Value::Float(float64::to_float(*w)))
-            } else if (*h == FLOAT64) & (o == 116) {
+            } else if (*h == FLOAT64) & (o == 16) {
                 Outcome::Ok(Value::Float(float64::of_word(*w)))
             } else {
                 Outcome::Thrown(Exception::Unsupported)
@@ -3896,7 +4111,7 @@ fn intrinsic_three(o: u64, a: &Value, c: &Value, d: &Value) -> Outcome
 {
     match (a, c, d) {
         (Value::Float(x), Value::Float(y), Value::Float(z)) => {
-            if o == 112 {
+            if o == 12 {
                 Outcome::Ok(Value::Float(float64::ffma(*x, *y, *z)))
             } else {
                 Outcome::Ok(Value::Float(float64::fmuladd(*x, *y, *z)))
@@ -3921,7 +4136,7 @@ fn interp_one(o: u64, a: &Value) -> bool
     ensures { result ≡ b.interp_one o a.now }
 {
     match a {
-        Value::Float(x) => (108 <= o) & (o <= 111) & is_snan(*x),
+        Value::Float(x) => (8 <= o) & (o <= 11) & is_snan(*x),
         _ => false,
     }
 }
@@ -3931,7 +4146,7 @@ fn interp_two(o: u64, a: &Value, c: &Value) -> bool
     ensures { result ≡ b.interp_two o a.now c.now }
 {
     match (a, c) {
-        (Value::Type(_, _), Value::Float(x)) => (o == 114) & (float64::fptosi(*x) == 9223372036854775808),
+        (Value::Type(_, _), Value::Float(x)) => (o == 14) & (float64::fptosi(*x) == 9223372036854775808),
         _ => false,
     }
 }
@@ -3945,7 +4160,7 @@ fn interp_three(o: u64, a: &Value, c: &Value, d: &Value) -> bool
             if x.is_nan() | y.is_nan() | z.is_nan() {
                 return true;
             }
-            if o != 113 {
+            if o != 13 {
                 return false;
             }
             float64::ffma(*x, *y, *z).to_bits() != float64::fadd(float64::fmul(*x, *y), *z).to_bits()
@@ -3971,17 +4186,18 @@ fn interp_differs(o: u64, vs: &[Value]) -> bool
     false
 }
 
-/// Intrinsic `o` called by `name` (`b.intrinsic_named`): through its value, by the name the value shows,
+/// The intrinsic of operation `o` called by `name` (`b.intrinsic_named`): through its value, by the name the value shows,
 /// refused where the two profiles differ.
 fn intrinsic_named(name: &[u8], o: u64, vs: &[Value]) -> Outcome
     ensures { result ≡ b.intrinsic_named name.now o vs.now }
 {
+    let k = if o >= ops::INTRINSIC_BASE { o - ops::INTRINSIC_BASE } else { 0 };
     if same(name, canon(o)) {
-        if interp_differs(o, vs) {
+        if interp_differs(k, vs) {
             return Outcome::Thrown(Exception::Unsupported);
         }
     }
-    intrinsic(o, vs)
+    intrinsic(k, vs)
 }
 
 /// Intrinsic `o` on `vs` (`b.intrinsic`): its arguments, if it takes as many.

@@ -9,16 +9,16 @@ from native.Bool use eqb
 from std.Bool use Bool, cond, true, false, ◌&&◌, ◌||◌
 from std.Option use Option, some, none
 from std.List use List, [], ◌∷◌, ◌++◌, map, reverse
-from Rattle.ast.specs use Expr, Lit, spine
+from Rattle.ast.specs use Expr, Lit, spine, apply
 from Rattle.ast.specs use bool as lit_bool, str as l_str, nothing as l_nothing, global_ref as e_global
-from Rattle.ast.specs use Span, literal_power, negative
+from Rattle.ast.specs use Span, literal_power, negative, apply, int as l_int
 from Rattle.ast.specs use lit as e_lit, sym as e_sym, head as e_head, kw as e_kw, named as e_named, quoted as e_quoted, app as e_app
 from Rattle.syntax.types use tree-Head as Head, Token as HeadToken, Block, Call, Tuple, Juxtapose, Parameters, Curly, Splat
 from Rattle.syntax.types use Comparison, Macrocall
 from Rattle.lexer.specs.Lex use same
 from text.TextBytes use bytes
 from Rattle.lexer.types use Eq, KwLocal, KwGlobal, KwWhile, KwFor, KwLet, KwOuter, Amp, KwFunction, ColonColon, KwAbstract, Subtype, KwStruct, KwQuote, Dot
-from Rattle.lexer.types use KwWhere, Supertype, Arrow, KwMacro, KwPrimitive, KwConst, KwModule, KwBaremodule
+from Rattle.lexer.types use KwWhere, Supertype, Arrow, KwMacro, KwPrimitive, KwConst, KwModule, KwBaremodule, KwDo
 from Rattle.syntax.specs.Classes use same_head
 from Rattle.base.specs.Print use decimal
 from RattleGenerated.Prelude use min
@@ -55,6 +55,9 @@ pub data Core : Type 0 where
   -- `Core.Intrinsics.x` and `Base.x` read when no local `Core` or `Base` hides the module (`intrinsic_path`);
   -- and `Core.IntrinsicFunction` and `Core.Builtin`, which Core doesn't export (#1650, `core_type_path`).
   core_ref : List ℕ → Core
+  -- A global of Base that no program can rebind (#2351): JuliaLowering's `top`, as `Base.convert` in a typed
+  -- `const`.
+  top_ref : List ℕ → Core
   -- A value bound to a name for `body` alone, as a statement's value is (#1235): what JuliaLowering binds to
   -- an SSA variable, with no scope and no local. A curly's `<:X` (`Vector{<:X}`) binds its `Core.TypeVar`
   -- so, to a name no program can write (`#T1`).
@@ -109,9 +112,11 @@ pub data Core : Type 0 where
   -- (none: `Any`).
   type_decl : List ℕ → Option (List ℕ) → Core
   -- `struct t <: s … end` (#740): where it starts (its first byte, its constructor's site), the type's
-  -- name, its supertype's (none: `Any`), whether it is mutable, and its fields' names and types (none:
-  -- `Any`).
-  struct_decl : ℕ → List ℕ → Option (List ℕ) → Bool → List (List ℕ) → List (Option PType) → Core
+  -- name, its supertype's (none: `Any`), whether it is mutable, its fields' names and types (none:
+  -- `Any`), and whether it has the default constructors (none when its body defines a constructor, #1700).
+  struct_decl : ℕ → List ℕ → Option (List ℕ) → Bool → List (List ℕ) → List (Option PType) → Bool → Core
+  -- `const x = v` (#1867): `x` declared constant to the value an enclosing `ssa_let` binds to `const_ssa`.
+  const_decl : List ℕ → Core
   -- What no parse gives (or out of fuel).
   bad : Core
 
@@ -137,6 +142,14 @@ capply f (a ∷ rest) = capply (app f a) rest
 -- `x += y` is `x = x + y`: `+=`'s text without its `=`.
 abbrev pub op_of : List ℕ → List ℕ
 op_of t = take (length t - 1) t
+
+-- `l op v`, the call an update `l op= v` makes (`op` is `t` without its `=`). For `^=` by a negative literal
+-- (`x ^= -1`), Julia's `Base.literal_pow(^, l, Val(v))` (#940): `Core.literal_pow` of `^` as the scope has it.
+-- Opaque to tactics, so that `named_of`'s branches meet it whole, as `op_call`'s `ensures` gives it.
+unfoldable pub op_call : List ℕ → Core → Expr → Core → Core
+op_call t l r dr = cond (same t (bytes "^=") && negative r)
+  (capply (head Call) (core_ref (bytes "literal_pow") ∷ ref (op_of t) ∷ l ∷ dr ∷ []))
+  (capply (head Call) (ref (op_of t) ∷ l ∷ dr ∷ []))
 
 -- `for`'s variable, from its spec `x = xs`.
 abbrev pub spec_var : Expr → List ℕ
@@ -201,7 +214,7 @@ abbrev pub decl1 : (Expr → Core) → (List ℕ → Core) → Expr → Core
 decl1 d mk (e_sym x _) = mk x
 decl1 d mk (e_app (e_app (e_head h sp) (e_sym x _)) v) = cond (same_head h (HeadToken Eq)) (seq (mk x) (assign x sp (d v))) bad
 decl1 d mk (e_app (e_app (e_named t sp) (e_sym x _)) v) =
-  seq (mk x) (assign x sp (cond (same t (bytes "^=") && negative v) bad (capply (head Call) (ref (op_of t) ∷ ref x ∷ d v ∷ []))))
+  seq (mk x) (assign x sp (op_call t (ref x) v (d v)))
 decl1 d mk (e_app (e_app (e_head h sp) l) v) =
   cond (same_head h (HeadToken Eq) && pat (d l)) (seq (decl_all mk (pnames (d l))) (destructure (d l) sp (d v))) bad
 decl1 d mk other = bad
@@ -588,7 +601,7 @@ has_def (method f at ps b) = true
 has_def (lambda self at ps b) = true
 has_def (fn_decl f) = true
 has_def (type_decl t s) = true
-has_def (struct_decl at t s m ns ts) = true
+has_def (struct_decl at t s m ns ts dc) = true
 has_def (app f a) = has_def f || has_def a
 has_def (assign x sp v) = has_def v
 has_def (seq a b) = has_def a || has_def b
@@ -690,26 +703,100 @@ field_shape other args = none
 abbrev pub field_of : Expr → Option (List ℕ × Option PType)
 field_of e = let (h, args) = spine e in field_shape h args
 
--- The fields' names and types, after `ns` and `ts`, if every item is a field.
-abbrev pub fields_of : List (List ℕ) → List (Option PType) → List Expr → Option (List (List ℕ) × List (Option PType))
-fields_of ns ts [] = some (ns, ts)
-fields_of ns ts (e ∷ es) = elim (field_of e) [
-  | some f ↦ fields_of (ns ++ (f.0 ∷ [])) (ts ++ (f.1 ∷ [])) es
-  | none ↦ none
+-- ---- Inner constructors (#1700)
+--
+-- A method in a struct's body is a constructor: `t(x) = new(…)` is, as JuliaLowering defines it, a method
+-- of `Type{t}` whose callee is `#ctor-self#`, and `new(a…)` in it is `new(#ctor-self#, a…)`. Its callee
+-- written so, `(#ctor-self#::Type{t})(x) = …`, it desugars as any call method (#1850), and its `new` calls
+-- become `Core.#new` (`new_head`), a name no program writes, which lowering lowers to `new_struct`.
+
+-- `(#ctor-self#::Type{t})`, at `sp`.
+abbrev pub ctor_self : List ℕ → Span → Expr
+ctor_self t sp = apply (e_head (HeadToken ColonColon) sp)
+  (e_sym (bytes "#ctor-self#") sp ∷ apply (e_head Curly sp) (e_sym (bytes "Type") sp ∷ e_sym t sp ∷ []) ∷ [])
+
+-- A constructor's signature, by its spine: `t(params…)`, its callee `#ctor-self#` (`ctor_self`); none
+-- for another function's (Julia defines it, unsupported here) or any other signature.
+abbrev pub ctor_spine : List ℕ → Expr → List Expr → Option Expr
+ctor_spine t (e_head g sp) (e_sym f fs ∷ rest) = cond (same_head g Call && same f t) (some (apply (e_head g sp) (ctor_self t fs ∷ rest))) none
+ctor_spine t h args = none
+
+abbrev pub ctor_call : List ℕ → Expr → Option Expr
+ctor_call t e = let (h, args) = spine e in ctor_spine t h args
+
+-- A struct body's item as a constructor of `t`: `t(x) = …` or `function t(x) … end`, its signature's
+-- callee `#ctor-self#`; none for anything else.
+abbrev pub ctor_def : List ℕ → Expr → Option Expr
+ctor_def t (e_app (e_app (e_head g sp) l) r) = cond (same_head g (HeadToken Eq) || same_head g (HeadToken KwFunction))
+  (elim (ctor_call t l) [ | some l2 ↦ some (e_app (e_app (e_head g sp) l2) r) | none ↦ none ]) none
+ctor_def t other = none
+
+-- A struct's items (#740, #1700), after the fields' names `ns` and types `ts` and the constructors `cs`:
+-- each a field, or a constructor (`ctor_def`); none if any is neither.
+abbrev pub items_of : List ℕ → List (List ℕ) → List (Option PType) → List Expr → List Expr
+  → Option (List (List ℕ) × List (Option PType) × List Expr)
+items_of t ns ts cs [] = some (ns, ts, cs)
+items_of t ns ts cs (e ∷ es) = elim (field_of e) [
+  | some f ↦ items_of t (ns ++ (f.0 ∷ [])) (ts ++ (f.1 ∷ [])) cs es
+  | none ↦ elim (ctor_def t e) [ | some c ↦ items_of t ns ts (cs ++ (c ∷ [])) es | none ↦ none ]
 ]
 
--- A struct's body, by its spine: a block of fields. Inner constructors aren't supported yet.
-abbrev pub struct_body : Expr → List Expr → Option (List (List ℕ) × List (Option PType))
-struct_body (e_head h sp) items = cond (same_head h Block) (fields_of [] [] items) none
-struct_body other items = none
+-- A struct's body, by its spine: a block of fields and constructors.
+abbrev pub struct_body : List ℕ → Expr → List Expr → Option (List (List ℕ) × List (Option PType) × List Expr)
+struct_body t (e_head h sp) items = cond (same_head h Block) (items_of t [] [] [] items) none
+struct_body t other items = none
 
--- A struct from its parts: a field named twice is Julia's syntax error, not supported yet.
-abbrev pub struct_parts : ℕ → Bool → Option (List ℕ × Option (List ℕ)) → Option (List (List ℕ) × List (Option PType)) → Core
-struct_parts at m (some p) (some f) = cond (has_dup f.0) bad (struct_decl at p.0 p.1 m f.0 f.1)
-struct_parts at m p f = bad
+abbrev pub struct_fields : List ℕ → Expr → Option (List (List ℕ) × List (Option PType) × List Expr)
+struct_fields t body = let (h, items) = spine body in struct_body t h items
 
-abbrev pub struct_fields : Expr → Option (List (List ℕ) × List (Option PType))
-struct_fields body = let (h, items) = spine body in struct_body h items
+-- `new`'s callee in a constructor of a struct of `k` fields: `Core.#new`, given `k` and `#ctor-self#`
+-- first (`Lower.antt`'s `new_node` checks the count).
+abbrev pub new_head : ℕ → Core
+new_head k = app (app (app (head Call) (core_ref (bytes "#new"))) (lit (l_int false (record { value = k; base = 10; digits = 1 }))))
+  (ref (bytes "#ctor-self#"))
+
+-- Whether an application's function and argument are `new`'s call: the bottom of `new(…)`'s spine.
+abbrev pub is_new : Core → Core → Bool
+is_new (head h) (ref x) = same_head h Call && same x (bytes "new")
+is_new f a = false
+
+-- A constructor's tree, each `new(…)` in it given its callee (`new_head`).
+abbrev pub renew : ℕ → Core → Core
+renew k (app f a) = cond (is_new f a) (new_head k) (app (renew k f) (renew k a))
+renew k (ssa_let x v b) = ssa_let x (renew k v) (renew k b)
+renew k (assign x sp v) = assign x sp (renew k v)
+renew k (scope q b) = scope q (renew k b)
+renew k (let_in q x v b) = let_in q x (renew k v) (renew k b)
+renew k (loop_for o i b) = loop_for o (renew k i) (renew k b)
+renew k (seq a b) = seq (renew k a) (renew k b)
+renew k (destructure p sp v) = destructure (renew k p) sp (renew k v)
+renew k (method f at ps b) = method f at ps (renew k b)
+renew k (lambda f at ps b) = lambda f at ps (renew k b)
+renew k other = other
+
+-- The constructors' methods, each desugared, its `new` calls given their callee, in the order written:
+-- given the latest first, each before `acc`, the methods of those written after it.
+abbrev pub ctors_acc : (Expr → Core) → ℕ → Core → List Expr → Core
+ctors_acc d k acc [] = acc
+ctors_acc d k acc (c ∷ cs) = ctors_acc d k (seq (renew k (d c)) acc) cs
+
+abbrev pub ctors_rev : (Expr → Core) → ℕ → List Expr → Core
+ctors_rev d k [] = bad
+ctors_rev d k (c ∷ cs) = ctors_acc d k (renew k (d c)) cs
+
+-- A struct from its parts: a field named twice is Julia's syntax error, not supported yet. With no
+-- constructor in its body, it has the default ones; with any, those (#1700), after it is declared.
+abbrev pub struct_parts : (Expr → Core) → ℕ → Bool → Option (List ℕ × Option (List ℕ)) → Option (List (List ℕ) × List (Option PType) × List Expr) → Core
+struct_parts d at m (some p) (some f) = cond (has_dup f.0) bad (elim f.2 [
+    | [] ↦ struct_decl at p.0 p.1 m f.0 f.1 true
+    | c ∷ cs ↦ seq (struct_decl at p.0 p.1 m f.0 f.1 false) (ctors_rev d (length f.0) (reverse (c ∷ cs)))
+  ])
+struct_parts d at m p f = bad
+
+-- The struct's name, for its body's constructors.
+abbrev pub sig_name : Option (List ℕ × Option (List ℕ)) → List ℕ
+sig_name (some p) = p.0
+sig_name none = []
 
 -- A `struct`'s mutable flag, the `Bool` literal ast puts first.
 abbrev pub mutable_of : Expr → Option Bool
@@ -717,9 +804,12 @@ mutable_of (e_lit l _) = elim l [ | lit_bool m ↦ some m | other ↦ none ]
 mutable_of other = none
 
 -- `struct t <: s … end` and `mutable struct …` (#740): the mutable flag, the declared part, the body.
-abbrev pub struct_of : ℕ → List Expr → Core
-struct_of at (f ∷ sig ∷ body ∷ []) = elim (mutable_of f) [ | some m ↦ struct_parts at m (type_sig sig) (struct_fields body) | none ↦ bad ]
-struct_of at args = bad
+abbrev pub struct_of : (Expr → Core) → ℕ → List Expr → Core
+struct_of d at (f ∷ sig ∷ body ∷ []) = elim (mutable_of f) [
+  | some m ↦ struct_parts d at m (type_sig sig) (struct_fields (sig_name (type_sig sig)) body)
+  | none ↦ bad
+]
+struct_of d at args = bad
 
 -- A `quote` node: a quote of an expression (`:(a + b)`, `quote … end`, whose child is a block) isn't
 -- supported. `:x` is a `QuoteNode` (ast's `quoted`, #296 layer 6), which `shape` reads.
@@ -855,6 +945,17 @@ arrow_shape d at p other ps body = lambda (bytes "#->#") at (lambda_params (p �
 abbrev pub arrow_of : (Expr → Core) → ℕ → List Expr → Core
 arrow_of d at (p ∷ body ∷ []) = arrow_shape d at p (spine p).0 (spine p).1 body
 arrow_of d at other = bad
+
+-- `f(a) do x … end` (#1660): `ast` gives a `do` over the call and the block's `->` (JuliaSyntax's
+-- `Expr(:do, call, lambda)`). It is the call with the closure passed first, `f(x -> …, a)`, as
+-- JuliaLowering's `expand_do` makes it, so the closure is named in conversion order with the others.
+abbrev pub do_spine : (Expr → Core) → Expr → Expr → List Expr → Core
+do_spine d l h (g ∷ rest) = d (apply h (g ∷ l ∷ rest))
+do_spine d l h [] = bad
+
+abbrev pub do_of : (Expr → Core) → List Expr → Core
+do_of d (c ∷ l ∷ []) = cond (is_call c) (do_spine d l (spine c).0 (spine c).1) bad
+do_of d other = bad
 
 -- The name a call's computed callee is bound to (#1659): one no program can write.
 abbrev pub callee_name : List ℕ
@@ -1157,10 +1258,25 @@ annot_of d h [] = generic d h []
 abbrev pub macrocall_of : (Expr → Core) → Head → List Expr → Core
 macrocall_of d h args = elim (doc_target args) [ | some x ↦ cond (doc_only x) (lit l_nothing) (d x) | none ↦ annot_of d h args ]
 
--- `x = v`, a declaration, a loop, a `let`, a definition, implicit multiplication (`2c`, Julia's `*(2, c)`, #395),
+-- `x = v`, a declaration, a loop, a `let`, a definition, `const x = v` (#1867), implicit multiplication (`2c`, Julia's `*(2, c)`, #395),
 -- `a <: b` (a head of its own in the syntax, Julia's call `<:(a, b)`, #740), `where` (#1235), a curly
 -- (`curly_of`, whose `<:X` is a bound, #1235), a docstring (`macrocall_of`, #2076), a call (`call_of`, whose
--- callee may be any expression, #1659), or any other head over its arguments.
+-- callee may be any expression, #1659), a `do` block's call (`do_of`, #1660), or any other head over its arguments.
+-- The name a constant's value is bound to (#1867), with no scope and no local: no program can write it.
+abbrev pub const_ssa : List ℕ
+const_ssa = bytes "#const"
+
+-- `const x = v` (#1867): `v` bound to `const_ssa`, then `x` declared constant to it, as 1.14's
+-- `Core.declare_const` takes the value. `const x::T = v` (#2351): the value is `Base.convert(T, v)`, `T`
+-- first, as 1.14 converts it (its `isa` test first, and its `typeassert` after, change nothing that
+-- `convert` gives). Any other `const` (a tuple, a curly's alias, `const global`) isn't supported yet (#2373).
+abbrev pub const_of : (Expr → Core) → List Expr → Core
+const_of d (e_app (e_app (e_head g sp) (e_sym x _)) v ∷ []) = cond (same_head g (HeadToken Eq)) (ssa_let const_ssa (d v) (const_decl x)) bad
+const_of d (e_app (e_app (e_head g sp) (e_app (e_app (e_head c csp) (e_sym x _)) t)) v ∷ []) =
+  cond (same_head g (HeadToken Eq) && same_head c (HeadToken ColonColon))
+    (ssa_let const_ssa (capply (head Call) (top_ref (bytes "convert") ∷ d t ∷ d v ∷ [])) (const_decl x)) bad
+const_of d other = bad
+
 abbrev pub by_head : (Expr → Core) → Head → Span → List Expr → Core
 by_head d h sp args =
     cond (same_head h (HeadToken Eq)) (eq_of d h sp args)
@@ -1179,9 +1295,11 @@ by_head d h sp args =
                   (cond (same_head h (HeadToken Amp)) invalid
                     (cond (same_head h (HeadToken KwFunction)) (function_of d (Span.start sp) args)
                       (cond (same_head h (HeadToken KwAbstract)) (abstract_of args)
-                        (cond (same_head h (HeadToken KwStruct)) (struct_of (Span.start sp) args)
+                      (cond (same_head h (HeadToken KwConst)) (const_of d args)
+                        (cond (same_head h (HeadToken KwStruct)) (struct_of d (Span.start sp) args)
                           (cond (same_head h (HeadToken Arrow)) (arrow_of d (Span.start sp) args)
-                            (cond (same_head h Macrocall) (macrocall_of d h args) (generic d h args)))))))))))))))))))
+                            (cond (same_head h (HeadToken KwDo)) (do_of d args)
+                            (cond (same_head h Macrocall) (macrocall_of d h args) (generic d h args)))))))))))))))))))))
 
 -- `a.x`'s object and field, when the object is a name (#740): what `a.x op= v` may read twice.
 abbrev pub name_getter : Core → Option (List ℕ × List ℕ)
@@ -1190,9 +1308,9 @@ name_getter other = none
 
 -- `a.x op= v` (#740): `a.x = a.x op v`, the `.` nodes over the name `a`, which Julia reads once; a name
 -- read twice before `v` reads the same value.
-abbrev pub field_update : List ℕ → List ℕ → List ℕ → Core → Core
-field_update t a x v = capply (head (HeadToken Dot)) (ref a ∷ quoted x
-  ∷ capply (head Call) (ref (op_of t) ∷ capply (head (HeadToken Dot)) (ref a ∷ quoted x ∷ []) ∷ v ∷ []) ∷ [])
+abbrev pub field_update : List ℕ → List ℕ → List ℕ → Expr → Core → Core
+field_update t a x r v = capply (head (HeadToken Dot)) (ref a ∷ quoted x
+  ∷ op_call t (capply (head (HeadToken Dot)) (ref a ∷ quoted x ∷ [])) r v ∷ [])
 
 -- A node from its spine: a literal, a name, a quoted name (`:x`), a head over its arguments, a keyword
 -- argument (its name quoted), `x op= v`, or `a.x op= v` for a name `a`.
@@ -1202,21 +1320,22 @@ shape d (e_sym t _) [] = ref t
 shape d (e_quoted (e_sym x _)) [] = quoted x
 shape d (e_head h sp) args = by_head d h sp args
 shape d e_kw (e_sym k _ ∷ rest) = capply kw (quoted k ∷ map d rest)
-shape d (e_named t sp) (e_sym x _ ∷ r ∷ []) = assign x sp (capply (head Call) (ref (op_of t) ∷ ref x ∷ d r ∷ []))
-shape d (e_named t sp) (l ∷ r ∷ []) = elim (name_getter (d l)) [ | some ax ↦ field_update t ax.0 ax.1 (d r) | none ↦ bad ]
+shape d (e_named t sp) (e_sym x _ ∷ r ∷ []) = assign x sp (op_call t (ref x) r (d r))
+shape d (e_named t sp) (l ∷ r ∷ []) = elim (name_getter (d l)) [ | some ax ↦ field_update t ax.0 ax.1 r (d r) | none ↦ bad ]
 shape d other args = bad
 
--- An expression that isn't supported yet, `b`: `bad` applied to its translation. It throws `Unsupported` when it
--- runs, and scope analysis still reads its parts: what they assign, declare and get wrong.
-abbrev pub refuse_if : Bool → Core → Core
-refuse_if b s = cond b (app bad s) s
+-- A power by a negative literal, `x^-1` (also `^(x, -1)` and `x^(-1)`), as Julia expands it here (#940):
+-- `Base.literal_pow(^, x, Val(-1))`, whose value isn't the call's (`2^-1` is 0.5, where `^(2, n)` with `n = -1`
+-- throws). `Core.literal_pow` of `^` as the scope has it, `x` and the literal. An update by one, `x ^= -1`, is
+-- `shape`'s (`op_call`).
+abbrev pub power_of : (Expr → Core) → Expr → Core
+power_of d (e_app (e_app (e_app (e_head h _) (e_sym f _)) x) r) = capply (head Call) (core_ref (bytes "literal_pow") ∷ ref f ∷ d x ∷ d r ∷ [])
+power_of d e = let (h, args) = spine e in shape d h args
 
--- `desugar`, with `n` levels of nesting left. A power by a negative literal (`x^-1`, `x ^= -1`) isn't
--- supported yet (#940): Julia expands it here, to `Base.literal_pow(^, x, Val(-1))`, whose value isn't the
--- call's (`2^-1` is 0.5, and `^(2, n)` with `n = -1` throws).
+-- `desugar`, with `n` levels of nesting left.
 abbrev pub dsg : ℕ → Expr → Core
 dsg zero e = bad
-dsg (suc n) e = refuse_if (literal_power e) (let (h, args) = spine e in shape (dsg n) h args)
+dsg (suc n) e = cond (literal_power e) (power_of (dsg n) e) (let (h, args) = spine e in shape (dsg n) h args)
 
 -- Enough fuel for any expression that fits in memory.
 abbrev pub fuel : ℕ

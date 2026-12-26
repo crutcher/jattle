@@ -107,6 +107,13 @@ leaf keeps them good (`good-leaf`), and so does `emit` at a good mark, for the m
   `regenerate.sh` when Julia is on the path, and fails if the expectations change.
 - **Unit tests:** in [`syntax_matchers`](matchers) (`src/tests.rt`, `parses_*`). This crate has no
   `rattle_test` of its own.
+- **Mutants** (#1710): recorded a file at a time in `tests/mutants/syntax/FILE.txt`
+  (`tools/python/mutants.py syntax --coverage`), the build's proofs and every test under this directory
+  (`syntax_matchers`' included) against each. Recorded so far: `lib.rt` and `tree.rt` (no mutants),
+  `messages.rt`, `shape.rt`, `align.rt` (all killed) and `validate.rt` (103 of 106; the 3 are
+  equivalent: an unreachable arm and two shortcuts the general test agrees with). A mutant here takes
+  about 80 s, so `parser.rt` (3,360 mutants) and `classes.rt` (935) are left to presubmit's sampled
+  kill rate.
 - **Not proved:** that `parse_all`'s tree is `well_formed`. [docs/SPEC.md](../../../docs/SPEC.md)
   states it as the goal, and #21 tracks the proof (#108: deep nesting breaks it as stated); no
   theorem uses `Tree.antt` yet, and only the conformance test and `spec_tree.ts` bear on it. Of

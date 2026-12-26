@@ -328,7 +328,10 @@ export function definedName(line: string, file: string): string | null {
   if (file.endsWith(".antt")) {
     // Any run of modifiers: `abbrev pub`, `unfoldable pub` (#1968 made IsOk unfoldable, and the check read
     // that as IsOk removed), `pattern abbrev pub`, `instance`, `data`, `record`.
-    const m = line.match(/^(?:(?:pub|abbrev|unfoldable|pattern|instance|data|record)\s+)*([A-Za-z_][\w'\-]*)\s*(?:\{[^}]*\}\s*)*:/);
+    const m = line.match(/^(?:(?:pub|abbrev|unfoldable|pattern|instance|data|record)\s+)*([A-Za-z_][\w'\-]*)\s*(?:\{[^}]*\}\s*)*:/)
+      // A `data` or `record` head with explicit parameters, `pub record Lens (S : Type 0) … where`, which
+      // the line above reads as no definition (B60: facts' `Functor`, `Lens`, `Step`).
+      ?? line.match(/^(?:(?:pub|abbrev|unfoldable)\s+)*(?:data|record)\s+([A-Za-z_][\w'\-]*)(?=[\s:({]|$)/);
     return m ? m[1]! : null;
   }
   return null;
@@ -403,21 +406,15 @@ export function removedButUsed(run: Runner, cwd: string, base: string): Finding[
 }
 
 /**
- * AnTT imports the batch adds of a name its module doesn't define (B59: the #646 stack imported types'
- * `all_by` and `any_by`, which B58 had already removed from main for facts' `every` and `some_by`; a
- * removal already on main is not one `removedButUsed` sees). Reads each added `from Rattle.C.M use a, b`
- * line, with its indented continuation lines, finds the module's file (`…/C/M.antt`, dots as slashes),
- * and looks for a definition of each name in it, at any indentation. A module with no such file (a
- * crate's generated `crate.needs`, Rattle's own `core` and `std`, a Rattle source module) is skipped.
+ * The `from Rattle.C.M use a, b` imports in some AnTT lines, with their indented continuation lines: each
+ * name with its module and the line it is on. Modules outside `Rattle.` (Rattle's own `core`, `std`) are
+ * left out.
  */
-export function importedButUndefined(run: Runner, cwd: string, base: string): Finding[] {
-  const diff = run(["git", "diff", "-U0", base, "HEAD", "--", "*.antt"], cwd).stdout;
-  const wanted: { mod: string; name: string; where: string }[] = [];
-  let file = "", mod: string | null = null;
-  for (const line of diff.split("\n")) {
-    if (line.startsWith("+++ ")) { file = line.slice(6); mod = null; continue; }
-    if (!line.startsWith("+")) { mod = null; continue; }
-    const text = line.slice(1).replace(/--.*$/, "");
+export function anttImports(lines: string[], file: string): { mod: string; name: string; where: string }[] {
+  const out: { mod: string; name: string; where: string }[] = [];
+  let mod: string | null = null;
+  for (const line of lines) {
+    const text = line.replace(/--.*$/, "");
     const m = text.match(/^\s*from\s+(\S+)\s+use\s+(.*)$/);
     let names: string;
     if (m) { mod = m[1]!.startsWith("Rattle.") ? m[1]! : null; names = m[2]!; }
@@ -426,16 +423,67 @@ export function importedButUndefined(run: Runner, cwd: string, base: string): Fi
     if (mod === null) continue;
     for (const raw of names.split(",")) {
       const name = raw.trim().split(/\s+as\s+/)[0]!.trim();
-      if (/^[A-Za-z_][\w'\-]*$/.test(name)) wanted.push({ mod, name, where: `${file}: ${text.trim().slice(0, 120)}` });
+      if (/^[A-Za-z_][\w'\-]*$/.test(name)) out.push({ mod, name, where: `${file}: ${text.trim().slice(0, 120)}` });
+    }
+  }
+  return out;
+}
+
+/**
+ * The checked-in files that may hold AnTT module `mod`: `Rattle.C.specs.M` is `…/C/specs/M.antt`, and
+ * `Rattle.C.specs.Lemmas.M` is `…/C/lemmas/M.antt` (a crate's `lemmas/` directory, which the build
+ * names under `specs.Lemmas`; B60: the check skipped every lemma module, and missed facts' `and-l`).
+ */
+export function moduleFiles(mod: string, files: string[]): string[] {
+  const parts = mod.split(".").slice(1);
+  const tails = ["/" + parts.join("/") + ".antt"];
+  if (parts[1] === "specs" && parts[2] === "Lemmas") tails.push("/" + [parts[0], "lemmas", ...parts.slice(3)].join("/") + ".antt");
+  return files.filter(f => tails.some(t => ("/" + f).endsWith(t)));
+}
+
+/**
+ * AnTT imports of a name their module doesn't define, or no longer exports. Two kinds are read:
+ * - the imports the batch adds (B59: the #646 stack imported types' `all_by` and `any_by`, which B58 had
+ *   already removed from main for facts' `every` and `some_by`; a removal already on main is not one
+ *   `removedButUsed` sees);
+ * - every import, anywhere in the checkout, of a module whose file the batch changed (B60: #2319 made
+ *   types' `and-l` a private import of facts', and `GSpecificSub`, already on main, still imported it
+ *   from types; a name that stays in the file, imported rather than defined, is not one
+ *   `removedButUsed` sees either).
+ * For each, it finds the module's files (`moduleFiles`) and looks for a definition of the name in them,
+ * at any indentation, or a `pub from … use` re-export. A private `from … use` doesn't export. A module
+ * with no such file (a crate's generated `crate.needs`, a Rattle source module) is skipped.
+ */
+export function importedButUndefined(run: Runner, cwd: string, base: string): Finding[] {
+  const diff = run(["git", "diff", "-U0", base, "HEAD", "--", "*.antt"], cwd).stdout;
+  const wanted: { mod: string; name: string; where: string }[] = [];
+  let file = "", added: string[] = [];
+  const flush = () => { wanted.push(...anttImports(added, file)); added = []; };
+  for (const line of diff.split("\n")) {
+    if (line.startsWith("+++ ")) { flush(); file = line.slice(6); continue; }
+    // An added line continues an added import only if the lines between them are added too.
+    if (line.startsWith("+")) added.push(line.slice(1));
+    else { flush(); }
+  }
+  flush();
+  const files = run(["git", "ls-files", "*.antt"], cwd).stdout.split("\n").filter(Boolean);
+  const changed = new Set(run(["git", "diff", "--name-only", base, "HEAD", "--", "*.antt"], cwd).stdout.split("\n").filter(Boolean));
+  if (changed.size > 0) {
+    const importers = run(["git", "grep", "-l", "-E", "^\\s*from\\s+Rattle\\.", "--", "*.antt"], cwd).stdout.split("\n").filter(Boolean);
+    const touches = new Map<string, boolean>();
+    for (const f of importers) {
+      const text = existsSync(join(cwd, f)) ? readFileSync(join(cwd, f), "utf8") : "";
+      for (const w of anttImports(text.split("\n"), f)) {
+        if (!touches.has(w.mod)) touches.set(w.mod, moduleFiles(w.mod, files).some(m => changed.has(m)));
+        if (touches.get(w.mod)) wanted.push(w);
+      }
     }
   }
   if (wanted.length === 0) return [];
-  const files = run(["git", "ls-files", "*.antt"], cwd).stdout.split("\n").filter(Boolean);
   const defs = new Map<string, Set<string> | null>();
   const defined = (mod: string): Set<string> | null => {
     if (defs.has(mod)) return defs.get(mod)!;
-    const tail = "/" + mod.split(".").slice(1).join("/") + ".antt";
-    const hits = files.filter(f => ("/" + f).endsWith(tail));
+    const hits = moduleFiles(mod, files);
     let names: Set<string> | null = null;
     if (hits.length > 0) {
       names = new Set();
@@ -463,7 +511,7 @@ export function importedButUndefined(run: Runner, cwd: string, base: string): Fi
   const seen = new Set<string>();
   for (const w of wanted) {
     const names = defined(w.mod);
-    const key = `${w.mod} ${w.name}`;
+    const key = `${w.mod} ${w.name} ${w.where.split(": ")[0]}`;  // each file that imports it
     if (names === null || names.has(w.name) || seen.has(key)) continue;
     seen.add(key);
     out.push({ check: "imported but not defined", detail: `\`${w.name}\` from ${w.mod}: ${w.where}` });
@@ -510,6 +558,118 @@ export function strayFiles(run: Runner, cwd: string, base: string): Finding[] {
 
 export interface Finding { check: string; detail: string }
 
+// ---- Stale ports (#2015)
+
+/**
+ * What matches a batch commit to the PR commit it was picked from: its author time and subject, which a
+ * pick keeps, and a hand-resolved pick and a rebase of the batch keep too (its SHA and parent change).
+ */
+export function commitKey(run: Runner, cwd: string, sha: string): string {
+  return git(run, cwd, "log", "-1", "--format=%at%x09%s", sha);
+}
+
+/** A file's blob at a revision, or null if it has none there. */
+function blobAt(run: Runner, cwd: string, rev: string, path: string): string | null {
+  const r = run(["git", "rev-parse", "--verify", "-q", `${rev}:${path}`], cwd);
+  return r.status === 0 ? r.stdout.trim() : null;
+}
+
+/** A commit's changes against its parent, renames found: `D path`, `M path`, `R path new`, and the like. */
+function changesOf(run: Runner, cwd: string, sha: string): { status: string; path: string; to: string | null }[] {
+  return git(run, cwd, "diff", "--name-status", "-M", "--no-color", `${sha}~1`, sha).split("\n").filter(Boolean).map(l => {
+    const [s, a, b] = l.split("\t");
+    return { status: s![0]!, path: a!, to: b ?? null };
+  });
+}
+
+/** The files a batch's commits name as repaired by hand: a line `Repaired: PATH` in any message of `base..HEAD`. */
+export function repairedPaths(run: Runner, cwd: string, base: string): Set<string> {
+  const text = git(run, cwd, "log", "--format=%B", `${base}..HEAD`);
+  return new Set([...text.matchAll(/^Repaired: (\S+)/gm)].map(m => m[1]!));
+}
+
+const short = (run: Runner, cwd: string, revs: string[], path: string) =>
+  git(run, cwd, "log", "--format=%h %s", ...revs, "--", path).split("\n").filter(Boolean).join("; ");
+
+/**
+ * Changes that git merges without a conflict, or a hand repair resolves the wrong way, when a layer
+ * deletes, moves or edits a file that the rest of the batch or `main` treated otherwise (#2015; 12-25):
+ * - **stale port**: a layer deletes a file, or moves or ports it, that `main` or an earlier layer
+ *   changed after the layer's base, so the deletion drops those commits' changes (#1907 deleted
+ *   `binary_check.py` for its TypeScript port after main's file gained the `ENDLESS` check). A move whose
+ *   new file differs from the layer's own carried the change over, and isn't one;
+ * - **edit to a moved or deleted file**: a layer edits a file that `main` or an earlier layer deleted or
+ *   moved, named with where it went (#1931 changed `crate_size_test.py`, which another layer had deleted
+ *   for `crate_dirs_test.py`);
+ * - **moved two ways**: two layers move or delete one file differently (`convert_unsigned.jl`, moved to
+ *   `run/` by #1895).
+ * Each batch commit in `base..HEAD` is matched to its PR commit by `commitKey` in `origins` (key → SHA,
+ * `range --record`'s); one with none (a batch fixup) is left out. The layer's base is that commit's
+ * parent. A file named by a `Repaired: PATH` line in a batch commit's message (`repairedPaths`) is left
+ * out: the lane has made the repair.
+ */
+export function stalePorts(run: Runner, cwd: string, base: string, origins: Map<string, string>): Finding[] {
+  const out: Finding[] = [];
+  const repaired = repairedPaths(run, cwd, base);
+  const moves = new Map<string, { layer: string; to: string | null }[]>();
+  for (const c of git(run, cwd, "rev-list", "--reverse", "--no-merges", `${base}..HEAD`).split("\n").filter(Boolean)) {
+    const o = origins.get(commitKey(run, cwd, c));
+    if (o === undefined) continue;
+    const layer = git(run, cwd, "log", "-1", "--format=%h (%s)", c);
+    for (const { status, path, to } of changesOf(run, cwd, o)) {
+      if (status === "D" || status === "R") {
+        moves.set(path, [...(moves.get(path) ?? []), { layer, to }]);
+        const seen = blobAt(run, cwd, `${o}~1`, path), before = blobAt(run, cwd, `${c}~1`, path);
+        if (repaired.has(path) || before === null || seen === before) continue;
+        // A move whose new file isn't the layer's own took the other side's change with it.
+        if (status === "R" && blobAt(run, cwd, c, to!) !== blobAt(run, cwd, o, to!)) continue;
+        out.push({
+          check: "stale port",
+          detail: `${layer} ${status === "D" ? "deletes" : `moves to ${to}`} ${path}, which changed after the layer's base; ` +
+            `the ${status === "D" ? "deletion" : "move"} drops ${short(run, cwd, [`${c}~1`, "--not", `${o}~1`], path) || "a change"}`,
+        });
+      } else if (status === "M" && !repaired.has(path) && blobAt(run, cwd, `${c}~1`, path) === null) {
+        const gone = git(run, cwd, "log", "--format=%H", "--diff-filter=D", "-1", `${c}~1`, "--not", `${o}~1`, "--", path);
+        const moved = gone === "" ? undefined : changesOf(run, cwd, gone).find(x => x.status === "R" && x.path === path);
+        const by = gone === "" ? "before this layer" : `by ${git(run, cwd, "log", "-1", "--format=%h (%s)", gone)}`;
+        out.push({
+          check: "edit to a moved or deleted file",
+          detail: `${layer} edits ${path}, which was ${moved ? `moved to ${moved.to}` : "deleted"} ${by}: port the edit there`,
+        });
+      }
+    }
+  }
+  for (const [path, ms] of moves) {
+    if (repaired.has(path) || new Set(ms.map(m => m.to ?? "")).size < 2) continue;
+    out.push({
+      check: "moved two ways",
+      detail: `${path}: ${ms.map(m => `${m.layer} ${m.to === null ? "deletes it" : `moves it to ${m.to}`}`).join("; ")}`,
+    });
+  }
+  return out;
+}
+
+/**
+ * The top-level AnTT definitions whose brackets don't balance: each one's first line, its name and how
+ * many more `(`, `[` or `{` it opens than it closes. A definition runs from a line at column 1 to the
+ * next (a closing bracket at column 1 continues it); comments (`--`) and string literals are left out. Two layers that each add an arm to one `cond`
+ * chain and a `)` to its closing line merge cleanly, and the line merge keeps one `)` (B60: eval's `call`
+ * and `call-named`, after #2320 and #2316); only the build saw it.
+ */
+export function unbalancedAntt(text: string): { line: number; name: string; open: number }[] {
+  const out: { line: number; name: string; open: number }[] = [];
+  let start = -1, head = "", depth = 0;
+  const close = () => { if (start >= 0 && depth !== 0) out.push({ line: start + 1, name: head, open: depth }); };
+  text.split("\n").forEach((line, i) => {
+    const code = line.replace(/"(?:[^"\\]|\\.)*"/g, '""').replace(/(^|\s)--(\s.*)?$/, "$1");
+    // A closing bracket at column 1 still belongs to the definition above it, as AnTT reads it.
+    if (/^[^\s)\]}]/.test(line) && code.trim() !== "") { close(); start = i; head = code.trim().split(/\s+/).slice(0, 3).join(" "); depth = 0; }
+    for (const c of code) depth += c === "(" || c === "[" || c === "{" ? 1 : c === ")" || c === "]" || c === "}" ? -1 : 0;
+  });
+  close();
+  return out;
+}
+
 /**
  * The checks that need nothing built, on the files a batch changed against main: no conflict marker;
  * each changed Python file parses; no `.rt` or `.ts` file imports one name twice. The slower ones (`--static`,
@@ -527,8 +687,18 @@ export function quickChecks(run: Runner, cwd: string, files: string[], read: (f:
     }
     if (f.endsWith(".rt")) for (const n of duplicateImports(text)) out.push({ check: "imported twice", detail: `${f}: \`${n}\`` });
     if (f.endsWith(".ts")) for (const n of duplicateTsImports(text)) out.push({ check: "imported twice", detail: `${f}: \`${n}\`` });
+    if (f.endsWith(".antt")) for (const u of unbalancedAntt(text)) out.push({ check: "unbalanced brackets", detail: `${f}:${u.line}: \`${u.name}\` opens ${u.open} more than it closes` });
   }
   return out;
+}
+
+/**
+ * The lines of a presubmit log that `presubmit wait` repeats under a PASS, for the lane to post with the
+ * batch (#2366): the mutant sample's warnings, a changed crate the budget skipped or a sample that built
+ * no mutant, which pass the stage but leave the batch's crates unsampled. Colour codes are stripped.
+ */
+export function liftedWarnings(log: string): string[] {
+  return log.split("\n").map(l => l.replace(/\x1b\[[0-9;]*m/g, "")).filter(l => l.startsWith("warning: mutant sample: "));
 }
 
 // ---- Landing

@@ -23,12 +23,15 @@ printf 'isspace 3000\ncategory 41\nruns isspace\n' | bazel-bin/tests/drivers/uni
 
 - **Input:** a request a line. `NAME p` asks for one function at the code point `p`, in hex; `runs
   NAME` asks for all of them. The names are `isprint`, `category`, `isspace`, `isletter`, `isnumeric`,
-  `ispunct`, `isassigned` and `textwidth`, those of `CRATE` in
+  `ispunct`, `isassigned`, `textwidth`, and case (#2000): `uppercase`, `lowercase`, `titlecase`,
+  `uppershift`, `lowershift`, `titleshift`, `isuppercase` and `islowercase`, those of `CRATE` in
   [`tools/typescript/lib/difftest_gens/unicode.ts`](../../../tools/typescript/lib/difftest_gens/unicode.ts) and of
   [`tools/julia/difftest/unicode.jl`](../../../tools/julia/difftest/unicode.jl). Lines of fewer than two
   words are skipped.
 - **Output, `NAME p`:** one line, `1` or `0` for a test, the number in hex for `category` (utf8proc's
-  code) and `textwidth`, `error` for `p` past 0x1fffff (no `Char` that isn't malformed has it),
+  code), `textwidth` and the three mappings (the code point they give), and for a `…shift` what that
+  mapping adds to `p`, as a 32-bit word (`ffffffe0` is -32), whose runs are few where the code points
+  change at every one: `unicode_check.sh` sweeps those. `error` for `p` past 0x1fffff (no `Char` that isn't malformed has it),
   `unknown` for a name it doesn't know, and `malformed` for a `p` that isn't hex. As before, `p` is
   read as the lowest 64 bits of its number.
 - **Output, `runs NAME`:** every run of the function's answers over the code points 0 to 0x1fffff, a line

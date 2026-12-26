@@ -13,6 +13,7 @@ use syntax::parser::same_head;
 use syntax::tree::Head;
 
 use crate::scopes::Res;
+use ast::Lit;
 use crate::PType;
 
 ghost { from std.List use reverse };
@@ -537,8 +538,20 @@ fn call_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
             Some(o) => call_read(n, c, o, rest, b),
             None => unsupported(b),
         },
+        Some(Res::Top(f)) => top_call(n, c, f, rest, b),
         _ => unsupported(b),
     }
+}
+
+/// `Base.f(args…)` (`lw.top_call`, #2351): the arguments' values, then the call.
+fn top_call(n: u64, c: &Ctx, f: Vec<u8>, rev: Vec<Res>, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.top_call (lw.cmp n) c.now f (reverse rev) b.old).0 }
+    ensures { b.new ≡ (lw.top_call (lw.cmp n) c.now f (reverse rev) b.old).1 }
+{
+    let mut xs: Vec<LOperand> = Vec::new();
+    xs.push(LOperand::Global(Module::Base, f));
+    values(n, c, rev, b, &mut xs);
+    emit(LStmt::Call(xs), b)
 }
 
 /// Whether a call of a global of Core runs as a builtin's (`lw.core_callable`, #1235).
@@ -562,12 +575,69 @@ pub(crate) fn core_callee(top: bool, f: Vec<u8>) -> Vec<u8>
     }
 }
 
+/// The values from field `i` on, each converted to its field's type (`lw.conv_ops`, #1700).
+fn conv_ops(t: &LOperand, i: u64, xs: &[LOperand], b: &mut Build, out: &mut Vec<LOperand>)
+    ensures { out.new ≡ out.old ++ (lw.conv_ops t.now i xs.now b.old).0 }
+    ensures { b.new ≡ (lw.conv_ops t.now i xs.now b.old).1 }
+{
+    if let Some((x, rest)) = xs.split_first() {
+        let mut fx: Vec<LOperand> = Vec::new();
+        fx.push(LOperand::Global(Module::Core, b"fieldtype".to_vec()));
+        fx.push(dup(t));
+        fx.push(LOperand::Literal(Value::Int(i)));
+        let f = emit(LStmt::Call(fx), b);
+        let mut vx: Vec<LOperand> = Vec::new();
+        vx.push(LOperand::Global(Module::Base, b"convert".to_vec()));
+        vx.push(f);
+        vx.push(dup(x));
+        let v = emit(LStmt::Call(vx), b);
+        out.push(v);
+        conv_ops(t, i.saturating_add(1), rest, b, out);
+    }
+}
+
+/// The type's operand, then the values: the new instance (`lw.new_ops`, #1700).
+fn new_ops(ops: Vec<LOperand>, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.new_ops ops b.old).0 }
+    ensures { b.new ≡ (lw.new_ops ops b.old).1 }
+{
+    let Some((t, xs)) = ops.split_first() else { return unsupported(b) };
+    let mut out: Vec<LOperand> = Vec::new();
+    out.push(dup(t));
+    conv_ops(t, 1, xs, b, &mut out);
+    emit(LStmt::NewStruct(out), b)
+}
+
+/// `new(…)` in an inner constructor, `Core.#new(k, #ctor-self#, a…)` (`lw.new_node`, #1700).
+fn new_node(n: u64, c: &Ctx, rev: Vec<Res>, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.new_node (lw.cmp n) c.now (reverse rev) b.old).0 }
+    ensures { b.new ≡ (lw.new_node (lw.cmp n) c.now (reverse rev) b.old).1 }
+{
+    let mut rest = rev;
+    let Some(first) = rest.pop() else { return unsupported(b) };
+    let Res::Lit(Lit::Int(neg, l)) = first else { return unsupported(b) };
+    let want = l.value.to_u64();
+    let ok = match want {
+        Some(k) => !neg & ((rest.len() as u64) == k.saturating_add(1)) & (k < u64::MAX),
+        None => false,
+    };
+    if !ok {
+        return unsupported(b);
+    }
+    let mut ops: Vec<LOperand> = Vec::new();
+    values(n, c, rest, b, &mut ops);
+    new_ops(ops, b)
+}
+
 /// `Core.f(args…)` (`lw.core_call`, #1235): the arguments' values, then the builtin's call, at top level an
 /// intrinsic by its path (#1648).
 fn core_call(n: u64, c: &Ctx, f: Vec<u8>, rev: Vec<Res>, b: &mut Build) -> LOperand
     ensures { result ≡ (lw.core_call (lw.cmp n) c.now f (reverse rev) b.old).0 }
     ensures { b.new ≡ (lw.core_call (lw.cmp n) c.now f (reverse rev) b.old).1 }
 {
+    if lexer::scan::same(&f, b"#new") {
+        return new_node(n, c, rev, b);
+    }
     if !core_callable(&f) {
         return unsupported(b);
     }
@@ -1322,7 +1392,18 @@ fn cmp(n: u64, c: &Ctx, x: Res, b: &mut Build) -> LOperand
             emit_(LStmt::DeclareType(t, so), b);
             LOperand::Literal(Value::Nothing)
         }
-        Res::StructDecl(at, t, s, m, ns, ts) => struct_decl_node(at, t, s, m, ns, ts, b),
+        Res::StructDecl(at, t, s, m, ns, ts, dc) => struct_decl_node(at, t, s, m, ns, ts, dc, b),
+        // `const x = v` (#1867): the value bound to `#const`, `x` declared constant to it, the world advanced.
+        Res::Const(x) => match ssa_op(b"#const", &c.ssa) {
+            Some(o) => {
+                emit_(LStmt::DeclareConst(x, dup(&o)), b);
+                emit_(LStmt::LatestWorld, b);
+                o
+            }
+            None => unsupported(b),
+        },
+        // A global of Base (#2351).
+        Res::Top(x) => LOperand::Global(Module::Base, x),
         Res::New(t, ns, cs) => {
             let mut xs: Vec<LOperand> = Vec::new();
             xs.push(main_read(copy(&t), b));
@@ -1645,14 +1726,24 @@ fn self_and(ns: &[Vec<u8>]) -> Vec<Vec<u8>>
 
 /// `struct t <: s … end` (`lw.struct_decl_node`, #740): declared, then its default constructors, the
 /// converting one when a field's type isn't `Any`.
-fn struct_decl_node(at: usize, t: Vec<u8>, s: Option<Vec<u8>>, m: bool, ns: Vec<Vec<u8>>, ts: Vec<Option<PType>>, b: &mut Build) -> LOperand
-    ensures { result ≡ (lw.struct_decl_node at t s m ns ts b.old).0 }
-    ensures { b.new ≡ (lw.struct_decl_node at t s m ns ts b.old).1 }
+fn struct_decl_node(at: usize, t: Vec<u8>, s: Option<Vec<u8>>, m: bool, ns: Vec<Vec<u8>>, ts: Vec<Option<PType>>, dc: bool, b: &mut Build) -> LOperand
+    ensures { result ≡ (lw.struct_decl_node at t s m ns ts dc b.old).0 }
+    ensures { b.new ≡ (lw.struct_decl_node at t s m ns ts dc b.old).1 }
 {
     let so = sup_operand(s, b);
     let ops = type_ops(&ts, b);
     emit_(LStmt::DeclareStruct(copy(&t), so, m, ir::copy_names(&ns), ops, Vec::new()), b);
     emit_(LStmt::LatestWorld, b);
+    if dc {
+        default_ctors(at, t, ns, ts, b);
+    }
+    LOperand::Literal(Value::Nothing)
+}
+
+/// A struct's default constructors (`lw.default_ctors`, #740).
+fn default_ctors(at: usize, t: Vec<u8>, ns: Vec<Vec<u8>>, ts: Vec<Option<PType>>, b: &mut Build)
+    ensures { b.new ≡ lw.default_ctors at t ns ts b.old }
+{
     let cs = conv_flags(&ts);
     let anys = any_types(ts.len());
     let body = Res::New(copy(&t), ir::copy_names(&ns), Vec::new());
@@ -1661,7 +1752,6 @@ fn struct_decl_node(at: usize, t: Vec<u8>, s: Option<Vec<u8>>, m: bool, ns: Vec<
         let body2 = Res::New(copy(&t), ir::copy_names(&ns), cs);
         method_def(t, at, self_and(&ns), anys, body2, b);
     }
-    LOperand::Literal(Value::Nothing)
 }
 
 /// `n` parameters of type `Any`.

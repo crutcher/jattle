@@ -6,7 +6,7 @@
  *
  *     bun tools/typescript/src/merge_queue.ts range [--record [--lane L]] PR...  # each PR's own commits, PICK lines
  *     bun tools/typescript/src/merge_queue.ts pick SHA...                  # onto HEAD, diff3 blocks resolved
- *     bun tools/typescript/src/merge_queue.ts precheck [--quick]           # before the full presubmit
+ *     bun tools/typescript/src/merge_queue.ts precheck [--quick]           # before the full presubmit; stale ports too
  *     bun tools/typescript/src/merge_queue.ts presubmit start REV NAME     # full presubmit, in the background
  *     bun tools/typescript/src/merge_queue.ts presubmit wait NAME          # PASS SHA, or FAIL and why
  *     bun tools/typescript/src/merge_queue.ts land TESTED PR=SHA[,SHA]...  # in tested order
@@ -15,7 +15,8 @@
  * - **range** lists a PR's commits from its base (main's merge base, or its base branch) and marks each:
  *   `pick`, `merge` (skipped), `in main` (git cherry), or `in main? (subject)` (main has a commit of that
  *   subject: a squash title, a squash body's `* subject`, or the ledger of commits this tool landed). The
- *   last line per PR is `PICK PR SHA…`. `--record` keeps the picks' patch ids for `land`'s check, and holds each PR in the
+ *   last line per PR is `PICK PR SHA…`. `--record` keeps the picks' patch ids for `land`'s check, and their SHAs by author time and subject for
+ *   precheck's stale ports, and holds each PR in the
  *   batch (#2330): the `in-batch` label, and a comment naming the lane (`--lane L`, or `$MERGE_LANE`), so
  *   that `push.ts` refuses a force-push to its branch until `land` merges it or `unhold` takes it out.
  * - **pick** cherry-picks the commits; on a conflict it resolves each file's diff3 blocks line by line
@@ -27,7 +28,11 @@
  *   into two lines, which Rattle refuses), and no name whose definition the batch removed is still used
  *   (one layer removes it, another adds a use: both merge, neither builds), and every name an added AnTT
  *   `from Rattle.… use` line imports is defined by its module's file (B59: a layer imported a name main
- *   had already removed); then `tools/shell/presubmit.sh --static`, which checks every
+ *   had already removed), and no stale port (#2015: a layer deletes or moves a file that `main` or an earlier
+ *   layer changed after its base; a layer edits a file that `main` or an earlier layer deleted or moved; two
+ *   layers move or delete one file differently; each layer matched to its PR's commit by `range --record`'s
+ *   origins, and a file a batch commit's message names in a line `Repaired: PATH` left out, once the
+ *   repair is made); then `tools/shell/presubmit.sh --static`, which checks every
  *   generated file against its generator; then `tests/conformance/regenerate.sh` under the reference
  *   Julia, which runs every unsupported program and must leave `tests/conformance` unchanged. `--quick`
  *   stops before the last two.
@@ -35,7 +40,8 @@
  *   the merge base, so a stale base samples crates the batch never touched), then runs
  *   `tools/shell/presubmit_snapshot.sh REV` to `build/merge_queue/NAME.log`, ending with
  *   a line `PRESUBMIT-EXIT STATUS` of its own (a bare `exit 0` also appears inside the log, and once fooled
- *   a wait loop).
+ *   a wait loop). `wait` prints PASS with the mutant sample's `warning:` lines under it (a changed crate the
+ *   budget skipped, or a sample that built no mutant; #2366), for the lane to post with the batch.
  * - **land** first checks that each PR's own commits are still those recorded at assembly (patch ids), so
  *   a PR updated after testing is never overwritten with the older tested copy. Then it rebuilds each
  *   PR's branch from its tested commits in a worktree of its own (`MERGE_WORKTREE`, default `../NAME-merge`)
@@ -55,7 +61,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, appendF
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { ensureBatchLabel, ghHub, git, hold, knownSubjects, land, ownCommits, patchId, pickAll, quickChecks, removedButUsed, importedButUndefined, deletedButImported, strayFiles, spawnRunner } from "../lib/merge_queue.ts";
+import { ensureBatchLabel, ghHub, git, hold, knownSubjects, land, ownCommits, patchId, pickAll, quickChecks, liftedWarnings, removedButUsed, stalePorts, commitKey, importedButUndefined, deletedButImported, strayFiles, spawnRunner } from "../lib/merge_queue.ts";
 import { ROOT, referenceJulia } from "../lib/toolkit.ts";
 
 const REPO = "crutcher/verne";
@@ -72,6 +78,20 @@ function picksFor(pr: number, known: Set<string>, hub = ghHub(run, ROOT, REPO), 
     for (const c of cs) out(`   ${c.verdict.padEnd(18)} ${c.sha.slice(0, 8)} ${c.subject}`);
   }
   return cs.filter(c => c.verdict === "pick").map(c => c.sha.slice(0, 10));
+}
+
+/** Every recorded pick's SHA by its `commitKey`, from `range --record`'s files (a later record of one key wins). */
+function recordedOrigins(): Map<string, string> {
+  const m = new Map<string, string>();
+  const dir = join(STATE, "origins");
+  if (!existsSync(dir)) return m;
+  for (const f of readdirSync(dir)) {
+    for (const line of readFileSync(join(dir, f), "utf8").split("\n")) {
+      const at = line.lastIndexOf("\t");
+      if (at > 0) m.set(line.slice(0, at), line.slice(at + 1));
+    }
+  }
+  return m;
 }
 
 /** Put juliaup's reference Julia first on PATH, as presubmit needs (`julia` may be another version). */
@@ -116,6 +136,9 @@ function main(argv: string[]): number {
       if (record) {
         mkdirSync(join(STATE, "picks"), { recursive: true });
         writeFileSync(join(STATE, "picks", String(pr)), picks.map(c => patchId(run, ROOT, c)).join("\n") + "\n");
+        // Each pick's SHA by its author time and subject, for precheck's stale ports (#2015).
+        mkdirSync(join(STATE, "origins"), { recursive: true });
+        writeFileSync(join(STATE, "origins", String(pr)), picks.map(c => `${commitKey(run, ROOT, c)}\t${git(run, ROOT, "rev-parse", c)}`).join("\n") + "\n");
         const err = hold(run, ROOT, REPO, pr, true, lane);
         if (err !== null) { out(`  not held: ${err}`); failed = true; }
       }
@@ -145,12 +168,14 @@ function main(argv: string[]): number {
       ...importedButUndefined(run, ROOT, "origin/main"),
       ...deletedButImported(run, ROOT, "origin/main"),
       ...strayFiles(run, ROOT, "origin/main"),
+      ...stalePorts(run, ROOT, "origin/main", recordedOrigins()),
     ];
     for (const f of found) out(`  ${f.check}: ${f.detail}`);
     if (found.length > 0) { out("PRECHECK FAIL: quick checks"); return 1; }
     if (args.includes("--quick")) { out("PRECHECK OK (quick)"); return 0; }
     const env = withJulia();
-    const log = join(STATE, "precheck.log");
+    // One log per head: both lanes share build/merge_queue/ through a link, and one name interleaved their runs.
+    const log = join(STATE, `precheck_${git(run, ROOT, "rev-parse", "--short", "HEAD")}.log`);
     for (const [name, c] of [["presubmit --static", ["tools/shell/presubmit.sh", "--static"]], ["regenerate.sh", ["tests/conformance/regenerate.sh"]]] as const) {
       const r = spawnSync(c[0], c.slice(1), { cwd: ROOT, env, encoding: "utf8", maxBuffer: 1 << 30 });
       appendFileSync(log, `== ${name}\n${r.stdout}${r.stderr}`);
@@ -194,7 +219,11 @@ function main(argv: string[]): number {
         // `\x1b[0mPRESUBMIT-EXIT 1`: strip colour codes, or a failure is never seen and wait never ends (B50).
         const last = (text.trimEnd().split("\n").pop() ?? "").replace(/\x1b\[[0-9;]*m/g, "");
         if (last.startsWith("PRESUBMIT-EXIT ")) {
-          if (last === "PRESUBMIT-EXIT 0" && text.includes(`Presubmit passed for ${sha}`)) { out(`PASS ${sha}`); return 0; }
+          if (last === "PRESUBMIT-EXIT 0" && text.includes(`Presubmit passed for ${sha}`)) {
+            out(`PASS ${sha}`);
+            for (const w of liftedWarnings(text)) out(`  ${w}`);
+            return 0;
+          }
           out(`FAIL ${a} (${sha})`);
           for (const l of text.split("\n")) if (/did NOT|FAILED|^error|: error|FAIL:|differs$/.test(l)) out(`  ${l.slice(0, 200)}`);
           return 1;

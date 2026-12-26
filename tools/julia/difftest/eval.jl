@@ -83,15 +83,23 @@ end
 unsupported_many(f, args) = f === getindex && length(args) == 3 && args[1] isa UnitRange &&
     any(x -> x isa UnitRange, args[2:3])
 
+# A range indexed by a function, the first index that isn't an `Int64`: Julia's `ArgumentError` names a
+# function of Main with its module (`Main.f`), which Verne's function values don't know (#2341).
+function unsupported_index(f, args)
+    f === getindex && length(args) >= 2 && args[1] isa UnitRange || return false
+    k = findfirst(x -> !(x isa Int64), args[2:end])
+    k !== nothing && args[1 + k] isa Function
+end
+
 # Calls Julia has a method for (or an error of its own) that Verne refuses, as eval's `kind_refusing` and
-# `unary` say (#2057): an index, count or state of another width; `T[…]`; a negative count;
+# `unary` say (#2057): an index, count or state of another width; `T[…]`;
 # `!f`; `rem(x, T)` and `mod(x, T)`; `-`, `/` and `mod` with a range, `+` and `*` with one among their arguments; two symbols ordered.
 arg_kind(x) = x isa UnitRange ? 1 : x isa Type ? 3 : x isa Function ? 2 : x isa Symbol ? 4 : x isa OTHER_WIDTH ? 5 : 0
 function unsupported_kinds(f, args)
     a, b, c = (i <= length(args) ? arg_kind(args[i]) : 9 for i in 1:3)
     is(fs...) = any(g -> f === g, fs)
     (is(SCALAR...) && (b == 5 || c == 5)) || (f === getindex && a == 3) ||
-        (is(first, last) && length(args) >= 2 && args[2] isa Int64 && args[2] < 0) || (f === (!) && length(args) == 1 && a == 2) || (is(rem, mod) && b == 3) ||
+        (f === (!) && length(args) == 1 && a == 2) || (is(rem, mod) && b == 3) ||
         (is(-, mod, /) && (a == 1 || b == 1)) || (is(+, *) && any(x -> x isa UnitRange, args)) || (is(<, <=, >, >=) && a == 4 && b == 4)
 end
 
@@ -107,6 +115,7 @@ function call_of(f, n, t1, v1, t2, v2, t3, v3)
     unsupported_kinds(f, args) && return "Unsupported -"
     unsupported_second(f, args) && return "Unsupported -"
     unsupported_many(f, args) && return "Unsupported -"
+    unsupported_index(f, args) && return "Unsupported -"
     unsupported_power(f, args) && return "Unsupported -"
     unsupported_char(f, args) && return "Unsupported -"
     unsupported_conversion(f, args) && return "Unsupported -"
@@ -116,10 +125,11 @@ function call_of(f, n, t1, v1, t2, v2, t3, v3)
     result = try
         f === println ? println(io, args...) : f === print ? print(io, args...) : f(args...)
     catch e
-        # `===` of any but two arguments is an ArgumentError, which M4 reports as unsupported.
+        # An `ArgumentError` with its message in hex, as the driver writes it (#2341).
         e isa DivideError ? :DivideError : e isa MethodError ? :MethodError : e isa InexactError ? :InexactError :
             e isa DomainError ? :DomainError : e isa Base.InvalidCharError ? :InvalidCharError :
-            e isa Base.CodePointError ? :CodePointError : e isa ArgumentError ? :Unsupported : nameof(typeof(e))
+            e isa Base.CodePointError ? :CodePointError :
+            e isa ArgumentError ? Symbol("ArgumentError:" * bytes2hex(codeunits(e.msg))) : nameof(typeof(e))
     end
     printed = take!(io)
     # Which NaN a fold of three or more gives when NaNs meet isn't stable (LLVM may commute the
@@ -198,9 +208,9 @@ function str_arg(a)
     nothing
 end
 
-# Julia's exceptions that Verne's string builtins name; any other is refused there (`Unsupported`): an
-# `ArgumentError`, or a `MethodError` whose closest candidates list Base's methods, which Verne doesn't model
-# for strings.
+# Julia's exceptions that Verne's string builtins name, and an `ArgumentError` with its message in hex
+# (#2341); any other is refused there (`Unsupported`), such as a `MethodError` whose closest candidates list
+# Base's methods, which Verne doesn't model for strings.
 const STR_ERRORS = (StringIndexError = :StringIndexError, BoundsError = :BoundsError,
     InvalidCharError = :InvalidCharError, InexactError = :InexactError, MethodError = :MethodError,
     DomainError = :DomainError, DivideError = :DivideError)
@@ -218,7 +228,8 @@ function str(k, n, a1, a2, a3)
     catch e
         threw = true
         name = nameof(typeof(e))
-        haskey(STR_ERRORS, name) ? STR_ERRORS[name] : :Unsupported
+        e isa ArgumentError ? Symbol("ArgumentError:" * bytes2hex(codeunits(e.msg))) :
+            haskey(STR_ERRORS, name) ? STR_ERRORS[name] : :Unsupported
     end
     printed = take!(io)
     shown = threw ? string(result) : show_value(result)

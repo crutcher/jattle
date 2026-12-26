@@ -209,7 +209,9 @@ Closest candidates are:
   `Candidates`, #1675, #1682), for one or two arguments of the kinds Verne has (and more, where the list is
   the first two's); a call whose list names a standard library's file, whose place is a path in Julia's
   installation (`1 - 'a'`), prints no block, and given a string or a character is refused. A call of a type that Base may have a
-  constructor for, and Verne lacks, isn't supported when dispatch finds no method (#1052).
+  constructor for, and Verne lacks, isn't supported when dispatch finds no method (#1052), but for a
+  type under `Number` (a union of number types too) or a tuple type, with one argument, which is `convert(T, x)`
+  (eval's `ctor_convert`, #1104, #2344).
 - **Scoring per position:** Julia intersects the prefixes of the signature and the call's types up to
   each position. verne's signatures have no type variables and an argument's type is concrete, so
   that intersection is empty exactly when the argument's type isn't under the parameter, which is
@@ -356,6 +358,13 @@ Surveyed for #641 (Julia 1.14.0-rc1 source, every claim probed):
     dispatch never fails on them. Their errors come from their own checks: the wrong number of
     arguments is an `ArgumentError`.
   - **`+`, `length` and `println`** are generic functions whose methods call intrinsics.
+- **A type takes methods** (`jl_check_gf`, method.c): `function P end` and `P(x) = …` over a constant
+  that is a type (or a singleton's instance) add to it, where any other value is "cannot define
+  function P; it already has a value". An outer constructor is such a method, of the lookup type
+  `TypeEgal{P}`. `(::Type{P})(x) = …` is a call method whose callee's type is `Type{P}`; it lands in
+  the same table, so either form adds a constructor. As built (#1056, #1700): `binding_case` lets a
+  constant type take methods, and `define_typed` defines a call method on `Type{P}` as one of `P`'s
+  (`callee_node`'s `TypeEgal{P}`); lowering defines an inner constructor so. A singleton's instance, and `Type{Any}`, aren't supported yet.
 - **Main doesn't extend Base implicitly.** `+(x::Int, y::String) = 1` in Main makes a new
   `Main.:+`, after which `1 + 2` throws `MethodError`. Extending needs `Base.:+` or `import`.
 

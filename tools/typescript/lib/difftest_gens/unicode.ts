@@ -29,6 +29,7 @@ export const CRATE: Crate = {
   driver: "//tests/drivers/unicode:unicode_driver",
   binary: "bazel-bin/tests/drivers/unicode/unicode_driver",
   ops: Object.fromEntries(
-    ["isprint", "category", "isspace", "isletter", "isnumeric", "ispunct", "isassigned", "textwidth"].map((name) => [name, ["codepoint"]]),
+    ["isprint", "category", "isspace", "isletter", "isnumeric", "ispunct", "isassigned", "textwidth",
+      "uppercase", "lowercase", "titlecase", "uppershift", "lowershift", "titleshift", "isuppercase", "islowercase"].map((name) => [name, ["codepoint"]]),
   ),
 };

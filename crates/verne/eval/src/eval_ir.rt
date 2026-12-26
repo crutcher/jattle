@@ -14,7 +14,7 @@ use crate::closest::closest;
 use crate::eval::base_name;
 use lexer::scan::same;
 use crate::define;
-use crate::process::{assign, assign_error, assignable, define_const, find, held, printed, start, BindingKind, Cell, Defs, Event, Observer, Process};
+use crate::process::{assign, assign_error, assignable, const_error, constable, define_const, find, held, printed, start, BindingKind, Cell, Defs, Event, Observer, Process};
 use dispatch::{dispatch_cached, new_cache, Dispatched};
 use types::show::{push_decl_name, valid_name};
 use types::type_of::{lookup_tuple, type_value};
@@ -476,6 +476,33 @@ fn lacks_ctors(store: &[Node], ds: &[Decl], h: u32, bare: bool) -> bool
     }
 }
 
+/// Whether the type at `h` is under `Number` (#1104), or a tuple type (#2344) (`spec.num_ctor`).
+fn num_ctor(store: &[Node], ds: &[Decl], h: u32) -> bool
+    ensures { result ≡ spec.num_ctor store.now ds.now h }
+{
+    let mut tuple = false;
+    if (h as usize) < store.len() {
+        if let Node::Tuple(_) = &store[h as usize] {
+            tuple = true;
+        }
+    }
+    types::subtype::is_subtype(store, ds, h, NUMBER) | tuple
+}
+
+/// `T(x)` for a type under `Number` that no method takes `x` for: `convert(T, x)` (`spec.ctor_convert`, #1104).
+fn ctor_convert(fv: &Value, vs: &[Value], m: &mut Machine) -> SValued
+    ensures { result ≡ (spec.ctor_convert fv.now vs.now m.old).0 }
+    ensures { m.new ≡ (spec.ctor_convert fv.now vs.now m.old).1 }
+{
+    if vs.len() != 1 {
+        return SValued::Fail(Exception::Unsupported);
+    }
+    match crate::reflect::convert_of(fv, &vs[0], &mut m.process.defs) {
+        Outcome::Ok(v) => SValued::Done(Called::Ready(v)),
+        Outcome::Thrown(e) => SValued::Fail(e),
+    }
+}
+
 /// The type a call is dispatched on, `Tuple{typeof(f), typeof(x)…}`, interned (`spec.call_type`).
 fn call_type(store: &mut Vec<Node>, fv: &Value, vs: &[Value]) -> Option<usize>
     ensures { (store.new, result) ≡ spec.call_type store.old fv.now vs.now }
@@ -801,6 +828,13 @@ fn define_typed(vs: &[Value], b: usize, va: bool, m: &mut Machine) -> Stepped
     }
     let c = match &m.process.defs.store[h] {
         Node::Nominal(dl) => Node::Nominal(*dl),
+        Node::TypeOf(t) => {
+            let k = Some(BindingKind::Constant(Value::Type(TyRef::TyA(*t), Box::new(Vec::new()))));
+            match define::callee_node(&m.process.defs.store, &k) {
+                Some(c) => c,
+                None => return Stepped::Fail(Exception::Unsupported),
+            }
+        }
         _ => return Stepped::Fail(Exception::Unsupported),
     };
     let Some(hs) = define::type_handles(rest) else {
@@ -856,6 +890,20 @@ fn declared_type(t: &[u8], dc: Decl, m: &mut Machine) -> Stepped
     if define::type_bindable(&k) { new_type(t, dc, m) } else { Stepped::Fail(Exception::Unsupported) }
 }
 
+/// `declare_const x v`'s work on the value of `v` (`spec.declare_const_v`, #1867).
+fn declare_const_v(x: &[u8], v: Value, m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.declare_const_v x.now v m.old).0 }
+    ensures { m.new ≡ (spec.declare_const_v x.now v m.old).1 }
+{
+    let k = find(&m.process.globals, x);
+    if constable(&k) {
+        define_const(&mut m.process.globals, x, v);
+        Stepped::Done(Control::Next)
+    } else {
+        Stepped::Fail(const_error(x, &k))
+    }
+}
+
 /// `declare_type t s`'s work on the value of `s` (`spec.declare_type_v`, #740).
 fn declare_type_v(t: &[u8], v: &Value, m: &mut Machine) -> Stepped
     ensures { result ≡ (spec.declare_type_v t.now v.now m.old).0 }
@@ -902,6 +950,134 @@ fn declare_param_v(t: &[u8], mu: bool, fs: &[Vec<u8>], v: &Value, vs: &[Value], 
             Stepped::Done(Control::Next)
         }
         Outcome::Thrown(e) => Stepped::Fail(e),
+    }
+}
+
+/// The struct `t` declared by `dc`, its field types not set (`spec.reserved_type`, #1008): the declaration
+/// added, its node interned, and its type kept as statement `i`'s value; `t` not bound.
+fn reserved_type(i: usize, t: &[u8], dc: Decl, m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.reserved_type i t.now dc m.old).0 }
+    ensures { m.new ≡ (spec.reserved_type i t.now dc m.old).1 }
+{
+    let dn = m.process.defs.decls.len();
+    if dn >= 4294967296 {
+        return Stepped::Fail(Exception::Unsupported);
+    }
+    let k = intern(&mut m.process.defs.store, Node::Nominal(dn as u32));
+    m.process.defs.decls.push(dc);
+    m.process.defs.cache = new_cache();
+    if k >= 4294967296 {
+        return Stepped::Fail(Exception::Unsupported);
+    }
+    let mut shown: Vec<u8> = Vec::new();
+    push_decl_name(&mut shown, t);
+    put_value(i, base::values::stage_type(k as u32, shown), m);
+    Stepped::Done(Control::Next)
+}
+
+/// `reserve_struct`'s work on the value of its supertype's operand (`spec.reserve_struct_v`, #1008).
+fn reserve_struct_v(i: usize, t: &[u8], mu: bool, fs: &[Vec<u8>], v: &Value, m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.reserve_struct_v i t.now mu fs.now v.now m.old).0 }
+    ensures { m.new ≡ (spec.reserve_struct_v i t.now mu fs.now v.now m.old).1 }
+{
+    match define::super_of(&m.process.defs.store, &m.process.defs.decls, v) {
+        Some(sup) => {
+            if valid_name(t) & (fs.len() != 0) {
+                reserved_type(i, t, define::struct_decl(t, sup, mu, ir::copy_names(fs), Vec::new()), m)
+            } else {
+                Stepped::Fail(Exception::Unsupported)
+            }
+        }
+        None => Stepped::Fail(define::bad_super(t)),
+    }
+}
+
+/// Whether a declaration is reserved and not filled (`spec.unfilled`, #1008).
+fn unfilled(dc: &Decl) -> bool
+    ensures { result ≡ spec.unfilled dc.now }
+{
+    (dc.ftypes.len() == 0) & (dc.fields.len() != 0)
+}
+
+/// The index of the struct the value `v` is, if it is reserved and not filled (`spec.reserved_of`, #1008).
+fn reserved_of(store: &[Node], ds: &[Decl], v: &Value) -> Option<usize>
+    ensures { result ≡ spec.reserved_of store.now ds.now v.now }
+{
+    match v {
+        Value::Type(TyRef::TyA(h), _) => {
+            let hi = *h as usize;
+            if hi < store.len() {
+                match &store[hi] {
+                    Node::Nominal(k) => {
+                        let ki = *k as usize;
+                        if ki < ds.len() {
+                            if unfilled(&ds[ki]) { Some(ki) } else { None }
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The declaration at index `k` filled with `hs`, and its name bound to `x`, its type (`spec.filled`,
+/// #1008).
+fn filled(x: Value, k: usize, hs: Vec<u32>, m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.filled x k hs m.old).0 }
+    ensures { m.new ≡ (spec.filled x k hs m.old).1 }
+{
+    if k >= m.process.defs.decls.len() {
+        return Stepped::Fail(Exception::Unsupported);
+    }
+    let t = m.process.defs.decls[k].name.clone();
+    let b = find(&m.process.globals, &t);
+    if !define::type_bindable(&b) {
+        return Stepped::Fail(Exception::Unsupported);
+    }
+    m.process.defs.decls[k].ftypes = hs;
+    m.process.defs.cache = new_cache();
+    define_const(&mut m.process.globals, &t, x);
+    Stepped::Done(Control::Next)
+}
+
+/// The struct at index `k`, reserved as `x`, given its field types (`spec.fill_at`, #1008).
+fn fill_at(x: Value, k: usize, vs: &[Value], m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.fill_at x k vs.now m.old).0 }
+    ensures { m.new ≡ (spec.fill_at x k vs.now m.old).1 }
+{
+    if k >= m.process.defs.decls.len() {
+        return Stepped::Fail(Exception::Unsupported);
+    }
+    match define::type_handles(vs) {
+        Some(hs) => {
+            if hs.len() == m.process.defs.decls[k].fields.len() {
+                filled(x, k, hs, m)
+            } else {
+                Stepped::Fail(Exception::Unsupported)
+            }
+        }
+        None => match define::non_type(vs) {
+            Some(y) => Stepped::Fail(Exception::TypeErrorIn(Box::new(m.process.defs.decls[k].name.clone()),
+                Box::new(b"type definition".to_vec()), Box::new(b"Type".to_vec()), Box::new(y))),
+            None => Stepped::Fail(Exception::Unsupported),
+        },
+    }
+}
+
+/// `fill_struct`'s work on the values of its operands (`spec.fill_struct_v`, #1008).
+fn fill_struct_v(x: Value, vs: &[Value], m: &mut Machine) -> Stepped
+    ensures { result ≡ (spec.fill_struct_v x vs.now m.old).0 }
+    ensures { m.new ≡ (spec.fill_struct_v x vs.now m.old).1 }
+{
+    match reserved_of(&m.process.defs.store, &m.process.defs.decls, &x) {
+        Some(k) => fill_at(x, k, vs, m),
+        None => Stepped::Fail(Exception::Unsupported),
     }
 }
 
@@ -1232,6 +1408,9 @@ fn s_apply(dl: u32, fv: &Value, vs: &[Value], m: &mut Machine, bodies: &Option<V
             let name = fn_name(fv);
             let cs = closest(&m.process.defs.store, &m.process.defs.decls, &m.process.defs.table, bs, &name, m.world, ct as u32);
             if is_typ(fv) & lacks_ctors(&m.process.defs.store, &m.process.defs.decls, dl, cs.len() == 0) {
+                if num_ctor(&m.process.defs.store, &m.process.defs.decls, dl) {
+                    return ctor_convert(fv, vs, m);
+                }
                 return SValued::Fail(Exception::Unsupported);
             }
             SValued::Fail(Exception::MethodCandidates(name, vs.to_vec(), Box::new((cs, is_typ(fv)))))
@@ -1380,6 +1559,10 @@ pub fn s_step(ci: &CodeInfo, i: usize, st: &Stmt, m: &mut Machine, bodies: &Opti
         }
         Stmt::DeclareFunction(f) => plain(declare_stmt(f, m)),
         Stmt::DefineMethod(f, ts, b) => plain(define_stmt(ci, f, ts, *b, isva_at(bodies, *b), m)),
+        Stmt::DeclareConst(x, v) => match read(ci, v, m) {
+            Outcome::Ok(w) => plain(declare_const_v(x, w, m)),
+            Outcome::Thrown(e) => SStepped::Fail(e),
+        },
         Stmt::DeclareType(t, x) => match read(ci, x, m) {
             Outcome::Ok(v) => plain(declare_type_v(t, &v, m)),
             Outcome::Thrown(e) => SStepped::Fail(e),
@@ -1396,6 +1579,17 @@ pub fn s_step(ci: &CodeInfo, i: usize, st: &Stmt, m: &mut Machine, bodies: &Opti
                     }
                     Values::Fail(e) => SStepped::Fail(e),
                 },
+                Values::Fail(e) => SStepped::Fail(e),
+            },
+            Outcome::Thrown(e) => SStepped::Fail(e),
+        },
+        Stmt::ReserveStruct(t, x, mu, fs) => match read(ci, x, m) {
+            Outcome::Ok(v) => plain(reserve_struct_v(i, t, *mu, fs, &v, m)),
+            Outcome::Thrown(e) => SStepped::Fail(e),
+        },
+        Stmt::FillStruct(x, ts) => match read(ci, x, m) {
+            Outcome::Ok(v) => match reads(ci, ts, m) {
+                Values::Done(vs) => plain(fill_struct_v(v, &vs, m)),
                 Values::Fail(e) => SStepped::Fail(e),
             },
             Outcome::Thrown(e) => SStepped::Fail(e),

@@ -569,7 +569,55 @@ fn convert_target(store: &[Node], h: u32) -> u32
     h
 }
 
-/// `v` converted to the type with handle `h` (`rf.convert_h`, #740): `v` if it is one, else `convert_num`.
+/// A tuple's element `v`, its own type's handle `k`, converted to element type `t` (`rf.convert_elem`, #2344).
+fn convert_elem(st: &[Node], ds: &[Decl], k: u32, t: u32, v: &Value) -> Outcome
+    ensures { result ≡ rf.convert_elem st.now ds.now k t v.now }
+{
+    if is_subtype(st, ds, k, t) {
+        Outcome::Ok(v.clone())
+    } else {
+        convert_num(convert_target(st, t), v)
+    }
+}
+
+/// A tuple's elements `vs`, of types `ks`, converted to the element types `ts` (`rf.convert_elems`, #2344).
+fn convert_elems(st: &[Node], ds: &[Decl], ks: &[u32], ts: &[u32], vs: &[Value]) -> Outcome
+    ensures { result ≡ rf.convert_elems st.now ds.now ks.now ts.now vs.now }
+{
+    if (ks.len() != vs.len()) | (ts.len() != vs.len()) {
+        return Outcome::Thrown(Exception::Unsupported);
+    }
+    let mut out: Vec<Value> = Vec::new();
+    let mut i = 0;
+    while i < vs.len() {
+        match convert_elem(st, ds, ks[i], ts[i], &vs[i]) {
+            Outcome::Ok(y) => out.push(y),
+            Outcome::Thrown(e) => return Outcome::Thrown(e),
+        }
+        i += 1;
+    }
+    Outcome::Ok(Value::Tuple(out))
+}
+
+/// A value that isn't a `t`, its type's handle `k`, converted to `t` (`rf.convert_tuple`, #2344): a tuple
+/// element by element, anything else by `convert_num`.
+fn convert_tuple(st: &[Node], ds: &[Decl], k: u32, t: u32, v: &Value) -> Outcome
+    ensures { result ≡ rf.convert_tuple st.now ds.now k t v.now }
+{
+    if let Value::Tuple(xs) = v {
+        if ((k as usize) < st.len()) & ((t as usize) < st.len()) {
+            if let Node::Tuple(ks) = &st[k as usize] {
+                if let Node::Tuple(ts) = &st[t as usize] {
+                    return convert_elems(st, ds, ks, ts, xs);
+                }
+            }
+        }
+        return Outcome::Thrown(Exception::Unsupported);
+    }
+    convert_num(t, v)
+}
+
+/// `v` converted to the type with handle `h` (`rf.convert_h`, #740): `v` if it is one, else `convert_tuple`.
 fn convert_h(h: u32, v: &Value, ds: &mut Defs) -> Outcome
     ensures { result ≡ (rf.convert_h h v.now ds.old).0 }
     ensures defs { ds.new ≡ (rf.convert_h h v.now ds.old).1 }
@@ -587,7 +635,7 @@ fn convert_h(h: u32, v: &Value, ds: &mut Defs) -> Outcome
             if is_subtype(&ds.store, &ds.decls, k as u32, h) {
                 Outcome::Ok(v.clone())
             } else {
-                convert_num(convert_target(&ds.store, h), v)
+                convert_tuple(&ds.store, &ds.decls, k as u32, convert_target(&ds.store, h), v)
             }
         }
         None => Outcome::Thrown(Exception::Unsupported),
@@ -595,7 +643,7 @@ fn convert_h(h: u32, v: &Value, ds: &mut Defs) -> Outcome
 }
 
 /// `convert(T, x)` (`rf.convert_of`, #740): `convert_h` to `T`.
-fn convert_of(t: &Value, v: &Value, ds: &mut Defs) -> Outcome
+pub(crate) fn convert_of(t: &Value, v: &Value, ds: &mut Defs) -> Outcome
     ensures { result ≡ (rf.convert_of t.now v.now ds.old).0 }
     ensures defs { ds.new ≡ (rf.convert_of t.now v.now ds.old).1 }
 {
@@ -606,7 +654,7 @@ fn convert_of(t: &Value, v: &Value, ds: &mut Defs) -> Outcome
 }
 
 /// A process operation on the definitions `ds` (`rf.call_defs`): `typeof`, `isa`, `<:`, `fieldtype` or
-/// `convert`; another number of arguments isn't supported.
+/// `convert`; another number of arguments is Julia's `ArgumentError` (`rf.arity2`, #2341).
 fn call_defs(n: &[u8], vs: &[Value], ds: &mut Defs) -> Outcome
     ensures { result ≡ (rf.call_defs n.now vs.now ds.old).0 }
     ensures defs { ds.new ≡ (rf.call_defs n.now vs.now ds.old).1 }
@@ -616,23 +664,26 @@ fn call_defs(n: &[u8], vs: &[Value], ds: &mut Defs) -> Outcome
         if vs.len() == 1 {
             return typeof_of(&vs[0], ds);
         }
-        return Outcome::Thrown(Exception::Unsupported);
+        return builtins::arity_thrown(b"typeof", vs.len() == 0, 1);
     }
     if ops::is_isa(o) {
         if vs.len() == 2 {
             return isa_of(&vs[0], &vs[1], ds);
         }
-        return Outcome::Thrown(Exception::Unsupported);
+        return builtins::arity_thrown(b"isa", vs.len() < 2, 2);
     }
     if ops::is_subtype(o) {
         if vs.len() == 2 {
             return sub_of(&vs[0], &vs[1], ds);
         }
-        return Outcome::Thrown(Exception::Unsupported);
+        return builtins::arity_thrown(b"<:", vs.len() < 2, 2);
     }
     if ops::is_fieldtype(o) {
         if vs.len() == 2 {
             return fieldtype_of(&vs[0], &vs[1], ds);
+        }
+        if vs.len() < 2 {
+            return builtins::arity_thrown(b"fieldtype", true, 2);
         }
         return Outcome::Thrown(Exception::Unsupported);
     }

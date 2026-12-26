@@ -1,0 +1,324 @@
+-- The common extension of two runs' stores (#646, option (a), item 3, layer 3n; `specs/GSpecific.antt`).
+--
+-- Two runs from one pair of stores `(s0, g0)` end at `(s1, g1)` and `(s2, g2)`, each an interned,
+-- well-formed extension of it. (M) moves an answer from a store into a bigger one, so asymmetry needs a
+-- store that both map into (#646's decision of 2026-12-26). It is `(s1, g1)` followed by `(s2, g2)`'s
+-- nodes past the start, each interned with its parts renamed. `(s1, g1)` maps into it by the identity
+-- (layer 3m's `into-id`), and `(s2, g2)` by a correspondence that is the identity on the start
+-- (`common-ext`). It is built a node at a time with 3m's `into-intern`/`into-intern_g`, closed nodes
+-- first (`merge-a`), then open ones (`merge-g`), whose closed parts are all related by then. A node's
+-- renamed copy exists because the correspondence relates every lesser handle (`node-image`,
+-- `gnode-image`), and it keeps the extension well formed because related handles are handles of the
+-- extension (`node-below`, `gnode-below`).
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌, ◌≤◌, ◌+◌
+from native.Bool use ltb
+from native.List use length, get_elem?, length-append
+from std.Bool use Bool, true, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some, none
+from std.Path use ◌≡◌, refl, sym, subst, ap, ◌∙◌
+from RattleGenerated.Prelude use ⊤
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_front, at_back
+from Rattle.core.specs.Lemmas.Lists use at_pushed
+from Rattle.facts.specs.Lemmas.Interning use Distinct, Prefix, prefix-at, prefix-refl, prefix-trans, prefix-len, intern_by,
+    keeps-intern_by
+from Rattle.facts.specs.Lemmas.Lists use every
+from Rattle.types.types use Node, Any, Bottom, Nominal, Union, Tuple, Vararg, TypeOf, TypeEgal, gstore-GNode, gstore-GArg, GTy,
+    GInt, GBool, GSym, Closed, App, BVar, Free, All, GUnion, GTuple, GVararg, GTypeOf
+from Rattle.types.specs use same_node, intern
+from Rattle.types.specs.Sets use all_below, parts_below, WellFormed
+from Rattle.types.specs.GStore use same_gnode, intern_g
+from Rattle.types.specs.Lemmas.Store use same_node-eq, same_node-refl
+from Rattle.types.specs.Lemmas.GStore use same_gnode-eq, same_gnode-refl
+from Rattle.facts.specs.Lemmas.Cases use and-l, and-r
+from Rattle.types.specs.Lemmas.Interning use intern-is-intern_by
+from Rattle.types.specs.Lemmas.Sets use intern-wf
+from Rattle.types.specs.Lemmas.GSpecificRel use HRel, ListRel, node_rel, arg_rel, ArgsRel, gnode_rel, at_rel, gat_rel
+from Rattle.types.specs.Lemmas.GSpecificIntern use Sub, Ext, sub-ext, sub-refl, sub-trans, intern_by-cases, gat_rel-mono
+from Rattle.types.specs.Lemmas.GSpecificUnwrap use garg_below, gparts_below, GWellFormed
+from Rattle.types.specs.Lemmas.GSpecificGwf use intern_g-gwf
+from Rattle.types.specs.Lemmas.GSpecificInto use Total, Into, into-lt-a, into-lt-g, into-intern, into-intern_g, IdBelow, id-func,
+    id-inj, id-total, closed_ok, ClosedIn, at-lt, distinct-prefix, gat-id, into-id
+
+-- ---- Images of a node's parts
+
+pub list-image : (R : HRel) (k : ℕ) → Total R k → (xs : List ℕ) (h : ℕ) → all_below xs h ≡ true → h ≤ k
+    → (ys : List ℕ) × ListRel R xs ys
+list-image R k tot [] h b le = ([], tt)
+list-image R k tot (x ∷ xs) h b le =
+  let hd : ltb x h ≡ true = and-l (ltb x h) (all_below xs h) b in
+  let w = tot x (grind (hd, le)) in
+  let r = list-image R k tot xs h (and-r (ltb x h) (all_below xs h) b) le in
+  (w.0 ∷ r.0, (w.1, r.1))
+
+-- A node whose parts are below `h ≤ k` has a match, where `R` relates every handle below `k`.
+pub node-image : (R : HRel) (k : ℕ) → Total R k → (n : Node) (h : ℕ) → parts_below n h ≡ true → h ≤ k
+    → (n2 : Node) × node_rel R n n2
+node-image R k tot Any h b le = (Any, tt)
+node-image R k tot Bottom h b le = (Bottom, tt)
+node-image R k tot (Nominal e) h b le = (Nominal e, refl)
+node-image R k tot (Union xs) h b le = let r = list-image R k tot xs h b le in (Union r.0, r.1)
+node-image R k tot (Tuple xs) h b le = let r = list-image R k tot xs h b le in (Tuple r.0, r.1)
+node-image R k tot (Vararg xs t) h b le =
+  let rl : ltb t h ≡ true = and-r (all_below xs h) (ltb t h) b in
+  let r = list-image R k tot xs h (and-l (all_below xs h) (ltb t h) b) le in
+  let w = tot t (grind (rl, le)) in
+  (Vararg r.0 w.0, (r.1, w.1))
+node-image R k tot (TypeOf t) h b le = let w = tot t (grind (b, le)) in (TypeOf w.0, w.1)
+node-image R k tot (TypeEgal j t) h b le = let w = tot t (grind (b, le)) in (TypeEgal j w.0, (refl, w.1))
+
+pub args-image : (R : HRel) (k : ℕ) → Total R k → (xs : List gstore-GArg) (h : ℕ) → every (λ a. garg_below a h) xs ≡ true
+    → h ≤ k → (ys : List gstore-GArg) × ArgsRel R xs ys
+args-image R k tot [] h b le = ([], tt)
+args-image R k tot (GTy t ∷ xs) h b le =
+  let hd : ltb t h ≡ true = and-l (ltb t h) (every (λ a. garg_below a h) xs) b in
+  let w = tot t (grind (hd, le)) in
+  let r = args-image R k tot xs h (and-r (ltb t h) (every (λ a. garg_below a h) xs) b) le in
+  (GTy w.0 ∷ r.0, (w.1, r.1))
+args-image R k tot (GInt n ∷ xs) h b le =
+  let r = args-image R k tot xs h (and-r true (every (λ a. garg_below a h) xs) b) le in (GInt n ∷ r.0, (refl, r.1))
+args-image R k tot (GBool v ∷ xs) h b le =
+  let r = args-image R k tot xs h (and-r true (every (λ a. garg_below a h) xs) b) le in (GBool v ∷ r.0, (refl, r.1))
+args-image R k tot (GSym v ∷ xs) h b le =
+  let r = args-image R k tot xs h (and-r true (every (λ a. garg_below a h) xs) b) le in (GSym v ∷ r.0, (refl, r.1))
+
+-- An open node whose open parts are below `h ≤ j`, and whose closed part is below `k`, has a match.
+pub gnode-image : (RA RG : HRel) (k j : ℕ) → Total RA k → Total RG j → (m : gstore-GNode) (h : ℕ) → closed_ok m k
+    → gparts_below m h ≡ true → h ≤ j → (m2 : gstore-GNode) × gnode_rel RA RG m m2
+gnode-image RA RG k j ta tg (Closed c) h ok b le = let w = ta c ok in (Closed w.0, w.1)
+gnode-image RA RG k j ta tg (App w xs) h ok b le = let r = args-image RG j tg xs h b le in (App w r.0, (refl, r.1))
+gnode-image RA RG k j ta tg (BVar i) h ok b le = (BVar i, refl)
+gnode-image RA RG k j ta tg (Free i) h ok b le = (Free i, refl)
+gnode-image RA RG k j ta tg (All x l u bd) h ok b le =
+  let bl : ltb l h ≡ true = and-l (ltb l h) (ltb u h && ltb bd h) b in
+  let rest : (ltb u h && ltb bd h) ≡ true = and-r (ltb l h) (ltb u h && ltb bd h) b in
+  let bu : ltb u h ≡ true = and-l (ltb u h) (ltb bd h) rest in
+  let bb : ltb bd h ≡ true = and-r (ltb u h) (ltb bd h) rest in
+  let wl = tg l (grind (bl, le)) in
+  let wu = tg u (grind (bu, le)) in
+  let wb = tg bd (grind (bb, le)) in
+  (All x wl.0 wu.0 wb.0, (refl, wl.1, wu.1, wb.1))
+gnode-image RA RG k j ta tg (GUnion xs) h ok b le = let r = list-image RG j tg xs h b le in (GUnion r.0, r.1)
+gnode-image RA RG k j ta tg (GTuple xs) h ok b le = let r = list-image RG j tg xs h b le in (GTuple r.0, r.1)
+gnode-image RA RG k j ta tg (GVararg xs t) h ok b le =
+  let rl : ltb t h ≡ true = and-r (all_below xs h) (ltb t h) b in
+  let r = list-image RG j tg xs h (and-l (all_below xs h) (ltb t h) b) le in
+  let w = tg t (grind (rl, le)) in
+  (GVararg r.0 w.0, (r.1, w.1))
+gnode-image RA RG k j ta tg (GTypeOf a) h ok b le = let w = tg a (grind (b, le)) in (GTypeOf w.0, w.1)
+
+-- ---- A match's parts are handles of the bigger copy
+
+abbrev pub Bounded : HRel → ℕ → Type 0
+Bounded R n = (a b : ℕ) → R a b → b < n
+
+pub list-below : (R : HRel) (n : ℕ) → Bounded R n → (xs ys : List ℕ) → ListRel R xs ys → all_below ys n ≡ true
+list-below R n bd [] [] l = refl
+list-below R n bd (x ∷ xs) (y ∷ ys) l =
+  let hd : y < n = bd x y l.0 in
+  let tl : all_below ys n ≡ true = list-below R n bd xs ys l.1 in
+  grind (hd, tl)
+list-below R n bd [] (y ∷ ys) l = absurd l
+list-below R n bd (x ∷ xs) [] l = absurd l
+
+pub node-below : (R : HRel) (n : ℕ) → Bounded R n → (m m2 : Node) → node_rel R m m2 → parts_below m2 n ≡ true
+node-below R n bd Any Any r = refl
+node-below R n bd Bottom Bottom r = refl
+node-below R n bd (Nominal d) (Nominal e) r = refl
+node-below R n bd (Union xs) (Union ys) r = list-below R n bd xs ys r
+node-below R n bd (Tuple xs) (Tuple ys) r = list-below R n bd xs ys r
+node-below R n bd (Vararg xs t) (Vararg ys u) r =
+  let a : all_below ys n ≡ true = list-below R n bd xs ys r.0 in
+  let c : u < n = bd t u r.1 in
+  grind (a, c)
+node-below R n bd (TypeOf t) (TypeOf u) r = let c : u < n = bd t u r in grind (c)
+node-below R n bd (TypeEgal j t) (TypeEgal i u) r = let c : u < n = bd t u r.1 in grind (c)
+node-below R n bd m m2 r = absurd r
+
+pub arg-below : (R : HRel) (n : ℕ) → Bounded R n → (x y : gstore-GArg) → arg_rel R x y → garg_below y n ≡ true
+arg-below R n bd (GTy h) (GTy k) r = let c : k < n = bd h k r in grind (c)
+arg-below R n bd (GInt a) (GInt b) r = refl
+arg-below R n bd (GBool a) (GBool b) r = refl
+arg-below R n bd (GSym a) (GSym b) r = refl
+arg-below R n bd x y r = absurd r
+
+pub args-below : (R : HRel) (n : ℕ) → Bounded R n → (xs ys : List gstore-GArg) → ArgsRel R xs ys
+    → every (λ a. garg_below a n) ys ≡ true
+args-below R n bd [] [] l = refl
+args-below R n bd (x ∷ xs) (y ∷ ys) l =
+  let hd : garg_below y n ≡ true = arg-below R n bd x y l.0 in
+  let tl : every (λ a. garg_below a n) ys ≡ true = args-below R n bd xs ys l.1 in
+  grind (hd, tl)
+args-below R n bd [] (y ∷ ys) l = absurd l
+args-below R n bd (x ∷ xs) [] l = absurd l
+
+pub gnode-below : (RA RG : HRel) (k j : ℕ) → Bounded RA k → Bounded RG j → (m m2 : gstore-GNode) → gnode_rel RA RG m m2
+    → (gparts_below m2 j ≡ true) × closed_ok m2 k
+gnode-below RA RG k j ba bg (Closed c) (Closed d) r = (refl, ba c d r)
+gnode-below RA RG k j ba bg (App w xs) (App v ys) r = (args-below RG j bg xs ys r.1, tt)
+gnode-below RA RG k j ba bg (BVar i) (BVar i2) r = (refl, tt)
+gnode-below RA RG k j ba bg (Free i) (Free i2) r = (refl, tt)
+gnode-below RA RG k j ba bg (All x l u b) (All y l2 u2 b2) r =
+  let c1 : l2 < j = bg l l2 r.1 in
+  let c2 : u2 < j = bg u u2 r.2 in
+  let c3 : b2 < j = bg b b2 r.3 in
+  (grind (c1, c2, c3), tt)
+gnode-below RA RG k j ba bg (GUnion xs) (GUnion ys) r = (list-below RG j bg xs ys r, tt)
+gnode-below RA RG k j ba bg (GTuple xs) (GTuple ys) r = (list-below RG j bg xs ys r, tt)
+gnode-below RA RG k j ba bg (GVararg xs t) (GVararg ys u) r =
+  let a : all_below ys j ≡ true = list-below RG j bg xs ys r.0 in
+  let c : u < j = bg t u r.1 in
+  (grind (a, c), tt)
+gnode-below RA RG k j ba bg (GTypeOf a) (GTypeOf b) r = let c : b < j = bg a b r in (grind (c), tt)
+gnode-below RA RG k j ba bg m m2 r = absurd r
+
+-- In a distinct `pre ++ (n ∷ rest)`, `n` isn't in `pre`: interning it there appends it.
+pub fresh-intern : {A : Type 0} (eq : A → A → Bool) → ((a b : A) → eq a b ≡ true → a ≡ b) → ((a : A) → eq a a ≡ true)
+    → (pre rest : List A) (n : A) → Distinct eq (pre ++ (n ∷ rest))
+    → ((intern_by eq n pre).0 ≡ length pre) × ((intern_by eq n pre).1 ≡ pre ++ (n ∷ []))
+fresh-intern eq sound rf pre rest n d = elim (intern_by-cases eq sound n pre) [
+  | inl c ↦
+    let lt : (intern_by eq n pre).0 < length pre = at-lt pre (intern_by eq n pre).0 n c.2 in
+    let at1 : get_elem? (pre ++ (n ∷ rest)) (intern_by eq n pre).0 ≡ some n =
+      at_front pre (n ∷ rest) (intern_by eq n pre).0 lt ∙ c.2 in
+    let at2 : get_elem? (pre ++ (n ∷ rest)) (length pre) ≡ some n = at_back pre (n ∷ rest) (length pre) 0 (omega) in
+    let same : (intern_by eq n pre).0 ≡ length pre = d (intern_by eq n pre).0 (length pre) n n at1 at2 (rf n) in
+    absurd (omega (lt, same))
+  | inr c ↦ (c.1, c.2)
+]
+
+-- ---- Facts of a store that its prefixes and its growth keep
+
+pub wf-prefix : (s t : List Node) → Prefix s t → WellFormed t → WellFormed s
+wf-prefix s t pf wf h n e = wf h n (prefix-at s t pf h (at-lt s h n e) ∙ e)
+
+pub gwf-prefix : (s t : List gstore-GNode) → Prefix s t → GWellFormed t → GWellFormed s
+gwf-prefix s t pf wf h n e = wf h n (prefix-at s t pf h (at-lt s h n e) ∙ e)
+
+pub closed_ok-up : (m : gstore-GNode) (a b : ℕ) → closed_ok m a → a ≤ b → closed_ok m b
+closed_ok-up (Closed c) a b ok le = omega (ok, le)
+closed_ok-up m a b ok le = tt
+
+pub closedin-up : (st st2 : List Node) (g : List gstore-GNode) → Prefix st st2 → ClosedIn st g → ClosedIn st2 g
+closedin-up st st2 g pf ci h m e = closed_ok-up m (length st) (length st2) (ci h m e) (prefix-len st st2 pf)
+
+-- Interning a node whose closed part is a closed handle keeps `ClosedIn`.
+pub closedin-intern : (st : List Node) (t : List gstore-GNode) (m : gstore-GNode) → ClosedIn st t → closed_ok m (length st)
+    → ClosedIn st (intern_g m t).1
+closedin-intern st t m ct ok h m2 at = elim (intern_by-cases same_gnode same_gnode-eq m t) [
+  | inl c ↦ ct h m2 (subst (λ s. get_elem? s h ≡ some m2) c.1 at)
+  | inr c ↦
+    let at1 : get_elem? (t ++ (m ∷ [])) h ≡ some m2 = subst (λ s. get_elem? s h ≡ some m2) c.2 at in
+    let lt : h < length (t ++ (m ∷ [])) = at-lt (t ++ (m ∷ [])) h m2 at1 in
+    let len : length (t ++ (m ∷ [])) ≡ length t + 1 = length-append t (m ∷ []) in
+    let cases : (h < length t) ⊎ (h ≡ length t) = omega (lt, len) in
+    elim cases [
+      | inl l ↦ ct h m2 (sym (at_front t (m ∷ []) h l) ∙ at1)
+      | inr e ↦
+        let same : some m ≡ some m2 = sym (at_pushed t m h e) ∙ at1 in
+        let eqm : m ≡ m2 = cc (same) in
+        subst (λ x. closed_ok x (length st)) eqm ok
+    ]
+]
+
+pub sub-id : (R : HRel) (k : ℕ) → ((c : ℕ) → c < k → R c c) → Sub (IdBelow k) R
+sub-id R k rf a b r = subst (λ x. R a x) r.0 (rf a r.1)
+
+-- ---- Closed nodes first
+
+-- Interning the nodes `rest` of a distinct, well-formed `pre ++ rest`, each renamed, into `t`.
+pub merge-a : (rest pre t : List Node) (R : HRel) → Into pre [] t [] R (IdBelow 0) → Distinct same_node (pre ++ rest)
+    → WellFormed (pre ++ rest) → WellFormed t
+    → (t2 : List Node) × (R2 : HRel) × Into (pre ++ rest) [] t2 [] R2 (IdBelow 0) × Prefix t t2 × WellFormed t2 × Sub R R2
+merge-a [] pre t R it d wf wt =
+  (t, R, subst (λ p. Into p [] t [] R (IdBelow 0)) (sym (append-nil pre)) it, prefix-refl t, wt, sub-refl R)
+merge-a (n ∷ rest) pre t R it d wf wt =
+  let at2 : get_elem? (pre ++ (n ∷ rest)) (length pre) ≡ some n = at_back pre (n ∷ rest) (length pre) 0 (omega) in
+  let pb : parts_below n (length pre) ≡ true = wf (length pre) n at2 in
+  let img = node-image R (length pre) it.1 n (length pre) pb (omega) in
+  let it2 = into-intern pre [] t [] R (IdBelow 0) n img.0 it img.1 in
+  let fr = fresh-intern same_node same_node-eq same_node-refl pre rest n d in
+  let R2 : HRel = Ext R (intern_by same_node n pre).0 (intern_by same_node img.0 t).0 in
+  let t1 : List Node = (intern_by same_node img.0 t).1 in
+  let it3 : Into (pre ++ (n ∷ [])) [] t1 [] R2 (IdBelow 0) = subst (λ p. Into p [] t1 [] R2 (IdBelow 0)) fr.1 it2 in
+  let assoc : (pre ++ (n ∷ [])) ++ rest ≡ pre ++ (n ∷ rest) = append_assoc pre (n ∷ []) rest in
+  let d2 : Distinct same_node ((pre ++ (n ∷ [])) ++ rest) = subst (λ p. Distinct same_node p) (sym assoc) d in
+  let wf2 : WellFormed ((pre ++ (n ∷ [])) ++ rest) = subst (λ p. WellFormed p) (sym assoc) wf in
+  let bd : Bounded R (length t) = λ a b r. into-lt-a pre [] t [] R (IdBelow 0) it.0.0 a b r in
+  let nb : parts_below img.0 (length t) ≡ true = node-below R (length t) bd n img.0 img.1 in
+  let wt1 : WellFormed t1 = subst (λ p. WellFormed p.0) (intern-is-intern_by t img.0) (intern-wf t img.0 wt nb) in
+  let r = merge-a rest (pre ++ (n ∷ [])) t1 R2 it3 d2 wf2 wt1 in
+  (r.0, r.1, subst (λ p. Into p [] r.0 [] r.1 (IdBelow 0)) assoc r.2,
+   prefix-trans t t1 r.0 (keeps-intern_by same_node img.0 t) r.3, r.4,
+   sub-trans R R2 r.1 (sub-ext R (intern_by same_node n pre).0 (intern_by same_node img.0 t).0) r.5)
+
+-- ---- Then open ones
+
+-- The closed map, with the start's open store related to itself in the target's.
+pub lift-g : (s0 s2 sx : List Node) (g0 g1 : List gstore-GNode) (RA : HRel) → Into s2 [] sx [] RA (IdBelow 0)
+    → Sub (IdBelow (length s0)) RA → Prefix g0 g1 → Distinct same_gnode g1 → GWellFormed g0 → ClosedIn s0 g0
+    → Into s2 g0 sx g1 RA (IdBelow (length g0))
+lift-g s0 s2 sx g0 g1 RA it sb pg dg gwf ci =
+  let gat : (h1 h2 : ℕ) → IdBelow (length g0) h1 h2 → gat_rel RA (IdBelow (length g0)) (get_elem? g0 h1) (get_elem? g1 h2) =
+    λ h1 h2 r. subst (λ h. gat_rel RA (IdBelow (length g0)) (get_elem? g0 h1) (get_elem? g1 h)) r.0
+      (gat_rel-mono (IdBelow (length s0)) RA (IdBelow (length g0)) (IdBelow (length g0)) sb (sub-refl (IdBelow (length g0)))
+        (get_elem? g0 h1) (get_elem? g1 h1) (gat-id s0 g0 g1 pg gwf ci h1 r.1)) in
+  (((it.0.0.0, gat, it.0.0.2, it.0.0.3, id-func (length g0), id-inj (length g0)),
+    it.0.1, it.0.2, distinct-prefix same_gnode g0 g1 pg dg, dg),
+   it.1, id-total (length g0))
+
+-- Interning the open nodes `rest` of a distinct, well-formed `pre ++ rest`, each renamed, into `t`.
+pub merge-g : (rest pre t : List gstore-GNode) (s1 s2 : List Node) (RA RG : HRel) → Into s1 pre s2 t RA RG
+    → Distinct same_gnode (pre ++ rest) → GWellFormed (pre ++ rest) → ClosedIn s1 (pre ++ rest) → GWellFormed t → ClosedIn s2 t
+    → (t2 : List gstore-GNode) × (RG2 : HRel) × Into s1 (pre ++ rest) s2 t2 RA RG2 × Prefix t t2 × GWellFormed t2
+      × ClosedIn s2 t2 × Sub RG RG2
+merge-g [] pre t s1 s2 RA RG it d wf ci wt ct =
+  (t, RG, subst (λ p. Into s1 p s2 t RA RG) (sym (append-nil pre)) it, prefix-refl t, wt, ct, sub-refl RG)
+merge-g (m ∷ rest) pre t s1 s2 RA RG it d wf ci wt ct =
+  let at2 : get_elem? (pre ++ (m ∷ rest)) (length pre) ≡ some m = at_back pre (m ∷ rest) (length pre) 0 (omega) in
+  let img = gnode-image RA RG (length s1) (length pre) it.1 it.2 m (length pre) (ci (length pre) m at2) (wf (length pre) m at2)
+    (omega) in
+  let it2 = into-intern_g s1 pre s2 t RA RG m img.0 it img.1 in
+  let fr = fresh-intern same_gnode same_gnode-eq same_gnode-refl pre rest m d in
+  let RG2 : HRel = Ext RG (intern_g m pre).0 (intern_g img.0 t).0 in
+  let t1 : List gstore-GNode = (intern_g img.0 t).1 in
+  let it3 : Into s1 (pre ++ (m ∷ [])) s2 t1 RA RG2 = subst (λ p. Into s1 p s2 t1 RA RG2) fr.1 it2 in
+  let assoc : (pre ++ (m ∷ [])) ++ rest ≡ pre ++ (m ∷ rest) = append_assoc pre (m ∷ []) rest in
+  let d2 : Distinct same_gnode ((pre ++ (m ∷ [])) ++ rest) = subst (λ p. Distinct same_gnode p) (sym assoc) d in
+  let wf2 : GWellFormed ((pre ++ (m ∷ [])) ++ rest) = subst (λ p. GWellFormed p) (sym assoc) wf in
+  let ci2 : ClosedIn s1 ((pre ++ (m ∷ [])) ++ rest) = subst (λ p. ClosedIn s1 p) (sym assoc) ci in
+  let ba : Bounded RA (length s2) = λ a b r. into-lt-a s1 pre s2 t RA RG it.0.0 a b r in
+  let bg : Bounded RG (length t) = λ a b r. into-lt-g s1 pre s2 t RA RG it.0.0 a b r in
+  let nb = gnode-below RA RG (length s2) (length t) ba bg m img.0 img.1 in
+  let wt1 : GWellFormed t1 = intern_g-gwf t img.0 wt nb.0 in
+  let ct1 : ClosedIn s2 t1 = closedin-intern s2 t img.0 ct nb.1 in
+  let r = merge-g rest (pre ++ (m ∷ [])) t1 s1 s2 RA RG2 it3 d2 wf2 ci2 wt1 ct1 in
+  (r.0, r.1, subst (λ p. Into s1 p s2 r.0 RA r.1) assoc r.2,
+   prefix-trans t t1 r.0 (keeps-intern_by same_gnode img.0 t) r.3, r.4, r.5,
+   sub-trans RG RG2 r.1 (sub-ext RG (intern_g m pre).0 (intern_g img.0 t).0) r.6)
+
+-- ---- The common extension
+
+-- Two interned, well-formed extensions `(s1, g1)` and `(s2, g2)` of `(s0, g0)` have a common extension
+-- `(sx, gx)`: it extends `(s1, g1)`, so that maps in by the identity (`into-id`), and `(s2, g2)` maps
+-- into it by a correspondence that is the identity on the start.
+pub common-ext : (s0 s1 s2 : List Node) (g0 g1 g2 : List gstore-GNode) → Prefix s0 s1 → Prefix s0 s2 → Prefix g0 g1
+    → Prefix g0 g2 → Distinct same_node s1 → Distinct same_node s2 → Distinct same_gnode g1 → Distinct same_gnode g2
+    → WellFormed s1 → WellFormed s2 → GWellFormed g1 → GWellFormed g2 → ClosedIn s0 g0 → ClosedIn s1 g1 → ClosedIn s2 g2
+    → (sx : List Node) × (gx : List gstore-GNode) × (RA : HRel) × (RG : HRel) × Prefix s1 sx × Prefix g1 gx × WellFormed sx
+      × GWellFormed gx × ClosedIn sx gx × Into s2 g2 sx gx RA RG × Sub (IdBelow (length s0)) RA × Sub (IdBelow (length g0)) RG
+common-ext s0 s1 s2 g0 g1 g2 p1 p2 q1 q2 d1 d2 e1 e2 w1 w2 v1 v2 c0 c1 c2 =
+  let w0 : WellFormed s0 = wf-prefix s0 s1 p1 w1 in
+  let v0 : GWellFormed g0 = gwf-prefix g0 g1 q1 v1 in
+  let dn : Distinct same_gnode [] = λ i j a b ai bj e. absurd (omega (at-lt [] i a ai)) in
+  let vn : GWellFormed [] = λ h n e. absurd (omega (at-lt [] h n e)) in
+  let cn : ClosedIn s0 [] = λ h m e. absurd (omega (at-lt [] h m e)) in
+  let start : Into s0 [] s1 [] (IdBelow (length s0)) (IdBelow 0) = into-id s0 s1 [] [] p1 (prefix-refl []) d1 dn w0 vn cn in
+  let ra = merge-a p2.0 s0 s1 (IdBelow (length s0)) start (subst (λ p. Distinct same_node p) p2.1 d2)
+    (subst (λ p. WellFormed p) p2.1 w2) w1 in
+  let ita : Into s2 [] ra.0 [] ra.1 (IdBelow 0) = subst (λ p. Into p [] ra.0 [] ra.1 (IdBelow 0)) (sym p2.1) ra.2 in
+  let itg = lift-g s0 s2 ra.0 g0 g1 ra.1 ita ra.5 q1 e1 v0 c0 in
+  let rg = merge-g q2.0 g0 g1 s2 ra.0 ra.1 (IdBelow (length g0)) itg (subst (λ p. Distinct same_gnode p) q2.1 e2)
+    (subst (λ p. GWellFormed p) q2.1 v2) (subst (λ p. ClosedIn s2 p) q2.1 c2) v1 (closedin-up s1 ra.0 g1 ra.3 c1) in
+  (ra.0, rg.0, ra.1, rg.1, ra.3, rg.3, ra.4, rg.4, rg.5, subst (λ p. Into s2 p ra.0 rg.0 ra.1 rg.1) (sym q2.1) rg.2, ra.5, rg.6)

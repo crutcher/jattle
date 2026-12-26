@@ -55,6 +55,10 @@ is a note. Then each changed crate with no record for every file (records per fi
 own, reported as a kill rate. Of those, only a survivor in a file whose current record doesn't list it
 fails; one in a file with no current record is counted in the rate and noted. Each crate's sample is
 appended to build/mutants/rates.tsv, and `--rates` sums each crate's over every run there.
+Before the budget starts, every crate to be sampled is built and tested as it is, warm, in one Bazel
+command each with its output shown, so a crate that is broken fails with its real error (#2366). A
+crate the budget then skips, or whose sample builds no mutant, is a `warning: mutant sample:` line,
+which `merge_queue.ts presubmit wait` repeats under a PASS.
 `tools/python/mutants.py NAME --count N --seed S` reruns one crate's sample, with the N and S it printed.
 """
 
@@ -473,6 +477,18 @@ def build(target, timeout, tests=()):
     return "survived"
 
 
+def warm(targets, tests):
+    """Build `targets` and run `tests` as they are, in one `bazel build` and one `bazel test`, with Bazel's
+    output shown: the sample's baseline (#2366). A crate that is broken as it is fails here with the
+    compiler's error, in place of a bare "doesn't build" from `build`, which keeps only the exit status.
+    Returns the command that failed, or None."""
+    for command in [["bazel", "build", *targets]] + ([["bazel", "test", *tests]] if tests else []):
+        print(f"$ {' '.join(command)}", flush=True)
+        if subprocess.run(command, cwd=ROOT).returncode != 0:
+            return command
+    return None
+
+
 class Run:
     """One crate's mutants, built one at a time: the verdicts, the survivors that its known-survivors
     file doesn't list, and the listed ones that are killed now."""
@@ -599,6 +615,10 @@ def rates_summary(path):
     return [(crate, *t) for crate, t in sorted(totals.items())]
 
 
+# Each line of the sample that this starts, `merge_queue.ts presubmit wait` repeats under a PASS (#2366).
+WARNING = "warning: mutant sample: "
+
+
 def sample_changed(args):
     """Presubmit's sample (#117, #1710). Each changed crate with one record for every file (NAME.txt):
     `--count` mutants, and a survivor its record doesn't list fails. Then each changed crate without
@@ -620,41 +640,59 @@ def sample_changed(args):
     gated = [n for n in names if known_path_of(n).exists()]
     rated = [n for n in names if n not in gated]
     random.Random(seed).shuffle(rated)
-    started = time.monotonic()
-    deadline = started + args.budget
     new, mains, notes, sampled, rates = [], [], [], 0, []
-    rate_started = None  # the kill rates' own budget starts with the first of those crates
+    # Loud, not a failure (#2366): a crate the budget skips, or a sample that built none, is a line that
+    # `merge_queue.ts presubmit wait` repeats under PASS, so the lane posts it with the batch. Failing
+    # would bounce a batch for its size, not its code, and a rerun meets the same budget.
+    warnings = []
+    plan = []  # (name, whole, mutants drawn, the crate's sources), in the order they are sampled
     for name in gated + rated:
         whole = name in gated
-        if whole:
-            n_draw, until = count, deadline
-        else:
-            if args.rate_count <= 0:
-                notes.append(f"{name}: skipped, since it has no record for every file and --rate-count is 0")
-                continue
-            rate_started = rate_started or time.monotonic()
-            n_draw, until = args.rate_count, min(deadline, rate_started + args.rate_budget)
-        if time.monotonic() > until:
-            notes.append(f"{name}: skipped, since the budget is spent")
+        if not whole and args.rate_count <= 0:
+            notes.append(f"{name}: skipped, since it has no record for every file and --rate-count is 0")
             continue
+        n_draw = count if whole else args.rate_count
         crate_dir, _, lines_of, rel, mutants = prepare(name)
-        mutants = pick(mutants, n_draw, seed)
+        plan.append((name, whole, n_draw, pick(mutants, n_draw, seed), crate_dir, lines_of, rel))
+    # The baseline, warm and before the budget starts (#2366): every crate to be sampled, built and
+    # tested as it is, in one Bazel command each, its output shown. Charged to the budget one crate at a
+    # time, cold since the sample runs first (#2014), it spent the whole of B60's: of 6 changed crates, 3
+    # were sampled, and those built 0 mutants.
+    tests_of = {name: ([] if args.no_tests else crate_tests(name)) + args.test for name, _, _, drawn, *_ in plan if drawn}
+    if tests_of:
+        print(f"\nThe {len(tests_of)} crate(s) to sample, built and tested as they are, before the budget starts:", flush=True)
+        failed = warm([label(n) for n in tests_of], sorted({t for ts in tests_of.values() for t in ts}))
+        if failed:
+            sys.exit(f"error: `{' '.join(failed)}` fails before any mutant is made: a crate to sample doesn't build, or "
+                     "its tests don't pass, as it is (Bazel's output is above)")
+    started = time.monotonic()
+    deadline = started + args.budget
+    rate_started = None  # the kill rates' own budget starts with the first of those crates
+    for name, whole, n_draw, mutants, crate_dir, lines_of, rel in plan:
+        if whole:
+            until = deadline
+        else:
+            rate_started = rate_started or time.monotonic()
+            until = min(deadline, rate_started + args.rate_budget)
+        if time.monotonic() > until:
+            warnings.append(f"{name}: skipped, since the budget is spent")
+            continue
         kind = "whole" if whole else ("files" if records_dir_of(name).is_dir() else "none")
         print(f"\n{name}: {len(mutants)} mutant(s){'' if whole else ' of the whole crate, for a kill rate'}, seed {seed} "
               f"(rerun: tools/python/mutants.py {name} --count {n_draw} --seed {seed})", flush=True)
         if not mutants:
             continue
         target = label(name)
-        tests = ([] if args.no_tests else crate_tests(name)) + args.test
-        if build(target, args.timeout, tests) != "survived":
-            sys.exit(f"error: {target} doesn't build, or its tests don't pass, as it is")
+        tests = tests_of[name]
         known = Known.load(name, crate_dir)
         run = Run(name, known)
         sampled += 1
         if not run_mutants(run, target, mutants, lines_of, rel, args.timeout, tests, until):
             return 130
         report(run, lines_of, rel)
-        if run.not_run:
+        if run.not_run and not run.verdicts:
+            warnings.append(f"{name}: none of its {run.not_run} mutant(s) built, since the budget is spent")
+        elif run.not_run:
             notes.append(f"{name}: {run.not_run} of its mutants not built, since the budget is spent")
         # A crate with one record fails on every unlisted survivor; another, only on one in a file
         # whose record is current.
@@ -688,6 +726,8 @@ def sample_changed(args):
               + ("" if row["kind"] == "whole" else f", from the whole crate ({'per-file records' if row['kind'] == 'files' else 'no record yet'})"))
     for note in notes:
         print(f"  note: {note}")
+    for warning in warnings:
+        print(f"{WARNING}{warning}")
     if mains:
         print(f"\n{len(mains)} survivor(s) that {args.changed} has too, in a file this head doesn't change, so not "
               "failed; file each, or record it:")

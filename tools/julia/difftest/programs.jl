@@ -37,8 +37,9 @@ refused_conversion(e, m) = e isa MethodError && any(t -> e.f === t, (Float64, In
 
 # A program run in a fresh module, its `print` and `println` writing to a buffer: its outcome, then
 # what it printed. The buffer's `:module` is the program's, so that its names print as in Main, as
-# `julia FILE` prints them (`S`, not `Main.anonymous.S`, #740). An exception's name stands for it; Julia's own errors that M4 reports as
-# unsupported (ArgumentError, a value of another type) are `Unsupported`.
+# `julia FILE` prints them (`S`, not `Main.anonymous.S`, #740). An exception's name stands for it, an
+# `ArgumentError`'s with its message (#2341); Julia's own errors that M4 reports as unsupported (a value of
+# another type) are `Unsupported`.
 function run(t)
     m = Module()
     io = IOBuffer()
@@ -65,7 +66,9 @@ function run(t)
         e isa BoundsError ? :BoundsError : e isa FieldError ? :FieldError : e isa DomainError ? :DomainError :
         e isa StringIndexError ? :StringIndexError : e isa Base.InvalidCharError ? :InvalidCharError :
         e isa Base.CodePointError ? :CodePointError :
-        e isa ArgumentError ? :Unsupported : e isa ErrorException ? :ErrorException : rethrow()
+        # The float power's stand-in is `Unsupported`; any other `ArgumentError` its message in hex (#2341).
+        e isa ArgumentError ? (e.msg == "a float power" ? :Unsupported : Symbol("ArgumentError:" * bytes2hex(codeunits(e.msg)))) :
+        e isa ErrorException ? :ErrorException : rethrow()
     end
     printed = take!(io)
     shown = threw ? string(result) : show_value(result)

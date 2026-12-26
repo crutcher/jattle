@@ -29,7 +29,8 @@ from RattleGenerated.Prelude use min
 from Rattle.base.specs use Value, bool, int, nothing, ok, thrown, symbol
 from native.Bool use eqb
 from std.Bool use not, ◌&&◌
-from Rattle.ast.specs use Lit
+from Rattle.ast.specs use Lit, int as lit_int
+from Rattle.syntax.specs.Literal use IntLiteral
 from Rattle.lower.specs.Desugar use PType, tname, tcurly, tva_any, tva, tcore, is_intrinsic
 from Rattle.syntax.types use tree-Head as Head, Call, Block, Toplevel, Comparison, Token as HeadToken, Tuple, Ref, Parameters, Curly, StringLit
 from text.TextBytes use bytes
@@ -40,11 +41,12 @@ from Rattle.ir.specs use main, base, core
 from Rattle.ir.specs.Linear use
     LOperand, l_slot, l_temp, l_global, l_literal, l_to_slot, l_to_global, LTarget, l_rhs_atom, LStmt, l_call, l_atom,
     l_assign, l_goto, l_gotoifnot, l_ret, l_unreachable, l_newvar, Item, item, label, Linear, l_declare_function,
-    l_define_method, l_latestworld, l_declare_type, l_declare_struct, l_new_struct
+    l_define_method, l_latestworld, l_declare_type, l_declare_struct, l_new_struct, l_declare_const
 from Rattle.lower.specs.Scopes use
     Res, r_lit, r_quoted, r_head, r_app, r_kw, slot, global, set_slot, set_global, block, init, r_seq, void, r_destructure, loop,
     take_slot, take_global, r_elem, r_fn_decl, r_method, r_type_decl, r_struct_decl, r_new
-from Rattle.lower.specs.Scopes use r_core, r_ssa_let, r_ssa_ref, r_closure, r_more, r_bad
+from Rattle.lower.specs.Scopes use r_core, r_ssa_let, r_ssa_ref, r_closure, r_more, r_bad, r_const, r_top
+from Rattle.lower.specs.Desugar use const_ssa
 from Rattle.types.specs.Typeof use type_value
 from Rattle.eval.specs.EvalIr use core_value
 use Rattle.eval.specs.Eval as e
@@ -317,12 +319,43 @@ core_callable f = not (same f (bytes "kwcall") || same f (bytes "apply_type") ||
 abbrev pub core_callee : Bool → List ℕ → List ℕ
 core_callee t f = cond (t && is_intrinsic f) (bytes "Core.Intrinsics." ++ f) f
 
+-- ---- `new` in an inner constructor (#1700)
+--
+-- Desugar gives `new(a…)` in a constructor of a struct of `k` fields as `Core.#new(k, #ctor-self#, a…)`.
+-- With `k` values, each is converted to its field's type, `Base.convert(Core.fieldtype(T, i), a)` with `T`
+-- the constructor's own type, then `new_struct` of `T` and them, as JuliaLowering's `new` (which converts
+-- only a typed field's value; `convert(Any, x)` is `x`). Any other count isn't supported: fewer is a
+-- partial instance, more Julia's `ArgumentError`.
+
+-- The values from field `i` on, each converted to its field's type.
+abbrev pub conv_ops : LOperand → ℕ → List LOperand → Build → List LOperand × Build
+conv_ops t i [] b = ([], b)
+conv_ops t i (x ∷ xs) b =
+  let f = emit (l_call (l_global core (bytes "fieldtype") ∷ t ∷ l_literal (int i) ∷ [])) b in
+  let v = emit (l_call (l_global base (bytes "convert") ∷ f.0 ∷ x ∷ [])) f.1 in
+  let r = conv_ops t (sat_add i 1) xs v.1 in (v.0 ∷ r.0, r.1)
+
+-- The type's operand, then the values: the new instance.
+abbrev pub new_ops : List LOperand → Build → LOperand × Build
+new_ops (t ∷ xs) b = let r = conv_ops t 1 xs b in emit (l_new_struct (t ∷ r.0)) r.1
+new_ops [] b = unsupported b
+
+abbrev pub new_node : (Ctx → Res → Build → LOperand × Build) → Ctx → List Res → Build → LOperand × Build
+new_node go c (r_lit (lit_int neg l) ∷ args) b = cond (not neg && eqb (length args) (suc (IntLiteral.value l)))
+  (let r = values go c args b in new_ops r.0 r.1) (unsupported b)
+new_node go c other b = unsupported b
+
 -- `Core.f(args…)` (#1235), a call that `desugar` makes (`where`'s `Core.TypeVar` and `Core.UnionAll`, and
 -- an intrinsic's path, #1595): the arguments' values, then the builtin's call, its callee in the call
 -- itself, as 1.14 lowers one; at top level an intrinsic by its path (`core_callee`, #1648).
 abbrev pub core_call : (Ctx → Res → Build → LOperand × Build) → Ctx → List ℕ → List Res → Build → LOperand × Build
-core_call go c f args b = cond (core_callable f)
-  (let r = values go c args b in emit (l_call (l_global core (core_callee (Ctx.toplevel c) f) ∷ r.0)) r.1) (unsupported b)
+core_call go c f args b = cond (same f (bytes "#new")) (new_node go c args b) (cond (core_callable f)
+  (let r = values go c args b in emit (l_call (l_global core (core_callee (Ctx.toplevel c) f) ∷ r.0)) r.1) (unsupported b))
+
+-- `Base.f(args…)` (#2351), a call that `desugar` makes (a typed `const`'s `Base.convert`): the arguments'
+-- values, then the call, its callee in the call itself, as 1.14 lowers one.
+abbrev pub top_call : (Ctx → Res → Build → LOperand × Build) → Ctx → List ℕ → List Res → Build → LOperand × Build
+top_call go c f args b = let r = values go c args b in emit (l_call (l_global base f ∷ r.0)) r.1
 
 -- A call's callee: a global of Main, or a local that holds a function (#745), such as a method's own
 -- `#self#`, or a global of Core (#1235), or a value bound to a name (`r_ssa_ref`), as `desugar` binds a
@@ -331,6 +364,7 @@ abbrev pub call_node : (Ctx → Res → Build → LOperand × Build) → Ctx →
 call_node go c (global f ∷ args) b = call_read go c (l_global main f) args b
 call_node go c (slot k ∷ args) b = call_read go c (l_slot (sat_add k 1)) args b
 call_node go c (r_core f ∷ args) b = core_call go c f args b
+call_node go c (r_top f ∷ args) b = top_call go c f args b
 call_node go c (r_ssa_ref x ∷ args) b = elim (ssa_op x (Ctx.ssa c)) [ | some o ↦ call_read go c o args b | none ↦ unsupported b ]
 call_node go c other b = unsupported b
 
@@ -723,6 +757,15 @@ sup_operand none b = (l_global core (bytes "Any"), b)
 abbrev pub type_decl_node : List ℕ → Option (List ℕ) → Build → LOperand × Build
 type_decl_node t s b = let so = sup_operand s b in (nothing_op, emit_ (l_declare_type t so.0) so.1)
 
+-- `const x = v` (#1867), given the value's operand: `x` declared constant to it, and the world advanced,
+-- as 1.14 lowers `Core.declare_const`; the value is the statement's.
+abbrev pub const_emit : List ℕ → LOperand → Build → LOperand × Build
+const_emit x o b = (o, emit_ l_latestworld (emit_ (l_declare_const x o) b))
+
+-- The value bound to `const_ssa`, which desugaring binds around the declaration.
+abbrev pub const_node : Ctx → List ℕ → Build → LOperand × Build
+const_node c x b = elim (ssa_op const_ssa (Ctx.ssa c)) [ | some o ↦ const_emit x o b | none ↦ unsupported b ]
+
 -- A method's `define_method` (its types; its body the next of the program's), and the world advanced.
 -- A call method (#1850) has no name, and its types start with the callee's, so it takes one argument
 -- per type (a count saturated as the other is, `sat_add … 0`).
@@ -761,19 +804,25 @@ abbrev pub any_flag : List Bool → Bool
 any_flag [] = false
 any_flag (c ∷ cs) = c || any_flag cs
 
+-- A struct's default constructors (#740), as `_defaultctors` defines them: `t(x::T…) = new(t, x…)`, and
+-- when a field's type isn't `Any`, the converting `t(x…)`. A struct with a constructor in its body has
+-- none (#1700).
+abbrev pub default_ctors : ℕ → List ℕ → List (List ℕ) → List (Option PType) → Build → Build
+default_ctors at t ns ts b1 =
+  let b2 = method_def t at (bytes "#self#" ∷ ns) ts (r_new t ns []) b1 in
+  cond (any_flag (conv_flags ts)) (method_def t at (bytes "#self#" ∷ ns) (replicate (length ts) none) (r_new t ns (conv_flags ts)) b2) b2
+
 -- `struct t <: s … end` (#740): its fields' types as a method's parameters' (`type_ops`), then the
--- struct declared, as `resolve_typegroup` and `declare_const` do, the world advanced; then its default
--- constructors, as `_defaultctors` defines them: `t(x::T…) = new(t, x…)`, and when a field's type isn't
--- `Any`, the converting `t(x…)`, each typed field `convert`ed to its `fieldtype` (Julia's tests `isa`
--- first, but `convert` gives a value of its type unchanged); the value `nothing`.
-abbrev pub struct_decl_node : ℕ → List ℕ → Option (List ℕ) → Bool → List (List ℕ) → List (Option PType) → Build → LOperand × Build
-struct_decl_node at t s m ns ts b =
+-- struct declared, as `resolve_typegroup` and `declare_const` do, the world advanced; then, unless its body
+-- has a constructor (`dc` false, #1700), its default constructors (`default_ctors`), each typed field of
+-- the converting one `convert`ed to its `fieldtype` (Julia's tests `isa` first, but `convert` gives a value
+-- of its type unchanged); the value `nothing`.
+abbrev pub struct_decl_node : ℕ → List ℕ → Option (List ℕ) → Bool → List (List ℕ) → List (Option PType) → Bool → Build → LOperand × Build
+struct_decl_node at t s m ns ts dc b =
   let so = sup_operand s b in
   let to = type_ops ts so.1 in
   let b1 = emit_ l_latestworld (emit_ (l_declare_struct t so.0 m ns to.0 []) to.1) in
-  let b2 = method_def t at (bytes "#self#" ∷ ns) ts (r_new t ns []) b1 in
-  (nothing_op, cond (any_flag (conv_flags ts))
-    (method_def t at (bytes "#self#" ∷ ns) (replicate (length ts) none) (r_new t ns (conv_flags ts)) b2) b2)
+  (nothing_op, cond dc (default_ctors at t ns ts b1) b1)
 
 -- ---- Closures (#1578)
 --
@@ -875,6 +924,7 @@ cmp (suc n) c (r_lit l) b = literal l b
 -- `:x` (#740): the symbol, a literal.
 cmp (suc n) c (r_quoted x) b = (l_literal (symbol x), b)
 cmp (suc n) c (r_core x) b = core_op x b
+cmp (suc n) c (r_top x) b = (l_global base x, b)
 cmp (suc n) c (slot k) b = emit (l_atom (l_slot (sat_add k 1))) b
 cmp (suc n) c (global x) b = read_global x c b
 cmp (suc n) c (set_slot k v) b = assigned (l_to_slot (sat_add k 1)) (cmp n c v b)
@@ -897,7 +947,8 @@ cmp (suc n) c r_elem b = (Ctx.elem c, b)
 cmp (suc n) c (take_global x) b = (nothing_op, emit_ (l_assign (l_to_global main x) (l_rhs_atom (Ctx.elem c))) b)
 cmp (suc n) c (r_fn_decl f) b = fn_decl_node f b
 cmp (suc n) c (r_type_decl t s) b = type_decl_node t s b
-cmp (suc n) c (r_struct_decl at t s m ns ts) b = struct_decl_node at t s m ns ts b
+cmp (suc n) c (r_const x) b = const_node c x b
+cmp (suc n) c (r_struct_decl at t s m ns ts dc) b = struct_decl_node at t s m ns ts dc b
 cmp (suc n) c (r_new t ns cs) b = let tr = main_read t b in let fs = new_fields t 1 2 ns cs tr.1 in emit (l_new_struct (tr.0 ∷ fs.0)) fs.1
 cmp (suc n) c (r_method f at ns ts body) b = method_node f at ns ts body b
 cmp (suc n) c (r_closure t at ns ts cs body) b = closure_node t at ns ts cs body b

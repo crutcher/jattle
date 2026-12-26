@@ -23,12 +23,13 @@ from std.Option use Option, some, none
 from std.Path use refl, ◌≡◌, ◌∙◌, sym, subst
 from text.TextBytes use bytes
 from Rattle.base.specs use ok, thrown, bool, int
-from Rattle.ast.specs use Lit
+from Rattle.ast.specs use Lit, int as lit_int
+from Rattle.syntax.specs.Literal use IntLiteral
 from Rattle.ir.specs use main, base, core, CodeInfo, slot_ok
 from Rattle.ir.specs.Lemmas.WellFormed use op_slots, ops_slots, rhs_slots, stmt_slots, stmts_slots
 from Rattle.ir.specs.Linear use
     LOperand, l_slot, l_temp, l_global, l_literal, LStmt, l_call, l_atom, l_assign, l_goto, l_gotoifnot, l_ret, l_unreachable,
-    l_newvar, l_isdefined, l_define_method, l_declare_struct, l_new_struct, l_declare_type, l_declare_function, l_latestworld,
+    l_newvar, l_isdefined, l_define_method, l_declare_struct, l_new_struct, l_declare_type, l_declare_const, l_reserve_struct, l_fill_struct, l_declare_function, l_latestworld,
     l_rhs_atom, l_rhs_call, LRhs, l_to_slot, l_to_global, LTarget, Item, item, label, stmt, stmts, operand, operands, rhs, Linear,
     renumber, tables
 from Rattle.lower.crate.proofs.Operands use cond-of
@@ -36,7 +37,7 @@ from Rattle.syntax.types use tree-Head as Head, Call, Block, Toplevel, Compariso
 from Rattle.lexer.types use AmpAmp, BarBar, KwIf, KwElseif, KwWhile, KwBreak, KwContinue, KwReturn, Dot
 from Rattle.syntax.specs.Classes use same_head
 from Rattle.lexer.specs.Lex use same
-from Rattle.lower.specs.Desugar use PType, tname, tcurly, tva_any, tva, tcore
+from Rattle.lower.specs.Desugar use PType, tname, tcurly, tva_any, tva, tcore, const_ssa
 from Rattle.lower.specs.Scopes use Res
 from Rattle.eval.specs.EvalIr use core_value
 use Rattle.eval.specs.Eval as e
@@ -68,6 +69,9 @@ l_slots n (l_ret x) = lop_slots n x
 l_slots n (l_newvar s) = slot_ok n s
 l_slots n (l_isdefined s) = slot_ok n s
 l_slots n (l_declare_type t s) = lop_slots n s
+l_slots n (l_declare_const x s) = lop_slots n s
+l_slots n (l_reserve_struct t s m fs) = lop_slots n s
+l_slots n (l_fill_struct x xs) = lop_slots n x && lops_slots n xs
 l_slots n (l_declare_struct t s m fs xs ps) = lop_slots n s && lops_slots n xs && lops_slots n ps
 l_slots n (l_new_struct xs) = lops_slots n xs
 l_slots n (l_define_method f xs k) = lops_slots n xs
@@ -100,6 +104,9 @@ l_slots-stmt n ts ls (l_assign (l_to_global m x) r) = lrhs-rhs n ts r
 l_slots-stmt n ts ls (l_gotoifnot x l) = lop-op n ts x
 l_slots-stmt n ts ls (l_ret x) = lop-op n ts x
 l_slots-stmt n ts ls (l_declare_type t s) = lop-op n ts s
+l_slots-stmt n ts ls (l_declare_const x s) = lop-op n ts s
+l_slots-stmt n ts ls (l_reserve_struct t s m fs) = lop-op n ts s
+l_slots-stmt n ts ls (l_fill_struct x xs) = λ i. lop-op n ts x i && lops-ops n ts xs i
 l_slots-stmt n ts ls (l_declare_struct t s m fs xs ps) = λ i. (lop-op n ts s i && lops-ops n ts xs i) && lops-ops n ts ps i
 l_slots-stmt n ts ls (l_new_struct xs) = lops-ops n ts xs
 l_slots-stmt n ts ls (l_define_method f xs k) = lops-ops n ts xs
@@ -156,6 +163,11 @@ l_slots-mono m m' (l_ret x) le h = lop-mono m m' x le h
 l_slots-mono m m' (l_newvar s) le h = slot_ok-mono m m' s le h
 l_slots-mono m m' (l_isdefined s) le h = slot_ok-mono m m' s le h
 l_slots-mono m m' (l_declare_type t s) le h = lop-mono m m' s le h
+l_slots-mono m m' (l_declare_const x s) le h = lop-mono m m' s le h
+l_slots-mono m m' (l_reserve_struct t s md fs) le h = lop-mono m m' s le h
+l_slots-mono m m' (l_fill_struct x xs) le h =
+  and-both (lop_slots m' x) (lops_slots m' xs) (lop-mono m m' x le (and-l (lop_slots m x) (lops_slots m xs) h))
+    (lops-mono m m' xs le (and-r (lop_slots m x) (lops_slots m xs) h))
 l_slots-mono m m' (l_declare_struct t s md fs xs ps) le h =
   let hl = and-l (lop_slots m s && lops_slots m xs) (lops_slots m ps) h in
   and-both (lop_slots m' s && lops_slots m' xs) (lops_slots m' ps)
@@ -244,7 +256,7 @@ slots_in n (sc.r_new t ns cs) = leb (length ns) (n - 1)
 slots_in n (sc.r_method f at ns ts body) = slots_in (length ns) body && leb (lw.sat_add (length ts) 1) (length ns)
 slots_in n (sc.r_closure t at ns ts cs body) = slots_in (length ns) body && leb (lw.sat_add (length ts) 1) (length ns)
 slots_in n (sc.r_more t a at ns ts cs body) = slots_in (length ns) body && leb (lw.sat_add (length ts) 1) (length ns)
-slots_in n (sc.r_struct_decl at t s m ns ts) = leb (length ts) (length ns)
+slots_in n (sc.r_struct_decl at t s m ns ts dc) = leb (length ts) (length ns)
 slots_in n (sc.r_app f a) = slots_in n f && slots_in n a
 slots_in n (sc.loop l it body) = slots_in n it && slots_in n body
 slots_in n (sc.r_seq x y) = slots_in n x && slots_in n y
@@ -508,6 +520,15 @@ ssa_op-ns x (p ∷ ps) h =
   cond-of (λ o. opt_ns o ≡ true) (same p.0 x) (some p.1) (lw.ssa_op x ps) (and-l (not_slot p.1) (ssa_ns ps) h)
     (ssa_op-ns x ps (and-r (not_slot p.1) (ssa_ns ps) h))
 
+-- `const x = v` (#1867), given the value's operand, if it is bound: `declare_const` and `latestworld`.
+pub const-ok : (S : ℕ) (x : List ℕ) (o : Option LOperand) → opt_ns o ≡ true
+    → Code S (λ b. elim o [ | some p ↦ lw.const_emit x p b | none ↦ lw.unsupported b ])
+const-ok S x (some p) h b e =
+  let b1 = lw.emit_ (l_declare_const x p) b in
+  (h, fine-then S b b1 (lw.emit_ l_latestworld b1) (emit-fine S (l_declare_const x p) b e (ns-lop (S + lw.Build.extra b) p h))
+    (emit-fine S l_latestworld b1 e refl))
+const-ok S x none h b e = unsupported-ok S b e
+
 pub ssa_ref-ok : (S : ℕ) (o : Option LOperand) → opt_ns o ≡ true → Code S (λ b. elim o [ | some p ↦ (p, b) | none ↦ lw.unsupported b ])
 ssa_ref-ok S (some p) h b e = (h, fine-refl S b e)
 ssa_ref-ok S none h b e = unsupported-ok S b e
@@ -658,11 +679,45 @@ values-call-ok go ih c cc f hf args hs b e =
   let R : LOperand × lw.Build = lw.call_of f r.0 r.1 in
   ok-then S b r.1 R hr.1 (call_of-ok S f r.0 r.1 hr.1.0.1 hf hr.0)
 
+-- `new(…)` in an inner constructor (#1700): each value converted, then the instance.
+pub conv_ops-ok : (S : ℕ) (t : LOperand) (i : ℕ) (xs : List LOperand) (b : lw.Build) → lw.Build.extra b ≤ lw.top
+    → not_slot t ≡ true → all_not_slot xs ≡ true → Oks S b (lw.conv_ops t i xs b)
+conv_ops-ok S t i [] b e ht hx = (refl, fine-refl S b e)
+conv_ops-ok S t i (x ∷ xs) b e ht hx =
+  let f = lw.emit (l_call (l_global core (bytes "fieldtype") ∷ t ∷ l_literal (int i) ∷ [])) b in
+  let hf = emit-ok S (l_call (l_global core (bytes "fieldtype") ∷ t ∷ l_literal (int i) ∷ [])) b e
+    (grind (ns-lop (S + lw.Build.extra b) t ht)) in
+  let v = lw.emit (l_call (l_global base (bytes "convert") ∷ f.0 ∷ x ∷ [])) f.1 in
+  let hv = emit-ok S (l_call (l_global base (bytes "convert") ∷ f.0 ∷ x ∷ [])) f.1 hf.1.0.1
+    (grind (ns-lop (S + lw.Build.extra f.1) f.0 hf.0, ns-lop (S + lw.Build.extra f.1) x (grind (hx)))) in
+  let r = conv_ops-ok S t (lw.sat_add i 1) xs v.1 hv.1.0.1 ht (grind (hx)) in
+  (grind (hv.0, r.0), fine-then S b f.1 (lw.conv_ops t (lw.sat_add i 1) xs v.1).1 hf.1 (fine-then S f.1 v.1 (lw.conv_ops t (lw.sat_add i 1) xs v.1).1 hv.1 r.1))
+
+pub new_ops-ok : (S : ℕ) (ops : List LOperand) (b : lw.Build) → lw.Build.extra b ≤ lw.top → all_not_slot ops ≡ true
+    → Ok S b (lw.new_ops ops b)
+new_ops-ok S (t ∷ xs) b e h =
+  let r = lw.conv_ops t 1 xs b in
+  let hr = conv_ops-ok S t 1 xs b e (grind (h)) (grind (h)) in
+  let R : LOperand × lw.Build = lw.emit (l_new_struct (t ∷ r.0)) r.1 in
+  ok-then S b r.1 R hr.1 (emit-ok S (l_new_struct (t ∷ r.0)) r.1 hr.1.0.1 (ns-lops (S + lw.Build.extra r.1) (t ∷ r.0) (grind (h, hr.0))))
+new_ops-ok S [] b e h = unsupported-ok S b e
+
+pub new_node-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c
+    → (args : List Res) → all_in (lw.Ctx.slots c) args ≡ true → Code (lw.Ctx.slots c) (lw.new_node go c args)
+new_node-ok go ih c cc (sc.r_lit (lit_int neg l) ∷ args) hs b e =
+  let S = lw.Ctx.slots c in
+  let r = lw.values go c args b in
+  let hr = values-ok go ih c cc args (and-r (slots_in S (sc.r_lit (lit_int neg l))) (all_in S args) hs) b e in
+  cond-of (Ok S b) (not neg && eqb (length args) (suc (IntLiteral.value l))) _ _
+    (ok-then S b r.1 (lw.new_ops r.0 r.1) hr.1 (new_ops-ok S r.0 r.1 hr.1.0.1 hr.0)) (unsupported-ok S b e)
+new_node-ok go ih c cc other hs b e = unsupported-ok (lw.Ctx.slots c) b e
+
 pub core_call-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (f : List ℕ)
     → (args : List Res) → all_in (lw.Ctx.slots c) args ≡ true → Code (lw.Ctx.slots c) (lw.core_call go c f args)
 core_call-ok go ih c cc f args hs b e =
-  cond-of (Ok (lw.Ctx.slots c) b) (lw.core_callable f) _ _
-    (values-call-ok go ih c cc (l_global core (lw.core_callee (lw.Ctx.toplevel c) f)) refl args hs b e) (unsupported-ok (lw.Ctx.slots c) b e)
+  cond-of (Ok (lw.Ctx.slots c) b) (same f (bytes "#new")) _ _ (new_node-ok go ih c cc args hs b e)
+    (cond-of (Ok (lw.Ctx.slots c) b) (lw.core_callable f) _ _
+      (values-call-ok go ih c cc (l_global core (lw.core_callee (lw.Ctx.toplevel c) f)) refl args hs b e) (unsupported-ok (lw.Ctx.slots c) b e))
 
 -- A call of a callee bound to a name (#1659): its operand, which isn't a slot, read; or `unsupported`.
 pub ssa_call-ok : (go : lw.Ctx → Res → lw.Build → LOperand × lw.Build) → Go go → (c : lw.Ctx) → CtxOK c → (o : Option LOperand)
@@ -680,6 +735,7 @@ call_node-ok go ih c cc (sc.slot k ∷ args) hs b e =
   call_read-ok go ih c cc (l_slot (lw.sat_add k 1)) (λ m le. local-slot S m k (and-l (ltb k S) (all_in S args) hs) le) args
     (and-r (ltb k S) (all_in S args) hs) b e
 call_node-ok go ih c cc (sc.r_core f ∷ args) hs b e = core_call-ok go ih c cc f args (and-r true (all_in (lw.Ctx.slots c) args) hs) b e
+call_node-ok go ih c cc (sc.r_top f ∷ args) hs b e = values-call-ok go ih c cc (l_global base f) refl args (and-r true (all_in (lw.Ctx.slots c) args) hs) b e
 call_node-ok go ih c cc (sc.r_ssa_ref x ∷ args) hs b e =
   ssa_call-ok go ih c cc (lw.ssa_op x (lw.Ctx.ssa c)) (ssa_op-ns x (lw.Ctx.ssa c) cc.2) args
     (and-r (slots_in (lw.Ctx.slots c) (sc.r_ssa_ref x)) (all_in (lw.Ctx.slots c) args) hs) b e
@@ -1168,9 +1224,21 @@ method_def-fine S f at ns ts body hb hn b e =
   let R : lw.Build = lw.emit_ l_latestworld b3 in
   fine-then S b to.1 R hto.1 (fine-then S to.1 b2 R f2 (fine-then S b2 b3 R f3 (emit-fine S l_latestworld b3 hto.1.0.1 refl)))
 
-pub struct_decl-ok : (S : ℕ) (at : ℕ) (t : List ℕ) (s : Option (List ℕ)) (m : Bool) (ns : List (List ℕ)) (ts : List (Option PType))
-    → leb (length ts) (length ns) ≡ true → Code S (lw.struct_decl_node at t s m ns ts)
-struct_decl-ok S at t s m ns ts hl b e =
+pub default_ctors-ok : (S : ℕ) (at : ℕ) (t : List ℕ) (ns : List (List ℕ)) (ts : List (Option PType))
+    → leb (length ts) (length ns) ≡ true → Stays S (lw.default_ctors at t ns ts)
+default_ctors-ok S at t ns ts hl b1 e =
+  let ns1 = bytes "#self#" ∷ ns in
+  let hnew : slots_in (length ns1) (sc.r_new t ns []) ≡ true = grind in
+  let b2 = lw.method_def t at ns1 ts (sc.r_new t ns []) b1 in
+  let f2 = method_def-fine S t at ns1 ts (sc.r_new t ns []) hnew (grind (hl)) b1 e in
+  let hnew2 : slots_in (length ns1) (sc.r_new t ns (lw.conv_flags ts)) ≡ true = grind in
+  let f3 = method_def-fine S t at ns1 (replicate (length ts) none) (sc.r_new t ns (lw.conv_flags ts)) hnew2 (grind (hl, lengths)) b2 f2.0.1 in
+  let R : lw.Build = cond (lw.any_flag (lw.conv_flags ts)) (lw.method_def t at ns1 (replicate (length ts) none) (sc.r_new t ns (lw.conv_flags ts)) b2) b2 in
+  fine-then S b1 b2 R f2 (cond-of (Fine S b2) (lw.any_flag (lw.conv_flags ts)) _ _ f3 (fine-refl S b2 f2.0.1))
+
+pub struct_decl-ok : (S : ℕ) (at : ℕ) (t : List ℕ) (s : Option (List ℕ)) (m : Bool) (ns : List (List ℕ)) (ts : List (Option PType)) (dc : Bool)
+    → leb (length ts) (length ns) ≡ true → Code S (lw.struct_decl_node at t s m ns ts dc)
+struct_decl-ok S at t s m ns ts dc hl b e =
   let so = lw.sup_operand s b in
   let hso = sup_operand-ok S s b e in
   let to = lw.type_ops ts so.1 in
@@ -1185,15 +1253,9 @@ struct_decl-ok S at t s m ns ts hl b e =
           (and-both (lop_slots (S + lw.Build.extra to.1) so.0) (lops_slots (S + lw.Build.extra to.1) to.0)
             (ns-lop (S + lw.Build.extra to.1) so.0 hso.0) (ns-lops (S + lw.Build.extra to.1) to.0 hto.0)) refl))
       (emit-fine S l_latestworld b0 et refl) in
-  let ns1 = bytes "#self#" ∷ ns in
-  let hnew : slots_in (length ns1) (sc.r_new t ns []) ≡ true = grind in
-  let b2 = lw.method_def t at ns1 ts (sc.r_new t ns []) b1 in
-  let f2 = method_def-fine S t at ns1 ts (sc.r_new t ns []) hnew (grind (hl)) b1 et in
-  let hnew2 : slots_in (length ns1) (sc.r_new t ns (lw.conv_flags ts)) ≡ true = grind in
-  let f3 = method_def-fine S t at ns1 (replicate (length ts) none) (sc.r_new t ns (lw.conv_flags ts)) hnew2 (grind (hl, lengths)) b2 f2.0.1 in
-  let R : lw.Build = cond (lw.any_flag (lw.conv_flags ts)) (lw.method_def t at ns1 (replicate (length ts) none) (sc.r_new t ns (lw.conv_flags ts)) b2) b2 in
-  (refl, fine-then S b so.1 R hso.1 (fine-then S so.1 to.1 R hto.1 (fine-then S to.1 b1 R f1 (fine-then S b1 b2 R f2
-    (cond-of (Fine S b2) (lw.any_flag (lw.conv_flags ts)) _ _ f3 (fine-refl S b2 f2.0.1))))))
+  let R : lw.Build = cond dc (lw.default_ctors at t ns ts b1) b1 in
+  (refl, fine-then S b so.1 R hso.1 (fine-then S so.1 to.1 R hto.1 (fine-then S to.1 b1 R f1
+    (cond-of (Fine S b1) dc _ _ (default_ctors-ok S at t ns ts hl b1 et) (fine-refl S b1 et)))))
 
 -- `new`'s fields, field `i` in slot `k` (from 1), each within the bindings' `S`.
 pub new_fields-ok : (S : ℕ) (t : List ℕ) (i k : ℕ) (ns : List (List ℕ)) (cs : List Bool) (b : lw.Build) → lw.Build.extra b ≤ lw.top
@@ -1368,6 +1430,7 @@ cmp-slots zero c cc r hr b e = unsupported-ok (lw.Ctx.slots c) b e
 cmp-slots (suc n) c cc (sc.r_lit l) hr b e = literal-ok (lw.Ctx.slots c) l b e
 cmp-slots (suc n) c cc (sc.r_quoted x) hr b e = (refl, fine-refl (lw.Ctx.slots c) b e)
 cmp-slots (suc n) c cc (sc.r_core x) hr b e = core_op-ok (lw.Ctx.slots c) x b e
+cmp-slots (suc n) c cc (sc.r_top x) hr b e = (refl, fine-refl (lw.Ctx.slots c) b e)
 cmp-slots (suc n) c cc (sc.slot k) hr b e =
   emit-ok (lw.Ctx.slots c) (l_atom (l_slot (lw.sat_add k 1))) b e (local-slot (lw.Ctx.slots c) (lw.Ctx.slots c + lw.Build.extra b) k hr (grind))
 cmp-slots (suc n) c cc (sc.global x) hr b e = read_global-on (lw.Ctx.slots c) x c b (lw.Ctx.target c) e cc.1
@@ -1465,7 +1528,9 @@ cmp-slots (suc n) c cc (sc.r_type_decl t s) hr b e =
   let hso = sup_operand-ok S s b e in
   let R : lw.Build = lw.emit_ (l_declare_type t so.0) so.1 in
   (refl, fine-then S b so.1 R hso.1 (emit-fine S (l_declare_type t so.0) so.1 hso.1.0.1 (ns-lop (S + lw.Build.extra so.1) so.0 hso.0)))
-cmp-slots (suc n) c cc (sc.r_struct_decl at t s m ns ts) hr b e = struct_decl-ok (lw.Ctx.slots c) at t s m ns ts hr b e
+cmp-slots (suc n) c cc (sc.r_const x) hr b e =
+  const-ok (lw.Ctx.slots c) x (lw.ssa_op const_ssa (lw.Ctx.ssa c)) (ssa_op-ns const_ssa (lw.Ctx.ssa c) cc.2) b e
+cmp-slots (suc n) c cc (sc.r_struct_decl at t s m ns ts dc) hr b e = struct_decl-ok (lw.Ctx.slots c) at t s m ns ts dc hr b e
 cmp-slots (suc n) c cc (sc.r_new t ns cs) hr b e = new-ok (lw.Ctx.slots c) t ns cs b e hr
 cmp-slots (suc n) c cc (sc.r_method f at ns ts body) hr b e = method_node-ok (lw.Ctx.slots c) f at ns ts body hr b e
 cmp-slots (suc n) c cc (sc.r_closure t at ns ts cs body) hr b e = closure_node-ok (lw.Ctx.slots c) t at ns ts cs body hr b e

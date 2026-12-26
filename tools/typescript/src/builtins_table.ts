@@ -15,7 +15,7 @@
  * - `kind` is `op` (a builtin with its own operation), `intrinsic` (a float intrinsic), or `=KEY`, another
  *   name for KEY's operation (`÷` is `=div`). An `op` row's name is how its function prints (`canon`).
  * - An operation's number is not written: it is the row's place among the `op` rows, from 1, or among the
- *   `intrinsic` rows, from 100. A layer that adds a row at the end changes no other row's number.
+ *   `intrinsic` rows, from `INTRINSIC_BASE` (1000, #2376). A layer that adds a row at the end changes no other row's number.
  * - `prints`, `nothrow`, `min` and `max` (`-` for any number) are the facts `proofs/Table.antt`'s `Sound`
  *   states, proved for each row here (`proofs/TableSound.antt`).
  * - `flags`, comma-separated or `-`: `core` (Core's function, under `Core.Builtin`), `proc` (reads the
@@ -38,7 +38,7 @@ export const OUT_SOUND = `${EVAL}/proofs/TableSound.antt`;
 export const OUT_DRIVER = `${EVAL}/driver/src/names.rt`;
 export const OUTPUTS = [OUT_CODE, OUT_SPEC, OUT_SOUND, OUT_DRIVER];
 
-export const INTRINSIC_BASE = 100;
+export const INTRINSIC_BASE = 1000;
 export const INTRINSIC_PREFIX = "Core.Intrinsics.";
 const FLAGS = new Set(["core", "proc", "nofn", "fuzz"]);
 const HEADER = "key\tname\tkind\tprints\tnothrow\tmin\tmax\tflags";
@@ -206,6 +206,9 @@ export function code(rows: Row[]): string {
     `/// How many operations have a function value (\`spec.OPS\`): the intrinsics after them (from ${INTRINSIC_BASE}) have none.`,
     `pub const OPS: u64 = ${ops.length};`,
     ``,
+    `/// The first intrinsic's operation (\`spec.INTRINSIC_BASE\`, #2376): intrinsic \`k\` (from 0, in the table's order) is \`INTRINSIC_BASE + k\`.`,
+    `pub const INTRINSIC_BASE: u64 = ${INTRINSIC_BASE};`,
+    ``,
     `/// Operation \`k\`'s function as Julia shows it (\`spec.canon\`, #667): its name, and an intrinsic's`,
     `/// \`${INTRINSIC_PREFIX}\` path (#1607).`,
     `pub fn canon(k: u64) -> &'static [u8]`,
@@ -343,6 +346,10 @@ export function spec(rows: Row[]): string {
     `-- How many operations have a function value: the intrinsics after them (${INTRINSIC_BASE} to ${last}) have none.`,
     `abbrev pub OPS : ℕ`,
     `OPS = ${ops.length}`,
+    ``,
+    `-- The first intrinsic's operation (#2376): intrinsic \`k\` (from 0, in the table's order) is \`INTRINSIC_BASE + k\`.`,
+    `abbrev pub INTRINSIC_BASE : ℕ`,
+    `INTRINSIC_BASE = ${INTRINSIC_BASE}`,
     ``,
     `-- Each operation's name as Julia prints its function, from operation 1.`,
     `abbrev pub fn_names : List (List ℕ)`,

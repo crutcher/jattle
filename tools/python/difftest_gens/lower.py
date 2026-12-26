@@ -258,8 +258,8 @@ def gen_scope_tle(c):
     `local` and `global` (with and without values), destructuring (`a, b = v`, nested, and after
     `local` or `global`, #378), `let` (no, one or two bindings), `for` (one or two specs, over `1:2`, some
     `outer`, #338),
-    `while false`, `if` and `begin`, nested, and powers by a negative literal, which verne refuses to run
-    but resolves (#940). Loops end, so that Julia's include does."""
+    `while false`, `if` and `begin`, nested, and powers by a negative literal, calls of `literal_pow` whose
+    base assigns (#940). Loops end, so that Julia's include does."""
     name = lambda: [b"x", b"y", b"z", b"i"][c.draw(3)]
     expr = lambda: [name(), b"1", name() + b" + 1", b"(" + name() + b" = 1)^-1"][c.draw(3)]
 

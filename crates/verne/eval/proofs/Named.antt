@@ -2,10 +2,10 @@
 -- name, and `fill` gives it the arguments and its operation's own name (`canon`), dropping the one it was
 -- raised under. That loses nothing: it is always the name the builtin was called by, which `op_of` takes to
 -- that operation. `call-named` and `binary-named`, the two outcomes `fill` is given, say so.
-from Prim.Native.Nat use ℕ
+from Prim.Native.Nat use ℕ, ◌-◌
 from native.Bool use eqb, leb
 from std.Bool use Bool, true, false, cond, ◌&&◌, ◌||◌
-from std.List use List, [], ◌∷◌
+from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, some, none
 from native.List use length
 from Rattle.types.types use builtins-FLOAT64, builtins-INT64
@@ -15,7 +15,7 @@ from Rattle.lexer.specs.Lex use same
 from RattleIeee.Float use Float
 from Rattle.base.specs use
     Value, Values, unsupported, tuple, range, int, float, bool, nothing, typ, ty_a, vnil, vcons, Outcome, ok, thrown, method_error, construct_error, fixed, typed, IntKind, kind_bits, str, chr, substr, sub_text,
-    u8k, i8k, u16k, i16k, u32k, i32k, u64k, i128k, u128k
+    argument_error, u8k, i8k, u16k, i16k, u32k, i32k, u64k, i128k, u128k
 from native.Bool use ltb
 use Rattle.base.specs.Intrinsics as it
 use Rattle.base.specs.Int64 as i
@@ -24,6 +24,7 @@ use Rattle.eval.specs.Builtins as bt
 use Rattle.eval.specs.Text as tx
 use Rattle.eval.specs.Candidates as cd
 use Rattle.eval.specs.Ops as ops
+from Prim.Native.Nat use zero, suc
 
 -- An outcome with the name of a `MethodError` that has no arguments replaced by `n`.
 abbrev pub renamed : List ℕ → Outcome → Outcome
@@ -182,8 +183,8 @@ fixed_unary-named o n a = grind (fixed_convert-named)
 pub unary-named : (o : ℕ) (n : List ℕ) (a : Value) → Named n (bt.unary o n a)
 unary-named o n a = grind (convert-named, fixed_unary-named)
 
-pub arity_error-named : (o : ℕ) (n : List ℕ) → Named n (bt.arity_error o n)
-arity_error-named o n = cond-named n (eqb o 21) _ _ refl refl
+pub arity_error-named : (o : ℕ) (n : List ℕ) (few : Bool) → Named n (bt.arity_error o n few)
+arity_error-named o n few = cond-named n (eqb o 21) _ _ refl refl
 
 -- `fill`'s error names its arguments, since the call had one: so of the errors in `fold`, which fills each
 -- step's, none is left without them.
@@ -228,9 +229,9 @@ fold-named o n a (v ∷ vs) =
   next-named o n vs (bt.fill o (a ∷ v ∷ []) (bt.binary o n a v)) (λ w. fold-named o n w vs) (fill-named o n a (v ∷ []) (bt.binary o n a v))
 
 pub apply-named : (o : ℕ) (n : List ℕ) (vs : List Value) → Named n (bt.apply o n vs)
-apply-named o n [] = arity_error-named o n
+apply-named o n [] = arity_error-named o n true
 apply-named o n (a ∷ []) = unary-named o n a
-apply-named o n (a ∷ b ∷ vs) = cond-named n (bt.is_nary o || bt.is_nil vs) _ _ (fold-named o n a (b ∷ vs)) (arity_error-named o n)
+apply-named o n (a ∷ b ∷ vs) = cond-named n (bt.is_nary o || bt.is_nil vs) _ _ (fold-named o n a (b ∷ vs)) (arity_error-named o n false)
 
 -- ---- Tuples, ranges and their iteration
 
@@ -252,15 +253,42 @@ index_plain-named n v i = grind (element-named, float_index-named)
 pub range_at-named : (n : List ℕ) (a z k : ℕ) → Named n (bt.range_at a z k)
 range_at-named n a z k = cond-named n (i.less k 1 || i.less z (i.add a (i.sub k 1)) || i.less (i.add a (i.sub k 1)) a) _ _ refl refl
 
+pub not_index-named : (n : List ℕ) (v : Value) → Named n (bt.not_index v)
+not_index-named n v = cond-named n (bt.bad_index v) _ _ refl refl
+
+pub not_index_in-named : (n : List ℕ) (xs : List Value) → Named n (bt.not_index_in xs)
+not_index_in-named n [] = refl
+not_index_in-named n (int w ∷ xs) = not_index_in-named n xs
+not_index_in-named n (x ∷ xs) = grind (not_index-named n x)
+
+-- `lpad`'s and `rpad`'s fill of no width (#2341): an `ArgumentError`.
+pub zero_fill-named : (n : List ℕ) (left : Bool) (pb : List ℕ) (pv : Value) → Named n (bt.zero_fill left pb pv)
+unfolding bt.zero_fill
+zero_fill-named n left pb pv = refl
+
+-- `unescape_string` (#2341): its string, or an `ArgumentError`.
+pub unesc_on-named : (n : List ℕ) (f : ℕ) (bs : List ℕ) (i : ℕ) (out : List ℕ) (o : Option (List ℕ × ℕ))
+    → ((q : List ℕ × ℕ) → Named n (tx.unesc_go f bs q.1 (out ++ q.0)))
+    → Named n (elim o [ | none ↦ thrown (argument_error (tx.unesc_bad bs i)) | some q ↦ tx.unesc_go f bs q.1 (out ++ q.0) ])
+unesc_on-named n f bs i out none h = refl
+unesc_on-named n f bs i out (some q) h = h q
+
+pub unesc_go-named : (n : List ℕ) (f : ℕ) (bs : List ℕ) (i : ℕ) (out : List ℕ) → Named n (tx.unesc_go f bs i out)
+unesc_go-named n zero bs i out = refl
+unesc_go-named n (suc f) bs i out =
+  cond-named n (leb (length bs) i) (ok (str out))
+    (elim (tx.unesc_one bs i) [ | none ↦ thrown (argument_error (tx.unesc_bad bs i)) | some q ↦ tx.unesc_go f bs q.1 (out ++ q.0) ])
+    refl (unesc_on-named n f bs i out (tx.unesc_one bs i) (λ q. unesc_go-named n f bs q.1 (out ++ q.0)))
+
 pub range_index-named : (n : List ℕ) (a z : ℕ) (i : Value) → Named n (bt.range_index a z i)
-range_index-named n a z i = grind (range_at-named)
+range_index-named n a z i = grind (range_at-named, not_index-named)
 
 pub rebound-named : (n : List ℕ) (c : Value) (ks : List Value) (r : Outcome) → Named n r → Named n (bt.rebound c ks r)
 rebound-named n c ks (ok v) h = refl
 rebound-named n c ks (thrown e) h = refl
 
 pub index_many-named : (n : List ℕ) (v : Value) (is : List Value) → Named n (bt.index_many n v is)
-index_many-named n v is = grind (rebound-named, range_at-named)
+index_many-named n v is = grind (rebound-named, range_at-named, not_index-named, not_index_in-named)
 
 pub index_one-named : (n : List ℕ) (v i : Value) → Named n (bt.index_one n v i)
 index_one-named n v i = grind (range_index-named, index_plain-named)
@@ -311,16 +339,16 @@ iterate_of-named n vs = grind (iterate_at-named)
 -- ---- The float intrinsics (#1539): none raises a `MethodError`
 
 pub intrinsic_one-named : (n : List ℕ) (o : ℕ) (a : Value) → Named n (bt.intrinsic_one o a)
-intrinsic_one-named n o (float x) = cond-named n (eqb o 117) _ _ refl refl
-intrinsic_one-named n o (typ (ty_a h) m) = cond-named n (eqb o 117 && eqb h builtins-FLOAT64) _ _ refl refl
+intrinsic_one-named n o (float x) = cond-named n (eqb o 17) _ _ refl refl
+intrinsic_one-named n o (typ (ty_a h) m) = cond-named n (eqb o 17 && eqb h builtins-FLOAT64) _ _ refl refl
 intrinsic_one-named n o other = refl
 
 pub intrinsic_two-named : (n : List ℕ) (o : ℕ) (a b : Value) → Named n (bt.intrinsic_two o a b)
-intrinsic_two-named n o (float x) (float y) = cond-named n (leb 114 o && leb o 116) _ _ refl refl
+intrinsic_two-named n o (float x) (float y) = cond-named n (leb 14 o && leb o 16) _ _ refl refl
 intrinsic_two-named n o (typ (ty_a h) m) (float x) =
-  cond-named n (eqb h builtins-INT64 && eqb o 114) _ _ refl (cond-named n (eqb h builtins-INT64 && eqb o 116) _ _ refl refl)
+  cond-named n (eqb h builtins-INT64 && eqb o 14) _ _ refl (cond-named n (eqb h builtins-INT64 && eqb o 16) _ _ refl refl)
 intrinsic_two-named n o (typ (ty_a h) m) (int w) =
-  cond-named n (eqb h builtins-FLOAT64 && eqb o 115) _ _ refl (cond-named n (eqb h builtins-FLOAT64 && eqb o 116) _ _ refl refl)
+  cond-named n (eqb h builtins-FLOAT64 && eqb o 15) _ _ refl (cond-named n (eqb h builtins-FLOAT64 && eqb o 16) _ _ refl refl)
 intrinsic_two-named n o a b = refl
 
 pub intrinsic_three-named : (n : List ℕ) (o : ℕ) (a b c : Value) → Named n (bt.intrinsic_three o a b c)
@@ -338,7 +366,7 @@ intrinsic-named n o vs = cond-named n (eqb (length vs) (bt.intrinsic_arity o)) _
 
 -- Called through its value (#1607): refused, or the same.
 pub intrinsic_named-named : (n m : List ℕ) (o : ℕ) (vs : List Value) → Named n (bt.intrinsic_named m o vs)
-intrinsic_named-named n m o vs = cond-named n (same m (bt.canon o) && bt.interp_differs o vs) _ _ refl (intrinsic-named n o vs)
+intrinsic_named-named n m o vs = cond-named n (same m (bt.canon o) && bt.interp_differs (o - bt.INTRINSIC_BASE) vs) _ _ refl (intrinsic-named n (o - bt.INTRINSIC_BASE) vs)
 
 -- `string` and `repr` (#744).
 pub string_of-named : (n : List ℕ) (vs : List Value) → Named n (bt.string_of vs)
@@ -367,7 +395,8 @@ text_call2-named n o x y = refl
 -- A string read by its bytes (#744): no `MethodError`.
 pub text_call-named : (n : List ℕ) (o : ℕ) (vs : List Value) → Named n (bt.text_call o vs)
 text_call-named n o (x ∷ y ∷ []) = text_call2-named n o x y
-text_call-named n o (x ∷ y ∷ z ∷ []) = grind_qf
+text_call-named n o (x ∷ y ∷ z ∷ []) = grind (zero_fill-named n)
+text_call-named n o (str b ∷ []) = grind_qf (unesc_go-named n (length b) b 0 [])
 text_call-named n o other = grind_qf
 
 -- `Char(x)` (#1582): no `MethodError`.
@@ -452,6 +481,14 @@ pub literal_pow_of-named : (n : List ℕ) (vs : List Value) → Named n (bt.lite
 literal_pow_of-named n (f ∷ x ∷ int p ∷ []) = cond-named n (ops.is_pow (bt.value_op f)) (bt.lit_pow n x p) (thrown unsupported) (lit_pow-named n x p) refl
 literal_pow_of-named n vs = refl
 
+-- The character classes (#1757): a `Bool`, or refused.
+pub class_call-named : (n : List ℕ) (o : ℕ) (vs : List Value) → Named n (bt.class_call o vs)
+class_call-named n o vs = grind_qf
+
+-- `textwidth` (#1757, layer 2): an `Int64`, or refused.
+pub textwidth_call-named : (n : List ℕ) (vs : List Value) → Named n (bt.textwidth_call vs)
+textwidth_call-named n vs = grind_qf
+
 -- ---- Any call
 
 -- A call of the builtin `n`.
@@ -484,5 +521,7 @@ call-named n vs =
   cond-named n (eqb (bt.op_of n) 40) _ _ (index_end-named false n vs) (
   cond-named n (eqb (bt.op_of n) 41) _ _ (index_end-named true n vs) (
   cond-named n (ops.is_literal_pow (bt.op_of n)) _ _ (literal_pow_of-named n vs) (
-  cond-named n (leb 100 (bt.op_of n)) _ _ (intrinsic_named-named n n (bt.op_of n) vs) (
-  apply-named (bt.op_of n) n vs)))))))))))))))))))))))))))
+  cond-named n (bt.class_op (bt.op_of n)) _ _ (class_call-named n (bt.op_of n) vs) (
+  cond-named n (ops.is_textwidth (bt.op_of n)) _ _ (textwidth_call-named n vs) (
+  cond-named n (leb bt.INTRINSIC_BASE (bt.op_of n)) _ _ (intrinsic_named-named n n (bt.op_of n) vs) (
+  apply-named (bt.op_of n) n vs)))))))))))))))))))))))))))))

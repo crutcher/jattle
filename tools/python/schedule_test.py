@@ -780,6 +780,27 @@ class ScheduleTest(unittest.TestCase):
         self.assertIn("| Introspection | 1 | 2 | 7% | 10% |", table)
         self.assertIn("| (none) | 0 | 0 | 0% | - |", table)
 
+    def test_saves_sets_one_open_issues_value_and_says_its_payback(self):
+        fake, _ = self.use([(1, 10, "OPEN", {"kind": "Meta", "estimate": 4}), (2, 20, "OPEN", {"kind": "Meta"}),
+                            (3, 30, "OPEN", {"epic": True}), (4, 40, "CLOSED")])
+        said = self.run_main("saves", "1", "2")
+        self.assertIn("#1: Saves (h/day) 2; payback 2.0 days, within 4: pull forward", said)
+        self.assertEqual((fake.item(1)["saves"], fake.writes), (2, 1))
+        said = self.run_main("saves", "1", "0.5")
+        self.assertIn("#1: Saves (h/day) 0.5 (was 2); payback 8.0 days", said)
+        self.assertNotIn("pull forward", said)
+        self.assertIn("no payback until it has an 'Estimate (h)'", self.run_main("saves", "2", "1"))
+        # An epic, a closed issue, or a value of 0 or less: refused, nothing written.
+        for args in (("3", "1"), ("4", "1"), ("2", "0")):
+            with self.assertRaises(SystemExit):
+                schedule.main(["saves", *args])
+        self.assertEqual(fake.writes, 3)
+        # Without the field: refused, naming setup.
+        self.use([(1, 10, "OPEN")], saves_field=False)
+        with self.assertRaises(SystemExit) as e:
+            schedule.main(["saves", "1", "1"])
+        self.assertIn("schedule.py setup", str(e.exception))
+
     def test_setup_makes_the_number_fields_once(self):
         fake, _ = self.use([(7, 10, "OPEN")], number_fields=False)
         lines = schedule.setup()
