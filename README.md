@@ -424,6 +424,7 @@ from [crates/README.md](crates/README.md).
 | [docs/design/text.md](docs/design/text.md) | Strings, `show` and `print` as generic functions, and IO values: the survey and the plan for M10's text |
 | [docs/design/proofs-about-programs.md](docs/design/proofs-about-programs.md) | A first claim from a program's bytes to the binary, proved; the Jules and Juliette calculi against Verne; first theorems for proofs about programs |
 | [docs/design/base-inventory.md](docs/design/base-inventory.md) | How far each file of Julia 1.14's `base/` gets through Verne, and the gaps that stop the most |
+| [docs/design/stdlib-inventory.md](docs/design/stdlib-inventory.md) | The same for each package of Julia 1.14's `stdlib/`, in-tree and pinned |
 | [adr/](adr/README.md) | The decisions that shape how Verne is built, one folder each |
 | [variants/](variants/README.md) | Where Verne fixes a Julia bug instead of copying it, and the fixes in the fork of Julia |
 

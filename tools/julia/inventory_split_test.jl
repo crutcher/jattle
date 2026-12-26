@@ -69,5 +69,15 @@ for ((src, want, not), l) in zip(CASES, lines)
     global bad += 1
     println("FAIL ", repr(src), ": missing ", missing, ", marked ", extra, "; got ", join(got, " "))
 end
-println(bad == 0 ? "ok $(length(CASES))" : "FAILED $bad of $(length(CASES))")
+# A module under a docstring is a statement, and so is each statement of its body, in its module (#2541).
+write(joinpath(root, "cases.jl"), "\"The doc.\"\nmodule M\nf(x) = 1\nconst c = 2\nend\n")
+open(out, "w") do io
+    redirect_stdout(() -> Base.include(Module(), SPLIT), io)
+end
+docmod = [split(l, '\t') for l in readlines(out)]
+if [(r[2], "head:module" in split(r[7])) for r in docmod] != [("", true), ("M", false), ("M", false)]
+    global bad += 1
+    println("FAIL a module under a docstring: got ", docmod)
+end
+println(bad == 0 ? "ok $(length(CASES) + 1)" : "FAILED $bad of $(length(CASES) + 1)")
 bad == 0 || exit(1)

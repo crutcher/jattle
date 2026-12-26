@@ -68,6 +68,14 @@ class PackagesTest(unittest.TestCase):
         self.assertEqual(inv.package_of("base/array.jl"), "base/")
         self.assertEqual(inv.package_of("base/compiler/ssair/ir.jl"), "base/compiler/")
 
+    def test_source_of(self):
+        src = {"packages": {"Dates": "in-tree", "Statistics": "external"},
+               "external": {"Statistics": {"sha": "59c5fece0f641364caf14f91e7d18afc3b33403d",
+                                           "url": "https://github.com/JuliaStats/Statistics.jl.git"}}}
+        self.assertEqual(inv.source_of("Dates", src), "in-tree")
+        self.assertEqual(inv.source_of("Statistics", src), "[`59c5fece0f`](https://github.com/JuliaStats/Statistics.jl/tree/"
+                                                           "59c5fece0f641364caf14f91e7d18afc3b33403d)")
+
     def test_parse_version(self):
         text = ("STATISTICS_BRANCH = master\nSTATISTICS_SHA1 = 59c5fece0f641364caf14f91e7d18afc3b33403d\n"
                 "STATISTICS_GIT_URL := https://github.com/JuliaStats/Statistics.jl.git\n"

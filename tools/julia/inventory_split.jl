@@ -210,12 +210,18 @@ function emit(io, file, mod, i, text, node)
     println(io, join((file, mod, i, line, first(r) - 1, length(r), join(uniq(feats), " ")), '\t'))
 end
 
+# The module a statement is, or nothing: a `module`, or one under a docstring (`"…" module M … end`), whose
+# body is measured as statements of its own all the same (#2541).
+module_of(c) = kind(c) == K"module" ? c :
+    kind(c) == K"doc" && kind(children(c)[end]) == K"module" ? children(c)[end] : nothing
+
 function stmts(io, file, mod, text, parent, counter)
     for c in children(parent)
         counter[] += 1
-        if kind(c) == K"module"
+        m = module_of(c)
+        if m !== nothing
             emit(io, file, mod, counter[], text, c)
-            kids = children(c)
+            kids = children(m)
             name = string(Expr(kids[end-1]))
             stmts(io, file, mod == "" ? name : mod * "." * name, text, kids[end], counter)
         else
