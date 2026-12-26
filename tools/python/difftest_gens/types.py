@@ -563,6 +563,24 @@ def gen_dispatch_program(c):
     return Program(out)
 
 
+def gen_wdispatch_program(c):
+    """A `wdispatch` case (#1234): a `where` signature and a call as a `subenv` case draws them (the call is
+    its left side), then 0 to 2 signatures without binders, defined after it: the call's own type (so both
+    apply, and specificity decides), or a drawn one (`sig_tree`)."""
+    p = gen_subenv_program(c)
+    n = p[0]
+    sep = p.index(SEP)
+    codes, left, body = p[1:1 + n], p[1 + n:sep], p[sep + 1:]
+    m = c.draw(2)
+    out = bytearray([n]) + codes + bytes([m])
+    for _ in range(m):
+        if c.draw(1):
+            out += left
+        else:
+            ms_emit(sig_tree(c), out)
+    out += left + bytes([SEP]) + body
+    return Program(out)
+
 def gen_value_program(c):
     """A value for `typeof` (#652): leaves (`1`, `1.0`, `true`, `nothing`, `1:3`, five types) and tuples of up
     to 4, nested, starting with a leaf (byte 0, `1`, among them: a `Program` keeps it, #1657)."""
@@ -632,6 +650,7 @@ GENERATORS = {
     "subarmprog": gen_subarm_program,
     "msprog": gen_ms_program,
     "dispatchprog": gen_dispatch_program,
+    "wdispatchprog": gen_wdispatch_program,
     "valueprog": gen_value_program,
     "vhashprog": gen_vhash_program,
     "gthashprog": gen_gthash_program,
@@ -648,6 +667,7 @@ CRATE = {
         "meet": ["msprog"],
         "ms": ["msprog"],
         "dispatch": ["dispatchprog"],
+        "wdispatch": ["wdispatchprog"],
         "typeof": ["valueprog"],
         "vhash": ["vhashprog"],
         "gthash": ["gthashprog"],

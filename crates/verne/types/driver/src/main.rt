@@ -18,7 +18,7 @@ use types::specific::more_specific;
 use types::well_formed;
 use types::type_of::{seeded, typeof_value};
 use base::values::{TyRef, Value};
-use dispatch::{dispatch, Dispatched, Entry};
+use dispatch::{dispatch, static_params, Dispatched, Entry};
 use types::layout::layout_of;
 use types::typehash::{hash_type, type_key, type_oid};
 use types::valuehash::{value_hash, value_hash1, value_oid};
@@ -794,6 +794,118 @@ fn subenv_op(prog: &[u8], out: &mut Vec<u8>) {
     }
 }
 
+/// `wdispatch p` (#1234): `p` is `n` (1 or 2), the binders' bound codes (as `subenv`'s), `m`, a closed
+/// program (`build`'s) whose top is a call's type and the `m` below it signatures without binders, the
+/// byte 255, and an open program for a `where` signature's body (`build_open`, as `subenv`'s). The table
+/// is the `where` signature (entry 0, live from world 1), then the others in order (entry `k` from world
+/// `k + 1`); the call is in world `m + 1`. Prints `runs k` (`dispatch::dispatch`), and for entry 0 its
+/// static parameters (`dispatch::static_params`), each in hex; `none`; `ambiguous`; `refused` where
+/// dispatch gives up, or the body isn't a tuple as built (Julia may still make one of it); `bad` where a
+/// signature or the call isn't a tuple; `short` without enough types; `error` for a program it can't
+/// read.
+fn wdispatch_op(prog: &[u8], out: &mut Vec<u8>) {
+    let ds = builtins();
+    let Some(&n0) = prog.first() else {
+        out.extend_from_slice(b"error");
+        return
+    };
+    let n = n0 as usize;
+    let Some(sep) = prog.iter().position(|&b| b == 255) else {
+        out.extend_from_slice(b"error");
+        return
+    };
+    if n < 1 || n > 2 || sep < 2 + n {
+        out.extend_from_slice(b"error");
+        return
+    }
+    let m = prog[1 + n] as usize;
+    let (mut store, stack) = match build(&prog[2 + n..sep], &ds) {
+        Ok(r) => r,
+        Err(()) => {
+            out.extend_from_slice(b"error");
+            return
+        }
+    };
+    if stack.len() < m + 1 {
+        out.extend_from_slice(b"short");
+        return;
+    }
+    let mut g: Vec<GNode> = Vec::new();
+    let Some(body) = build_open(&prog[sep + 1..], n, &mut store, &mut g) else {
+        out.extend_from_slice(b"error");
+        return
+    };
+    let base = stack.len() - m - 1;
+    // A method's signature, and a call's type, are tuples: else, as Julia can't define or make them.
+    for k in base..stack.len() {
+        match &store[stack[k] as usize] {
+            Node::Tuple(_) | Node::Vararg(_, _) => {}
+            _ => {
+                out.extend_from_slice(b"bad");
+                return;
+            }
+        }
+    }
+    match &g[body as usize] {
+        GNode::GTuple(_) | GNode::GVararg(_, _) => {}
+        _ => {
+            out.extend_from_slice(b"refused");
+            return;
+        }
+    }
+    // Julia makes `Union{Any, Type{T}}` `Any`, which drops `T`'s occurrence and so may make it diagonal;
+    // the body is built as it is written, so a union with `Any` is refused.
+    if any_absorbing(&store, &g) {
+        out.extend_from_slice(b"refused");
+        return;
+    }
+    let sig = wrap_binders(&mut store, &mut g, &prog[1..1 + n], body);
+    if (store.len() > 4294967296) | !well_formed(&store) {
+        out.extend_from_slice(b"ill-formed");
+        return;
+    }
+    let mut table: Vec<Entry> = Vec::new();
+    table.push(Entry { sig: TyRef::TyG(sig), method: 0, min: 1, max: None });
+    for k in 0..m {
+        table.push(Entry { sig: TyRef::TyA(stack[base + k]), method: k as u32 + 1, min: k as u64 + 2, max: None });
+    }
+    let ct = stack[stack.len() - 1];
+    let w = m as u64 + 1;
+    match dispatch(&store, &ds, &g, &table, w, ct) {
+        Dispatched::Runs(k) => {
+            out.extend_from_slice(b"runs ");
+            push_decimal(out, k as u64);
+            if k == 0 {
+                for t in static_params(&mut store, &ds, &g, w, ct, &table[0]) {
+                    out.push(b' ');
+                    let mut shown: Vec<u8> = Vec::new();
+                    show_type(&store, &ds, t, &mut shown);
+                    put_hex_bytes(out, &shown);
+                }
+            }
+        }
+        Dispatched::NoMethod => out.extend_from_slice(b"none"),
+        Dispatched::Ambiguous(_) => out.extend_from_slice(b"ambiguous"),
+        Dispatched::GaveUp => out.extend_from_slice(b"refused"),
+    }
+}
+
+/// Whether a union of the open store has `Any` among its members (`wdispatch_op`).
+fn any_absorbing(store: &[Node], g: &[GNode]) -> bool {
+    for n in g {
+        if let GNode::GUnion(xs) = n {
+            for &x in xs {
+                if let GNode::Closed(h) = &g[x as usize] {
+                    if let Node::Any = &store[*h as usize] {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// The declarations `subopen` reads with (#1518): the builtins, and `AbstractVector{L}` and
 /// `AbstractVector{AbstractVector{L}}` made (`instantiate`) for `L` among `Int64`, `Integer`, `Bool` and
 /// `Float64`, so a closing of either finds its instance.
@@ -1017,6 +1129,8 @@ fn respond(src: &[u8]) -> Vec<u8> {
             dispatch_op(&prog, &mut out);
         } else if op == b"subenv" {
             subenv_op(&prog, &mut out);
+        } else if op == b"wdispatch" {
+            wdispatch_op(&prog, &mut out);
         } else if (op == b"subopen") | (op == b"subinner") | (op == b"subarm") {
             subopen_op(&prog, &mut out);
         } else if op == b"gnorm" {
