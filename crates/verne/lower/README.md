@@ -449,6 +449,15 @@ don't, so assigning one in a soft scope makes a local, with no warning. M5 makes
 only; M6's `const` and later kinds meet this rule.
 
 
+**Constants (#1867).** Desugaring makes `const x = v` the value bound to `#const` (`const_ssa`, a name no
+program can write) around `const_decl x`; scope resolution resolves `x` as an assignment's target, so a
+local is 1.14's `unsupported `const` declaration on local variable`, and a `const` anywhere in a function
+is its validation's `unsupported `const` inside function` (`fn_const`, after `&` and before desugaring's
+errors); a global is `r_const x`, which `cmp` lowers to `declare_const x o` and `latestworld`, `o` the
+operand bound to `#const` and the statement's value (`const_node`). Any other `const` (typed, a tuple, a
+curly's alias, `const global`) isn't supported yet. Like the other declarations it is outside the
+refinement theorem (`Supp … = ⊥`).
+
 **Definitions (#656).** `cmp` lowers `abstract type t <: s end` to `declare_type t Main.s` (`Core.Any`
 without `s`, `sup_operand`), its value `nothing` (`type_decl_node`, #740); a struct to its fields' types
 as a method's parameters' (`type_ops`), `declare_struct` and `latestworld`, then its default constructor,
