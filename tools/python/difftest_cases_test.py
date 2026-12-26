@@ -39,9 +39,9 @@ class ServeTest(unittest.TestCase):
                 self.assertEqual(got, drawn(crate, None, 2000, seed), f"{crate}, seed {seed}")
 
     def test_make_replays_a_stream_and_clamps_it(self):
-        spec = CRATES["types"]
+        spec = CRATES["ast"]
         ops = sorted(spec["ops"])
-        for case in drawn("types", None, 50, 3):
+        for case in drawn("ast", None, 50, 3):
             text, stream = case.split("\t")
             self.assertEqual(difftest_cases.serve(spec, ops, f"make {stream}"), [case])
         # A choice past its bound is cut to it, and the stream is what was used.
@@ -50,16 +50,16 @@ class ServeTest(unittest.TestCase):
         self.assertTrue(first.split("\t")[1].startswith(format(len(ops) - 1, "x")))
 
     def test_the_empty_stream_is_a_case(self):
-        spec = CRATES["types"]
+        spec = CRATES["ast"]
         (case,) = difftest_cases.serve(spec, sorted(spec["ops"]), "make")
-        self.assertEqual(case.split("\t")[0], "dispatch 02000022000022000022")
+        self.assertEqual(case.split("\t")[0], "expr " + b"function f()::Int\nreturn 0\nend".hex())
 
     def test_gen_draws_one_generator(self):
         rng, want = random.Random(3), []
         for _ in range(30):
             c = Choices(rng=rng)
             want.append(f"{format(difftest.GENERATORS['word'](c), 'x')}\t{show_stream(c.made)}")
-        self.assertEqual(difftest_cases.serve(CRATES["types"], [], "gen word 30 3"), want)
+        self.assertEqual(difftest_cases.serve(CRATES["ast"], [], "gen word 30 3"), want)
 
     def test_ir_gives_ir_paritys_programs(self):
         # ir_parity.py's own loop, before its port to ir_parity.ts (#1967).
@@ -73,7 +73,7 @@ class ServeTest(unittest.TestCase):
 
     def test_a_bad_request_stops_the_server(self):
         with self.assertRaises(SystemExit):
-            difftest_cases.serve(CRATES["types"], ["sub"], "mystery 1 2")
+            difftest_cases.serve(CRATES["ast"], ["expr"], "mystery 1 2")
 
 
 class ServerTest(unittest.TestCase):
@@ -87,12 +87,12 @@ class ServerTest(unittest.TestCase):
                                             "ops": sorted(spec["ops"])})
 
     def test_batches_are_answered_in_order_with_only(self):
-        status, out, _ = ask(["types", "--only", "meet", "sub"], "fuzz 20 7\nmake 1\nend\nfuzz 3 7\nend\n")
+        status, out, _ = ask(["ast", "--only", "expr", "symbol"], "fuzz 20 7\nmake 1\nend\nfuzz 3 7\nend\n")
         self.assertEqual(status, 0)
-        first = drawn("types", ["meet", "sub"], 20, 7)
-        (made,) = difftest_cases.serve(CRATES["types"], ["meet", "sub"], "make 1")
+        first = drawn("ast", ["expr", "symbol"], 20, 7)
+        (made,) = difftest_cases.serve(CRATES["ast"], ["expr", "symbol"], "make 1")
         self.assertEqual(out, "\n".join(first + [made, "end"] + first[:3] + ["end"]) + "\n")
-        self.assertTrue(made.startswith("sub "))
+        self.assertTrue(made.startswith("symbol "))
 
     def test_an_unknown_crate_is_a_usage_error(self):
         status, _, err = ask(["nope"], "")

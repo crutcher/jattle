@@ -8,7 +8,6 @@ import importlib
 MODULES = [
     "common",
     "ast",
-    "types",
     "lower",
     "eval",
 ]
