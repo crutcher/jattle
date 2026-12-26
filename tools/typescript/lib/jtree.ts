@@ -8,8 +8,9 @@
  *       +::Identifier
  *       1::Integer)
  *
- * So far this port holds what `jtree_check.ts` needs (`Leaf`, `Node`, `write`, `oneLine` and `source`), and
- * the templates (`atom`, `template`) that difftest's generators build their trees with (#1989).
+ * So far this port holds what `jtree_check.ts` needs (`Leaf`, `Node`, `write`, `oneLine` and `source`, with
+ * the `doc`, `macrocall` and `::-pre` forms that lowering's programs print, #2507), and the templates
+ * (`atom`, `template`) that difftest's generators build their trees with (#1989).
  * `tools/python/jtree.py` stays whole for the generators still in Python, with `read` (#829's exception
  * for a shared module). The printer's choices are drawn in the order the Python one draws them, so the
  * same draws give the same source, byte for byte: keep the two in step.
@@ -138,7 +139,8 @@ const ARITY = new Map<string, [number, number]>(
     juxtapose: [2, 2], char: [1, 1], string: [1, Infinity], tuple: [2, Infinity], "tuple-p-,": [1, Infinity],
     "block-p": [1, Infinity], "toplevel-;": [2, Infinity], if: [2, Infinity], elseif: [2, 3], while: [2, 2],
     for: [2, 2], outer: [1, 1], let: [2, 2], function: [2, 2], "function-=": [2, 2], return: [0, 1],
-    break: [0, 0], continue: [0, 0], local: [1, Infinity], global: [1, Infinity],
+    break: [0, 0], continue: [0, 0], local: [1, Infinity], global: [1, Infinity], doc: [2, 2],
+    macrocall: [1, Infinity], "macrocall-p": [1, Infinity], macro_name: [1, 1], "::-pre": [1, 1],
   }),
 );
 
@@ -209,6 +211,24 @@ function quoted(t: Tree, kind: "Char" | "String"): string {
   return t.text;
 }
 
+/** A name, no operator and no literal: a macro's, or its module's. */
+function named(t: Tree): string {
+  if (!(t instanceof Leaf && t.kind === "Identifier" && isName(t.text))) throw new PrintError(`a macro's name is a name: ${oneLine(t)}`);
+  return t.text;
+}
+
+/** A macro call's name, `@m` or `Base.@m`. */
+function macro(t: Tree, draw: Draw): string {
+  if (is(t, "macro_name")) {
+    shape(t);
+    return "@" + named(t.children[0] as Tree);
+  }
+  if (is(t, ".") && t.children.length === 2 && is(t.children[1], "macro_name")) {
+    return named(t.children[0] as Tree) + "." + macro(t.children[1] as Tree, draw);
+  }
+  throw new PrintError(`a macro call starts with the macro's name: ${oneLine(t)}`);
+}
+
 /** Whether `t = x` defines a method, which Julia reads as `function-=`. */
 const defines = (t: Tree): boolean => is(t, "call", "call-i", "call-pre") || (is(t, "::-i") && t.children.slice(0, 1).some(defines));
 
@@ -225,7 +245,7 @@ function precOf(t: Tree): number {
   // A bare tuple on either side can't be bracketed with the assignment.
   if (h === "=") return is(at(0), "tuple") || !precOf(at(1)) ? 0 : P_ASSIGN;
   // A keyword takes all that follows it: `return a + b` returns the sum.
-  if (["op=", "function-=", "return", "break", "continue", "local", "global"].includes(h)) return P_ASSIGN;
+  if (["op=", "function-=", "return", "break", "continue", "local", "global", "macrocall"].includes(h)) return P_ASSIGN;
   // No operator takes a splat as its operand but in brackets.
   if (h === "...") return P_PAIR;
   if (h === "?") return P_COND;
@@ -235,7 +255,7 @@ function precOf(t: Tree): number {
   if (h === "call-i") return binPrec(operator(at(1), INFIX));
   // `4y ^ 2` is `4 * (y ^ 2)`: juxtaposition binds like a prefix operator, looser than `^`.
   if (["call-pre", "<:-pre", ">:-pre", "juxtapose", "&"].includes(h)) return P_UNARY;
-  if (h === "::-i") return P_DECL;
+  if (h === "::-i" || h === "::-pre") return P_DECL;
   if (h === "tuple") return 0;
   return P_ATOM;
 }
@@ -258,9 +278,18 @@ export function source(tree: Tree, draw: Draw = never): string {
 
 /** One line of the top level: a statement, or several after `;`. */
 function line(t: Tree, draw: Draw): string {
-  if (!is(t, "toplevel-;")) return stmt(t, draw, 0);
+  if (!is(t, "toplevel-;")) return documented(t, draw, 0);
   shape(t);
-  return t.children.map((x) => stmt(x, draw, 0)).join("; ");
+  return t.children.map((x) => documented(x, draw, 0)).join("; ");
+}
+
+/** A statement of the top level or of a `begin`, where alone a string documents what's on the next line (#2076). */
+function documented(t: Tree, draw: Draw, indent: number): string {
+  if (!is(t, "doc")) return stmt(t, draw, indent);
+  shape(t);
+  const [text, what] = t.children as [Tree, Tree];
+  if (!is(text, "string")) throw new PrintError(`a docstring is a string: ${oneLine(t)}`);
+  return src(text, draw) + "\n" + "    ".repeat(indent) + stmt(what, draw, indent);
 }
 
 /** `t` as an operand where the context needs precedence `need` (more than `need` if `strict`). */
@@ -290,7 +319,7 @@ const postfixed = (s: string, t: Tree) => (t instanceof Node && COMPOUND.has(t.h
 
 /** Whether what follows `t` after a `,` would join it: a `return`, or an assignment of one. */
 const takesCommas = (t: Tree): boolean =>
-  is(t, "return", "local", "global") || (is(t, "=", "op=", "function-=") && takesCommas(t.children.at(-1) as Tree));
+  is(t, "return", "local", "global", "macrocall") || (is(t, "=", "op=", "function-=") && takesCommas(t.children.at(-1) as Tree));
 
 /** One of a list whose commas are its own: of a `[…]`, a `{…}` or a `let`. */
 function element(t: Tree, draw: Draw): string {
@@ -326,7 +355,7 @@ const join = (parts: string[], sep = ", ") => parts.join(sep);
  * A block's statements, indented, each on a line of its own or (drawn) after a `;`: a block's tree
  * doesn't show which, unlike the top level's.
  */
-function blockLines(t: Tree, draw: Draw, indent: number): string {
+function blockLines(t: Tree, draw: Draw, indent: number, statement: (t: Tree, draw: Draw, indent: number) => string = stmt): string {
   if (!(t instanceof Node) || t.head !== "block") throw new PrintError("expected a block");
   const pad = "    ".repeat(indent);
   let out = "";
@@ -335,7 +364,7 @@ function blockLines(t: Tree, draw: Draw, indent: number): string {
     else if (draw(1)) out += "; ";
     // In a `begin` too, a string on the line before a statement documents it.
     else out += (is(t.children[i - 1], "string") ? "\n\n" : "\n") + pad;
-    out += stmt(c, draw, indent);
+    out += statement(c, draw, indent);
   });
   return out ? out + "\n" : "";
 }
@@ -351,7 +380,7 @@ function iteration(t: Tree, draw: Draw): string {
   if (is(v, "outer")) {
     shape(v);
     name = "outer " + needs(v.children[0] as Tree, prec("|>"), draw);
-    if (/^outer (in|isa|where)(?![\p{L}\p{N}_])/u.test(name)) throw new PrintError(`\`for ${name}\` reads as another iteration`);
+    if (/^outer (::|(in|isa|where)(?![\p{L}\p{N}_]))/u.test(name)) throw new PrintError(`\`for ${name}\` reads as another iteration`);
   } else name = needs(v, prec("|>"), draw);
   const word = [" in ", " = ", " ∈ "][draw(2)] ?? "";
   return name + word + wrap(over, prec("|>"), draw);
@@ -359,8 +388,35 @@ function iteration(t: Tree, draw: Draw): string {
 
 const COMPOUND = new Set(["if", "while", "for", "function", "let", "block"]);
 
-/** A statement (a block's child): an expression, or a form that ends with `end`. */
-const stmt = (t: Tree, draw: Draw, indent: number) => (t instanceof Node && COMPOUND.has(t.head) ? compound(t, draw, indent) : src(t, draw, indent));
+/** Operators that are words: a macro's argument that is one is bracketed. */
+const WORDS = new Set(["in", "isa", "where"]);
+
+/**
+ * A statement (a block's child): an expression, a form that ends with `end`, or a macro call, whose
+ * last argument may end with `end` (#2077).
+ */
+function stmt(t: Tree, draw: Draw, indent: number): string {
+  if (t instanceof Node && COMPOUND.has(t.head)) return compound(t, draw, indent);
+  if (is(t, "macrocall")) {
+    // A macro call with its arguments after spaces (#2077): a definition's long form ends with `end`.
+    shape(t);
+    let out = macro(t.children[0] as Tree, draw);
+    for (const x of t.children.slice(1)) {
+      let a = stmt(x, draw, indent);
+      // Spaces part the arguments, and change how an expression reads: only a name, a literal, or a
+      // definition or a bare tuple that is the one argument, stands without brackets.
+      const plain = x instanceof Leaf && !OPERATORS.has(x.text) && !WORDS.has(x.text);
+      const alone = t.children.length === 2 && (is(x, "=", "function", "function-=") || precOf(x) === 0);
+      if (!(plain || alone)) {
+        if (precOf(x) === 0) throw new PrintError(`a bare tuple is a macro's only argument, or none: ${oneLine(t)}`);
+        a = "(" + a + ")";
+      }
+      out += " " + a;
+    }
+    return out;
+  }
+  return src(t, draw, indent);
+}
 
 function compound(t: Node, draw: Draw, indent: number): string {
   const pad = "    ".repeat(indent);
@@ -368,7 +424,7 @@ function compound(t: Node, draw: Draw, indent: number): string {
   const h = t.head;
   const c = t.children;
   const at = (i: number) => c[i] as Tree;
-  if (h === "block") return "begin\n" + blockLines(t, draw, indent + 1) + pad + "end";
+  if (h === "block") return "begin\n" + blockLines(t, draw, indent + 1, documented) + pad + "end";
   if (h === "while") {
     const cond = condition(at(0), draw);
     return "while " + cond + "\n" + blockLines(at(1), draw, indent + 1) + pad + "end";
@@ -425,7 +481,9 @@ function src(t: Tree, draw: Draw, indent = 0): string {
   const h = t.head;
   const c = t.children;
   const at = (i: number) => c[i] as Tree;
-  if (COMPOUND.has(h)) return compound(t, draw, indent);
+  if (COMPOUND.has(h) || h === "macrocall") return stmt(t, draw, indent);
+  // `@m(a, b)`: the arguments in brackets, right after the name.
+  if (h === "macrocall-p") return macro(at(0), draw) + "(" + join(c.slice(1).map((x) => element(x, draw))) + ")";
   if (h === "call-i") {
     const a = at(0);
     const op = operator(at(1), INFIX);
@@ -551,6 +609,8 @@ function src(t: Tree, draw: Draw, indent = 0): string {
     const left = wrap(at(0), P_DECL, draw, true);
     return left + "::" + wrap(at(1), P_DECL, draw, true);
   }
+  // An unnamed parameter, `::T` (#2078).
+  if (h === "::-pre") return "::" + wrap(at(0), P_DECL, draw, true);
   if (h === "curly") {
     const base = postfixed(needs(at(0), P_ATOM, draw), at(0));
     return base + "{" + join(c.slice(1).map((x) => element(x, draw))) + "}";
