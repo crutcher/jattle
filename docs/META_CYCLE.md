@@ -133,8 +133,8 @@ old, or there is none, run a pass (below) before picking feature work.
     maintainer, 2026-12-25). A meta item may be ranked ahead of the 10:50:40 order when evidence
     shows it pays back within 4 days: its estimated hours are less than the agent-hours it saves a
     day times 4. The evidence is measured cost: the spill log, cost-point reviews, presubmit and
-    merge timings, repeated repairs. Record the saving as the item's `Saves (h/day)` (`schedule.py
-    list` and `calibrate` show its payback), and cite each pull-forward, with its evidence, on #1340.
+    merge timings, repeated repairs. Record the saving as the item's `Saves (h/day)` (`schedule.py saves N
+    HOURS`; `list` and `calibrate` show its payback), and cite each pull-forward, with its evidence, on #1340.
   - **A hunch is enough for an experiment** (the maintainer, 2026-12-25): a small, bounded spike,
     measurement or prototype toward a pull-forward needs only a stated intuition, not measured
     payback. It names what it tests, and its result goes on #1340, as evidence for or against the
