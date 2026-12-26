@@ -1463,3 +1463,44 @@ fn splats_arguments() -> u8
         Ok(())
     }).finish()
 }
+
+/// A foreign call (#2083), with its static parts: `ccall`'s, of no arguments.
+fn foreign(entry: Option<&[u8]>) -> Box<ir::Foreign> {
+    let e = match entry {
+        Some(n) => Some(n.to_vec()),
+        None => None,
+    };
+    Box::new(ir::Foreign { entry: e, conv: b"ccall".to_vec(), effects: 0, gc_safe: false, nreq: 0, nargs: 0 })
+}
+
+#[test]
+#[partial]
+fn refuses_foreign_calls_by_name() -> u8
+    requires io { [] ≡ io.old }
+    always io { ⊤ }
+{
+    Env::new().check(|log: &mut Log, _rng: &mut Rng| -> Result<(), Failure>
+        total_if { ⊤ }
+    {
+        // `ccall(:jl_getuid, Culong, ())`: the environment's to resolve (#2473), and none binds it.
+        let mut s = Vec::new();
+        s.push(Stmt::ForeignCall(foreign(Some(b"jl_getuid")), vec![Operand::Literal(Value::Nothing), core(b"UInt64")]));
+        s.push(Stmt::Ret(Operand::Ssa(1)));
+        let (run, p) = run_ir(1000, &code(s, &[]));
+        let refused = Exception::ForeignUnbound(false, b"jl_getuid".to_vec());
+        expect_that_pure!(log, run, eq(Run::threw(refused)));
+        expect_that_pure!(log, p.trace, elements_are![eq(uncaught(Exception::ForeignUnbound(false, b"jl_getuid".to_vec())))]);
+        // Through a computed pointer, and a global's address: no name, and a global.
+        let mut s = Vec::new();
+        s.push(Stmt::ForeignCall(foreign(None), vec![int(7), core(b"UInt64")]));
+        s.push(Stmt::Ret(Operand::Ssa(1)));
+        let (run, _) = run_ir(1000, &code(s, &[]));
+        expect_that_pure!(log, run, eq(Run::threw(Exception::ForeignUnbound(false, Vec::new()))));
+        let mut s = Vec::new();
+        s.push(Stmt::ForeignGlobal(Some(b"jl_options".to_vec()), Operand::Literal(Value::Nothing)));
+        s.push(Stmt::Ret(Operand::Ssa(1)));
+        let (run, _) = run_ir(1000, &code(s, &[]));
+        expect_that_pure!(log, run, eq(Run::threw(Exception::ForeignUnbound(true, b"jl_options".to_vec()))));
+        Ok(())
+    }).finish()
+}
