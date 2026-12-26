@@ -27,6 +27,7 @@ tools/shell/probe.sh's memory cap.
 import argparse
 import collections
 import datetime
+import hashlib
 import json
 import pathlib
 import re
@@ -334,8 +335,18 @@ def pct(n, d):
     return f"{100 * n / d:.0f}%" if d else "—"
 
 
-def markdown(a, title=""):
-    """The page's tables, and the diagnostics it reads its notes from."""
+def source_of(p, sources):
+    """A stdlib package's source, for its row: `in-tree`, or its pinned commit linked."""
+    kind = (sources.get("packages") or {}).get(p, "in-tree")
+    if kind != "external":
+        return kind
+    pin = sources["external"][p]
+    return f"[`{pin['sha'][:10]}`]({pin['url'].removesuffix('.git')}/tree/{pin['sha']})"
+
+
+def markdown(a, title="", sources=None):
+    """The page's tables, and the diagnostics it reads its notes from. With a stdlib root's `sources`
+    (its meta's), the package table says where each package's code came from."""
     total, low = len(a.rows), a.lower()
     full = [f for f in a.files if a.loads(f, set())]
     none = [f for f in a.files if a.lower(a.by_file[f]) == 0]
@@ -361,9 +372,12 @@ def markdown(a, title=""):
             f"| Step | Gap lifted | Statements it frees | Statements that lower, of {total:,} | Files that lower in full, of {len(a.files)} |",
             "|---:|---|---:|---:|---:|"]
     out += [f"| {s} | {g} | {fr} | {lo:,} | {nf} |" for s, g, fr, lo, nf in a.greedy()]
-    out += ["", "## Every package or folder", "", "| Package | Files | Statements | Lower | % | Files that lower in full |",
-            "|---|---:|---:|---:|---:|---:|"]
-    out += [f"| {p} | {nf} | {n} | {lo} | {pct(lo, n)} | {full} |" for p, nf, n, lo, full in a.per_package()]
+    src = sources if sources and "packages" in sources else None
+    out += ["", "## Every package or folder", "",
+            f"| Package |{' Source |' if src else ''} Files | Statements | Lower | % | Files that lower in full |",
+            f"|---|{'---|' if src else ''}---:|---:|---:|---:|---:|"]
+    out += [f"| {p} |{f' {source_of(p, src)} |' if src else ''} {nf} | {n:,} | {lo:,} | {pct(lo, n)} | {full} |"
+            for p, nf, n, lo, full in a.per_package()]
     out += ["", "## Every file", "", "| File | Statements | Lower | First stop (line) | Its gap |", "|---|---:|---:|---:|---|"]
     out += [f"| `{f}` | {n} | {lo} | {ln if ln is not None else '—'} | {g} |" for f, n, lo, ln, g in a.per_file()]
     out += ["", "## Unclassified", ""]
@@ -493,13 +507,29 @@ def run_driver(prog, inp, timeout):
         return None
 
 
-def measure(root, drivers):
-    """Each file through the syntax driver (`validate`), each statement through one lower driver
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+
+
+def measure(root, drivers, reuse=False):
+    """Each file through the syntax driver (`validate`; parse.tsv: the file, its error count or -1 when
+    the driver timed out or gave no answer, and the first error), each statement through one lower driver
     session a file (`ir`, which lowers a statement with the globals defined so far and runs it).
     Writes results.tsv: stmts.tsv's columns, then the outcome (`timeout`, or `module` for a module
-    statement, measured by its body's statements)."""
+    statement, measured by its body's statements). With `reuse`, a file whose statements (their byte
+    ranges) are those of the last measurement, made by the same drivers, keeps its outcomes and its parse
+    row: only its forms are read again. Returns the drivers' digests, for meta.json."""
     d = BUILD / root
     lower, syntax = drivers / "lower_driver_unproved", drivers / "syntax_driver_unproved"
+    hashes = {"lower": digest(lower), "syntax": digest(syntax)}
+    old, old_parse = collections.defaultdict(list), {}
+    meta = json.loads((d / "meta.json").read_text()) if (d / "meta.json").exists() else {}
+    if reuse and (d / "results.tsv").exists() and meta.get("drivers") == hashes:
+        for line in (d / "results.tsv").read_text().splitlines():
+            r = line.split("\t")
+            old[r[0]].append(r)
+        for line in (d / "parse.tsv").read_text().splitlines(True):
+            old_parse[line.split("\t")[0]] = line
     word = f" {MODULE[root]}" if MODULE[root] else ""
     rows = [x.split("\t") for x in (d / "stmts.tsv").read_text().splitlines()]
     by_file = collections.defaultdict(list)
@@ -507,10 +537,17 @@ def measure(root, drivers):
         by_file[r[0]].append(r)
     with open(d / "results.tsv", "w") as out, open(d / "parse.tsv", "w") as parse:
         for f, rs in sorted(by_file.items()):
+            if f in old_parse and [r[:6] for r in old[f]] == [r[:6] for r in rs]:
+                parse.write(old_parse[f])
+                out.writelines("\t".join(r + [p[7]]) + "\n" for r, p in zip(rs, old[f]))
+                continue
             text = (d / f).read_bytes()
-            v = run_driver(syntax, f"validate {text.hex()}\n", 120)
-            errs = [x for x in (v[0] if v else "timeout").split(";") if ",error," in x]
-            parse.write(f"{f}\t{len(errs)}\t{errs[0] if errs else '-'}\n")
+            v = run_driver(syntax, f"validate {text.hex()}\n", 300)
+            if not v:  # a timeout, or no answer: the file counts as not parsed (-1)
+                parse.write(f"{f}\t-1\t{'timeout' if v is None else 'no answer'}\n")
+            else:
+                errs = [x for x in v[0].split(";") if ",error," in x]
+                parse.write(f"{f}\t{len(errs)}\t{errs[0] if errs else '-'}\n")
             todo = [r for r in rs if "head:module" not in r[6].split()]
             ir = [f"ir {text[int(r[4]):int(r[4]) + int(r[5])].hex()}{word}\n" for r in todo]
             got = run_driver(lower, "".join(ir), 300) if todo else []
@@ -524,6 +561,7 @@ def measure(root, drivers):
                 out.write("\t".join(r + [res.get(r[2], "module")]) + "\n")
             out.flush()
             print(f, len(rs), file=sys.stderr)
+    return hashes
 
 
 def git_head():
@@ -541,6 +579,8 @@ def main(argv=None):
                     help="a directory with lower_driver_unproved and syntax_driver_unproved (default: "
                          "bazel-bin's, copied to build/inventory/bin)")
     ap.add_argument("--verne", help="the Verne the drivers were built from (default: HEAD)")
+    ap.add_argument("--reuse", action="store_true",
+                    help="measure: keep the last outcomes of each file whose statements and drivers are unchanged")
     args = ap.parse_args(argv)
     drivers = args.drivers
     if drivers is None and args.command in ("measure", "all"):
@@ -560,12 +600,12 @@ def main(argv=None):
         if args.command in ("split", "all"):
             split(root)
         if args.command in ("measure", "all"):
-            measure(root, drivers)
+            hashes = measure(root, drivers, args.reuse)
             meta.update(verne=args.verne or git_head(), measured=datetime.date.today().isoformat(),
-                        module="Base" if MODULE[root] else "Main")
+                        module="Base" if MODULE[root] else "Main", drivers=hashes)
             meta_path.write_text(json.dumps(meta, indent=1) + "\n")
         if args.command == "analyze":
-            sys.stdout.write(markdown(Analysis(*load(d)), title=root))
+            sys.stdout.write(markdown(Analysis(*load(d)), title=root, sources=meta.get("sources")))
 
 
 if __name__ == "__main__":
