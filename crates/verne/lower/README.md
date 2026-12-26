@@ -470,8 +470,10 @@ is its validation's `unsupported `const` inside function` (`fn_const`, after `&`
 errors); a global is `r_const x`, which `cmp` lowers to `declare_const x o` and `latestworld`, `o` the
 operand bound to `#const` and the statement's value (`const_node`). `const x::T = v` (#2351) binds
 `Base.convert(T, v)` instead, `T` first (`top_ref`, JuliaLowering's `top`: `r_top`, called by `top_call`
-with its callee in the call; outside the refinement theorem too). Any other `const` (a tuple, a curly's
-alias, `const global`) isn't supported yet (#2373). Like the other declarations it is outside the
+with its callee in the call; outside the refinement theorem too). `global const x = v` and `const global
+x = v` (#2373) declare `x` global first (`global_const`, from `global_of` and `const_of`), as 1.14 lowers
+both, so in a `let` the constant is the module's. Any other `const` (a tuple, a curly's alias, `const
+local`) isn't supported yet (#2373). Like the other declarations it is outside the
 refinement theorem (`Supp … = ⊥`).
 
 **Typed globals (#2351).** `x::T = v`, `global x::T` and `local x::T`, each with or without `= v`, desugar to

@@ -1459,13 +1459,37 @@ gtype_ssa = bytes "#gtype"
 -- `const x = v` (#1867): `v` bound to `const_ssa`, then `x` declared constant to it, as 1.14's
 -- `Core.declare_const` takes the value. `const x::T = v` (#2351): the value is `Base.convert(T, v)`, `T`
 -- first, as 1.14 converts it (its `isa` test first, and its `typeassert` after, change nothing that
--- `convert` gives). Any other `const` (a tuple, a curly's alias, `const global`) isn't supported yet (#2373).
-abbrev pub const_of : (Expr → Core) → List Expr → Core
-const_of d (e_app (e_app (e_head g sp) (e_sym x _)) v ∷ []) = cond (same_head g (HeadToken Eq)) (ssa_let const_ssa (d v) (const_decl x)) bad
-const_of d (e_app (e_app (e_head g sp) (e_app (e_app (e_head c csp) (e_sym x _)) t)) v ∷ []) =
+-- `convert` gives).
+abbrev pub const1 : (Expr → Core) → Expr → Core
+const1 d (e_app (e_app (e_head g sp) (e_sym x _)) v) = cond (same_head g (HeadToken Eq)) (ssa_let const_ssa (d v) (const_decl x)) bad
+const1 d (e_app (e_app (e_head g sp) (e_app (e_app (e_head c csp) (e_sym x _)) t)) v) =
   cond (same_head g (HeadToken Eq) && same_head c (HeadToken ColonColon))
     (ssa_let const_ssa (capply (head Call) (top_ref (bytes "convert") ∷ d t ∷ d v ∷ [])) (const_decl x)) bad
+const1 d other = bad
+
+-- The name a `const` declares: `x` of `x = v` or of `x::T = v`; none for any other.
+abbrev pub const_names : Expr → List (List ℕ)
+const_names (e_app (e_app (e_head g sp) (e_sym x _)) v) = x ∷ []
+const_names (e_app (e_app (e_head g sp) l) v) = cond (is_typed_name l) (typed_var l ∷ []) []
+const_names other = []
+
+-- `global const x = v` and `const global x = v` (#2373): `x` declared global, then constant, as 1.14
+-- lowers both (`Core.declare_global`, then `Core.declare_const`); in a `let` too, where `global` makes
+-- `x` the module's. In a function, it is 1.14's `const` error, as any `const` there is.
+abbrev pub global_const : (Expr → Core) → Expr → Core
+global_const d e = seq (decl_all decl_global (const_names e)) (const1 d e)
+
+-- A `const` statement (`const1`), or `const global` (`global_const`). Any other `const` (a tuple, a
+-- curly's alias, `const local`) isn't supported yet (#2373).
+abbrev pub const_of : (Expr → Core) → List Expr → Core
+const_of d (e_app (e_head g sp) e ∷ []) = cond (same_head g (HeadToken KwGlobal)) (global_const d e) bad
+const_of d (e ∷ []) = const1 d e
 const_of d other = bad
+
+-- A `global` statement (`decls`), or `global const` (`global_const`, #2373).
+abbrev pub global_of : (Expr → Core) → List Expr → Core
+global_of d (e_app (e_head g sp) e ∷ []) = cond (same_head g (HeadToken KwConst)) (global_const d e) bad
+global_of d args = decls d decl_global args
 
 -- `x::T` in an expression (#2080): `Core.typeassert(x, T)`, `x` evaluated first, as 1.14 lowers it, also as a
 -- statement of its own (JuliaLowering makes no declaration of it). Its other uses, a parameter's type, a
@@ -1478,7 +1502,7 @@ abbrev pub by_head : (Expr → Core) → Head → Span → List Expr → Core
 by_head d h sp args =
     cond (same_head h (HeadToken Eq)) (eq_of d h sp args)
      (cond (same_head h (HeadToken KwLocal)) (decls d decl_local args)
-      (cond (same_head h (HeadToken KwGlobal)) (decls d decl_global args)
+      (cond (same_head h (HeadToken KwGlobal)) (global_of d args)
         (cond (same_head h (HeadToken KwWhile)) (while_of d args)
           (cond (same_head h (HeadToken KwFor)) (for_of d args)
             (cond (same_head h (HeadToken KwLet)) (let_of d args)
