@@ -70,6 +70,26 @@ impl Model for Rhs {
     ghost Atom = { specs.rhs_atom };
 }
 
+/// A foreign call's static parts (`specs.Foreign`, #2083), as JuliaLowering's `foreigncall` holds them: the
+/// entry's name (`None`: called through a computed pointer, the call's first operand), the calling
+/// convention's name (`ccall`, `stdcall`, `llvmcall`, …), `@ccall`'s effects and `gc_safe` (0 and false for
+/// `ccall`'s), how many arguments come before a C vararg's (0 for a call with none), and how many arguments
+/// it passes.
+#[derive(Clone, Drop, PartialEq)]
+pub struct Foreign {
+    pub entry: Option<Vec<u8>>,
+    pub conv: Vec<u8>,
+    pub effects: u64,
+    pub gc_safe: bool,
+    pub nreq: usize,
+    pub nargs: usize,
+}
+
+impl Model for Foreign {
+    ghost Value = { specs.Foreign };
+    ghost Foreign = { λ entry conv effects gc_safe nreq nargs. record { entry = entry; conv = conv; effects = effects; gc_safe = gc_safe; nreq = nreq; nargs = nargs } };
+}
+
 /// A statement (`specs.Stmt`), as lowered `CodeInfo` has them.
 #[derive(Clone, Drop, PartialEq)]
 pub enum Stmt {
@@ -110,6 +130,14 @@ pub enum Stmt {
     FillStruct(Operand, Vec<Operand>),
     /// `Core.declare_global(Main, :x, true, T)` (#2351): sets the type of `x` in Main to the operand's value.
     DeclareGlobal(Vec<u8>, Operand),
+    /// A foreign call (#2083; 1.14's `foreigncall`, which `ccall` lowers to): its static parts, then its
+    /// operands: the library's or the computed pointer's (a literal `nothing` for neither), the return
+    /// type's, the argument types', the arguments', and the values it keeps alive (Julia's GC roots). It has
+    /// a value. Verne's environment resolves it (#2473), never the evaluator.
+    ForeignCall(Box<Foreign>, Vec<Operand>),
+    /// A foreign global's address (#2083; 1.14's `foreignglobal`, which `cglobal` lowers to): the entry's
+    /// name (`None`: a computed pointer), and the library's or the pointer's operand. It has a value.
+    ForeignGlobal(Option<Vec<u8>>, Operand),
 }
 
 impl Model for Stmt {
@@ -133,6 +161,8 @@ impl Model for Stmt {
     ghost ReserveStruct = { specs.reserve_struct };
     ghost FillStruct = { specs.fill_struct };
     ghost DeclareGlobal = { specs.declare_global };
+    ghost ForeignCall = { specs.foreign_call };
+    ghost ForeignGlobal = { specs.foreign_global };
 }
 
 /// Names, copied (a struct's fields, #740).
@@ -176,6 +206,8 @@ fn has_value(s: &Stmt) -> bool
         Stmt::NewStruct(_) => true,
         Stmt::Atom(_) => true,
         Stmt::Isdefined(_) => true,
+        Stmt::ForeignCall(_, _) => true,
+        Stmt::ForeignGlobal(_, _) => true,
         _ => false,
     }
 }
@@ -386,6 +418,8 @@ fn stmt_ok(code: &[Stmt], n: usize, i: usize, s: &Stmt) -> bool
         Stmt::ReserveStruct(_, s, _, _) => operand_ok(code, n, i, s),
         Stmt::FillStruct(x, ts) => operand_ok(code, n, i, x) & operands_ok(code, n, i, ts),
         Stmt::DeclareGlobal(_, v) => operand_ok(code, n, i, v),
+        Stmt::ForeignCall(_, xs) => operands_ok(code, n, i, xs),
+        Stmt::ForeignGlobal(_, x) => arg_ok(code, n, i, x),
     }
 }
 
@@ -550,6 +584,38 @@ impl Show for Stmt {
                 out.push(x);
                 out.push(b" = ");
                 v.show(out);
+            }
+            Stmt::ForeignCall(f, xs) => {
+                out.push(b"foreigncall(");
+                match &f.entry {
+                    Some(e) => {
+                        out.push_byte(b':');
+                        out.push(e);
+                    }
+                    None => out.push(b"*"),
+                }
+                out.push(b", ");
+                out.push(&f.conv);
+                out.push(b", ");
+                out.push_decimal(f.nreq as u64);
+                for x in xs {
+                    out.push(b", ");
+                    x.show(out);
+                }
+                out.push_byte(b')');
+            }
+            Stmt::ForeignGlobal(e, x) => {
+                out.push(b"foreignglobal(");
+                match e {
+                    Some(e) => {
+                        out.push_byte(b':');
+                        out.push(e);
+                    }
+                    None => out.push(b"*"),
+                }
+                out.push(b", ");
+                x.show(out);
+                out.push_byte(b')');
             }
             Stmt::DeclareGlobal(x, v) => {
                 out.push(b"declare_global ");
