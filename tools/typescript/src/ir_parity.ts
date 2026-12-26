@@ -40,6 +40,10 @@ export const CORPUS: Record<string, string[]> = {
     "x = 1", "x = 1\ny = x + 1", "x = 1\nx += 2", "let a = 1\n a + 2\nend", "let a = 1\n a = a + 1\n a\nend", "a, b = 1, 2",
     "let\n local a\n a = 3\nend", "global g = 4",
   ],
+  indexing: [
+    "a = (1, 2)\na[2]", "a = (1, 2)\na[end]", "a[i] = v", "a[i, j] = f(v)", "a[i, end] = f(v)", "a[begin] = v", "a[f(end)] = v",
+    "a[b[end]] = v",
+  ],
   "if/while": [
     "x = 1\nif x < 2\n print(1)\nend", "x = 1\nif x < 2\n print(1)\nelse\n print(2)\nend", "x = 1\nx < 2 ? 3 : 4", "x = true\nx && print(1)",
     "x = false\nx || print(1)", "x = 0\nwhile x < 3\n global x = x + 1\nend", "let i = 0\n while i < 3\n  i = i + 1\n end\nend",

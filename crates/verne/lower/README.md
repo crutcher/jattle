@@ -97,6 +97,20 @@ and the `@_…_meta`s lower as their `Base.@m` forms do; the effects' hints are 
 is unchanged. Not yet: Base's submodules (#2353), where only imported names resolve and `_is_internal`
 is false.
 
+Indexed assignment (#2090, #2457, `set_of`) adds no form either. `a[i, …] = v` is JuliaLowering's
+`expand_setindex`: `Base.setindex!(a, v, i…)`, a `top_ref` that no program rebinds, whose value is `v`'s,
+not the call's. The parts are read in JuliaLowering's order, which rc1 runs:
+- `v` first, bound to `#rhs`; then the call reads `a` and the indices (`a[i] = v` is `(ssa #rhs v (seq
+  (call Base.setindex! a #rhs i) #rhs))`);
+- with `end` or `begin` anywhere in an index, `a` before `v`, bound to `#arr`. Each such name is then
+  `Base.lastindex(#arr)` or `Base.firstindex(#arr)`, with the index's place when there are several
+  (`at_end`, JuliaLowering's `replace_beginend`). In an `x[…]` inside an index only `x` is so read; its own
+  indices keep their `end` for lowering's `ref_node`.
+
+Not yet (`bad`): a splatted or keyword index, a value that is itself an assignment (a chain, which
+JuliaLowering evaluates before every left side), `a[i] op= v`, and an `end` that the replacement doesn't reach
+(in an assignment, a scope block, a loop or a function, or in the body of an inner indexed assignment).
+
 `desugar` recurses over spines with fuel (`dsg n`), as `eval` does: each helper takes `dsg` one level
 down, so that only `dsg` recurses, and the fuel (2^60) is more than any expression's size.
 
